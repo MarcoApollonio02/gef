@@ -218,6 +218,30 @@ def test_bpf_empty_idr_fallback_does_not_traverse():
     assert bpf.parse_idr(0x4000) == []
 
 
+def test_bpf_prog_offsets_cover_new_bitfield_layout():
+    original_version = kernel.Kernel.__dict__["version"]
+    original_offsetof = kernel.GefUtil.__dict__["offsetof"]
+    original_arch = kernel.runtime.current_arch
+    try:
+        kernel.Kernel.version = staticmethod(lambda: kernel.KernelVersion(0, "", 7, 2, 6))
+        kernel.GefUtil.offsetof = staticmethod(lambda type_name, member: None)
+        kernel.runtime.current_arch = type("Arch", (), {"ptrsize": 8})()
+        get_offsets = kernel.KernelBpf.get_prog_offsets
+        while hasattr(get_offsets, "__wrapped__"):
+            get_offsets = get_offsets.__wrapped__
+        offsets = get_offsets()
+        expected = {
+            "type": 8, "expected_attach_type": 12, "len": 16,
+            "jited_len": 20, "tag": 24, "aux": 80,
+            "orig_prog": 88, "bpf_func": 72, "insnsi": 96,
+        }
+        assert offsets == expected, offsets
+    finally:
+        kernel.Kernel.version = original_version
+        kernel.GefUtil.offsetof = original_offsetof
+        kernel.runtime.current_arch = original_arch
+
+
 def test_seccomp_cycle_count_and_filter_iteration_are_bounded():
     original_read = kernel.read_int_from_memory
     original_read32 = kernel.read_int32_from_memory
@@ -273,6 +297,7 @@ for test in (
     test_skb_geometry_and_unreadable_linear_read_are_bounded,
     test_dmabuf_fallback_list_decodes_one_buffer,
     test_bpf_empty_idr_fallback_does_not_traverse,
+    test_bpf_prog_offsets_cover_new_bitfield_layout,
     test_seccomp_cycle_count_and_filter_iteration_are_bounded,
     test_scheduler_state_decode_tracks_versioned_bits,
 ):
