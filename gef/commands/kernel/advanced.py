@@ -6729,7 +6729,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             flags_str = "none"
         return flags_str
 
-    def dump_pipe(self, pipe_files):
+    def dump_pipe(self, pipe_files, owners):
         heap_page_color = Config.get("theme.heap_page_address")
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
         used_address_color = Config.get("theme.heap_chunk_address_used")
@@ -6745,8 +6745,11 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             if self.args.file_filter and not (set(self.args.file_filter) & set(files)):
                 continue
 
-            related_files = ", ".join(["{:#x}".format(x) for x in files])
-            self.out.append("inode: {:#x} (related struct file: {:s})".format(inode, related_files))
+            related_files = []
+            for file in files:
+                fds = ", ".join("{:s}[{:d}] fd={:d}".format(comm, pid, fd) for comm, pid, fd in owners[file])
+                related_files.append("{:#x} ({:s})".format(file, fds))
+            self.out.append("inode: {:#x} (related struct file: {:s})".format(inode, ", ".join(related_files)))
 
             pipe = self.kpipe.get_pipe(inode)
             self.out.append("  pipe_inode_info: {:#x}".format(pipe["pipe_inode_info"]))
@@ -6817,7 +6820,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
             return
 
         self.kpipe = Kernel.pipe()
-        pipe_files, error = self.kpipe.get_pipe_files()
+        pipe_files, owners, error = self.kpipe.get_pipe_files()
         if pipe_files is None:
             self.quiet_err(error)
             return
@@ -6838,7 +6841,7 @@ class KernelPipeCommand(GenericCommand, BufferingOutput):
 
         # dump
         self.out = []
-        self.dump_pipe(pipe_files)
+        self.dump_pipe(pipe_files, owners)
         self.print_output(check_terminal_size=True)
         return
 
