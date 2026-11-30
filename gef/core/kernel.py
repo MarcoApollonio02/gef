@@ -9718,6 +9718,7 @@ class KernelBuddy:
 
     # the largest `offsetof(zone, name) + sizeof(zone)` seen in the corpus is 0xe78
     ZONE_NAME_SCAN_SIZE = 0x1_0000
+    MAX_ORDER_SCAN = 64
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -10497,7 +10498,7 @@ class KernelBuddy:
 
         # slow path
         current = free_area = self.nodes[0] + self.offset_free_area
-        while True:
+        for _ in range(self.MAX_ORDER_SCAN):
             ok = True
             for i in range(self.MIGRATE_TYPES):
                 if not is_double_link_list(current + runtime.current_arch.ptrsize * (i * 2)):
@@ -10506,6 +10507,8 @@ class KernelBuddy:
             if not ok:
                 break
             current += self.sizeof_free_area
+        else:
+            self.list_scan_incomplete = True
         self.MAX_ORDER = (current - free_area) // self.sizeof_free_area
         return
 
@@ -11610,6 +11613,8 @@ class KernelNetDevice:
 class KernelVmalloc:
     """Resolve vmalloc area lists and return their ranges."""
 
+    MAX_PURGE_AREAS = 0x10000
+
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def get_instance(cls):
@@ -11907,12 +11912,14 @@ class KernelVmalloc:
             return unpurged, None
 
         node = read_int_from_memory(self.vmap_purge_list, safe=True)
-        while node:
+        while node and len(unpurged) < self.MAX_PURGE_AREAS:
             vmap_area = node - self.offset_purge_list
             if vmap_area in unpurged:
                 return unpurged, "cyclic at {:#x}".format(vmap_area)
             unpurged.add(vmap_area)
             node = read_int_from_memory(node, safe=True)
+        if node and len(unpurged) >= self.MAX_PURGE_AREAS:
+            return unpurged, "walk limit reached at {:#x}".format(node - self.offset_purge_list)
         if node is None:
             if unpurged:
                 return unpurged, "unreadable at {:#x}".format(vmap_area)

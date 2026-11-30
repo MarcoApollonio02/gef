@@ -105,6 +105,69 @@ def test_buddy_sort_contains_and_vmalloc_cycle_are_bounded():
         kernel.read_int_from_memory = original_read
 
 
+def test_buddy_max_order_stops_at_terminator_and_hard_cap():
+    original_eval = kernel.gdb.parse_and_eval
+    original_link = kernel.is_double_link_list
+    original_arch = kernel.runtime.current_arch
+    try:
+        kernel.runtime.current_arch = type("Arch", (), {"ptrsize": 8})()
+        kernel.gdb.parse_and_eval = lambda expression: (_ for _ in ()).throw(gdb.error("no types"))
+        buddy = object.__new__(kernel.KernelBuddy)
+        buddy.nodes = [0x1000]
+        buddy.offset_free_area = 0x100
+        buddy.sizeof_free_area = 0x20
+        buddy.MIGRATE_TYPES = 1
+        buddy.list_scan_incomplete = False
+
+        reads = []
+        kernel.is_double_link_list = lambda address: reads.append(address) or address < 0x1160
+        buddy.resolve_MAX_ORDER()
+        assert buddy.MAX_ORDER == 3
+        assert buddy.list_scan_incomplete is False
+        assert reads == [0x1100, 0x1120, 0x1140, 0x1160]
+
+        reads[:] = []
+
+        def unterminated(address):
+            reads.append(address)
+            if len(reads) > 64:
+                raise AssertionError("buddy scan exceeded its hard cap")
+            return True
+
+        kernel.is_double_link_list = unterminated
+        buddy.resolve_MAX_ORDER()
+        assert buddy.MAX_ORDER == 64
+        assert buddy.list_scan_incomplete is True
+        assert len(reads) == 64
+    finally:
+        kernel.gdb.parse_and_eval = original_eval
+        kernel.is_double_link_list = original_link
+        kernel.runtime.current_arch = original_arch
+
+
+def test_vmalloc_unique_purge_chain_stops_at_hard_cap():
+    original_read = kernel.read_int_from_memory
+    try:
+        vmalloc = object.__new__(kernel.KernelVmalloc)
+        vmalloc.vmap_purge_list = 0x1000
+        vmalloc.offset_purge_list = 0x20
+        reads = []
+
+        def advancing(address, safe=False):
+            reads.append(address)
+            if len(reads) > 0x10001:
+                raise AssertionError("vmalloc scan exceeded its hard cap")
+            return address + 0x100
+
+        kernel.read_int_from_memory = advancing
+        areas, error = vmalloc.parse_vmap_purge_list()
+        assert len(areas) == 0x10000
+        assert error == "walk limit reached at 0x10010e0"
+        assert len(reads) == 0x10001
+    finally:
+        kernel.read_int_from_memory = original_read
+
+
 def test_addrmap_bare_riscv_and_net_device_minimal_layout():
     original_riscv = kernel.is_riscv
     original_register = kernel.get_register
@@ -157,6 +220,8 @@ def test_addrmap_bare_riscv_and_net_device_minimal_layout():
 test_ksym_duplicate_address_uses_first_symbol_and_init_range()
 test_irq_action_rejects_malformed_and_accepts_matching_irq()
 test_buddy_sort_contains_and_vmalloc_cycle_are_bounded()
+test_buddy_max_order_stops_at_terminator_and_hard_cap()
+test_vmalloc_unique_purge_chain_stops_at_hard_cap()
 test_addrmap_bare_riscv_and_net_device_minimal_layout()
 print("UPSTREAM KERNEL 7G1 PASS")
 gdb.execute("quit")
