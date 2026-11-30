@@ -48,7 +48,7 @@ from gef.core.memory import (is_double_link_list, is_single_link_list, is_valid_
                               read_int32_from_memory, read_int_from_memory, read_memory, u128, u16, u32, u64,
                               u8)
 from gef.core.process import (Path, ProcessMap, get_pagesize, is_alive, is_container_attach, is_core_file, is_emulated32,
-                              is_pin, is_qemu_system, is_qemu_user, is_remote_debug, is_vmware, is_wine,
+                              is_kgdb, is_pin, is_qemu_system, is_qemu_user, is_remote_debug, is_vmware, is_wine,
                               is_x86_32, is_x86_64)
 from gef.core.qemu import QemuMonitor
 from gef.core.registers import get_register, to_unsigned_long
@@ -360,6 +360,30 @@ class GefUtil:
 
     user_bases = {}
     namedtuple_classes = {}
+
+    @staticmethod
+    def get_libc():
+        """Return the inferior's libc ("glibc" or "musl"), or None if it is unknown."""
+        from gef.core.symbols import Symbol
+
+        for objfile in gdb.objfiles():
+            name = os.path.basename(objfile.filename or "")
+            # libc.so.6.1 is for Alpha
+            if re.fullmatch(r"libc\.so\.6(\.1)?|libc-2\.\d+\.so", name):
+                return "glibc"
+            if re.fullmatch(r"(?:ld-musl|libc\.musl)-\w+\.so\.1", name):
+                return "musl"
+        if is_alive():
+            if Symbol.resolve_address("__init_libc") and Symbol.resolve_address("__libc"):
+                return "musl"
+            if is_x86_64():
+                try:
+                    tls = runtime.current_arch.get_tls()
+                    if tls is not None and read_int_from_memory(tls + 0x30) == gdb.selected_thread().ptid[1]:
+                        return "musl"
+                except (gdb.error, gdb.MemoryError, AttributeError):
+                    pass
+        return None
 
     @staticmethod
     def iter_readable_chunks(start, end, chunk_size, reader, merge_adjacent=False, show_progress=False):
@@ -781,7 +805,9 @@ class GefUtil:
     def get_x86_descriptor_table_register(name):
         """Return (base, limit) of `gdtr` or `idtr`, or (None, None)."""
         if is_qemu_system():
-            res = gdb.execute("monitor info registers", to_string=True)
+            # GDT is per CPU
+            from gef.core.pagewalk import PageTable
+            res = PageTable.execute_monitor("info registers")
             return QemuMonitor.parse_x86_descriptor_table_register(res, name[:-1].upper())
         if is_vmware():
             res = gdb.execute("monitor r {:s}".format(name), to_string=True)
@@ -793,7 +819,8 @@ class GefUtil:
     @staticmethod
     def read_x86_descriptor_table(base, size):
         """Read a CPU table whose linear address may exceed the current code's address size."""
-        if GefUtil.get_x86_descriptor_mode() == "long" and base + size > AddressUtil.get_vmem_end():
+        # e.g., 32bit code in long mode, or VM86 code in protected mode, where gdb may use i8086
+        if GefUtil.get_x86_descriptor_mode() in ("protected", "long") and base + size > AddressUtil.get_vmem_end():
             return gdb.selected_inferior().read_memory(base, size).tobytes()
         return read_memory(base, size)
 
@@ -1009,6 +1036,17 @@ class GefUtil:
     @Cache.cache_until_next
     def get_kernel_cache_node_count(resolver, offset, step):
         # SLUB truncates kmem_cache's trailing node array to nr_node_ids, even with a larger DWARF array.
+        if is_kgdb():
+            from gef.core.symbols import Symbol
+            address = Symbol.resolve_address("kmem_cache")
+            if address is not None:
+                cache = read_int_from_memory(address, safe=True)
+                if cache and resolver.get_name(cache) == "kmem_cache":
+                    size = read_int32_from_memory(cache + resolver.kmem_cache_offset_object_size, safe=True)
+                    if size is not None:
+                        count, remainder = divmod(size - offset, step)
+                        if count > 0 and remainder == 0:
+                            return count
         for entry in resolver.parse_kmem_caches_for_initialize():
             cache = entry - resolver.kmem_cache_offset_list
             if resolver.get_name(cache) != "kmem_cache":
@@ -1024,7 +1062,11 @@ class GefUtil:
         if count is None:
             count = GefUtil.get_kernel_node_count(array)
         step = step or runtime.current_arch.ptrsize
-        for index in range(count if count is not None else 4096):
+        if count is not None:
+            iteration_count = count
+        else:
+            iteration_count = 4096
+        for index in range(iteration_count):
             slot = addr + step * index
             node = read_int_from_memory(slot, safe=True)
             if node is None:
@@ -1560,14 +1602,18 @@ class GefUtil:
             os.unlink(blank_elf)
             return None
         index = elf.shdrs.index(text)
-        offset = elf.e_shoff + index * elf.e_shentsize + (0x20 if elf.get_bits() == 64 else 0x14)
+        ptrsize = elf.get_bits() // 8
+        if ptrsize == 8:
+            offset = elf.e_shoff + index * elf.e_shentsize + 0x20
+        else:
+            offset = elf.e_shoff + index * elf.e_shentsize + 0x14
         if elf.e_endianness == Elf.LITTLE_ENDIAN:
             endian = "<"
         else:
             endian = ">"
         with open(blank_elf, "r+b") as output:
             output.seek(offset)
-            output.write(struct.pack(endian + ("Q" if elf.get_bits() == 64 else "I"), new_size))
+            output.write(struct.pack(endian + AddressUtil.pack_str(ptrsize), new_size))
         return blank_elf
 
     @staticmethod
