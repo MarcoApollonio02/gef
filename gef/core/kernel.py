@@ -35,7 +35,7 @@ from gef.core.elf import Elf
 from gef.core.memory import (is_ascii_string, is_double_link_list, is_valid_addr, is_valid_addr_addr, p16, p32,
                               p64, read_cstring_from_memory, read_int8_from_memory, read_int16_from_memory,
                               read_int32_from_memory, read_int64_from_memory, read_int_from_memory, read_memory,
-                              read_physmem, u16, u32, u64)
+                              u16, u32, u64)
 from gef.core.pagewalk import KernelAddressHeuristicFinder, KernelAddressHeuristicFinderUtil, PageMap
 from gef.core.process import (LinuxSignal, Pid, ProcessMap, get_pagesize, get_pagesize_mask_high,
                               get_pagesize_mask_low, is_32bit, is_64bit, is_alive, is_arm32, is_arm64,
@@ -4307,6 +4307,7 @@ class SecureMemory:
         if SecureMemory.contains(paddr, verbose):
             sm = SecureMemory.get_area(verbose)
             return SecureMemory.read(paddr - sm.sm_base, size, verbose)
+        from gef.core.qemu import read_physmem
         return read_physmem(paddr, size)
 
     @staticmethod
