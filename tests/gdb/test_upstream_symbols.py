@@ -27,8 +27,10 @@ from gef.core.symbols import ModuleLoader, Symbol  # noqa: E402
 Gef.main()
 
 
-def test_resolve_libc_address_uses_libc_symtab_value():
+def _resolve_libc_address_with_symbols(symtab_value, dynsym_value):
     import gef.core.symbols as symbols
+
+    calls = []
 
     class FakeObjfile:
         filename = "/lib/libc.so.6"
@@ -40,7 +42,9 @@ def test_resolve_libc_address_uses_libc_symtab_value():
 
         def get_symbol_values(self, names, dynamic=False):
             assert names == ["__environ"]
-            return {"__environ": 0x234} if dynamic else {}
+            calls.append(dynamic)
+            value = dynsym_value if dynamic else symtab_value
+            return {} if value is None else {"__environ": value}
 
     original_objfiles = gdb.objfiles
     original_solib_name = gdb.solib_name
@@ -53,13 +57,26 @@ def test_resolve_libc_address_uses_libc_symtab_value():
         elf_module.Elf = FakeElf
         symbols.os.path.isfile = lambda path: True
         process.ProcessMap.get_section_base_address = staticmethod(lambda path: 0x70000000)
-        assert Symbol.resolve_libc_address("__environ", 0x400123) == 0x70000234
+        result = Symbol.resolve_libc_address("__environ", 0x400123)
     finally:
         gdb.objfiles = original_objfiles
         gdb.solib_name = original_solib_name
         process.ProcessMap.get_section_base_address = original_base
         elf_module.Elf = original_elf
         symbols.os.path.isfile = original_isfile
+    return result, calls
+
+
+def test_resolve_libc_address_prefers_symtab_without_querying_dynsym():
+    result, calls = _resolve_libc_address_with_symbols(0x123, 0x999)
+    assert result == 0x70000123
+    assert calls == [False]
+
+
+def test_resolve_libc_address_falls_back_to_dynsym():
+    result, calls = _resolve_libc_address_with_symbols(None, 0x234)
+    assert result == 0x70000234
+    assert calls == [False, True]
 
 
 def test_lookup_filters_kallsyms_by_address_space_not_current_mode():
