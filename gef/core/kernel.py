@@ -4601,6 +4601,18 @@ class KernelPath:
     """
 
     PathInfo = collections.namedtuple("PathInfo", "path status crossed root_mount")
+    InodeInfo = collections.namedtuple("InodeInfo", "mode ino super_block dev major minor fstype devname")
+
+    # the file types of inode->i_mode (S_IFMT) and their letters in `ls -l`
+    FILE_TYPES = {
+        0o010000: "p",
+        0o020000: "c",
+        0o040000: "d",
+        0o060000: "b",
+        0o100000: "-",
+        0o120000: "l",
+        0o140000: "s",
+    }
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -4692,9 +4704,11 @@ class KernelPath:
             self.nominal_mnt_mounts = GefUtil.offsetof("mount", "mnt_mounts")
             self.offset_mount_mnt_mounts = self.nominal_mnt_mounts
             self.offset_mount_mnt_child = GefUtil.offsetof("mount", "mnt_child")
-            if None not in (self.offset_mount_mnt, self.offset_mount_mnt_parent, self.offset_mount_mnt_mountpoint,
-                            self.offset_vfsmount_mnt_root, self.offset_vfsmount_mnt_sb, self.offset_vfsmount_mnt_flags,
-                            self.nominal_mnt_mounts, self.offset_mount_mnt_child):
+            if None not in (
+                self.offset_mount_mnt, self.offset_mount_mnt_parent, self.offset_mount_mnt_mountpoint,
+                self.offset_vfsmount_mnt_root, self.offset_vfsmount_mnt_sb, self.offset_vfsmount_mnt_flags,
+                self.nominal_mnt_mounts, self.offset_mount_mnt_child
+            ):
                 self.offset_after_mnt_child = self.offset_mount_mnt_child + ptrsize * 2
                 self.mount_layout_source = "debug information"
                 return True
@@ -4715,7 +4729,10 @@ class KernelPath:
             self.offset_vfsmount_mnt_root = 0
             self.offset_vfsmount_mnt_sb = ptrsize
             self.offset_vfsmount_mnt_flags = ptrsize * 2
-            sizeof_vfsmount = ptrsize * (3 if kversion < "5.12" else 4)
+            if kversion < "5.12":
+                sizeof_vfsmount = ptrsize * 3
+            else:
+                sizeof_vfsmount = ptrsize * 4
             if kversion < "3.13":
                 sizeof_union = 0
             # In v6.8 mnt_node was added to the later mnt_list union.  It moved
@@ -4760,7 +4777,10 @@ class KernelPath:
             self.offset_mount_mnt_child = None
 
         ptrsize = runtime.current_arch.ptrsize
-        for delta in (0, -ptrsize, ptrsize, -ptrsize * 2, ptrsize * 2):
+        for delta in (
+            0, -ptrsize, ptrsize, -ptrsize * 2, ptrsize * 2,
+            -ptrsize * 3, ptrsize * 3, -ptrsize * 4, ptrsize * 4
+        ):
             offset = self.nominal_mnt_mounts + delta
             if offset < 0:
                 continue
@@ -4879,12 +4899,14 @@ class KernelPath:
 
     def get_dentry_name(self, dentry, default=""):
         try:
+            # a name may be UTF-8 or have control characters, and it is up to NAME_MAX.
+            # A long name is in an external_name, so d_iname is read only if it is unreadable.
             name_ptr = read_int_from_memory(dentry + self.offset_dname_name)
             if is_valid_addr(name_ptr) and (name_ptr & 0b11) == 0:
-                name = read_cstring_from_memory(name_ptr)
+                name = read_cstring_from_memory(name_ptr, max_length=255, allow_non_ascii=True)
                 if name:
                     return name
-            name = read_cstring_from_memory(dentry + self.offset_d_iname)
+            name = read_cstring_from_memory(dentry + self.offset_d_iname, max_length=255, allow_non_ascii=True)
             if name:
                 return name
         except (gdb.MemoryError, OverflowError):
@@ -4968,7 +4990,7 @@ class KernelPath:
                 status = "unreadable"
                 break
 
-            if dentry == mnt_root or parent == dentry:
+            if dentry == mnt_root:
                 mnt_parent = read_int_from_memory(mount + self.offset_mount_mnt_parent, safe=True)
                 if mnt_parent is None:
                     status = "unreadable"
@@ -4983,11 +5005,16 @@ class KernelPath:
                     vfsmnt = mount + self.offset_mount_mnt
                     crossed = True
                     continue
-                if dentry != mnt_root:
-                    status = "disconnected"
-                elif root is not None:
+                if root is not None:
                     status = "outside-root"
-                names.append("/" if dentry == mnt_root else self.get_dentry_name(dentry, unknown))
+                names.append("/")
+                break
+
+            # Like __prepend_path(), only mnt_root crosses the mount. Another root has escaped from the mount
+            # (e.g., renamed out of a bind mount, or opened by open_by_handle_at()), or it is a pseudo file.
+            if parent == dentry:
+                status = "disconnected"
+                names.append(self.get_dentry_name(dentry, unknown))
                 break
 
             names.append(self.get_dentry_name(dentry, unknown))
@@ -4999,12 +5026,9 @@ class KernelPath:
             path = ""
         return KernelPath.PathInfo(path, status, crossed, mount)
 
-    def dentry_path(self, dentry, unknown=""):
-        """Rebuild the pathname by following d_parent only, without crossing any mount."""
-        return self.get_dentry_path_info(dentry, unknown).path
-
     def get_dentry_path_info(self, dentry, unknown=""):
-        """Same as dentry_path(), but return a PathInfo whose status tells if the walk stopped halfway."""
+        """Rebuild the pathname by following d_parent only, without crossing any mount.
+        Return a PathInfo whose status tells if the walk stopped halfway."""
         names = []
         seen = set()
         status = "unreadable"
@@ -5026,19 +5050,71 @@ class KernelPath:
         return KernelPath.PathInfo(os.path.join(*names[::-1]), status, False, None)
 
     def decorate_pseudo_path(self, filepath, dentry):
-        """Apply the notations /proc/pid/fd uses for the filesystems that have no real pathname."""
-        if filepath and filepath.startswith("/"):
+        """Apply the notations /proc/pid/fd uses for the filesystems that have no real pathname (d_dname())."""
+        # an anonymous dentry (d_alloc_anon(), e.g., nsfs and pidfs) is named "/"
+        if filepath and filepath.startswith("/") and filepath != "/":
             return filepath
         try:
-            # a socket dentry is named after its protocol (e.g. UNIX-STREAM, RAW, PING, ...)
             inode = read_int_from_memory(dentry + self.offset_d_inode, safe=True)
+            mode = None
+            fstype = None
             if inode:
                 mode = read_int16_from_memory(inode + self.offset_i_mode, safe=True)
-            else:
-                mode = None
+                # the filesystem tells which d_dname() names the file
+                if self.offset_i_sb is not None:
+                    super_block = read_int_from_memory(inode + self.offset_i_sb, safe=True)
+                    kfs = Kernel.file_system()
+                    # super_block->s_type, which the callers (e.g., kfiles) may not resolve beforehand
+                    if kfs.offset_s_type is None:
+                        kfs.initialize()
+                    if super_block:
+                        fstype = kfs.get_fstype_name(super_block)
+            # a socket dentry is named after its protocol (e.g. UNIX-STREAM, RAW, PING, ...)
             is_socket = mode is not None and mode & 0o170000 == 0o140000 # S_IFSOCK
-            if is_socket or filepath in ["UNIX", "NETLINK", "TCP", "TCPv6", "UDP", "UDPv6", "PACKET"]:
+            if fstype == "sockfs" or is_socket or filepath in ["UNIX", "NETLINK", "TCP", "TCPv6", "UDP", "UDPv6", "PACKET"]:
                 return "socket:[{:d}]".format(self.get_ino(dentry))
+            if fstype == "pipefs":
+                return "pipe:[{:d}]".format(self.get_ino(dentry))
+            if fstype == "anon_inodefs":
+                return "anon_inode:{:s}".format(filepath)
+            if fstype == "pidfs":
+                return "anon_inode:[pidfd]"
+            if fstype == "nsfs":
+                # ns_dname() shows the name of proc_ns_operations (e.g., `net:[4026531840]`), which i_private,
+                # struct ns_common, points to by `ops` followed by `inum` (= i_ino)
+                ino = self.get_ino(dentry)
+                ptrsize = runtime.current_arch.ptrsize
+                ns_names = (
+                    "cgroup", "ipc", "mnt", "net", "pid", "pid_for_children", "time", "time_for_children", "user", "uts",
+                )
+                for i in range(self.offset_i_sb // ptrsize + 1, 0x300 // ptrsize):
+                    ns = read_int_from_memory(inode + ptrsize * i, safe=True)
+                    if not ns or ns % ptrsize or not is_valid_addr(ns):
+                        continue
+                    # ns_common has `refcount_t __ns_ref` aligned to the cache line in front of them since v6.18
+                    data = read_memory(ns, 0x80, safe=True)
+                    if data is None:
+                        continue
+                    words = slice_unpack(data, ptrsize)
+                    for j in range(1, len(words)):
+                        # inum is an unsigned int
+                        if u32(data[ptrsize * j:ptrsize * j + 4]) != ino & 0xffff_ffff:
+                            continue
+                        name = read_int_from_memory(words[j - 1], safe=True)
+                        if not name or not is_valid_addr(name):
+                            continue
+                        ns_name = read_cstring_from_memory(name, max_length=0x20, safe=True)
+                        if ns_name in ns_names:
+                            return "{:s}:[{:d}]".format(ns_name, ino)
+                return "nsfs:[{:d}]".format(ino)
+            if fstype == "dmabuf":
+                # dmabuffs_dname() also appends the name of the dma_buf, which is not read here
+                return "/{:s}:".format(filepath)
+            if filepath == "/":
+                return filepath
+            if fstype is not None:
+                # simple_dname() of the pseudo files of the other filesystems (e.g., memfd and SysV shm of tmpfs)
+                return "/{:s} (deleted)".format(filepath)
             elif filepath:
                 return "anon_inode:{:s}".format(filepath)
             else:
@@ -5057,7 +5133,8 @@ class KernelPath:
     @Cache.cache_until_next
     def get_file_path(self, file, root=None):
         """Return the pathname of a `struct file`, including the pseudo filesystem notations."""
-        if not is_valid_addr(file):
+        # NULL is also a valid address of s390x, where the lowcore is
+        if file == 0 or not is_valid_addr(file):
             return ""
 
         dentry = read_int_from_memory(file + self.offset_file_dentry)
@@ -5145,20 +5222,12 @@ class KernelPath:
         return True
 
     def initialize_inode_offsets(self, inode):
-        self.offset_i_mode = self.get_offset_i_mode()
-        self.offset_i_ino = self.get_offset_i_ino(inode)
-        self.offset_i_sb = self.get_offset_i_sb(inode)
-        if None in (self.offset_i_mode, self.offset_i_ino, self.offset_i_sb):
+        """Resolve inode->{i_mode,i_ino,i_sb} from the sample `inode`. They replace the resolved ones only if `inode`
+        reads as a struct inode with them, so a sample that is not an inode never breaks the later commands."""
+        offsets = (self.get_offset_i_mode(), self.get_offset_i_ino(inode), self.get_offset_i_sb(inode))
+        if None in offsets or not self.is_inode(inode, offsets):
             return None
-
-        try:
-            mode = read_int16_from_memory(inode + self.offset_i_mode)
-            super_block = read_int_from_memory(inode + self.offset_i_sb)
-            read_int_from_memory(inode + self.offset_i_ino)
-        except (gdb.MemoryError, OverflowError):
-            return None
-        if mode == 0 or not is_valid_addr(super_block):
-            return None
+        self.offset_i_mode, self.offset_i_ino, self.offset_i_sb = offsets
 
         self.meta.append(("info", "offsetof(inode, i_mode): {:#x}".format(self.offset_i_mode)))
         self.meta.append(("info", "offsetof(inode, i_ino): {:#x}".format(self.offset_i_ino)))
@@ -5283,10 +5352,8 @@ class KernelPath:
                 cand_offset_mnt = runtime.current_arch.ptrsize * i
                 mnt = read_int_from_memory(file + cand_offset_mnt)
                 # f_path.mnt points in the middle of the chunk, so the "unaligned" warning is not a problem
-                ret = Kernel.get_slab_contains(mnt, allow_unaligned=True)
-                if not ret:
-                    continue
-                if "mnt_cache" in ret:
+                obj = Kernel.get_slab_object(mnt)
+                if obj and "mnt_cache" in obj["name"]:
                     offset_mnt = cand_offset_mnt
                     break
             else:
@@ -5307,10 +5374,8 @@ class KernelPath:
                 for i in range(0x40):
                     cand_offset_mnt = runtime.current_arch.ptrsize * i
                     mnt = read_int_from_memory(file + cand_offset_mnt)
-                    ret = Kernel.get_slab_contains(mnt, allow_unaligned=True)
-                    if not ret:
-                        continue
-                    if "inode_cache" in ret:
+                    obj = Kernel.get_slab_object(mnt)
+                    if obj and "inode_cache" in obj["name"]:
                         offset_mnt = cand_offset_mnt - runtime.current_arch.ptrsize * 2
                         break
                 else:
@@ -5479,11 +5544,12 @@ class KernelPath:
         if kversion is not None and kversion < "3.1":
             return align_to_ptrsize(12) + runtime.current_arch.ptrsize
 
-        # Since v3.1, i_mapping immediately follows i_sb and points to inode->i_data.
+        # Since v3.1, i_mapping immediately follows i_sb and points to inode->i_data, whose host points back.
+        # The backlink tells it from i_sb, as SLOB may place the super_block right after the inode.
         first_pointer = 2 + 2 + 4 + 4 + 4
         for offset in range(first_pointer, 0x100, runtime.current_arch.ptrsize):
             mapping = read_int_from_memory(inode + offset)
-            if inode + offset < mapping <= inode + 0x1000:
+            if inode + offset < mapping <= inode + 0x1000 and read_int_from_memory(mapping) == inode:
                 return offset - runtime.current_arch.ptrsize
         return None
 
@@ -5519,18 +5585,44 @@ class KernelPath:
             return offset
 
         # slow path
+        kversion = Kernel.version()
+        if kversion is not None and kversion < "3.1":
+            # i_wb_list, i_lru, i_sb_list and i_dentry immediately precede i_ino.
+            for offset in range(0, 0x400, runtime.current_arch.ptrsize):
+                if not all(self.is_linked_list_head(inode + offset + runtime.current_arch.ptrsize * i * 2) for i in range(4)):
+                    continue
+                if not self.is_linked_list_head(inode + offset + runtime.current_arch.ptrsize * 8):
+                    return offset + runtime.current_arch.ptrsize * 8
+            return None
+
         # `i_mapping` points to `&inode->i_data`, i.e. back into the inode itself, and
         # `i_ino` follows it (with `i_security` in between if CONFIG_SECURITY=y). Anchoring
         # there skips i_acl/i_op/i_sb, whose contents differ from one filesystem to another,
         # and makes the answer independent of which inode was used as the seed.
         current = inode + 2 + 2 + 4 + 4 + 4
+        mapping_found = False
         for offset in range(current - inode, 0x100, runtime.current_arch.ptrsize):
             v = read_int_from_memory(inode + offset)
-            if inode + offset < v <= inode + 0x1000:
-                current = inode + offset + runtime.current_arch.ptrsize
-                break
+            if not inode + offset < v <= inode + 0x1000:
+                continue
+            # i_data.host points back, which tells it from i_sb, as SLOB may place the super_block right after the inode
+            if read_int_from_memory(v) != inode:
+                continue
+            current = inode + offset + runtime.current_arch.ptrsize
+            mapping_found = True
+            break
 
         # now, `current` points i_security or i_ino (i_acl or i_op if i_mapping was not found)
+        # the identity map of s390x starts at 0, where a small i_ino is also a valid address, and the kernel image
+        # of SPARC32 is at 0xf0000000, where the inode numbers of procfs are (PROC_DYNAMIC_FIRST).
+        # So i_security (CONFIG_SECURITY=y) is told by the function that allocates it.
+        if (is_s390x() or is_sparc32()) and mapping_found:
+            if Ksym.get_addr("security_inode_alloc"):
+                current += runtime.current_arch.ptrsize
+            # i_ino is u64 even on 32-bit since v7.1, which SPARC32 aligns to 8
+            if is_32bit() and kversion is not None and "7.1" <= kversion:
+                return align(current - inode, 8)
+            return current - inode
         while True:
             v = read_int_from_memory(current)
             if v == 0:
@@ -5547,6 +5639,10 @@ class KernelPath:
                 continue
             offset_i_ino = current - inode
             break
+        # i_ino is u64 even on 32-bit since v7.1, and its upper half, which is zero, comes first on big-endian
+        if is_32bit() and Endian.is_big_endian() and kversion is not None and "7.1" <= kversion:
+            if offset_i_ino % 8 == 4:
+                offset_i_ino -= 4
         return offset_i_ino
 
     @Cache.cache_this_session(cache_None=False)
@@ -5572,17 +5668,20 @@ class KernelPath:
             return offset
 
         # slow path
+        # On 32-bit, the padding before the 8-byte aligned d_name may hold a stale pointer.
+        # So take the offset only if the chain of d_parent reaches the root of a filesystem, which points to itself.
         offset_d_parent = offset_dname_name - 8 - runtime.current_arch.ptrsize
-        # skip if padding
         while offset_d_parent >= 0:
-            if is_valid_addr_addr(dentry + offset_d_parent): # roughly check
-                parent = read_int_from_memory(dentry + offset_d_parent)
-                if parent == dentry: # `dentry` is the root of its own filesystem
+            current = dentry
+            seen = set()
+            while len(seen) < 0x100 and current not in seen:
+                seen.add(current)
+                parent = read_int_from_memory(current + offset_d_parent, safe=True)
+                if parent == current:
                     return offset_d_parent
-                if (parent & 0b11) == 0: # align check
-                    parent_parent = read_int_from_memory(parent + offset_d_parent)
-                    if is_valid_addr(parent_parent):
-                        return offset_d_parent
+                if not is_valid_addr(parent) or parent & (runtime.current_arch.ptrsize - 1):
+                    break
+                current = parent
             offset_d_parent -= runtime.current_arch.ptrsize
         return None
 
@@ -5633,9 +5732,302 @@ class KernelPath:
 
     def get_ino(self, dentry):
         inode = read_int_from_memory(dentry + self.offset_d_inode)
-        i_ino = read_int_from_memory(inode + self.offset_i_ino)
-        return i_ino
+        return self.read_ino(inode)
 
+    def read_ino(self, inode):
+        """Read i_ino, which is u64 even on 32-bit since v7.1."""
+        kversion = Kernel.version()
+        if is_32bit() and kversion is not None and "7.1" <= kversion:
+            return read_int64_from_memory(inode + self.offset_i_ino)
+        return read_int_from_memory(inode + self.offset_i_ino)
+
+    def get_seed_dentry(self, address, kind):
+        """Return the dentry the object of `kind` refers to, used to resolve the dentry layout."""
+        if kind == "dentry":
+            return address
+        if kind == "path":
+            return read_int_from_memory(address + runtime.current_arch.ptrsize)
+        if kind == "mount":
+            address += self.offset_mount_mnt
+        return read_int_from_memory(address + self.offset_vfsmount_mnt_root)
+
+    def bootstrap(self, kversion, kind="auto", address=None, threads=False):
+        """Resolve the struct dentry layout from whatever sample works, for an object whose type may be unknown.
+        `address` is the object of `kind` ("auto" if it is unknown). `threads` is passed to the task resolver.
+        Return (ok, task resolver or None, meta). The task resolver is returned if it was initialized
+        (with files=True) to resolve the layout from the open files of the tasks."""
+        meta = []
+        if self.initialized:
+            meta.extend(self.meta)
+            return True, None, meta
+
+        # plan 1: the root dentry of a registered filesystem, which needs no task
+        if "3.3" <= kversion:
+            kfs = Kernel.file_system()
+            if kfs.initialize() and self.initialized:
+                meta.extend(self.meta)
+                meta.append(("info", "dentry (sample): the root of a mount in file_systems"))
+                return True, None, meta
+
+        # plan 2: the object at `address`, whose type is given
+        if kind != "auto" and self.ensure_mount_offsets():
+            try:
+                if kind == "file":
+                    ret = self.initialize(file=address)
+                else:
+                    ret = self.initialize(dentry=self.get_seed_dentry(address, kind))
+            except (gdb.MemoryError, OverflowError, RuntimeError):
+                ret = None
+            if ret:
+                meta.extend(self.meta)
+                meta.append(("info", "{:s} (sample): {:#x}".format(kind, address)))
+                return True, None, meta
+
+        # plan 3: the open files of the tasks
+        task_command = Kernel.task()
+        task_ready = task_command.initialize(files=True, threads=threads)
+        meta.extend(task_command.meta)
+        if task_ready and self.initialized:
+            return True, task_command, meta
+
+        meta.append(("err", "Could not resolve the struct dentry layout"))
+        if kind == "auto":
+            meta.append(("err", "Specifying the type with --type may help"))
+        return None, None, meta
+
+    def resolve_file(self, file, strict=True):
+        """Return [(vfsmount, dentry)] of the struct file at `file`, or [] if it is not a file.
+        If the file offsets are not resolved yet, they are guessed from this object, and forgotten
+        again if it turns out not to be a file. `strict=False` trusts a resolved file even if the
+        parent of its dentry is unreadable."""
+        probing = self.offset_file_mnt is None
+        n = len(self.meta)
+        try:
+            if not probing or self.initialize_file_offsets(file):
+                vfsmnt = read_int_from_memory(file + self.offset_file_mnt)
+                dentry = read_int_from_memory(file + self.offset_file_dentry)
+                strict = probing or strict
+                if self.is_vfsmount(vfsmnt) and self.is_dentry(dentry, strict=strict):
+                    return [(vfsmnt, dentry)]
+        except (gdb.MemoryError, OverflowError, RuntimeError):
+            pass
+        if probing:
+            # the offsets were guessed from this object, which turned out not to be a file
+            self.offset_file_mnt = None
+            self.offset_file_dentry = None
+            del self.meta[n:]
+        return []
+
+    def resolve_object(self, address, kind, strict=True):
+        """Return [(vfsmount, dentry)] the struct path, file, mount or vfsmount (`kind`) at `address` refers to,
+        or [] if it is not one. A bare dentry has no mount information, so it is not resolved here
+        (see KernelMount.find_mounts_for_dentry()). `strict=False` trusts the object even if the parent
+        of the dentry is unreadable, which the walk reports."""
+        ptrsize = runtime.current_arch.ptrsize
+
+        try:
+            if kind == "path":
+                vfsmnt = read_int_from_memory(address)
+                dentry = read_int_from_memory(address + ptrsize)
+            elif kind == "file":
+                return self.resolve_file(address, strict)
+            elif kind in ("mount", "vfsmount"):
+                if kind == "mount":
+                    vfsmnt = address + self.offset_mount_mnt
+                else:
+                    vfsmnt = address
+                dentry = read_int_from_memory(vfsmnt + self.offset_vfsmount_mnt_root)
+            else:
+                return []
+        except (gdb.MemoryError, OverflowError, RuntimeError):
+            return []
+
+        if not self.is_vfsmount(vfsmnt) or not self.is_dentry(dentry, strict=strict):
+            return []
+        return [(vfsmnt, dentry)]
+
+    def detect_object_type(self, address):
+        """Return which of "mount", "vfsmount", "path", "file" and "dentry" `address` points to, or None."""
+        if self.is_mount(address):
+            return "mount"
+        if self.is_vfsmount(address):
+            return "vfsmount"
+        if self.is_path(address):
+            return "path"
+        # f_path.dentry and f_op of a file can pass as d_parent and d_name.name of a dentry,
+        # so the stricter check of a file, whose f_path must hold both objects, goes first
+        if self.resolve_object(address, "file"):
+            return "file"
+        if self.is_dentry(address):
+            return "dentry"
+        return None
+
+    def search_mounts_for_dentry(self, index, root_mounts, visited):
+        """Return the vfsmounts in the trees of `root_mounts` whose mnt_root is in `index`
+        ({dentry: depth}), the nearest one first. The mounts in `visited` are skipped, and the
+        searched ones are added to it."""
+        candidates = []
+        for root_mount in root_mounts:
+            for mount in self.iter_mounts(root_mount):
+                if mount in visited:
+                    continue
+                visited.add(mount)
+                vfsmnt = mount + self.offset_mount_mnt
+                mnt_root = read_int_from_memory(vfsmnt + self.offset_vfsmount_mnt_root, safe=True)
+                if mnt_root is None:
+                    continue
+                if mnt_root in index:
+                    # the discovery order breaks ties, so the nearest mount of the nearest namespace wins
+                    candidates.append((index[mnt_root], len(candidates), vfsmnt))
+        candidates.sort()
+        return [vfsmnt for _, _, vfsmnt in candidates]
+
+    @staticmethod
+    def mode_string(mode):
+        """Return `mode` (inode->i_mode) in the notation of `ls -l`, e.g. "drwxr-xr-x"."""
+        chars = []
+        for shift in (6, 3, 0):
+            bits = (mode >> shift) & 7
+            for flag, label in ((4, "r"), (2, "w"), (1, "x")):
+                if bits & flag:
+                    chars.append(label)
+                else:
+                    chars.append("-")
+        if mode & 0o4000:
+            if chars[2] == "x":
+                chars[2] = "s"
+            else:
+                chars[2] = "S"
+        if mode & 0o2000:
+            if chars[5] == "x":
+                chars[5] = "s"
+            else:
+                chars[5] = "S"
+        if mode & 0o1000:
+            if chars[8] == "x":
+                chars[8] = "t"
+            else:
+                chars[8] = "T"
+        return KernelPath.FILE_TYPES.get(mode & 0o170000, "?") + "".join(chars)
+
+
+    def initialize_vfs(self, kind="auto", address=None, fd_mode=False):
+        """Resolve what reading the VFS objects (struct file, dentry, inode and super_block) needs.
+        `address` is a sample object of `kind`, which may be "auto". With `fd_mode`, the file comes from
+        a file descriptor, so the task resolver must have resolved the layout already.
+        Return (ok, meta). KernelFileSystem, which reads super_block, is initialized again on every call."""
+        meta = []
+        if address is not None and not fd_mode:
+            try:
+                if kind == "file":
+                    if not self.initialize(file=address):
+                        meta.append(("err", "Could not resolve the file layout"))
+                        return None, meta
+                elif kind == "dentry":
+                    if not self.initialize(dentry=address):
+                        meta.append(("err", "Could not resolve the dentry layout"))
+                        return None, meta
+            except (gdb.MemoryError, OverflowError, RuntimeError):
+                meta.append(("err", "Could not resolve the VFS object layout"))
+                return None, meta
+
+        # KernelFileSystem resolves super_block, and adds the filesystem name and mount source.
+        # It keeps the nominal super_block layout if it does not resolve the layout, e.g. before v3.3.
+        kfs = Kernel.file_system()
+        kfs_ret = kfs.initialize()
+        # only the super_block layout is needed, so its errors are only warnings here
+        meta.extend(("warn" if level == "err" else level, line) for level, line in kfs.meta)
+        if not kfs_ret:
+            meta.append(("info", "offsetof(super_block, s_dev): {:#x}".format(kfs.offset_s_dev)))
+            meta.append(("info", "offsetof(super_block, s_type): {:#x}".format(kfs.offset_s_type)))
+
+        # The given inode settles the inode layout, even if KernelFileSystem has resolved it with the root of a mount.
+        if address is not None and not fd_mode and kind == "inode":
+            try:
+                if not self.initialize_inode_offsets(address):
+                    meta.append(("err", "Could not resolve the inode layout"))
+                    return None, meta
+            except (gdb.MemoryError, OverflowError, RuntimeError):
+                meta.append(("err", "Could not resolve the VFS object layout"))
+                return None, meta
+
+        if address is not None and not fd_mode and kind == "auto" and not self.initialized:
+            try:
+                if not self.initialize(file=address) and not self.initialize(dentry=address):
+                    if not self.initialize_inode_offsets(address) or not self.is_inode(address):
+                        meta.append(("err", "Could not resolve the VFS object layout"))
+                        return None, meta
+                    kind = "inode"
+            except (gdb.MemoryError, OverflowError, RuntimeError):
+                meta.append(("err", "Could not resolve the VFS object layout"))
+                return None, meta
+
+        if address is not None and not fd_mode and kind != "inode" and not self.initialized:
+            meta.append(("err", "Could not resolve the VFS object layout"))
+            return None, meta
+        if fd_mode and not self.initialized:
+            meta.append(("err", "Could not resolve the VFS object layout"))
+            return None, meta
+
+        meta.extend(self.meta)
+        return True, meta
+
+    def is_inode(self, inode, offsets=None):
+        """Return True if `inode` looks like a struct inode, read with `offsets` (of i_mode, i_ino and i_sb), which
+        are the resolved ones by default.
+        An inode without the file type is told by its filesystem, so KernelFileSystem must be initialized beforehand."""
+        if offsets is None:
+            offsets = (self.offset_i_mode, self.offset_i_ino, self.offset_i_sb)
+        offset_i_mode, offset_i_ino, offset_i_sb = offsets
+        # i_sb may be unresolved (see initialize_dentry_offsets())
+        if offset_i_sb is None:
+            return False
+        if not is_valid_addr(inode) or inode & (runtime.current_arch.ptrsize - 1):
+            return False
+        try:
+            mode = read_int16_from_memory(inode + offset_i_mode)
+            super_block = read_int_from_memory(inode + offset_i_sb)
+            read_int_from_memory(inode + offset_i_ino)
+        except (gdb.MemoryError, OverflowError):
+            return False
+        if not is_valid_addr(super_block):
+            return False
+        file_type = mode & 0o170000
+        # alloc_anon_inode() gives no file type (e.g., dma-buf, aio and anon_inodefs), so s_type must be a filesystem
+        if file_type == 0:
+            return Kernel.file_system().get_fstype_name(super_block) is not None
+        return file_type in self.FILE_TYPES
+
+    def is_file(self, file):
+        """Return True if `file` looks like a struct file. The file offsets are guessed from it if they are not resolved yet,
+        and forgotten again if it is not a file (see resolve_file())."""
+        return bool(self.resolve_file(file))
+
+    def detect_vfs_type(self, address):
+        """Return which of "file", "dentry" and "inode" `address` points to, or None.
+        KernelFileSystem must be initialized beforehand (see is_inode())."""
+        if self.initialized and self.is_file(address):
+            return "file"
+        if self.initialized and self.is_dentry(address):
+            return "dentry"
+        if self.is_inode(address):
+            return "inode"
+        return None
+
+    def get_inode_info(self, inode, mount=None):
+        """Return the InodeInfo of `inode`. fstype is None if it is unknown, and devname is the source of
+        `mount` (the mount the inode is reached through), or None if it is unknown.
+        KernelFileSystem, which reads super_block, must be initialized beforehand."""
+        kfs = Kernel.file_system()
+        mode = read_int16_from_memory(inode + self.offset_i_mode)
+        ino = self.read_ino(inode)
+        super_block = read_int_from_memory(inode + self.offset_i_sb)
+        dev = read_int32_from_memory(super_block + kfs.offset_s_dev)
+        major = dev >> 20
+        minor = dev & ((1 << 20) - 1)
+        fstype = kfs.get_fstype_name(super_block)
+        devname = kfs.get_dev_name(mount)
+        return KernelPath.InodeInfo(mode, ino, super_block, dev, major, minor, fstype, devname)
 
 
 
@@ -10108,7 +10500,7 @@ class KernelResourceLayout:
 
 
 class KernelSignal:
-    """Resolve the layout of ``struct signal_struct``."""
+    """Resolve the layout of `struct signal_struct`."""
 
     @staticmethod
     @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
@@ -10138,9 +10530,8 @@ class KernelSignal:
         return None
 
 
-
 class KernelSighand:
-    """Resolve the layout of ``struct sighand_struct`` and its action array."""
+    """Resolve the layout of `struct sighand_struct` and its action array."""
 
     SIGNAL_NAMES = LinuxSignal.KERNEL_NAMES
 
@@ -10196,7 +10587,7 @@ class KernelSighand:
         if "5.3" <= kversion:
             # search for signalfd_wqh.list_head
             found = False
-            for i in range(1, 30):
+            for i in range(1, 0x40):
                 offset_list_head = runtime.current_arch.ptrsize * i
                 head = sighand + offset_list_head
                 if not is_valid_addr(head):
@@ -10282,11 +10673,17 @@ class KernelSighand:
             return sizeof_action
 
         # slow path
-        # RISC-V has no sa_restorer; its action contains a handler, flags, and 64-bit mask.
+        # RISC-V and LoongArch have no sa_restorer; its action contains a handler, flags, and 64-bit mask.
         # Other architectures usually have sa_restorer, with alternate sizes as fallbacks.
         ptrsize = runtime.current_arch.ptrsize
-        if is_riscv32() or is_riscv64():
+        if is_riscv() or is_loongarch64():
             candidates = [ptrsize * 2 + 8]
+        elif is_mips():
+            # the 32-bit flags (padded to a word), a handler, and 128-bit mask (__ARCH_HAS_IRIX_SIGACTION)
+            candidates = [ptrsize * 2 + 16]
+        elif is_sparc32():
+            # sa_restorer, and ka_restorer after the mask (__ARCH_HAS_KA_RESTORER)
+            candidates = [ptrsize * 4 + 8]
         else:
             candidates = [ptrsize * 3 + 8, ptrsize * 4 + 8, ptrsize * 2 + 8]
         best = None
@@ -10302,40 +10699,70 @@ class KernelSighand:
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def get_offset_restorer_mask(sizeof_action):
         """Return (offsetof(k_sigaction, sa.sa_restorer) or None, offsetof(k_sigaction, sa.sa_mask)).
-        sa_restorer exists only if the arch defines SA_RESTORER (e.g., RISC-V does not)."""
+        sa_restorer exists only if the arch defines SA_RESTORER (e.g., RISC-V does not).
+        SPARC32 returns ka_restorer, which the kernel uses instead of sa_restorer."""
         # fast path
         offset_mask = GefUtil.offsetof("k_sigaction", "sa.sa_mask")
         if offset_mask is not None:
-            offset_restorer = GefUtil.offsetof("k_sigaction", "sa.sa_restorer")
+            if is_sparc32():
+                offset_restorer = GefUtil.offsetof("k_sigaction", "ka_restorer")
+            else:
+                offset_restorer = GefUtil.offsetof("k_sigaction", "sa.sa_restorer")
             return offset_restorer, offset_mask
 
         # slow path
         ptrsize = runtime.current_arch.ptrsize
+        if is_mips():
+            return None, ptrsize * 2
+        if is_sparc32():
+            return ptrsize * 3 + 8, ptrsize * 3
         if sizeof_action < ptrsize * 3 + 8:
             return None, ptrsize * 2
         return ptrsize * 2, ptrsize * 3
 
     @staticmethod
+    def get_nsig():
+        """Return _NSIG, the number of the signals."""
+        if is_mips():
+            return 128
+        return 64
+
+    @staticmethod
     def read_sigset(addr):
-        """Read a sigset_t (64 signals) as an integer, whose bit N-1 is signal N."""
-        if is_64bit():
-            return read_int_from_memory(addr)
-        # sig[0] holds the signals 1-32 even on big-endian
-        return read_int32_from_memory(addr) | (read_int32_from_memory(addr + 4) << 32)
+        """Read a sigset_t (_NSIG signals) as an integer, whose bit N-1 is signal N."""
+        # sig[0] holds the lowest signals even on big-endian
+        ptrsize = runtime.current_arch.ptrsize
+        sigset = 0
+        for i in range(KernelSighand.get_nsig() // (ptrsize * 8)):
+            sigset |= read_int_from_memory(addr + ptrsize * i) << (ptrsize * 8 * i)
+        return sigset
 
     @staticmethod
     def is_valid_action_array(action, sizeof_action):
-        """Return whether all 64 elements read with the stride `sizeof_action` look like a k_sigaction."""
-        # SA_NOCLDSTOP, SA_NOCLDWAIT, SA_SIGINFO, SA_UNSUPPORTED, SA_EXPOSE_TAGBITS, SA_IMMUTABLE,
-        # SA_THIRTYTWO, SA_RESTORER, SA_ONSTACK, SA_INTERRUPT, SA_RESTART, SA_NODEFER, SA_RESETHAND
-        known_flags = 0x0000_0007 | 0x0000_0c00 | 0x0080_0000 | 0x0200_0000 | 0x0400_0000 | 0xf800_0000
-        data = read_memory(action, sizeof_action * 64, safe=True)
+        """Return whether all _NSIG elements read with the stride `sizeof_action` look like a k_sigaction."""
+        flags_table = LinuxSignal.ARCH_FLAGS.get(runtime.current_arch.arch)
+        if flags_table is None:
+            # SA_NOCLDSTOP, SA_NOCLDWAIT, SA_SIGINFO, SA_UNSUPPORTED, SA_EXPOSE_TAGBITS, SA_IMMUTABLE,
+            # SA_THIRTYTWO, SA_RESTORER, SA_ONSTACK, SA_INTERRUPT, SA_RESTART, SA_NODEFER, SA_RESETHAND
+            known_flags = 0x0000_0007 | 0x0000_0c00 | 0x0080_0000 | 0x0200_0000 | 0x0400_0000 | 0xf800_0000
+        else:
+            # the bits are distinct, so the sum is the union
+            known_flags = sum(bit for bit, _ in flags_table + LinuxSignal.KERNEL_FLAGS)
+        nsig = KernelSighand.get_nsig()
+        data = read_memory(action, sizeof_action * nsig, safe=True)
         if data is None:
             return False
-        data = slice_unpack(data, runtime.current_arch.ptrsize)
-        stride = sizeof_action // runtime.current_arch.ptrsize
-        for i in range(64):
-            handler, flags = data[stride * i], data[stride * i + 1]
+        ptrsize = runtime.current_arch.ptrsize
+        unpack = GefUtil.get_unpack(ptrsize)
+        for i in range(nsig):
+            base = sizeof_action * i
+            if is_mips():
+                # the 32-bit flags come first (__ARCH_HAS_IRIX_SIGACTION)
+                handler = unpack(data[base + ptrsize:base + ptrsize * 2])
+                flags = u32(data[base:base + 4])
+            else:
+                handler = unpack(data[base:base + ptrsize])
+                flags = unpack(data[base + ptrsize:base + ptrsize * 2])
             # SIG_DFL, SIG_IGN, or a user-land address (the 32-bit user-land may use the upper half)
             if is_64bit() and handler not in (0, 1) and AddressUtil.is_msb_on(handler):
                 return False
@@ -10344,9 +10771,8 @@ class KernelSighand:
         return True
 
 
-
 class KernelFiles:
-    """Resolve the layout of ``struct files_struct``."""
+    """Resolve the layout of `struct files_struct`."""
 
     # fs.nr_open is 1M by default, so a far larger `max_fds` is taken as broken
     MAX_FDS_LIMIT = 0x100_0000
@@ -10361,7 +10787,8 @@ class KernelFiles:
         max_fds_default = AddressUtil.get_memory_alignment(in_bits=True)
         for i in range(1, 0x20):
             try:
-                if read_int_from_memory(files + runtime.current_arch.ptrsize * i) != max_fds_default:
+                # max_fds is an unsigned int
+                if read_int32_from_memory(files + runtime.current_arch.ptrsize * i) != max_fds_default:
                     continue
                 fdt = files + runtime.current_arch.ptrsize * (i - 1)
                 if read_int_from_memory(fdt) == fdt + runtime.current_arch.ptrsize:
@@ -10401,7 +10828,8 @@ class KernelFiles:
         # slow path
         MAX_FDS_DEFAULT = AddressUtil.get_memory_alignment(in_bits=True)
         for i in range(1, 0x100):
-            v = read_int_from_memory(files + runtime.current_arch.ptrsize * i)
+            # max_fds is an unsigned int
+            v = read_int32_from_memory(files + runtime.current_arch.ptrsize * i)
             if v != MAX_FDS_DEFAULT:
                 continue
             offset_fdt = runtime.current_arch.ptrsize * (i - 1)
@@ -10445,7 +10873,9 @@ class KernelFiles:
         max_fds = read_int32_from_memory(fdt)
         array = read_int_from_memory(fdt + offset_fd)
         if max_fds > KernelFiles.MAX_FDS_LIMIT:
-            warnings.append("max_fds {:#x} is too large; only the first {:#x} fds are read".format(max_fds, KernelFiles.MAX_FDS_LIMIT))
+            warnings.append(
+                "max_fds {:#x} is too large; only the first {:#x} fds are read".format(max_fds, KernelFiles.MAX_FDS_LIMIT)
+            )
             max_fds = KernelFiles.MAX_FDS_LIMIT
         if not max_fds or not is_valid_addr(array):
             return [], warnings
@@ -10487,7 +10917,6 @@ class KernelFiles:
         if reserved:
             warnings.append("{:d} fd(s) are marked as open but have no file (reserved or broken)".format(reserved))
         return entries, warnings
-
 
 
 class KernelNamespace:
@@ -10781,6 +11210,8 @@ class KernelFileSystem:
 
     MAX_FILE_SYSTEM_TYPES = 0x400
 
+    FsEntry = collections.namedtuple("FsEntry", "fst name super_block devname major minor mount parsed_mount mount_point")
+
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def get_instance(cls):
@@ -10793,7 +11224,10 @@ class KernelFileSystem:
         self.file_systems = None
         self.kpath = None
         self.kpath_ready = False
+        self.offset_name = 0
+        self.offset_s_dev = None
         self.offset_s_type = None
+        self.offset_mount_mnt_devname = None
         self.offset_mount_next_for_sb = None
         self.sample_mount = None
         return
@@ -10811,8 +11245,44 @@ class KernelFileSystem:
         self.ptrsize = runtime.current_arch.ptrsize
         self.kpath = None
         self.kpath_ready = False
+        self.offset_mount_mnt_devname = None
         self.offset_mount_next_for_sb = None
         self.sample_mount = None
+
+        """
+        struct super_block {
+            struct list_head s_list;
+            dev_t s_dev; // u32
+            unsigned char s_dirt; // ~v3.5
+            unsigned char s_blocksize_bits;
+            unsigned long s_blocksize;
+            loff_t s_maxbytes;
+            struct file_system_type *s_type;  <-- points back to the file_system_type
+            ...
+            struct hlist_node s_instances;  <-- fs_supers points here
+            ...
+        } __randomize_layout;
+        """
+        # super_block->{s_dev,s_type}
+        # They stay as they are if the layout below is not resolved, e.g. before v3.3,
+        # where struct mount and super_block->s_mounts do not exist yet.
+        kversion = Kernel.version()
+        offsetof = GefUtil.offsetof
+        self.offset_s_dev = offsetof("super_block", "s_dev")
+        if self.offset_s_dev is None:
+            self.offset_s_dev = runtime.current_arch.ptrsize * 2
+        self.offset_s_type = offsetof("super_block", "s_type")
+        if self.offset_s_type is None:
+            # loff_t uses 8-byte alignment on 32-bit arches, except the i386 ABI.
+            if is_x86_32():
+                loff_t_align = 4
+            else:
+                loff_t_align = 8
+            s_maxbytes_end = runtime.current_arch.ptrsize * 3 + 8
+            offset_s_maxbytes = align(s_maxbytes_end, loff_t_align)
+            self.offset_s_type = offset_s_maxbytes + 8
+        if kversion < "3.3":
+            return None
 
         # file_systems
         self.file_systems = KernelAddressHeuristicFinder.get_file_systems()
@@ -10844,8 +11314,6 @@ class KernelFileSystem:
             struct lock_class_key i_alloc_sem_key; // ~v3.0
         };
         """
-        kversion = Kernel.version()
-        offsetof = GefUtil.offsetof
         use_debug_info = False
 
         offset_name = offsetof("file_system_type", "name")
@@ -10876,7 +11344,10 @@ class KernelFileSystem:
                 self.offset_hlist_node = self.offset_link
             else:
                 self.offset_hlist_node = 0
-            list_size = runtime.current_arch.ptrsize * (2 if self.offset_hlist_node else 1)
+            if self.offset_hlist_node:
+                list_size = runtime.current_arch.ptrsize * 2
+            else:
+                list_size = runtime.current_arch.ptrsize
             self.offset_fs_supers = self.offset_link + list_size
             self.meta.append(("info", "struct file_system_type layout: version fallback"))
 
@@ -10887,49 +11358,32 @@ class KernelFileSystem:
         # file_system_type->fs_supers
         self.meta.append(("info", "offsetof(file_system_type, fs_supers): {:#x}".format(self.offset_fs_supers)))
 
-        # collect file_system_types who have valid fs_supers
+        # collect the file_system_types that have a valid fs_supers
         samples = []
         try:
             for fst in self.iter_file_system_types():
                 if not self.get_fst_name(fst):
                     break
                 fs_supers = read_int_from_memory(fst + self.offset_fs_supers)
-                if is_valid_addr(fs_supers):
+                # NULL is also a valid address of s390x
+                if fs_supers != 0 and is_valid_addr(fs_supers):
                     samples.append((fst, fs_supers))
                     if len(samples) == 4:
                         break
         except (gdb.MemoryError, OverflowError):
             pass
         if not samples:
-            self.meta.append(("err", "Could not find file_systems who has valid fs_supers"))
+            self.meta.append(("err", "Could not find any file_system_type that has a valid fs_supers"))
             if use_debug_info:
                 self.meta.append(("err", "The debug information may not match the running kernel"))
             return None
 
-        """
-        struct super_block {
-            struct list_head s_list;
-            dev_t s_dev; // u32
-            unsigned char s_dirt; // ~v3.5
-            unsigned char s_blocksize_bits;
-            unsigned long s_blocksize;
-            loff_t s_maxbytes;
-            struct file_system_type *s_type;  <-- points back to the file_system_type
-            ...
-            struct hlist_node s_instances;  <-- fs_supers points here
-            ...
-        } __randomize_layout;
-        """
         # super_block->s_dev
-        self.offset_s_dev = offsetof("super_block", "s_dev")
-        if self.offset_s_dev is None:
-            self.offset_s_dev = runtime.current_arch.ptrsize * 2
         self.meta.append(("info", "offsetof(super_block, s_dev): {:#x}".format(self.offset_s_dev)))
 
         # super_block->s_instances
         self.offset_s_instances = offsetof("super_block", "s_instances")
-        self.offset_s_type = offsetof("super_block", "s_type")
-        if self.offset_s_instances is not None and self.offset_s_type is not None:
+        if self.offset_s_instances is not None and offsetof("super_block", "s_type") is not None:
             use_debug_info = True
             self.meta.append(("info", "struct super_block layout: debug information"))
         else:
@@ -11089,7 +11543,10 @@ class KernelFileSystem:
         super_blocks = []
         for sample in samples:
             s_instances = sample[1]
-            while is_valid_addr(s_instances) and len(super_blocks) < 0x20:
+            while len(super_blocks) < 0x20:
+                # NULL ends the list, which is also a valid address of s390x
+                if not s_instances or not is_valid_addr(s_instances):
+                    break
                 super_blocks.append(s_instances - self.offset_s_instances)
                 s_instances = read_int_from_memory(s_instances, safe=True)
 
@@ -11137,7 +11594,12 @@ class KernelFileSystem:
                         base = 0
                     else:
                         # s_mounts points to mount->mnt_instance
-                        deltas = (0, -runtime.current_arch.ptrsize, runtime.current_arch.ptrsize)
+                        deltas = (
+                            0, -runtime.current_arch.ptrsize, runtime.current_arch.ptrsize,
+                            -runtime.current_arch.ptrsize * 2, runtime.current_arch.ptrsize * 2,
+                            -runtime.current_arch.ptrsize * 3, runtime.current_arch.ptrsize * 3,
+                            -runtime.current_arch.ptrsize * 4, runtime.current_arch.ptrsize * 4
+                        )
                         base = offset_after_mnt_child
                     for delta in deltas:
                         offset_mount_mnt_instance = base + delta
@@ -11229,11 +11691,64 @@ class KernelFileSystem:
             return read_int_from_memory(mnt_instance)
         return read_int_from_memory(mnt_instance + self.offset_mount_next_for_sb)
 
+    def get_offset_mnt_devname(self, mount):
+        """Return offsetof(mount, mnt_devname). Before v3.3, where struct mount does not exist yet,
+        it is resolved in struct vfsmount with the mounts of the tree that `mount` belongs to.
+
+        struct vfsmount { // ~v3.2
+            ...
+            struct list_head mnt_mounts;
+            struct list_head mnt_child;
+            int mnt_flags;
+        #ifdef CONFIG_FSNOTIFY
+            __u32 mnt_fsnotify_mask;
+            struct hlist_head mnt_fsnotify_marks;
+        #endif
+            const char *mnt_devname;
+            ...
+        };
+        """
+        if self.initialized:
+            return self.offset_mount_mnt_devname
+        if "3.3" <= Kernel.version():
+            return None
+        if self.offset_mount_mnt_devname is not None:
+            return self.offset_mount_mnt_devname
+
+        self.offset_mount_mnt_devname = GefUtil.offsetof("vfsmount", "mnt_devname")
+        if self.offset_mount_mnt_devname is not None:
+            return self.offset_mount_mnt_devname
+
+        kpath = Kernel.path()
+        offset_mnt_flags = kpath.get_offset_mnt_flags(mount)
+        if offset_mnt_flags is None:
+            return None
+        base = align(offset_mnt_flags + 4, runtime.current_arch.ptrsize)
+        candidates = (base, align(offset_mnt_flags + 8, runtime.current_arch.ptrsize) + runtime.current_arch.ptrsize)
+        mounts = list(kpath.iter_mounts(kpath.get_root_mount(mount), max_mounts=16))
+        scores = []
+        for offset in candidates:
+            score = 0
+            for sample in mounts:
+                name_ptr = read_int_from_memory(sample + offset, safe=True)
+                if not is_valid_addr(name_ptr):
+                    continue
+                name = read_cstring_from_memory(name_ptr, max_length=64, safe=True)
+                if name and all(0x20 <= ord(char) < 0x7f for char in name):
+                    score += 1
+            scores.append(score)
+        if max(scores) > 0 and scores.count(max(scores)) == 1:
+            self.offset_mount_mnt_devname = candidates[scores.index(max(scores))]
+        return self.offset_mount_mnt_devname
+
     def get_dev_name(self, mount):
         """Return mount->mnt_devname, the source of the mount as mount(2) received it."""
         if mount is None or mount < 0 or not is_valid_addr(mount):
             return None
-        devname_addr = mount + self.offset_mount_mnt_devname
+        offset_mnt_devname = self.get_offset_mnt_devname(mount)
+        if offset_mnt_devname is None:
+            return None
+        devname_addr = mount + offset_mnt_devname
         if not is_valid_addr(devname_addr):
             return None
         devname_p = read_int_from_memory(devname_addr, safe=True)
@@ -11241,7 +11756,8 @@ class KernelFileSystem:
             return None
         if not is_valid_addr(devname_p):
             return None
-        devname = read_cstring_from_memory(devname_p)
+        # it may be UTF-8, and up to PATH_MAX (e.g., the long source of a network filesystem)
+        devname = read_cstring_from_memory(devname_p, max_length=4096, allow_non_ascii=True)
         return devname
 
     def iter_file_system_types(self):
@@ -11259,11 +11775,10 @@ class KernelFileSystem:
 
     def find_offset_s_type(self, sb, fst):
         """Return offsetof(super_block, s_type), found by the pointer back to the file_system_type."""
-        # s_maxbytes is an 8-byte aligned loff_t, so the offset is not a multiple of ptrsize on 32-bit
-        offset_s_type = (((runtime.current_arch.ptrsize * 3 + 8) + 7) & ~7) + 8
         try:
-            if read_int_from_memory(sb + offset_s_type) == fst:
-                return offset_s_type
+            # the offset from the debug information or the nominal layout is tried first
+            if read_int_from_memory(sb + self.offset_s_type) == fst:
+                return self.offset_s_type
             for i in range(3, 0x20):
                 if read_int_from_memory(sb + runtime.current_arch.ptrsize * i) == fst:
                     return runtime.current_arch.ptrsize * i
@@ -11312,7 +11827,8 @@ class KernelFileSystem:
                 if not self.get_fst_name(fst):
                     return False
                 fs_supers = read_int_from_memory(fst + self.offset_fs_supers)
-                if not is_valid_addr(fs_supers):
+                # NULL is also a valid address of s390x
+                if fs_supers == 0 or not is_valid_addr(fs_supers):
                     continue
                 sb = fs_supers - self.offset_s_instances
                 return read_int_from_memory(sb + self.offset_s_type) == fst
@@ -11320,10 +11836,146 @@ class KernelFileSystem:
             pass
         return False
 
+    @staticmethod
+    def get_dev_num(dev):
+        """Return (major, minor, the block device name guessed from them) of the dev_t `dev`."""
+        major, minor = KernelDevice.split_devt(dev)
+        name = KernelBlockDevice.get_bdev_name(major, minor)
+        return major, minor, name
+
+    def get_mount_point(self, mnt_instance):
+        """Return (mount, mount point) of the mount that `mnt_instance` (an entry of super_block->s_mounts) belongs to,
+        ("-", "-") if no mount of the super_block is reached from the root, or None if it cannot be resolved."""
+        if not self.kpath_ready:
+            return None
+
+        ret = None
+        while is_valid_addr(mnt_instance):
+            mount = self.get_mount(mnt_instance)
+            # the s_mounts list head also looks like a mnt_instance, so reject what is not a mount
+            if not self.kpath.is_mount(mount):
+                return ret
+            vfsmnt = mount + self.offset_mount_mnt
+            dentry = read_int_from_memory(vfsmnt + self.offset_vfsmount_mnt_root)
+
+            path_info = self.kpath.prepend_path(dentry, vfsmnt, unknown="???")
+            if path_info.status in ("cyclic", "unreadable"):
+                return ret
+            filepath = path_info.path
+
+            # The root of a mount namespace and an internal mount (kern_mount) have no parent to cross, so they are
+            # named "/". Try the next mount instead. Every mount namespace adds a copy of the root (copy_mnt_ns),
+            # so this is a loop, not a recursion.
+            if path_info.crossed is False and filepath == "/":
+                ret = ("-", "-")
+                mnt_instance = self.get_next_mnt_instance(mnt_instance)
+                # NULL ends the chain of v6.18~, while it is a valid address of s390x
+                if not mnt_instance:
+                    break
+                continue
+
+            return mount, filepath
+        return ret
+
+    def parse_super_block(self, fst, super_block, skip_mount_path=False):
+        """Return the FsEntry of `super_block` of the file_system_type `fst`.
+        parsed_mount is the mount whose mount point is resolved, or "-"; `skip_mount_path` skips resolving it."""
+        # name
+        name = self.get_fst_name(fst)
+
+        # dev
+        dev = read_int32_from_memory(super_block + self.offset_s_dev)
+        major, minor, devname = self.get_dev_num(dev)
+
+        # mount
+        s_mounts = read_int_from_memory(super_block + self.offset_s_mounts)
+        mount = self.get_mount(s_mounts)
+
+        # mount points
+        if skip_mount_path:
+            parsed_mount, mount_point = "-", "???"
+        else:
+            ret = self.get_mount_point(s_mounts)
+            if ret is None:
+                parsed_mount, mount_point = "-", "???"
+            else:
+                parsed_mount, mount_point = ret
+
+        # devname
+        if devname == "???":
+            devname = self.get_dev_name(self.get_mount(s_mounts)) or "???"
+        else:
+            devname += " (guessed)"
+        return KernelFileSystem.FsEntry(fst, name, super_block, devname, major, minor, mount, parsed_mount, mount_point)
+
+    def parse_file_system_type(self, fst, skip_mount_path=False):
+        """Yield ("entry", FsEntry) for each super_block of the file_system_type `fst`, or one FsEntry whose members
+        after `name` are None if it has no super_block. Yield ("warn", message) where the walk stops halfway."""
+        # fs_supers
+        fs_supers = read_int_from_memory(fst + self.offset_fs_supers)
+
+        if fs_supers == 0:
+            # fast return
+            name = self.get_fst_name(fst)
+            yield "entry", KernelFileSystem.FsEntry(fst, name, None, None, None, None, None, None, None)
+            return
+
+        s_instances = fs_supers
+        seen = set()
+
+        # parse more
+        while s_instances:
+            if s_instances in seen:
+                yield "warn", "Stopped at cyclic s_instances: {:#x}".format(s_instances)
+                break
+            if len(seen) >= 0x10000:
+                yield "warn", "Stopped at s_instances traversal limit: {:#x}".format(s_instances)
+                break
+            if not is_valid_addr(s_instances):
+                yield "warn", "Stopped at unreadable s_instances: {:#x}".format(s_instances)
+                break
+            seen.add(s_instances)
+            super_block = s_instances - self.offset_s_instances
+            # parse super_block
+            yield "entry", self.parse_super_block(fst, super_block, skip_mount_path)
+            # go to next
+            next_s_instances = read_int_from_memory(s_instances, safe=True)
+            if next_s_instances is None:
+                yield "warn", "Stopped at unreadable s_instances: {:#x}".format(s_instances)
+                break
+            s_instances = next_s_instances
+        return
+
+    def parse_file_systems(self, skip_mount_path=False):
+        """Walk every registered file_system_type in file_systems, and yield what parse_file_system_type() yields
+        for each. Yield ("warn", message) where the walk stops halfway."""
+        fst = read_int_from_memory(self.file_systems)
+        if fst:
+            fst -= self.offset_hlist_node
+        seen = set()
+        while fst != 0:
+            if fst in seen:
+                yield "warn", "Stopped at cyclic file_system_type: {:#x}".format(fst)
+                break
+            if len(seen) >= self.MAX_FILE_SYSTEM_TYPES:
+                yield "warn", "Stopped at file_system_type traversal limit: {:#x}".format(fst)
+                break
+            if not is_valid_addr(fst):
+                yield "warn", "Stopped at unreadable file_system_type: {:#x}".format(fst)
+                break
+            seen.add(fst)
+            # parse file_system_type
+            yield from self.parse_file_system_type(fst, skip_mount_path)
+            # go to next
+            fst = read_int_from_memory(fst + self.offset_link)
+            if fst:
+                fst -= self.offset_hlist_node
+        return
 
 
 class KernelMM:
-    """Resolve ``mm_struct``/``vm_area_struct`` layouts and enumerate task mappings."""
+    """Resolve `mm_struct`/`vm_area_struct` layouts and enumerate task mappings.
+    It also reads the user-land memory of a task through the page table of its mm->pgd."""
 
     VmArea = collections.namedtuple("VmArea", "start end flags file")
 
@@ -11343,10 +11995,13 @@ class KernelMM:
         self.offset_vm_flags = None
         self.offset_vm_file = None
         self.kpath = None
+        self.warnings = []
         return
 
     def initialize(self, task_addrs, offset_task_mm):
         """Resolve the VMA layout and initialize pathname resolution."""
+        # the warnings that a command stopped by an error has not printed
+        self.warnings = []
         if self.initialized:
             return True
 
@@ -11388,6 +12043,8 @@ class KernelMM:
         self.meta.append(("info", "offsetof(vm_area_struct, vm_file): {:#x}".format(self.offset_vm_file)))
 
         vma, vm_file = self.find_file_vma()
+        # an incomplete traversal only narrows the search for the sample
+        self.meta.extend(("warn", message) for message in self.pop_warnings())
         if vm_file is None:
             self.meta.append(("err", "Could not find a valid vm_file"))
             return None
@@ -11405,7 +12062,7 @@ class KernelMM:
         return True
 
     def get_task_file_names(self, task):
-        """Return the names of the files ``task`` maps, which is cheaper than their paths."""
+        """Return the names of the files `task` maps, which is cheaper than their paths."""
         mm = read_int_from_memory(task + self.offset_task_mm)
         if mm == 0:
             return []
@@ -11421,7 +12078,7 @@ class KernelMM:
         return names
 
     def get_task_maps(self, task):
-        """Return the virtual memory areas owned by ``task``."""
+        """Return the virtual memory areas owned by `task`."""
         mm = read_int_from_memory(task + self.offset_task_mm)
         if mm == 0:
             return []
@@ -11450,20 +12107,27 @@ class KernelMM:
         return None, None
 
     def iter_vmas(self, mm, max_vmas=0x100000):
-        """Iterate VMAs, warning if a cycle or the traversal limit leaves the result incomplete."""
+        """Iterate VMAs. If a cycle or the traversal limit leaves the result incomplete, the reason is added to
+        self.warnings, which the command prints (see pop_warnings())."""
         current, get_next_vma_area_struct = self.get_vm_area_struct(mm)
         seen = set()
         while current:
             if current in seen:
-                warn("VMA traversal of mm {:#x} is incomplete: cycle at {:#x}".format(mm, current))
+                self.warnings.append("VMA traversal of mm {:#x} is incomplete: cycle at {:#x}".format(mm, current))
                 return
             if len(seen) >= max_vmas:
-                warn("VMA traversal of mm {:#x} is incomplete: limit reached at {:#x}".format(mm, current))
+                message = "VMA traversal of mm {:#x} is incomplete: limit reached at {:#x}".format(mm, current)
+                self.warnings.append(message)
                 return
             seen.add(current)
             yield current
             current = get_next_vma_area_struct(current)
         return
+
+    def pop_warnings(self):
+        """Return the warnings of the VMA traversals since the last call, and clear them."""
+        warnings, self.warnings = self.warnings, []
+        return warnings
 
     @staticmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -11493,7 +12157,7 @@ class KernelMM:
         else:
             # Linux 6.1 replaced mm_struct.mmap with mm_struct.mm_mt.
             mm_mt = KernelMapleTree(mm, offset_ma_root)
-            if mm_mt.find_root_offset(runtime.current_arch.ptrsize * 0x20) is None:
+            if mm_mt.find_root_offset(runtime.current_arch.ptrsize * 0x40) is None:
                 raise RuntimeError("Could not find offsetof(mm_struct, mm_mt.ma_root)")
             get_next_vma_area_struct = mm_mt.get_next
             vm_area_struct = get_next_vma_area_struct()
@@ -11533,11 +12197,17 @@ class KernelMM:
             offset_vm_flags = offset_vm_mm + 8 * 2
         elif is_x86_32():
             cr4 = get_register("cr4", use_monitor=True)
-            offset_vm_flags = offset_vm_mm + (8 * 2 if (cr4 >> 5) & 1 else 4 * 2)
+            offset_vm_flags = offset_vm_mm + 4 * 2
+            if (cr4 >> 5) & 1:
+                offset_vm_flags += 4
         elif is_arm32():
-            ret = gdb.execute("pagewalk --no-pager --disable-color", to_string=True)
-            offset_vm_flags = offset_vm_mm + (8 * 2 if "using long description" in ret else 4 * 2)
-        elif is_riscv32():
+            offset_vm_flags = offset_vm_mm + (4 * 2)
+            for suffix in ("", "_S"):
+                ttbcr = get_register("$TTBCR" + suffix)
+                if ttbcr is not None and ttbcr >> 31: # TTBCR.EAE marks LPAE, whose pgprot_t is 64-bit
+                    offset_vm_flags = offset_vm_mm + (8 * 2)
+                    break
+        elif is_riscv32() or is_mips32() or is_ppc32() or is_sparc32():
             # pgprot_t is an unsigned long
             offset_vm_flags = offset_vm_mm + 4 * 2
         else:
@@ -11574,7 +12244,10 @@ class KernelMM:
                     found = False
                     break
                 vm_pgoff = read_int_from_memory(ptr_anon_vma_chain + runtime.current_arch.ptrsize * 4)
-                if is_valid_addr(vm_pgoff):
+                # the identity map of s390x starts at 0, where a small integer is also a valid address
+                if is_s390x():
+                    pass
+                elif is_valid_addr(vm_pgoff):
                     found = False
                     break
                 vm_file = read_int_from_memory(ptr_anon_vma_chain + runtime.current_arch.ptrsize * 5)
@@ -11585,6 +12258,165 @@ class KernelMM:
                 return self.offset_vm_flags + runtime.current_arch.ptrsize * (i + 5)
         return None
 
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def get_offset_pgd(self, probe):
+        """Return offsetof(mm_struct, pgd). Without debug information, it is detected with `probe`,
+        i.e. (mm, ((vm_start, vm_end), ...)) of a task, whose VMAs the real pgd must map."""
+        # fast path
+        offset = GefUtil.offsetof("mm_struct", "pgd")
+        if offset is not None:
+            return offset
+
+        # slow path
+        # pgd is the mm field that, walked as a page table, maps exactly the mm's own VMAs. A live root
+        # register cannot tell it apart, because the stopped CPU may run another task or borrow init_mm.
+        mm, vmas = probe
+        if not vmas:
+            return None
+        data = read_memory(mm, 0x200, safe=True)
+        if data is None:
+            return None
+        # pgd is page-aligned, except that the x86-32 PAE PDPT and the ARM32 LPAE pgd are only 0x20-aligned,
+        # that the ARM64 pgd is smaller than a page (down to 16 bytes) with 16KB or 64KB pages,
+        # that the PPC64 hash pgd with 64KB pages is 2KB, and that the SPARC32 pgd is 1KB in the nocache pool
+        align_mask = get_pagesize() - 1
+        if is_x86_32() and (get_register("cr4", use_monitor=True, use_mbed_exec=True) or 0) & (1 << 5):
+            align_mask = 0x1f
+        elif is_arm64():
+            align_mask = 0xf
+        elif is_ppc64():
+            align_mask = 0x7ff
+        elif is_sparc32():
+            align_mask = 0x3ff
+        elif is_arm32():
+            for suffix in ("", "_S"):
+                ttbcr = get_register("$TTBCR" + suffix)
+                if ttbcr is not None and ttbcr >> 31: # TTBCR.EAE marks LPAE
+                    align_mask = 0x1f
+                    break
+        # the fixed pages above every VMA are ignored (e.g., the old x86-64 vsyscall page is flagged USER)
+        user_top = max(end for _, end in vmas)
+        best_offset, best_cover = None, 0
+        seen = set()
+        for i, value in enumerate(slice_unpack(data, runtime.current_arch.ptrsize)):
+            if value == 0 or value & align_mask or not KernelAddressHeuristicFinderUtil.is_kernel_space(value):
+                continue
+            # the first of the same values is the one that counts
+            if value in seen:
+                continue
+            seen.add(value)
+            if not is_valid_addr(value):
+                continue
+            phys = AddrMap.v2p(value)
+            if phys is None:
+                continue
+            try:
+                maps = KernelMM.get_user_maps(phys)
+            except (gdb.error, gdb.MemoryError, OverflowError):
+                continue
+            # the real pgd maps only this task's VMAs; a stray pointer walked as a table maps elsewhere
+            low = [m for m in maps if m.vstart < user_top]
+            if not low or not all(any(start <= m.vstart < end for start, end in vmas) for m in low):
+                continue
+            cover = sum(any(m.vstart <= start < m.vend for m in maps) for start, _ in vmas)
+            if cover > best_cover:
+                best_offset, best_cover = i * runtime.current_arch.ptrsize, cover
+                if cover == len(vmas):
+                    break
+        if best_cover >= min(2, len(vmas)):
+            return best_offset
+        return None
+
+    @staticmethod
+    def get_user_maps(pgd_phys, addresses=()):
+        """Walk the user page table, optionally limited to the pages covering `addresses`."""
+        if is_x86_64():
+            # the user copy of KPTI has the NX bits of the user-land, and is fast to walk
+            commands = [
+                "pagewalk x64 --cr3 {:#x} --user-pt".format(pgd_phys),
+                "pagewalk x64 --cr3 {:#x}".format(pgd_phys),
+            ]
+        elif is_x86_32():
+            commands = ["pagewalk x86 --cr3 {:#x}".format(pgd_phys)]
+        elif is_arm32():
+            base = "pagewalk arm 1 --ttbr0 {:#x}".format(pgd_phys)
+            commands = [base]
+            for suffix in ("_S", ""):
+                ttbcr = get_register("$TTBCR" + suffix)
+                if ttbcr is None or not ttbcr >> 31:
+                    continue
+                # CPU_TTBR0_PAN narrows (T0SZ) and disables (EPD0) the kernel-mode TTBR0 walk; clear them to walk
+                if ttbcr & 0x80 or ttbcr & 7:
+                    commands = ["{:s} --ttbcr {:#x}".format(base, ttbcr & ~0x87), base]
+                break
+        elif is_arm64():
+            commands = ["pagewalk arm64 1 --only-TTBR0_EL1 --ttbr0 {:#x}".format(pgd_phys)]
+        elif is_riscv():
+            satp = get_register("satp")
+            if satp is None:
+                return []
+            if is_riscv64():
+                satp = (satp & ~0xfff_ffff_ffff) | (pgd_phys >> 12)
+            else:
+                satp = (satp & ~0x3f_ffff) | (pgd_phys >> 12)
+            commands = ["pagewalk riscv --satp {:#x}".format(satp)]
+        elif is_mips():
+            commands = ["pagewalk mips --pgd {:#x}".format(pgd_phys)]
+        elif is_ppc():
+            commands = ["pagewalk ppc --pgd {:#x}".format(pgd_phys)]
+        elif is_s390x():
+            # Linux fills a region or segment table (4 pages, 2048 entries) with the entries of its type (TT), even
+            # the empty ones. A page that is not one is not walked, since zeros would map the lowcore everywhere.
+            data = read_physmem(pgd_phys, 0x4000)
+            if data is None:
+                return []
+            entries = struct.unpack(">2048Q", data)
+            table_type = (entries[0] >> 2) & 0b11
+            if 0 in entries or any((entry >> 2) & 0b11 != table_type for entry in entries):
+                return []
+            # DT is TT, and TL covers the 4 pages of the table
+            commands = ["pagewalk s390x --asce {:#x}".format(pgd_phys | (table_type << 2) | 0b11)]
+        elif is_loongarch64():
+            commands = ["pagewalk loongarch --pgdl {:#x}".format(pgd_phys)]
+        elif is_sparc32():
+            commands = ["pagewalk sparc --pgd {:#x}".format(pgd_phys)]
+        trace = "".join(" --trace {:#x}".format(address) for address in addresses)
+        for command in commands:
+            # a probing walk: a candidate root may fault during the detection of mm->pgd, and the traceback
+            # pagewalk then prints must not be echoed into the output of the caller
+            maps = AddrMap.probe_maps(command + " --quiet --no-pager --no-merge --disable-color" + trace)
+            maps = [entry for entry in maps if entry.is_userland()]
+            if maps:
+                return maps
+        return []
+
+    @staticmethod
+    def read_task_memory(maps, address, size):
+        """Read the memory of a task through its user-land mappings `maps` (see get_user_maps()),
+        stopping at the first page that is not mapped."""
+        data = b""
+        while len(data) < size:
+            current = address + len(data)
+            entry = AddrMap.find_virtual(current, maps=maps)
+            if entry is None:
+                break
+            chunk = read_physmem(entry.pstart + current - entry.vstart, min(size - len(data), entry.vend - current))
+            if not chunk:
+                break
+            data += chunk
+        return data
+
+    @staticmethod
+    def read_task_cstring(maps, address):
+        """Read a printable C string of a task through its user-land mappings `maps`, or return None."""
+        max_length = Config.get("context.nb_max_string_length")
+        data = KernelMM.read_task_memory(maps, address, max_length + 1)
+        ustr = String.bytes2str(data.split(b"\0")[0])
+        if not ustr or any(x not in String.STRING_PRINTABLE for x in ustr):
+            return None
+        if len(ustr) > max_length:
+            ustr = "{}[...]".format(ustr[:max_length])
+        return ustr
 
 
 class KernelSched:
@@ -12068,8 +12900,8 @@ class KernelCred:
     so they are handed over to `initialize()`. The other members are resolved here.
 
     struct cred {
-        atomic_t usage;      // ~v6.1.68, v6.2~v6.6.7
-        atomic_long_t usage; // v6.1.69~v6.1.187, v6.6.8~
+        atomic_t usage;
+        atomic_long_t usage; // v4.14.334~, v4.19.303~, v5.4.265~, v5.10.205~, v5.15.144~, v6.1.69~, v6.6.8~
     #ifdef CONFIG_DEBUG_CREDENTIALS // ~v6.6.7
         atomic_t subscribers;
         void *put_addr;
@@ -12123,7 +12955,7 @@ class KernelCred:
 
     ID_NAMES = ["uid", "gid", "suid", "sgid", "euid", "egid", "fsuid", "fsgid"]
 
-    # capability index -> name (CAP_LAST_CAP is 40 as of v5.8)
+    # capability index -> name (CAP_LAST_CAP is 40 as of v5.9)
     CAP_NAMES = [
         "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER", "CAP_FSETID",
         "CAP_KILL", "CAP_SETGID", "CAP_SETUID", "CAP_SETPCAP", "CAP_LINUX_IMMUTABLE",
@@ -12212,7 +13044,10 @@ class KernelCred:
             self.meta.append(("warn", "Could not find cred->cap_inheritable"))
         else:
             self.meta.append(("info", "offsetof(cred, cap_inheritable): {:#x}".format(self.offset_cap)))
-            self.meta.append(("info", "kernel_cap_t: {:s}".format("u32 cap[2]" if self.cap_is_u32_array else "u64 val")))
+            if self.cap_is_u32_array:
+                self.meta.append(("info", "kernel_cap_t: {:s}".format("u32 cap[2]")))
+            else:
+                self.meta.append(("info", "kernel_cap_t: {:s}".format("u64 val")))
             self.cap_members = ["cap_inheritable", "cap_permitted", "cap_effective", "cap_bset"]
             if "4.3" <= kversion:
                 self.cap_members.append("cap_ambient")
@@ -12244,7 +13079,10 @@ class KernelCred:
             else:
                 self.meta.append(("info", "offsetof(cred, security): {:#x}".format(self.offset_security)))
             if has_keys is not None:
-                self.meta.append(("info", "CONFIG_KEYS seems to be {:s}".format("y" if has_keys else "n")))
+                if has_keys:
+                    self.meta.append(("info", "CONFIG_KEYS seems to be {:s}".format("y")))
+                else:
+                    self.meta.append(("info", "CONFIG_KEYS seems to be {:s}".format("n")))
 
         self.offset_group_info = self.get_offset_group_info(cred_samples or (init_cred,), self.offset_user_ns)
         if self.offset_group_info is None:
@@ -12268,7 +13106,10 @@ class KernelCred:
             caps = [self.read_cap(cred + offset) for offset in self.offset_caps]
             values = []
             for offset in (self.offset_security, self.offset_user_ns, self.offset_group_info):
-                values.append(None if offset is None else read_int_from_memory(cred + offset))
+                if offset is None:
+                    values.append(None)
+                else:
+                    values.append(read_int_from_memory(cred + offset))
         except gdb.MemoryError:
             return None
         return self.CredInfo(usage, ids, securebits, caps, *values)
@@ -12358,8 +13199,8 @@ class KernelCred:
     def get_offset_uid(self, init_cred):
         """
         struct cred {
-            atomic_t usage; // ~v6.1.68, v6.2~v6.6.7
-            atomic_long_t usage; // v6.1.69~v6.1.187, v6.6.8~
+            atomic_t usage;
+            atomic_long_t usage; // stable backports; see sizes_usage below
         #ifdef CONFIG_DEBUG_CREDENTIALS // ~v6.6.7
             atomic_t subscribers; // ~v6.6.7
             void *put_addr; // ~v6.6.7
@@ -12404,10 +13245,14 @@ class KernelCred:
         kversion = Kernel.version()
         if kversion is None:
             return None
-        if kversion < "6.1.69" or ("6.2" <= kversion < "6.6.8"):
-            sizes_usage = [4, runtime.current_arch.ptrsize] # atomic_t
-        else:
+        if (
+            "4.14.334" <= kversion < "4.15" or "4.19.303" <= kversion < "4.20" or
+            "5.4.265" <= kversion < "5.5" or "5.10.205" <= kversion < "5.11" or
+            "5.15.144" <= kversion < "5.16" or "6.1.69" <= kversion < "6.2" or "6.6.8" <= kversion
+        ):
             sizes_usage = [runtime.current_arch.ptrsize, 4] # atomic_long_t
+        else:
+            sizes_usage = [4, runtime.current_arch.ptrsize] # atomic_t
         sizes_usage = list(dict.fromkeys(sizes_usage))
 
         # CONFIG_DEBUG_CREDENTIALS=y (~v6.6.7) is identified by the magic just before uid.
@@ -12419,10 +13264,13 @@ class KernelCred:
             if read_int32_from_memory(init_cred + offset_magic) == CRED_MAGIC:
                 return offset_magic + 4, sizeof_usage
 
-        # init_cred has uid = gid = ... = fsgid = 0
+        # init_cred has uid = gid = ... = fsgid = 0, securebits = 0 and cap_inheritable = 0 before cap_permitted != 0.
+        # The length of these zeros tells the size of usage; Android GKI keeps atomic_t after the stable backports.
+        # A u64 kernel_cap_t (v6.3~) may follow a padding.
         for sizeof_usage in sizes_usage:
-            uid_gid_size = 4 * 8 # uid_t:4byte. len([uid,gid,suid,sgid,euid,egid,fsuid,fsgid]) == 8
-            if read_memory(init_cred + sizeof_usage, uid_gid_size) == b"\0" * uid_gid_size:
+            data = read_memory(init_cred + sizeof_usage, 0x34)
+            zero_size = (len(data) - len(data.lstrip(b"\0"))) & ~3
+            if zero_size == 0x2c or (zero_size == 0x30 and (sizeof_usage + 0x24) % 8):
                 return sizeof_usage, sizeof_usage
         return None
 
@@ -12609,7 +13457,7 @@ class KernelCred:
                     if read_int_from_memory(v + align_to_ptrsize(4) + runtime.current_arch.ptrsize * n) == user:
                         return True
                 return False
-            if read_int_from_memory(v + offset_nr_extents) != 1:
+            if read_int32_from_memory(v + offset_nr_extents) != 1:
                 return False
             # init_user_ns.uid_map.extent[0] is {.first = 0, .lower_first = 0, .count = ~0U}
             for offset_extent in offset_extents:
@@ -12676,7 +13524,7 @@ class KernelCred:
                     bset = self.read_cap(init_cred + offset_cap + 8 * 3, is_u32_array)
                 except gdb.MemoryError:
                     return None, layouts[0]
-                # CAP_FULL_SET is all ones (~v4.2) or (1 << (CAP_LAST_CAP + 1)) - 1 (v4.3~)
+                # CAP_FULL_SET is all ones (~v3.16) or (1 << (CAP_LAST_CAP + 1)) - 1 (v3.17~, and 3.10.y-3.16.y later)
                 if permitted != effective or permitted != bset:
                     continue
                 if permitted & (permitted + 1):
@@ -12742,12 +13590,18 @@ class KernelCred:
                 next_word = read_int_from_memory(group_info + runtime.current_arch.ptrsize, safe=True)
                 if user_ns is not None and next_word == user_ns:
                     return False
+                # The ucounts of v6.15~ starts with a hlist_nulls_node, and the last node of a bucket has the
+                # nulls marker 1 as next, which looks like usage 1 and ngroups 0 on 64-bit LE. The pprev of a
+                # node points back to it, while init_groups of v7.x is followed by the user_ns of
+                # init_task_exec_state, so ucounts->ns does not tell them apart.
+                if next_word is not None and is_valid_addr(next_word):
+                    if read_int_from_memory(next_word, safe=True) == group_info:
+                        return False
             if ngroups and "4.9" <= Kernel.version():
                 # Modern group_info stores a sorted inline gid array.  Sampling
                 # it also rejects arbitrary objects whose first two ints happen
                 # to look like usage/ngroups.
-                gids = [read_int32_from_memory(group_info + 8 + 4 * i)
-                        for i in range(min(ngroups, 8))]
+                gids = [read_int32_from_memory(group_info + 8 + 4 * i) for i in range(min(ngroups, 8))]
                 if gids != sorted(gids):
                     return False
         return True
@@ -12782,7 +13636,6 @@ class KernelCred:
         if candidates:
             return max(candidates)[2]
         return None
-
 
 
 class KernelTask:
@@ -26570,10 +27423,17 @@ class KernelDevice:
     };
     """
 
+    MINORBITS = 20
+
     def __init__(self):
         self.meta = []
         self.devices = []
         return
+
+    @staticmethod
+    def split_devt(devt):
+        """Return (major, minor) of the kernel-internal dev_t (MAJOR() and MINOR() in include/linux/kdev_t.h)."""
+        return devt >> KernelDevice.MINORBITS, devt & ((1 << KernelDevice.MINORBITS) - 1)
 
     def initialize(self):
         """Collect [[device, name, devt, class_name], ...] of the devices which have devt."""
