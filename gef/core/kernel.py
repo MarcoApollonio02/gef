@@ -41777,3 +41777,1625 @@ class KernelTaskFileScanner(KernelLayoutReader):
             return None, None
         _, index, ctx = best
         return ctx, "validated file member +{:#x}".format(index * runtime.current_arch.ptrsize)
+
+class KernelIoUring(KernelTaskFileScanner):
+    """Resolve the io_uring contexts (io_ring_ctx) of the open files, and read their rings, registered resources,
+    pending requests and workers."""
+
+    MAX_FDS = 0x10000
+    MAX_RESOURCES = 0x10000
+    MAX_REQUESTS = 0x10000
+
+    OPCODES = [
+        "NOP", "READV", "WRITEV", "FSYNC", "READ_FIXED", "WRITE_FIXED", "POLL_ADD",
+        "POLL_REMOVE", "SYNC_FILE_RANGE", "SENDMSG", "RECVMSG", "TIMEOUT", "TIMEOUT_REMOVE",
+        "ACCEPT", "ASYNC_CANCEL", "LINK_TIMEOUT", "CONNECT", "FALLOCATE", "OPENAT", "CLOSE",
+        "FILES_UPDATE", "STATX", "READ", "WRITE", "FADVISE", "MADVISE", "SEND", "RECV",
+        "OPENAT2", "EPOLL_CTL", "SPLICE", "PROVIDE_BUFFERS", "REMOVE_BUFFERS", "TEE",
+        "SHUTDOWN", "RENAMEAT", "UNLINKAT", "MKDIRAT", "SYMLINKAT", "LINKAT", "MSG_RING",
+        "FSETXATTR", "SETXATTR", "FGETXATTR", "GETXATTR", "SOCKET", "URING_CMD", "SEND_ZC",
+        "SENDMSG_ZC", "READ_MULTISHOT", "WAITID", "FUTEX_WAIT", "FUTEX_WAKE", "FUTEX_WAITV",
+        "FIXED_FD_INSTALL", "FTRUNCATE", "BIND", "LISTEN", "RECV_ZC", "EPOLL_WAIT",
+        "READV_FIXED", "WRITEV_FIXED", "PIPE", "NOP128", "URING_CMD128",
+    ]
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def initialize(self):
+        self.meta = []
+        self.kversion = Kernel.version()
+        if self.kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        # the task list and the VFS are needed only to find the rings from the fds
+        self.task_command = False
+        self.kpath = False
+        return True
+
+    def eval_value(self, type_name, address, member):
+        try:
+            return gdb.parse_and_eval("(({:s} *){:#x})->{:s}".format(type_name, address, member))
+        except (gdb.error, RuntimeError):
+            return None
+
+    def eval_unsigned(self, type_name, address, member):
+        value = self.eval_value(type_name, address, member)
+        if value is None:
+            return None
+        try:
+            value_type = value.type.strip_typedefs()
+            if value_type.code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_ARRAY):
+                return to_unsigned_long(value)
+            return int(value) & ((1 << (value_type.sizeof * 8)) - 1)
+        except (gdb.error, RuntimeError, TypeError):
+            return None
+
+    def eval_first(self, type_name, address, members):
+        for member in members:
+            value = self.eval_unsigned(type_name, address, member)
+            if value is not None:
+                return value, member
+        return None, None
+
+    @staticmethod
+    def is_power_of_two(value):
+        return value != 0 and value & (value - 1) == 0
+
+    # struct io_uring { u32 head ____cacheline_aligned_in_smp; u32 tail ____cacheline_aligned_in_smp; }
+    # places head/tail at each cacheline (32/64/128 bytes, 256 bytes of s390x, in u32 units here) on CONFIG_SMP=y,
+    # or back to back on CONFIG_SMP=n and v7.0 or later.
+    RING_STRIDES = (1, 8, 16, 32, 64)
+
+    def read_ring_words(self, ring):
+        # the rings are mapped to the userland, so they start at a page boundary
+        if not is_valid_addr(ring) or ring & 0xfff:
+            return None
+        # the masks and the entries follow the 4 cachelines of head/tail, and 8 words after them are read
+        data = read_memory(ring, (max(self.RING_STRIDES) * 4 + 8) * 4, safe=True)
+        if data is None:
+            return None
+        try:
+            return slice_unpack(data, 4)
+        except struct.error:
+            return None
+
+    @staticmethod
+    def is_ring_padding(words, stride, count):
+        """Return True if the padding between `count` cacheline aligned u32 fields is zero."""
+        return all(words[i] == 0 for i in range(stride * count) if i % stride)
+
+    def ring_memory_layout(self, rings):
+        """Recognize and decode the combined io_rings (v5.4~) in memory."""
+        words = self.read_ring_words(rings)
+        if words is None:
+            return None
+        for stride in self.RING_STRIDES:
+            # sq.head, sq.tail, cq.head and cq.tail are followed by the masks and the entries
+            index = stride * 4
+            if len(words) < index + 8:
+                continue
+            sq_mask, cq_mask, sq_entries, cq_entries = words[index:index + 4]
+            if not self.is_power_of_two(sq_entries) or not self.is_power_of_two(cq_entries):
+                continue
+            # the CQ is never smaller than the SQ (twice as large by default)
+            if sq_entries > 0x100000 or cq_entries > 0x200000 or cq_entries < sq_entries:
+                continue
+            if sq_mask + 1 != sq_entries or cq_mask + 1 != cq_entries:
+                continue
+            if not self.is_ring_padding(words, stride, 4):
+                continue
+            sq_head, sq_tail, cq_head, cq_tail = (words[stride * i] for i in range(4))
+            if (sq_tail - sq_head) & 0xffff_ffff > sq_entries or (cq_tail - cq_head) & 0xffff_ffff > cq_entries:
+                continue
+            result = {
+                "address": rings, "heuristic": True,
+                "sq_head": sq_head, "sq_tail": sq_tail, "cq_head": cq_head, "cq_tail": cq_tail,
+                "sq_mask": sq_mask, "cq_mask": cq_mask,
+                "sq_entries": sq_entries, "cq_entries": cq_entries,
+                "dropped": words[index + 4], "sq_flags": words[index + 5],
+                "cq_flags": None, "overflow": None,
+            }
+            if self.kversion >= "5.8":
+                result["cq_flags"] = words[index + 6]
+                result["overflow"] = words[index + 7]
+            else:
+                result["overflow"] = words[index + 6]
+            return result
+        return None
+
+    def single_ring_layout(self, ring):
+        """Recognize and decode io_sq_ring or io_cq_ring (v5.1~v5.3), each having its own head and tail."""
+        words = self.read_ring_words(ring)
+        if words is None:
+            return None
+        for stride in self.RING_STRIDES:
+            index = stride * 2
+            if len(words) < index + 4:
+                continue
+            mask, entries = words[index:index + 2]
+            if not self.is_power_of_two(entries) or entries > 0x200000 or mask + 1 != entries:
+                continue
+            if not self.is_ring_padding(words, stride, 2):
+                continue
+            head, tail = words[0], words[stride]
+            if (tail - head) & 0xffff_ffff > entries:
+                continue
+            # io_sq_ring has dropped and flags, and io_cq_ring has overflow after them
+            return {
+                "address": ring, "head": head, "tail": tail, "mask": mask, "entries": entries,
+                "extra": words[index + 2:index + 4]
+            }
+        return None
+
+    def find_rings_heuristic(self, ctx):
+        """Return the ring metadata found from the pointers in io_ring_ctx, or None."""
+        if not is_valid_addr(ctx) or ctx & (runtime.current_arch.ptrsize - 1):
+            return None
+        # rings follows 4 cacheline aligned blocks in v5.4, which reach 0x400 on s390x
+        pointers = self.read_words(ctx, 0x800)
+        if pointers is None:
+            return None
+        singles = []
+        for pointer in pointers:
+            layout = self.ring_memory_layout(pointer)
+            if layout is not None:
+                return layout
+            if self.kversion < "5.4" and pointer not in [x["address"] for x in singles]:
+                layout = self.single_ring_layout(pointer)
+                if layout is not None:
+                    singles.append(layout)
+        # io_ring_ctx has sq_ring before cq_ring
+        pairs = [(sq, cq) for i, sq in enumerate(singles) for cq in singles[i + 1:] if cq["entries"] >= sq["entries"]]
+        if not pairs:
+            return None
+        sq, cq = pairs[0]
+        return {
+            "address": sq["address"], "cq_address": cq["address"], "heuristic": True,
+            "sq_head": sq["head"], "sq_tail": sq["tail"], "cq_head": cq["head"], "cq_tail": cq["tail"],
+            "sq_mask": sq["mask"], "cq_mask": cq["mask"], "sq_entries": sq["entries"], "cq_entries": cq["entries"],
+            "dropped": sq["extra"][0], "sq_flags": sq["extra"][1], "cq_flags": None, "overflow": cq["extra"][0],
+        }
+
+    def validate_context(self, ctx):
+        rings = self.eval_unsigned("struct io_ring_ctx", ctx, "rings")
+        if rings is not None and is_valid_addr(rings):
+            if self.ring_stats(ctx) is not None:
+                return 10
+            return 0
+        sq_ring = self.eval_unsigned("struct io_ring_ctx", ctx, "sq_ring")
+        cq_ring = self.eval_unsigned("struct io_ring_ctx", ctx, "cq_ring")
+        if is_valid_addr(sq_ring) and is_valid_addr(cq_ring):
+            if self.ring_stats(ctx) is not None:
+                return 10
+            return 0
+        if self.find_rings_heuristic(ctx) is not None:
+            return 3
+        return 0
+
+    def file_private_data(self, file):
+        return self.eval_unsigned("struct file", file, "private_data")
+
+    def check_task_command(self, command):
+        if command.offset_files is None or command.offset_fdt is None:
+            self.meta.append(("err", "Could not find task_struct->files->fdt"))
+            return False
+        return True
+
+    def get_kpath(self):
+        """Return the VFS resolver, or None. It is resolved on first use like get_task_command()."""
+        if self.kpath is False:
+            self.kpath = Kernel.path()
+            # The offsets of struct file are left unset when no open file of the task scan was a valid sample
+            if not self.kpath.initialized or self.kpath.offset_file_dentry is None:
+                self.meta.append(("err", "Could not resolve the VFS object layout"))
+                self.kpath = None
+        return self.kpath
+
+    def task_info(self, task):
+        command = self.get_task_command()
+        if command is None:
+            return None, "???"
+        try:
+            pid = read_int32_from_memory(task + command.offset_pid)
+            comm = read_cstring_from_memory(task + command.offset_comm, allow_non_ascii=True) or "???"
+        except (gdb.MemoryError, OverflowError):
+            return None, "???"
+        return pid, comm
+
+    def iter_task_files(self, task):
+        command = self.get_task_command()
+        try:
+            files = read_int_from_memory(task + command.offset_files)
+            fdt = read_int_from_memory(files + command.offset_fdt)
+            max_fds = read_int32_from_memory(fdt)
+            array = read_int_from_memory(fdt + runtime.current_arch.ptrsize)
+        except (gdb.MemoryError, OverflowError):
+            return
+        if not is_valid_addr(array) or max_fds <= 0:
+            return
+        for fd in range(min(max_fds, self.MAX_FDS)):
+            file = read_int_from_memory(array + runtime.current_arch.ptrsize * fd, safe=True)
+            if file:
+                yield fd, file
+        return
+
+    def find_ring_files(self, pid=None, fd=None):
+        """Return the io_uring files of the tasks (only `pid` and `fd` if given), or None without the fd scan."""
+        command = self.get_task_command()
+        kpath = self.get_kpath()
+        if command is None or kpath is None:
+            return None
+        tasks = KernelTask.get_task_list(command.init_task, command.offset_tasks)
+        rings = []
+        for task in tasks:
+            task_pid, comm = self.task_info(task)
+            if task_pid is None:
+                continue
+            if pid is not None and task_pid != pid:
+                continue
+            for task_fd, file in self.iter_task_files(task):
+                if fd is not None and task_fd != fd:
+                    continue
+                try:
+                    path = kpath.get_file_path(file)
+                except (gdb.MemoryError, OverflowError, RuntimeError):
+                    continue
+                if not self.is_anon_inode_path(path, "io_uring"):
+                    continue
+                ctx, source = self.context_from_file(file)
+                rings.append({
+                    "task": task, "pid": task_pid, "comm": comm, "fd": task_fd, "file": file,
+                    "path": path, "ctx": ctx, "ctx_source": source,
+                })
+        return rings
+
+    def ring_stats(self, ctx):
+        rings = self.eval_unsigned("struct io_ring_ctx", ctx, "rings")
+        if rings is not None and is_valid_addr(rings):
+            names = [
+                "sq.head", "sq.tail", "cq.head", "cq.tail", "sq_ring_mask", "cq_ring_mask",
+                "sq_ring_entries", "cq_ring_entries", "sq_dropped", "sq_flags.counter",
+                "sq_flags", "cq_flags", "cq_overflow"
+            ]
+            values = {}
+            for name in names:
+                value = self.eval_unsigned("struct io_rings", rings, name)
+                if value is not None:
+                    values[name] = value
+            sq_flags = values.get("sq_flags.counter", values.get("sq_flags"))
+            return {
+                "address": rings,
+                "sq_head": values.get("sq.head"), "sq_tail": values.get("sq.tail"),
+                "cq_head": values.get("cq.head"), "cq_tail": values.get("cq.tail"),
+                "sq_mask": values.get("sq_ring_mask"), "cq_mask": values.get("cq_ring_mask"),
+                "sq_entries": values.get("sq_ring_entries"), "cq_entries": values.get("cq_ring_entries"),
+                "dropped": values.get("sq_dropped"), "sq_flags": sq_flags,
+                "cq_flags": values.get("cq_flags"), "overflow": values.get("cq_overflow"),
+            }
+
+        sq = self.eval_unsigned("struct io_ring_ctx", ctx, "sq_ring")
+        cq = self.eval_unsigned("struct io_ring_ctx", ctx, "cq_ring")
+        if is_valid_addr(sq) and is_valid_addr(cq):
+            return {
+                "address": sq,
+                "sq_head": self.eval_unsigned("struct io_sq_ring", sq, "r.head"),
+                "sq_tail": self.eval_unsigned("struct io_sq_ring", sq, "r.tail"),
+                "cq_head": self.eval_unsigned("struct io_cq_ring", cq, "r.head"),
+                "cq_tail": self.eval_unsigned("struct io_cq_ring", cq, "r.tail"),
+                "sq_mask": self.eval_unsigned("struct io_sq_ring", sq, "ring_mask"),
+                "cq_mask": self.eval_unsigned("struct io_cq_ring", cq, "ring_mask"),
+                "sq_entries": self.eval_unsigned("struct io_sq_ring", sq, "ring_entries"),
+                "cq_entries": self.eval_unsigned("struct io_cq_ring", cq, "ring_entries"),
+                "dropped": self.eval_unsigned("struct io_sq_ring", sq, "dropped"),
+                "sq_flags": self.eval_unsigned("struct io_sq_ring", sq, "flags"),
+                "cq_flags": None, "overflow": self.eval_unsigned("struct io_cq_ring", cq, "overflow"),
+                "cq_address": cq,
+            }
+
+        return self.find_rings_heuristic(ctx)
+
+    def resource_nodes(self, ctx, table):
+        nr = self.eval_unsigned("struct io_ring_ctx", ctx, table + ".nr")
+        nodes = self.eval_unsigned("struct io_ring_ctx", ctx, table + ".nodes")
+        if nr is None or nodes is None:
+            return None
+        result = []
+        for index in range(min(nr, self.MAX_RESOURCES)):
+            node = read_int_from_memory(nodes + index * runtime.current_arch.ptrsize, safe=True)
+            result.append(node or 0)
+        return nr, nodes, result
+
+    def get_registered_files(self, ctx):
+        """Return (the number of the registered files, the table, [(index, file, io_rsrc_node), ...]).
+        The number is None without the layout."""
+        files = []
+        total = None
+        source = None
+
+        resources = self.resource_nodes(ctx, "file_table.data")
+        if resources is not None:
+            total, root, nodes = resources
+            source = "file_table.data.nodes={:#x}".format(root)
+            for index, node in enumerate(nodes):
+                if node:
+                    file = self.eval_unsigned("struct io_rsrc_node", node, "file_ptr")
+                else:
+                    file = 0
+                files.append((index, (file or 0) & ~3, node))
+        else:
+            total, _count_member = self.eval_first("struct io_ring_ctx", ctx, ["nr_user_files", "file_table.data.nr"])
+            if total is not None:
+                candidates = [
+                    ("file_table.files", "struct io_fixed_file", "file_ptr"),
+                    ("file_data->table", None, None),
+                    ("user_files", None, None),
+                ]
+                for member, element_type, element_member in candidates:
+                    base = self.eval_unsigned("struct io_ring_ctx", ctx, member)
+                    if base is None:
+                        continue
+                    source = member + "={:#x}".format(base)
+                    if not base:
+                        break
+                    two_level = False
+                    if element_type:
+                        table_type = self.eval_value("struct io_ring_ctx", ctx, member).type.strip_typedefs()
+                        two_level = table_type.target().strip_typedefs().code == gdb.TYPE_CODE_PTR
+                    for index in range(min(total, self.MAX_RESOURCES)):
+                        if element_type:
+                            if two_level:
+                                block = read_int_from_memory(base + (index >> 9) * runtime.current_arch.ptrsize, safe=True)
+                                if block:
+                                    slot = block + (index & 511) * runtime.current_arch.ptrsize
+                                else:
+                                    slot = 0
+                            else:
+                                slot = base + index * runtime.current_arch.ptrsize
+                            if slot:
+                                file = self.eval_unsigned(element_type, slot, element_member)
+                            else:
+                                file = 0
+                            mask = ~(runtime.current_arch.ptrsize - 1)
+                        else:
+                            if member != "user_files":
+                                block_member = "file_data->table[{:d}].files".format(index >> 9)
+                                block = self.eval_unsigned("struct io_ring_ctx", ctx, block_member)
+                                if block:
+                                    slot = block + (index & 511) * runtime.current_arch.ptrsize
+                                else:
+                                    slot = 0
+                            else:
+                                slot = base + index * runtime.current_arch.ptrsize
+                            if slot:
+                                file = read_int_from_memory(slot, safe=True)
+                            else:
+                                file = 0
+                            mask = -1
+                        files.append((index, (file or 0) & mask, None))
+                    break
+
+        return total, source, files
+
+    def get_mapped_buffer(self, buffer):
+        """Return the user address, length and nr_bvecs of io_mapped_ubuf `buffer`, or None if it is invalid."""
+        if not is_valid_addr(buffer):
+            return None
+        ubuf = self.eval_unsigned("struct io_mapped_ubuf", buffer, "ubuf")
+        length, member = self.eval_first("struct io_mapped_ubuf", buffer, ["len", "ubuf_end"])
+        if member == "ubuf_end" and ubuf is not None and length is not None:
+            length -= ubuf
+        nr_bvecs = self.eval_unsigned("struct io_mapped_ubuf", buffer, "nr_bvecs")
+        return {"ubuf": ubuf, "len": length, "nr_bvecs": nr_bvecs}
+
+    def get_registered_buffers(self, ctx):
+        """Return (the number of the registered buffers, the table, [(index, io_mapped_ubuf, io_rsrc_node), ...]).
+        The number is None without the layout."""
+        buffers = []
+        total = None
+        source = None
+        resources = self.resource_nodes(ctx, "buf_table")
+        if resources is not None:
+            total, root, nodes = resources
+            source = "buf_table.nodes={:#x}".format(root)
+            for index, node in enumerate(nodes):
+                if node:
+                    buffer = self.eval_unsigned("struct io_rsrc_node", node, "buf")
+                else:
+                    buffer = 0
+                buffers.append((index, buffer or 0, node))
+        else:
+            total = self.eval_unsigned("struct io_ring_ctx", ctx, "nr_user_bufs")
+            base = self.eval_unsigned("struct io_ring_ctx", ctx, "user_bufs")
+            if total is not None and base is not None:
+                source = "user_bufs={:#x}".format(base)
+                pointer_array = self.kversion >= "5.13"
+                element_size = GefUtil.type_size("struct io_mapped_ubuf")
+                for index in range(min(total, self.MAX_RESOURCES)):
+                    if pointer_array:
+                        buffer = read_int_from_memory(base + index * runtime.current_arch.ptrsize, safe=True)
+                    elif element_size is not None:
+                        buffer = base + index * element_size
+                    else:
+                        buffer = 0
+                    buffers.append((index, buffer or 0, None))
+
+        return total, source, buffers
+
+    def get_flags(self, ctx):
+        """Return (ctx->flags, ctx->int_flags), each None if unavailable."""
+        flags = self.eval_unsigned("struct io_ring_ctx", ctx, "flags")
+        int_flags = self.eval_unsigned("struct io_ring_ctx", ctx, "int_flags")
+        return flags, int_flags
+
+    def get_workers(self, ctx):
+        """Return [(member, task_struct), ...] of the submitter and the SQ thread of `ctx`."""
+        workers = []
+        for member in ["submitter_task", "sqo_task", "sqo_thread", "sq_data.thread"]:
+            task = self.eval_unsigned("struct io_ring_ctx", ctx, member)
+            if task:
+                workers.append((member, task))
+        return workers
+
+    def get_io_wq(self, ctx):
+        return self.eval_unsigned("struct io_ring_ctx", ctx, "io_wq")
+
+    def get_task_context(self, task):
+        """Return task->io_uring (io_uring_task) as a dict, or None if it is not set."""
+        tctx = self.eval_unsigned("struct task_struct", task, "io_uring")
+        if not tctx:
+            return None
+        task_wq = self.eval_unsigned("struct io_uring_task", tctx, "io_wq")
+        last = self.eval_unsigned("struct io_uring_task", tctx, "last")
+        registered_rings = []
+        for index in range(16):
+            ring_file = self.eval_unsigned("struct io_uring_task", tctx, "registered_rings[{:d}]".format(index))
+            if ring_file:
+                registered_rings.append((index, ring_file))
+        return {"address": tctx, "io_wq": task_wq, "last": last, "registered_rings": registered_rings}
+
+    def request_context(self, request):
+        return self.eval_unsigned("struct io_kiocb", request, "ctx")
+
+    def walk_request_list(self, ctx, ctx_member, req_member, state):
+        head_offset = GefUtil.offsetof("struct io_ring_ctx", ctx_member)
+        req_offset = GefUtil.offsetof("struct io_kiocb", req_member)
+        if head_offset is None or req_offset is None:
+            return []
+        head = ctx + head_offset
+        requests = []
+        try:
+            for request in KernelListHead(head, req_offset).iter_entries():
+                if len(requests) >= self.MAX_REQUESTS:
+                    break
+                if self.request_context(request) != ctx:
+                    break
+                requests.append((request, state))
+        except (gdb.MemoryError, OverflowError):
+            pass
+        return requests
+
+    def walk_request_slist(self, ctx, ctx_member, req_member, state):
+        first = self.eval_unsigned("struct io_ring_ctx", ctx, ctx_member + ".first")
+        req_offset = GefUtil.offsetof("struct io_kiocb", req_member)
+        if first is None or req_offset is None:
+            return []
+        requests = []
+        seen = set()
+        node = first
+        while node and node not in seen and len(requests) < self.MAX_REQUESTS:
+            seen.add(node)
+            request = node - req_offset
+            if self.request_context(request) != ctx:
+                break
+            requests.append((request, state))
+            node = read_int_from_memory(node, safe=True)
+        return requests
+
+    def walk_request_container_list(self, ctx, ctx_member, container_type, list_member, request_member, state):
+        head_offset = GefUtil.offsetof("struct io_ring_ctx", ctx_member)
+        list_offset = GefUtil.offsetof(container_type, list_member)
+        if head_offset is None or list_offset is None:
+            return []
+        requests = []
+        try:
+            for container in KernelListHead(ctx + head_offset, list_offset).iter_entries():
+                if len(requests) >= self.MAX_REQUESTS:
+                    break
+                if request_member is None:
+                    request = container
+                else:
+                    request = self.eval_unsigned(container_type, container, request_member)
+                if not request or self.request_context(request) != ctx:
+                    break
+                requests.append((request, state))
+        except (gdb.MemoryError, OverflowError):
+            pass
+        return requests
+
+    def has_request_layout(self):
+        """Return True if the pending requests can be walked, which needs the debug information."""
+        return GefUtil.type_size("struct io_ring_ctx") is not None and GefUtil.type_size("struct io_kiocb") is not None
+
+    def collect_requests(self, ctx):
+        found = []
+        if self.kversion < "5.5":
+            for field, state in [
+                ("defer_list", "deferred"), ("timeout_list", "timeout"),
+                ("poll_list", "poll"), ("cancel_list", "cancel")
+            ]:
+                found += self.walk_request_list(ctx, field, "list", state)
+        elif self.kversion < "5.16":
+            found += self.walk_request_list(ctx, "iopoll_list", "inflight_entry", "iopoll")
+            found += self.walk_request_list(ctx, "inflight_list", "inflight_entry", "inflight")
+            if self.kversion < "5.9":
+                found += self.walk_request_list(ctx, "defer_list", "list", "deferred")
+                found += self.walk_request_list(ctx, "timeout_list", "list", "timeout")
+        elif self.kversion < "7.0":
+            found += self.walk_request_slist(ctx, "iopoll_list", "comp_list", "iopoll")
+        else:
+            found += self.walk_request_list(ctx, "iopoll_list", "iopoll_node", "iopoll")
+
+        if self.kversion >= "5.9":
+            found += self.walk_request_container_list(ctx, "defer_list", "struct io_defer_entry", "list", "req", "deferred")
+            for field, state in [("timeout_list", "timeout"), ("ltimeout_list", "linked-timeout")]:
+                found += self.walk_request_container_list(ctx, field, "struct io_timeout", "list", None, state)
+
+        requests = []
+        seen = set()
+        for request, state in found:
+            if request in seen:
+                continue
+            seen.add(request)
+            requests.append((request, state))
+            link = self.eval_unsigned("struct io_kiocb", request, "link")
+            while link and link not in seen and len(requests) < self.MAX_REQUESTS:
+                if self.request_context(link) != ctx:
+                    break
+                seen.add(link)
+                requests.append((link, "linked"))
+                link = self.eval_unsigned("struct io_kiocb", link, "link")
+        return requests
+
+    def opcode_name(self, opcode):
+        if opcode is None:
+            return "?"
+        if opcode < len(self.OPCODES):
+            return self.OPCODES[opcode]
+        return "OP_{:d}".format(opcode)
+
+    def request_info(self, request, state):
+        opcode, opcode_member = self.eval_first("struct io_kiocb", request, ["opcode", "submit.sqe->opcode"])
+        file = self.eval_unsigned("struct io_kiocb", request, "file")
+        buffer, buffer_member = self.eval_first("struct io_kiocb", request, ["imu", "kbuf", "buf_node"])
+        refs, refs_member = self.eval_first("struct io_kiocb", request, ["refs.counter", "refs.refs.counter", "refs"])
+        flags = self.eval_unsigned("struct io_kiocb", request, "flags")
+        user_data, user_member = self.eval_first(
+            "struct io_kiocb", request, ["cqe.user_data", "user_data", "submit.sqe.user_data"],
+        )
+        callback, callback_member = self.eval_first(
+            "struct io_kiocb", request, ["io_task_work.func", "task_work.func", "work.func"],
+        )
+        if callback is None:
+            callback_text = "?"
+        else:
+            callback_text = Symbol.format(callback, show_address=True, nocolor=True)
+        return {
+            "address": request, "state": state, "opcode": opcode, "file": file,
+            "buffer": buffer, "buffer_member": buffer_member, "refs": refs,
+            "refs_member": refs_member, "flags": flags, "user_data": user_data,
+            "user_member": user_member, "opcode_member": opcode_member,
+            "callback": callback_text, "callback_member": callback_member,
+        }
+
+class KernelUserfaultfd(KernelTaskFileScanner):
+    """Resolve the userfaultfd contexts of the open files, and read their waiters and registered ranges."""
+
+    # struct uffd_msg is a fixed uapi ABI (0x20 bytes); pagefault flags/address live in its union.
+    UFFD_MSG_SIZE = 0x20
+    # threads wait on faults, and the registered ranges are VMAs
+    TASK_OPTIONS = {"files": True, "maps": True, "threads": True}
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def initialize(self):
+        self.meta = []
+        self.kversion = Kernel.version()
+        if self.kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        self.task_command = False
+        self.task_infos = {}
+        self.mm_to_task = {}
+        self.task_mms = set()
+        # userfaultfd first appeared in v4.3, so older kernels are not scanned
+        if self.kversion >= "4.3":
+            self.build_task_tables()
+        return True
+
+    def build_task_tables(self):
+        """Resolve the tasks (with threads, which wait on faults) and the mm->task map."""
+        self.task_infos = {}
+        self.mm_to_task = {}
+        self.task_mms = set()
+        command = self.get_task_command()
+        if command is None:
+            return
+        for info in command.get_tasks(threads=command.enabled["threads"]):
+            self.task_infos[info["task"]] = info
+            if info["mm"] and not info["is_thread"]:
+                self.mm_to_task.setdefault(info["mm"], info["task"])
+        self.task_mms = set(self.mm_to_task)
+        return
+
+    def find_uffd_files(self, pid=None):
+        """Return the userfaultfd files of the user processes (only `pid` if given), or None without the VFS layout."""
+        command = self.get_task_command()
+        if self.get_kpath() is None:
+            return None
+        result = []
+        for task, info in self.task_infos.items():
+            # userfaultfd fds belong to user processes, and threads share the files of their process
+            if not info["mm"] or info["is_thread"]:
+                continue
+            if pid is not None and info["pid"] != pid:
+                continue
+            files, _ = command.get_file_details(task)
+            for entry in files:
+                if not self.is_anon_inode_path(entry["path"], "userfaultfd"):
+                    continue
+                ctx, source = self.context_from_file(entry["file"])
+                result.append({
+                    "task": task, "fd": entry["fd"], "file": entry["file"],
+                    "path": entry["path"], "ctx": ctx, "ctx_source": source
+                })
+        return result
+
+    def validate_context(self, ctx):
+        if not KernelAddressHeuristicFinderUtil.is_kernel_space(ctx):
+            return 0
+        mm = self.find_ctx_mm(ctx)
+        head = self.find_pending_head(ctx)
+        if mm is None or head is None:
+            return 0
+        if mm in self.task_mms:
+            return 10
+        return 3
+
+    def find_ctx_mm(self, ctx):
+        """Return ctx->mm using DWARF, or the first word that points to a known task mm."""
+        mm = GefUtil.field_int(GefUtil.typed_struct(ctx, "struct userfaultfd_ctx"), "mm")
+        if mm is not None and (mm in self.task_mms or is_valid_addr(mm)):
+            return mm
+        # mm is the last member; lockdep makes each wait_queue_head several times larger (+0x210 on 64-bit v7.2)
+        for word in self.read_words(ctx, 0x400) or []:
+            if word in self.task_mms:
+                return word
+        return None
+
+    def find_pending_head(self, ctx):
+        """Return offsetof(userfaultfd_ctx, fault_pending_wqh.head), via DWARF or a validated scan."""
+        offset = GefUtil.offsetof("userfaultfd_ctx", "fault_pending_wqh.head")
+        if offset is not None:
+            return offset
+        # fault_pending_wqh is the first member, so its head is the first list_head after the lock.
+        # It is often empty while fault_wqh holds the waiters already read.
+        ptr = runtime.current_arch.ptrsize
+        for offset in range(0, 0x80, ptr):
+            try:
+                valid_list = is_double_link_list(ctx + offset)
+            except gdb.MemoryError:
+                valid_list = False
+            if not valid_list:
+                continue
+            first = read_int_from_memory(ctx + offset, safe=True)
+            if first == ctx + offset or self.waiter_ctx(first) == ctx:
+                return offset
+        return None
+
+    def collect_waiters(self, ctx, offset_head):
+        """Return the pending (unread) and fault (read but unresolved) waiters of `ctx`."""
+        offset_fault = GefUtil.offsetof("userfaultfd_ctx", "fault_wqh.head")
+        if offset_fault is None:
+            # wait_queue_head_t is spinlock_t lock + struct list_head head, so head ends the struct
+            offset_fault = offset_head * 2 + runtime.current_arch.ptrsize * 2
+        waiters = []
+        for offset in (offset_head, offset_fault):
+            nodes = KernelListHead(ctx + offset).iter_entries()
+            waiters.append([self.read_waiter(node) for node in nodes if self.waiter_ctx(node) == ctx])
+        pending, fault = waiters
+        return pending, fault
+
+    def registered_ranges(self, ctx, mm):
+        """Return the VMAs of `mm` whose vm_userfaultfd_ctx points to `ctx`."""
+        kmm = self.get_kmm()
+        if kmm is None or mm is None or mm == 0:
+            return None
+        try:
+            vmas = list(kmm.iter_vmas(mm))
+        except RuntimeError:
+            return None
+        offset = GefUtil.offsetof("vm_area_struct", "vm_userfaultfd_ctx")
+        if offset is None:
+            # The window can reach the next VMA object in the slab, whose own pointer is found at a larger
+            # offset. The registered VMA itself holds the pointer at the smallest one.
+            hits = []
+            for vma in vmas:
+                # +0x158 of s390x with lockdep (v7.2)
+                words = self.read_words(vma, 0x300) or []
+                hits.extend(index * runtime.current_arch.ptrsize for index, word in enumerate(words) if word == ctx)
+            if not hits:
+                return []
+            offset = min(hits)
+        ranges = []
+        for vma in vmas:
+            if read_int_from_memory(vma + offset, safe=True) != ctx:
+                continue
+            vm_start = read_int_from_memory(vma + kmm.offset_vm_start, safe=True)
+            vm_end = read_int_from_memory(vma + kmm.offset_vm_end, safe=True)
+            vm_flags = read_int_from_memory(vma + kmm.offset_vm_flags, safe=True)
+            ranges.append({"vma": vma, "start": vm_start, "end": vm_end, "flags": vm_flags})
+        return ranges
+
+    def get_kmm(self):
+        command = self.get_task_command()
+        if command is None or not command.enabled["maps"]:
+            return None
+        return command.kmm
+
+    def waiter_ctx(self, node):
+        """Return the ctx back pointer of the userfaultfd_wait_queue that owns list node `node`."""
+        return read_int_from_memory(node + runtime.current_arch.ptrsize * 2, safe=True)
+
+    def read_waiter(self, node):
+        """Decode one userfaultfd_wait_queue from its wq.entry list node.
+
+        struct userfaultfd_wait_queue { struct uffd_msg msg; wait_queue_entry_t wq; struct userfaultfd_ctx *ctx; };
+        struct wait_queue_entry { unsigned int flags; void *private; wait_queue_func_t func; struct list_head entry; };
+
+        fault_pending_wqh and fault_wqh hold page faults only; the other events wait on event_wqh.
+        """
+        ptr = runtime.current_arch.ptrsize
+        msg = node - self.UFFD_MSG_SIZE - ptr * 3
+        address = read_int_from_memory(msg + 0x10, safe=True)
+        flags = read_int_from_memory(msg + 0x8, safe=True)
+        task = read_int_from_memory(node - ptr * 2, safe=True)
+        return {"address": address, "flags": flags, "task": task}
+
+class KernelEpoll(KernelTaskFileScanner):
+    """Resolve the epoll instances (eventpoll) of the open files, and read their epitems, the wait queues they hook
+    and the counters of the watched eventfd and timerfd."""
+
+    MAX_ITEMS = 0x10000
+    # the clocks that timerfd_create() accepts
+    TIMERFD_CLOCKS = [0, 1, 7, 8, 9]
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def initialize(self):
+        self.meta = []
+        self.kversion = Kernel.version()
+        if self.kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        self.task_command = False
+        self.offset_private_data = None
+        self.private_data_source = None
+        return True
+
+    def find_epoll_files(self, pid=None, task_filter=(), comm_filter=()):
+        """Return the epoll files of the user processes that match the pid, the task_struct addresses and the comm
+        REGEXPs, or None without the VFS layout."""
+        command = self.get_task_command()
+        if self.get_kpath() is None:
+            return None
+        result = []
+        others = []
+        # threads share the files of their process, so only the processes are scanned
+        for info in command.get_tasks(user_only=True):
+            files, _ = command.get_file_details(info["task"])
+            for entry in files:
+                if not self.is_anon_inode_path(entry["path"], "eventpoll"):
+                    others.append(entry["file"])
+                    continue
+                result.append({
+                    "task": info["task"], "pid": info["pid"], "comm": info["comm"], "fd": entry["fd"],
+                    "file": entry["file"], "ep": None, "ep_source": None,
+                })
+
+        # every epoll file is used to resolve private_data, even if it is not selected
+        files = []
+        for entry in result:
+            files.append(entry["file"])
+        self.resolve_private_data(files, others)
+
+        entries = []
+        for entry in result:
+            entries.append((entry["task"], entry["pid"], entry["comm"], entry))
+        entries = KernelTask.filter_task_entries(entries, pid=pid, task_filter=task_filter, comm_filter=comm_filter)
+        selected = []
+        for _, _, _, entry in entries:
+            selected.append(entry)
+            ep = self.file_private_data(entry["file"])
+            if not ep:
+                continue
+            # ep->file is missing before v3.3, so an empty eventpoll is not validated, though the offset is
+            if not self.context_score(ep) and self.kversion >= "3.3":
+                continue
+            entry["ep"], entry["ep_source"] = ep, self.private_data_source
+        return selected
+
+    def resolve_private_data(self, files, others):
+        """Resolve the offset of file->private_data from the epoll files `files`, unless it is in the debug information.
+        The window of each file can reach the next objects, but private_data is at the same offset in every file, and
+        it is not shared with the other files (`others` are the non-epoll ones). So the offset whose word is validated
+        as eventpoll in the most files is taken (the smallest one if they tie)."""
+        if GefUtil.offsetof("file", "private_data") is not None:
+            self.private_data_source = "debug information"
+            return
+        if self.offset_private_data is not None:
+            return
+        ptr = runtime.current_arch.ptrsize
+        kpath = self.get_kpath()
+        # f_path is skipped, since the dentry can be next to the eventpoll (SLOB), whose file is in the window of it
+        skip = [kpath.offset_file_mnt, kpath.offset_file_dentry]
+        votes = collections.Counter()
+        scores = collections.Counter()
+        values = {}
+        for file in set(files):
+            for index, word in enumerate(self.read_words(file, 0x200) or []):
+                if index * ptr in skip:
+                    continue
+                score = self.context_score(word)
+                if not score:
+                    continue
+                if self.is_list_link(file + index * ptr, word):
+                    continue
+                votes[index * ptr] += 1
+                scores[index * ptr] += score
+                values.setdefault(index * ptr, set()).add(word)
+        # A member shared by the files (e.g., f_inode and f_cred) is not private_data, though its object can be next
+        # to an eventpoll (SLOB) and validated.
+        for offset in list(votes):
+            if len(values[offset]) < votes[offset]:
+                del votes[offset]
+                continue
+            for other in set(others):
+                if read_int_from_memory(other + offset, safe=True) in values[offset]:
+                    del votes[offset]
+                    break
+        if not votes:
+            return
+        best = max(votes.values())
+        candidates = [offset for offset in votes if votes[offset] == best]
+        top = max(scores[offset] for offset in candidates)
+        self.offset_private_data = min(offset for offset in candidates if scores[offset] == top)
+        self.private_data_source = "file member +{:#x} (validated in {:d} of {:d} files)".format(
+            self.offset_private_data, best, len(set(files)),
+        )
+        return
+
+    def file_private_data(self, file):
+        """Return file->private_data from the debug information, or at the offset resolved from the epoll files."""
+        private_data = GefUtil.field_int(GefUtil.typed_struct(file, "struct file"), "private_data")
+        if private_data is not None:
+            return private_data
+        if self.offset_private_data is None:
+            return None
+        return read_int_from_memory(file + self.offset_private_data, safe=True)
+
+    def validate_context(self, ep):
+        score = 0
+        if self.find_ep_file(ep) is not None:
+            score += 10
+        # ep->file is missing before v3.3, so the root epitem is used instead, which needs a non-empty tree.
+        # It also tells the eventpoll from the object in front of it (SLOB), whose window reaches ep->file.
+        if self.find_layout(ep) is not None:
+            score += 10
+        return score
+
+    def find_ep_file(self, ep):
+        """Return ep->file, which is an epoll file whose private_data points back to `ep`, or None."""
+        file = GefUtil.field_int(GefUtil.typed_struct(ep, "struct eventpoll"), "file")
+        if file is not None and self.is_ep_file(file, ep):
+            return file
+        # ep->file is added in v3.3. Before that, the window can still reach a pointer to an epoll file whose window
+        # reaches `ep` (as the private_data of the next file), so it is not searched.
+        if self.kversion < "3.3":
+            return None
+        # file follows rbr, ovflist, ws (v3.5~) and user. The locks before them depend on the config, and push file to
+        # +0x2d8 with PREEMPT_RT and LOCK_STAT. The window can reach another object that has a pointer to the file
+        # (e.g., the fd array after cred, which the file also points to), so ovflist is checked too.
+        if self.kversion >= "3.5":
+            gap = 3
+        else:
+            gap = 2
+        words = self.read_words(ep, 0x400) or []
+        for index in range(gap, len(words)):
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(words[index]):
+                continue
+            if not self.is_ovflist(words[index - gap], ep):
+                continue
+            if self.is_list_link(ep + index * runtime.current_arch.ptrsize, words[index]):
+                continue
+            if self.is_ep_file(words[index], ep):
+                return words[index]
+        return None
+
+    def is_ovflist(self, value, ep):
+        """Return True if `value` can be ep->ovflist, which is EP_UNACTIVE_PTR, or NULL or an epitem (pointing back to
+        `ep`) while the ready list is scanned."""
+        ptr = runtime.current_arch.ptrsize
+        if value in [0, (1 << (ptr * 8)) - 1]:
+            return True
+        if not KernelAddressHeuristicFinderUtil.is_kernel_space(value) or value & (ptr - 1):
+            return False
+        # ep follows rbn, rdllink, next, ffd and pwqlist, which are 9 words at least
+        epitem = self.read_words(value, 0x80) or []
+        return ep in epitem[9:]
+
+    def is_list_link(self, slot, value):
+        """Return True if `value` at `slot` is a link of list_head (or hlist_node), i.e. the node it points to points
+        back to the slot. An empty list_head points to itself (next) or to the previous slot (prev).
+        private_data, ep->file and epitem->ep are not, though the window can reach such a link to the other object."""
+        node = self.read_words(value, runtime.current_arch.ptrsize * 2) or []
+        return slot in node or slot - runtime.current_arch.ptrsize in node
+
+    def is_ep_file(self, file, ep):
+        """Return True if `file` is an epoll file whose private_data is `ep`."""
+        if not KernelAddressHeuristicFinderUtil.is_kernel_space(file) or file & (runtime.current_arch.ptrsize - 1):
+            return False
+        private_data = self.file_private_data(file)
+        if private_data is None:
+            # struct file is randomized in old kernels, so any member in the window may be private_data
+            for index, word in enumerate(self.read_words(file, 0x200) or []):
+                if word != ep:
+                    continue
+                if self.is_list_link(file + index * runtime.current_arch.ptrsize, word):
+                    continue
+                break
+            else:
+                return False
+        elif private_data != ep:
+            return False
+        return self.is_anon_inode_path(self.path_for_file(file), "eventpoll")
+
+    def epitem_context(self, epi):
+        """Return the eventpoll that epitem `epi` points back to, or None."""
+        offset = GefUtil.offsetof("epitem", "ep")
+        if offset is not None:
+            candidates = [read_int_from_memory(epi + offset, safe=True)]
+        else:
+            # ep follows rbn, rdllink, next, ffd and pwqlist, which are 9 words at least
+            candidates = (self.read_words(epi, 0x80) or [])[9:]
+        for ep in candidates:
+            if not ep or not self.context_score(ep):
+                continue
+            # the epitem is in the tree of the eventpoll
+            layout = self.get_layout(ep)
+            if layout is None:
+                continue
+            if epi in KernelRBTree(ep + layout["rbr"]).parse():
+                return ep
+        return None
+
+    def get_layout(self, ep):
+        """Return the offsets to read the epitems of `ep`, via DWARF if it matches the memory, or via the root epitem.
+        None if the root is not found without DWARF (e.g., the tree is empty)."""
+        offsetof = GefUtil.offsetof
+        layout = {
+            "rbr": offsetof("eventpoll", "rbr"), "rdllink": offsetof("epitem", "rdllink"),
+            "file": offsetof("epitem", "ffd.file"), "fd": offsetof("epitem", "ffd.fd"),
+            "pwqlist": offsetof("epitem", "pwqlist"), "ep": offsetof("epitem", "ep"),
+            "events": offsetof("epitem", "event.events"), "data": offsetof("epitem", "event.data"),
+            "base": offsetof("eppoll_entry", "base"), "whead": offsetof("eppoll_entry", "whead"),
+            "entry": offsetof("eppoll_entry", "wait.entry"),
+        }
+        # wait_queue_t (~v4.12) names the list node task_list
+        if layout["entry"] is None:
+            layout["entry"] = offsetof("eppoll_entry", "wait.task_list")
+        if None in layout.values():
+            return self.find_layout(ep)
+        root = read_int_from_memory(ep + layout["rbr"], safe=True)
+        if root is None:
+            return None
+        # the debug information may be for another build
+        if root and read_int_from_memory(root + layout["ep"], safe=True) != ep:
+            return self.find_layout(ep)
+        # pwqlist is a list_head linked by llink (~v5.10), or a single-linked list by next (v5.11~)
+        layout["pwq_list"] = offsetof("eppoll_entry", "llink") is not None
+        layout["source"] = "debug information"
+        return layout
+
+    def find_layout(self, ep):
+        """Return the layout found from the root epitem of `ep`, or None if it is not found (e.g., the tree is empty).
+
+        struct epitem {
+            union { struct rb_node rbn; struct rcu_head rcu; }; // struct rb_node rbn (~v3.10)
+            struct list_head rdllink;
+            struct epitem *next;
+            struct epoll_filefd ffd; // { struct file *file; int fd; } __packed
+            int nwait; // ~v5.10
+            struct list_head pwqlist; // struct eppoll_entry *pwqlist (v5.11~)
+            struct eventpoll *ep;
+            struct list_head fllink; // struct hlist_node (v5.11~)
+            struct wakeup_source __rcu *ws; // v3.5~
+            struct epoll_event event; // { __poll_t events; __u64 data; }, packed on x86_64
+        };
+
+        struct eppoll_entry {
+            struct list_head llink; // struct eppoll_entry *next (v5.11~)
+            struct epitem *base;
+            wait_queue_entry_t wait; // { unsigned int flags; void *private; wait_queue_func_t func; struct list_head entry; }
+            wait_queue_head_t *whead;
+        };
+        """
+        ptr = runtime.current_arch.ptrsize
+        # ovflist follows rbr, which is rb_root_cached (v4.14~) or rb_root
+        if self.kversion >= "4.14":
+            gap = 2
+        else:
+            gap = 1
+        ep_words = self.read_words(ep, 0x400) or []
+        # rbr follows mtx, wq, poll_wait and rdllist. Their sizes depend on the config (+0x2b0 with PREEMPT_RT and
+        # LOCK_STAT), but they are 9 words at least (spinlock_t is empty on UP).
+        for index in range(9, len(ep_words) - gap):
+            root = ep_words[index]
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(root) or root & (ptr - 1):
+                continue
+            if not self.is_ovflist(ep_words[index + gap], ep):
+                continue
+            words = self.read_words(root, 0x80)
+            # the root of an rbtree is black without the parent
+            if not words or words[0] != 1:
+                continue
+            # ep follows rbn, rdllink, next, ffd and pwqlist, which are 9 words at least. The members between
+            # them vary (e.g., nwait, bool dying), so ep is found by the back pointer.
+            if ep not in words[9:]:
+                continue
+            offset_ep = words.index(ep, 9) * ptr
+            # An eppoll_entry is not ep, though another eppoll_entry of the same epitem in its window looks like rbr
+            # followed by ovflist (base, then NULL of wait.flags or wait.private). Its own base points to the root.
+            if root in ep_words[1:3]:
+                continue
+            # e.g., fllink links the epitems watching the same file
+            if self.is_list_link(root + offset_ep, ep):
+                continue
+            # ffd.file is the watched file
+            if self.get_kpath() is not None and not self.path_for_file(words[6]):
+                continue
+            # each child points back to the root
+            is_root = True
+            for child in words[1:3]:
+                if child == 0:
+                    continue
+                parent = read_int_from_memory(child, safe=True)
+                if parent is None or parent & ~3 != root:
+                    is_root = False
+            if not is_root:
+                continue
+
+            # pwqlist is right before ep. It is a list_head (~v5.10) or a pointer to the first eppoll_entry (v5.11~),
+            # and eppoll_entry->base points back to the epitem.
+            forms = [(offset_ep - ptr * 2, True), (offset_ep - ptr, False)]
+            if self.kversion >= "5.11":
+                forms.reverse()
+            offset_pwqlist, pwq_list, offset_base = None, None, None
+            for offset, is_list in forms:
+                first = words[offset // ptr]
+                if is_list:
+                    base = ptr * 2
+                    is_empty = first == root + offset
+                else:
+                    base = ptr
+                    is_empty = first == 0
+                if is_empty or read_int_from_memory(first + base, safe=True) == root:
+                    offset_pwqlist, pwq_list, offset_base = offset, is_list, base
+                    break
+
+            # event follows ep, fllink and ws (v3.5~), and epoll_event is aligned to u64 except on x86
+            candidates = [offset_ep + ptr * 4, offset_ep + ptr * 3]
+            if self.kversion < "3.5":
+                candidates.reverse()
+            offset_events = None
+            for offset in candidates:
+                if is_arm32() or is_riscv32():
+                    offset = align(offset, 8)
+                events = read_int32_from_memory(root + offset, safe=True)
+                if events is None:
+                    continue
+                # epoll_ctl() always adds EPOLLERR|EPOLLHUP, and only EP_PRIVATE_BITS are left after EPOLLONESHOT fires
+                if (events & 0x18) == 0x18 or events & 0x4000_0000:
+                    offset_events = offset
+                    break
+
+            layout = {
+                "rbr": index * ptr, "rdllink": ptr * 3, "file": ptr * 6, "fd": ptr * 7, "pwqlist": offset_pwqlist,
+                "ep": offset_ep, "events": offset_events, "data": None, "pwq_list": pwq_list, "base": offset_base,
+                "entry": None, "whead": None, "source": "heuristic",
+            }
+            if offset_events is not None:
+                if is_x86():
+                    layout["data"] = offset_events + 4
+                else:
+                    layout["data"] = offset_events + 8
+            # wait follows base, and whead follows wait
+            if offset_base is not None:
+                layout["entry"] = offset_base + ptr * 4
+                layout["whead"] = offset_base + ptr * 6
+            return layout
+        return None
+
+    def read_epitems(self, ep, layout):
+        """Return the epitems of `ep` sorted by fd. The ones that do not point back to `ep` are skipped."""
+        items = []
+        # rbn is the first member, so each rb_node is the epitem itself
+        for epi in KernelRBTree(ep + layout["rbr"]).parse()[:self.MAX_ITEMS]:
+            if read_int_from_memory(epi + layout["ep"], safe=True) != ep:
+                continue
+            file = read_int_from_memory(epi + layout["file"], safe=True)
+            item = {
+                "epitem": epi, "file": file, "fd": read_int32_from_memory(epi + layout["fd"], safe=True),
+                "path": self.path_for_file(file), "ready": None, "events": None, "data": None,
+                "pwqs": None, "watched": None,
+            }
+            # rdllink is linked while the epitem is on the ready list (or on the list being scanned)
+            rdllink = epi + layout["rdllink"]
+            next_link = read_int_from_memory(rdllink, safe=True)
+            if next_link is not None:
+                item["ready"] = next_link != rdllink
+            if layout["events"] is not None:
+                item["events"] = read_int32_from_memory(epi + layout["events"], safe=True)
+                item["data"] = read_int64_from_memory(epi + layout["data"], safe=True)
+
+            # the eppoll_entries that point back to the epitem
+            if layout["pwqlist"] is not None:
+                head = epi + layout["pwqlist"]
+                if layout["pwq_list"]:
+                    pwqs = list(itertools.islice(KernelListHead(head).iter_entries(), self.MAX_ITEMS))
+                else:
+                    pwqs = []
+                    pwq = read_int_from_memory(head, safe=True)
+                    while pwq and pwq not in pwqs and len(pwqs) < self.MAX_ITEMS:
+                        pwqs.append(pwq)
+                        pwq = read_int_from_memory(pwq, safe=True)
+                item["pwqs"] = []
+                for pwq in pwqs:
+                    if read_int_from_memory(pwq + layout["base"], safe=True) != epi:
+                        break
+                    whead = read_int_from_memory(pwq + layout["whead"], safe=True)
+                    item["pwqs"].append({"pwq": pwq, "whead": whead, "entry": pwq + layout["entry"]})
+
+            # eventfd and timerfd have only one wait queue, which is wqh in their context
+            if item["pwqs"] and item["pwqs"][0]["whead"]:
+                pwq = item["pwqs"][0]
+                if self.is_anon_inode_path(item["path"], "eventfd"):
+                    item["watched"] = {"type": "eventfd", "count": None}
+                    count = self.find_counter(pwq["whead"], pwq["entry"], "eventfd_ctx", "count")
+                    if count is not None:
+                        item["watched"]["count"] = read_int64_from_memory(count, safe=True)
+                elif self.is_anon_inode_path(item["path"], "timerfd"):
+                    item["watched"] = self.read_timerfd(pwq["whead"], pwq["entry"])
+            items.append(item)
+        return sorted(items, key=lambda x: (x["fd"] or 0, x["file"] or 0))
+
+    def find_counter(self, whead, entry, type_name, member):
+        """Return the address of the u64 `member` right after wqh in `type_name` (eventfd_ctx.count and
+        timerfd_ctx.ticks), where wqh is at `whead` and links the wait queue entry `entry`, or None."""
+        offset_wqh = GefUtil.offsetof(type_name, "wqh")
+        offset = GefUtil.offsetof(type_name, member)
+        if offset_wqh is not None and offset is not None:
+            return whead - offset_wqh + offset
+        # wait_queue_head_t is spinlock_t lock + struct list_head head, and the lock size depends on the config
+        # (e.g., lockdep). So the head is the first node in it of the wait queue that links `entry`.
+        ptr = runtime.current_arch.ptrsize
+        nodes = set(itertools.islice(KernelListHead(entry).iter_entries(), self.MAX_ITEMS))
+        for offset in range(0, 0x100, ptr):
+            if whead + offset not in nodes:
+                continue
+            # u64 is aligned to 4 bytes on i386
+            if is_x86_32():
+                return align(whead + offset + ptr * 2, 4)
+            return align(whead + offset + ptr * 2, 8)
+        return None
+
+    def read_timerfd(self, whead, entry):
+        """Return ticks, the interval, the expiry and clockid of the timerfd whose wqh is at `whead`.
+        Each value is None if it is unavailable.
+
+        struct timerfd_ctx {
+            union { struct hrtimer tmr; struct alarm alarm; } t; // struct hrtimer tmr (~v3.10)
+            ktime_t tintv;
+            ktime_t moffs;
+            wait_queue_head_t wqh;
+            u64 ticks;
+            int clockid; // int expired; int clockid; (~v3.16)
+            short unsigned expired; // v3.17~
+            short unsigned settime_flags; // v3.17~
+            ...
+        };
+        """
+        timer = {"type": "timerfd", "ticks": None, "interval": None, "expires": None, "clockid": None}
+        ticks = self.find_counter(whead, entry, "timerfd_ctx", "ticks")
+        if ticks is None:
+            return timer
+        timer["ticks"] = read_int64_from_memory(ticks, safe=True)
+
+        offset_wqh = GefUtil.offsetof("timerfd_ctx", "wqh")
+        offset_tintv = GefUtil.offsetof("timerfd_ctx", "tintv")
+        offset_clockid = GefUtil.offsetof("timerfd_ctx", "clockid")
+        if None not in [offset_wqh, offset_tintv, offset_clockid]:
+            interval = whead - offset_wqh + offset_tintv
+            clockids = [whead - offset_wqh + offset_clockid]
+        else:
+            # tintv and moffs (ktime_t) are right before wqh
+            interval = whead - 0x10
+            # clockid follows ticks (v3.17~), or `int expired` after ticks (~v3.16).
+            # The wrong one may still look valid, since `expired` is 0 or 1.
+            clockids = [ticks + 8, ticks + 12]
+            if self.kversion < "3.17":
+                clockids.reverse()
+        timer["interval"] = read_int64_from_memory(interval, safe=True)
+        for address in clockids:
+            clockid = read_int32_from_memory(address, safe=True)
+            if clockid in self.TIMERFD_CLOCKS:
+                timer["clockid"] = clockid
+                break
+
+        # The hrtimer (alarm.timer for the alarm clocks) is in the union before tintv, and _softexpires is right
+        # before its function. The window can reach the previous object, so the one nearest to tintv is taken.
+        functions = [Ksym.get_addr("timerfd_tmrproc"), Ksym.get_addr("alarmtimer_fired")]
+        ptr = runtime.current_arch.ptrsize
+        start = interval - 0x100
+        words = self.read_words(start, 0x100) or []
+        for index in reversed(range(len(words))):
+            if words[index] in functions:
+                timer["expires"] = read_int64_from_memory(start + index * ptr - 8, safe=True)
+                break
+        return timer
+
+class KernelKvm(KernelTaskFileScanner):
+    """Resolve the virtual machines (struct kvm) and vcpus of KVM from the open files, and find the VMCS (or VMCB)
+    and the EPT (or NPT) root of each vcpu."""
+
+    # vcpu_vmx and vcpu_svm are read to the end of their slab object, or in this window
+    MAX_VCPU_SIZE = 0x8000
+    # the root table of the MMU is a physical address below MAXPHYADDR (52 bits)
+    MAX_PHYS_BITS = 52
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def initialize(self):
+        self.meta = []
+        self.kversion = Kernel.version()
+        if self.kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        # the VMCS, the VMCB and the page tables of the MMU are pages in the direct mapping
+        consts = KernelAddressHeuristicFinder.consts()
+        if consts is None or consts.PAGE_OFFSET is None or consts.PAGE_OFFSET_END is None:
+            self.meta.append(("err", "Could not find the direct mapping"))
+            return None
+        self.page_offset = consts.PAGE_OFFSET
+        self.page_offset_end = consts.PAGE_OFFSET_END
+        self.task_command = False
+        self.task_mms = set()
+        return True
+
+    def find_kvm_files(self, pid=None):
+        """Return (the VM files, the vcpu files) of the user processes (only `pid` if given), or (None, None) without
+        the VFS layout. The VM files are resolved first, since a vcpu is validated with vcpu->kvm."""
+        command = self.get_task_command()
+        if self.get_kpath() is None:
+            return None, None
+        tasks = command.get_tasks(user_only=True)
+        # struct kvm is validated with kvm->mm, which is the mm of the process that created it
+        self.task_mms = set()
+        for info in tasks:
+            # an exiting process has no mm
+            if info["mm"]:
+                self.task_mms.add(info["mm"])
+        vm_files = []
+        vcpu_files = []
+        # threads share the files of their process, so only the processes are scanned
+        for info in tasks:
+            if pid is not None and info["pid"] != pid:
+                continue
+            files, _ = command.get_file_details(info["task"])
+            for entry in files:
+                # "anon_inode:kvm-vm" and "anon_inode:kvm-vcpu:N" ("anon_inode:kvm-vcpu" until v4.x), not the stats fds
+                name = re.sub(r"^anon_inode:", "", entry["path"]).strip("[]")
+                owner = {
+                    "task": info["task"], "pid": info["pid"], "comm": info["comm"], "fd": entry["fd"],
+                    "file": entry["file"], "kvm": None, "vcpu": None, "source": None,
+                }
+                if name == "kvm-vm":
+                    owner["kvm"], owner["source"] = self.context_from_file(entry["file"])
+                    vm_files.append(owner)
+                elif re.fullmatch(r"kvm-vcpu(:\d+)?", name):
+                    vcpu_files.append(owner)
+        kvms = set()
+        for owner in vm_files:
+            if owner["kvm"] is not None:
+                kvms.add(owner["kvm"])
+        for owner in vcpu_files:
+            vcpu = self.file_private_data(owner["file"])
+            if vcpu is not None and self.vcpu_kvm(vcpu, kvms) is not None:
+                owner["vcpu"], owner["source"] = vcpu, "debug information"
+            else:
+                # The window can reach the next file object (e.g., the next vcpu file), so the smallest offset is
+                # file's own member
+                file = owner["file"]
+                for index, pointer in enumerate(self.read_words(file, 0x200) or []):
+                    # vcpu is another object; an empty list in the file points into itself
+                    if file <= pointer < file + 0x200:
+                        continue
+                    if self.vcpu_kvm(pointer, kvms) is not None:
+                        owner["vcpu"] = pointer
+                        owner["source"] = "validated file member +{:#x}".format(index * runtime.current_arch.ptrsize)
+                        break
+            if owner["vcpu"] is not None:
+                owner["kvm"] = self.vcpu_kvm(owner["vcpu"], kvms)
+        return vm_files, vcpu_files
+
+    def validate_context(self, kvm):
+        # struct kvm is larger than a page and page aligned: kzalloc (~v4.x), then vmalloc or kvzalloc.
+        # It tells kvm from the objects next to a member of the file in the window (e.g., f_cred), which can have an mm.
+        if kvm & 0xfff or not KernelAddressHeuristicFinderUtil.is_kernel_space(kvm):
+            return 0
+        if self.find_kvm_mm(kvm) is None:
+            return 0
+        # f_cred can be page aligned (the first object of its slab), but struct kvm is larger than a page
+        obj = Kernel.get_slab_object(kvm, allow_unaligned=False)
+        if obj is not None and obj.get("object_size") and obj["object_size"] < 0x1000:
+            return 0
+        return 10
+
+    def find_kvm_mm(self, kvm):
+        """Return kvm->mm, which is the first word that points to the mm of a user process, or None."""
+        # mm follows mmu_lock and slots_lock (and slots_arch_lock of v5.13~), which lockdep makes larger
+        for word in self.read_words(kvm, 0x400) or []:
+            if word in self.task_mms:
+                return word
+        return None
+
+    def vcpu_kvm(self, vcpu, kvms=()):
+        """Return vcpu->kvm, the first member, if it is one of `kvms` or validated as struct kvm, or None."""
+        if vcpu & (runtime.current_arch.ptrsize - 1) or not KernelAddressHeuristicFinderUtil.is_kernel_space(vcpu):
+            return None
+        kvm = read_int_from_memory(vcpu, safe=True)
+        if kvm is None:
+            return None
+        if kvm in kvms:
+            return kvm
+        if not self.context_score(kvm):
+            return None
+        return kvm
+
+    def is_direct_mapped_page(self, address):
+        if not address or address & 0xfff:
+            return False
+        return self.page_offset <= address < self.page_offset_end
+
+    def shadow_page(self, table):
+        """Return (kvm_mmu_page, offsetof(kvm_mmu_page, spt)) if the physical address `table` is a page table of the KVM
+        MMU, or (None, None). private of its struct page points to the kvm_mmu_page, whose spt points back to the table
+        (set_page_private(virt_to_page(sp->spt), sp))."""
+        if not table or table & 0xfff or table >> self.MAX_PHYS_BITS:
+            return None, None
+        virt = self.page_offset + table
+        if not self.is_direct_mapped_page(virt):
+            return None, None
+        page = Kernel.phys2page(table)
+        if page is None:
+            return None, None
+        ptr = runtime.current_arch.ptrsize
+        # private is the 6th word (v4.18~) or the 7th word of struct page
+        for sp in self.read_words(page, ptr * 8) or []:
+            if sp & (ptr - 1) or not KernelAddressHeuristicFinderUtil.is_kernel_space(sp):
+                continue
+            # spt follows the list links, the role and the gfn
+            words = self.read_words(sp, 0x60) or []
+            if virt not in words[2:]:
+                continue
+            # sp->link is on the list of the MMU pages (or the TDP roots). The page table of a process (e.g., the host
+            # CR3 in vmcs01) points to mm_struct (pt_mm), which points back to it as mm->pgd, but is not on a list.
+            next_node, prev_node = words[0], words[1]
+            if read_int_from_memory(next_node + ptr, safe=True) != sp:
+                continue
+            if read_int_from_memory(prev_node, safe=True) != sp:
+                continue
+            return sp, words.index(virt) * ptr
+        return None, None
+
+    def find_root(self, vcpu, words):
+        """Return (the offset in `vcpu`, the root) of the MMU, or (None, None). The root is the physical address of the
+        first table of the KVM MMU in `vcpu`, which is root_mmu (mmu until v4.19). It is followed by prev_roots and
+        guest_mmu (the nested EPT/NPT). The PAE root (pae_root) of the shadow paging for a guest out of the long mode
+        is not a table of the KVM MMU, so it is not found (NPT, which can use it on 32-bit, is read from the VMCB)."""
+        offset = None
+        for member in ["arch.root_mmu.root.hpa", "arch.root_mmu.root_hpa", "arch.mmu.root_hpa"]:
+            offset = GefUtil.offsetof("kvm_vcpu", member)
+            if offset is not None:
+                break
+        ptr = runtime.current_arch.ptrsize
+        for index, word in enumerate(words):
+            if offset is not None and index * ptr != offset:
+                continue
+            # hpa_t is u64 on 32-bit, too
+            root = word
+            if ptr == 4 and index + 1 < len(words):
+                root |= words[index + 1] << 32
+            sp, _ = self.shadow_page(root)
+            if sp is not None:
+                return index * ptr, root
+            if offset is not None:
+                # INVALID_PAGE until the vcpu runs
+                return offset, None
+        return None, None
+
+    def is_vmcs(self, vmcs):
+        """Return True if `vmcs` looks like a VMCS: a page that starts with the revision identifier (bit 31 is set only
+        for a shadow VMCS) and the VMX-abort indicator (0). The other contents are processor-specific."""
+        if not self.is_direct_mapped_page(vmcs):
+            return False
+        data = read_memory(vmcs, 8, safe=True)
+        if data is None:
+            return False
+        revision, abort = u32(data[:4]), u32(data[4:])
+        if revision == 0 or revision >> 31:
+            return False
+        return abort == 0
+
+    def find_vmcs(self, vcpu, words):
+        """Return (the offset in `vcpu`, the current VMCS) of vcpu_vmx, or (None, None)."""
+        vmx = GefUtil.typed_struct(vcpu, "struct vcpu_vmx")
+        for path in [("loaded_vmcs", "vmcs"), ("vmcs",)]:
+            vmcs = GefUtil.field_int(vmx, *path)
+            if self.is_vmcs(vmcs):
+                return GefUtil.offsetof("vcpu_vmx", path[0]), vmcs
+        ptr = runtime.current_arch.ptrsize
+        # struct kvm can look like a VMCS: the ticket spinlock (mmu_lock, ~v4.1) and the padding before slots_lock.
+        # kvm_vcpu has pointers to the vcpu itself before vcpu_vmx (e.g., pmc->vcpu of the PMU), whose kvm is it.
+        kvm = read_int_from_memory(vcpu, safe=True)
+        nested = None
+        for index, word in enumerate(words):
+            if word & (ptr - 1) or not KernelAddressHeuristicFinderUtil.is_kernel_space(word):
+                continue
+            vmcs = read_int_from_memory(word, safe=True)
+            if vmcs == kvm or not self.is_vmcs(vmcs):
+                continue
+            # loaded_vmcs points to vmcs01 (struct loaded_vmcs, 0x14 bytes or more) just before it, whose first member
+            # is the VMCS
+            if 2 * ptr < vcpu + index * ptr - word <= 0x200:
+                return index * ptr, vmcs
+            # loaded_vmcs points to vmcs02 while the nested guest runs
+            if nested is None:
+                nested = (index * ptr, vmcs)
+        if nested is not None:
+            return nested
+        # loaded_vmcs is introduced in v3.1. vcpu_vmx of v3.0 has the VMCS after kvm_vcpu, whose pio_data may look
+        # like a VMCS, so the last one is taken
+        if self.kversion < "3.1":
+            for index in range(len(words) - 1, -1, -1):
+                if words[index] != kvm and self.is_vmcs(words[index]):
+                    return index * ptr, words[index]
+        return None, None
+
+    def is_vmcb(self, vmcb):
+        """Return True if `vmcb` is a VMCB: a page whose control area intercepts VMRUN (required by the processor), and
+        has the physical addresses of the I/O and MSR permission maps (page aligned)."""
+        if not self.is_direct_mapped_page(vmcb):
+            return False
+        data = read_memory(vmcb, 0x50, safe=True)
+        if data is None:
+            return False
+        # control.intercepts[INTERCEPT_WORD4] bit 0 (INTERCEPT_VMRUN)
+        if not u32(data[0x10:0x14]) & 1:
+            return False
+        # control.iopm_base_pa and control.msrpm_base_pa
+        for base in [u64(data[0x40:0x48]), u64(data[0x48:0x50])]:
+            if base == 0 or base & 0xfff:
+                return False
+        return True
+
+    def find_vmcb(self, vcpu, words):
+        """Return (the offset in `vcpu`, the current VMCB) of vcpu_svm, or (None, None)."""
+        svm = GefUtil.typed_struct(vcpu, "struct vcpu_svm")
+        vmcb = GefUtil.field_int(svm, "vmcb")
+        if self.is_vmcb(vmcb):
+            return GefUtil.offsetof("vcpu_svm", "vmcb"), vmcb
+        ptr = runtime.current_arch.ptrsize
+        # vmcb (the current one) is the first member after kvm_vcpu, and vmcb01.ptr (v5.13~) follows it
+        for index, word in enumerate(words):
+            if self.is_vmcb(word):
+                return index * ptr, word
+        return None, None
+
+    def get_vcpu_info(self, vcpu):
+        """Return the dict of the VMCS (VMX) or VMCB (SVM) and the MMU root of `vcpu`."""
+        size = self.MAX_VCPU_SIZE
+        obj = Kernel.get_slab_object(vcpu, allow_unaligned=False)
+        if obj is not None and obj.get("object_size"):
+            size = obj["object_size"]
+        words = self.read_words(vcpu, size) or []
+        ptr = runtime.current_arch.ptrsize
+        info = {
+            "vcpu": vcpu, "size": size, "vcpu_id": None, "vendor": None, "control": None, "offset_control": None,
+            "mode": None, "root": None, "offset_root": None, "levels": None,
+        }
+        # vcpu_id follows kvm, preempt_notifier (3 words, which KVM selects) and cpu
+        info["vcpu_id"] = GefUtil.field_int(GefUtil.typed_struct(vcpu, "struct kvm_vcpu"), "vcpu_id")
+        if info["vcpu_id"] is None:
+            info["vcpu_id"] = read_int32_from_memory(vcpu + ptr * 4 + 4, safe=True)
+        info["offset_root"], root = self.find_root(vcpu, words)
+
+        offset, vmcb = self.find_vmcb(vcpu, words)
+        if vmcb is not None:
+            info["vendor"], info["control"], info["offset_control"] = "SVM", vmcb, offset
+            # control.nested_ctl bit 0 (SVM_NESTED_CTL_NP_ENABLE)
+            nested_ctl = read_int64_from_memory(vmcb + 0x90, safe=True)
+            if nested_ctl is None or not nested_ctl & 1:
+                info["mode"] = "shadow"
+                info["root"] = root
+                return info
+            info["mode"] = "NPT"
+            # control.nested_cr3 is 0 until the vcpu runs
+            nested_cr3 = read_int64_from_memory(vmcb + 0xb0, safe=True)
+            if nested_cr3:
+                info["root"] = nested_cr3 & 0x000f_ffff_ffff_f000
+            return info
+
+        offset, vmcs = self.find_vmcs(vcpu, words)
+        if vmcs is None:
+            return info
+        info["vendor"], info["control"], info["offset_control"] = "VMX", vmcs, offset
+        info["root"] = root
+        if root is None:
+            return info
+        sp, offset_spt = self.shadow_page(root)
+        # role (u32) follows gfn (u64) and precedes spt until v4.19, and v4.20 moved it before gfn
+        offsets = [offset_spt - 0xc, offset_spt - ptr]
+        if self.kversion < "4.20":
+            offsets.reverse()
+        for offset in offsets:
+            role = read_int32_from_memory(sp + offset, safe=True)
+            # role.level is the lowest 4 bits (4 or 5 for EPT); gfn (0 for the root of TDP) reads as level 0
+            if role is not None and 2 <= (role & 0xf) <= 5:
+                info["levels"] = role & 0xf
+                break
+        # The shadow paging (ept=0) sets the accessed bit (bit 5) of the non-leaf entries, which is reserved in EPT
+        info["mode"] = "EPT"
+        data = read_memory(self.page_offset + root, 0x1000, safe=True)
+        for entry in slice_unpack(data or b"", 8):
+            if entry & 1 and entry & 0x20:
+                info["mode"] = "shadow"
+                break
+        return info
