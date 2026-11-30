@@ -11,6 +11,7 @@ guarded by `ModuleNotFoundError` inside the referencing method.
 """
 import bisect
 import collections
+import contextlib
 import configparser
 import functools
 import hashlib
@@ -37,7 +38,7 @@ from gef.core.memory import (is_ascii_string, is_double_link_list, is_valid_addr
                               p64, read_cstring_from_memory, read_int8_from_memory, read_int16_from_memory,
                               read_int32_from_memory, read_int64_from_memory, read_int_from_memory, read_memory,
                               u16, u32, u64)
-from gef.core.pagewalk import KernelAddressHeuristicFinder, KernelAddressHeuristicFinderUtil, PageMap
+from gef.core.pagewalk import KernelAddressHeuristicFinder, KernelAddressHeuristicFinderUtil, PageMap, PageTableArm64
 from gef.core.process import (LinuxSignal, Pid, ProcessMap, get_pagesize, get_pagesize_mask_high,
                               get_pagesize_mask_low, is_32bit, is_64bit, is_alive, is_alpha, is_arm, is_arm32,
                               is_arm64, is_hppa32, is_in_kernel, is_in_secure, is_kdb, is_kgdb, is_loongarch64,
@@ -6561,6 +6562,9 @@ class KernelPerCpu:
 class AddrMap:
     """A collection of utility functions that are related to memory map from page tables."""
 
+    # the maps of the last stop, which a breakpoint uses on the arches whose pagewalk executes instructions
+    last_maps = {}
+
     class Entry:
         """A virtual-to-physical mapping parsed from page-table information."""
 
@@ -6570,9 +6574,11 @@ class AddrMap:
             "vstart_text", "vend_text", "source_line",
         )
 
-        def __init__(self, vstart, vend, pstart, pend, flags="", permission=None,
-                     page_size=None, count=None, hint="", vstart_text=None, vend_text=None,
-                     source_line=""):
+        def __init__(
+            self, vstart, vend, pstart, pend, flags="", permission=None,
+            page_size=None, count=None, hint="", vstart_text=None, vend_text=None,
+            source_line=""
+        ):
             self.vstart = vstart
             self.vend = vend
             self.vsize = vend - vstart
@@ -6604,8 +6610,10 @@ class AddrMap:
                 pend = "None"
             else:
                 pend = "{:#x}".format(self.pend)
-            return ('<{:s}.{:s} object at {:#x}, vstart={:#x}, vend={:#x}, '
-                    'pstart={:s}, pend={:s}, permission="{}", flags="{:s}">').format(
+            return (
+                '<{:s}.{:s} object at {:#x}, vstart={:#x}, vend={:#x}, '
+                'pstart={:s}, pend={:s}, permission="{}", flags="{:s}">'
+            ).format(
                 self.__module__, self.__class__.__name__, id(self), self.vstart, self.vend,
                 pstart, pend, self.permission, self.flags,
             )
@@ -6626,10 +6634,11 @@ class AddrMap:
             return bool(self.permission & Permission.EXECUTE)
 
         def is_userland(self):
-            if is_x86() or is_riscv32() or is_riscv64():
+            if is_x86() or is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
                 return "USER" in self.flags
             if is_arm32():
-                return "PL0/---" not in self.flags and self.vstart != 0xffff_0000
+                # PL2 has no PL0 field
+                return "PL0/" in self.flags and "PL0/---" not in self.flags and self.vstart != 0xffff_0000
             if is_arm64():
                 return not AddressUtil.is_msb_on(self.vstart)
             return False
@@ -6637,8 +6646,10 @@ class AddrMap:
         def is_kernel(self):
             if is_x86():
                 return "KERN" in self.flags
-            if is_riscv32() or is_riscv64():
+            if is_riscv():
                 return "KERN" in self.flags and "KERN/---" not in self.flags
+            if is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+                return "USER" not in self.flags
             if is_arm32():
                 return "PL0/---" in self.flags or self.vstart == 0xffff_0000
             if is_arm64():
@@ -6666,9 +6677,10 @@ class AddrMap:
                 virtual = "{:s}-{:s}".format(self.vstart_text, self.vend_text)
             else:
                 virtual = "{:#018x}-{:#018x}".format(self.vstart, self.vend)
-            physical = "-"
             if self.pstart is not None:
                 physical = "{:#018x}-{:#018x}".format(self.pstart, self.pend)
+            else:
+                physical = "-"
             if self.page_size is None:
                 page_size = "-"
             else:
@@ -6734,9 +6746,13 @@ class AddrMap:
                 continue
             flags = fields[5]
             if "*" in vstart_text:
-                starts = (int("".join(digits), 16) for digits in itertools.product(
-                    *("0123456789abcdef" if digit == "*" else digit for digit in vstart_text[2:]),
-                ))
+                digit_choices = []
+                for digit in vstart_text[2:]:
+                    if digit == "*":
+                        digit_choices.append("0123456789abcdef")
+                    else:
+                        digit_choices.append(digit)
+                starts = (int("".join(digits), 16) for digits in itertools.product(*digit_choices))
             else:
                 starts = (vstart,)
             for start in starts:
@@ -6769,8 +6785,24 @@ class AddrMap:
         return maps
 
     @staticmethod
+    def run_pagewalk(command, probe=False):
+        """Run a pagewalk command and return its raw output, which is cached for the current stop and CPU.
+        A traceback in the output is echoed, and "" is returned instead of the output.
+        `probe=True` is for a walk that may fail, e.g. one given a candidate page table root:
+        the output is not cached, and a failure (a traceback or gdb.error) silently returns ""."""
+        if not probe:
+            return AddrMap.run_pagewalk_cached(command)
+        try:
+            res = gdb.execute(command, to_string=True)
+        except gdb.error:
+            return ""
+        if "Exception raised" in res:
+            return "" # the output is polluted by the traceback, so it must not be parsed
+        return res
+
+    @staticmethod
     @Cache.cache_until_next(per_cpu=True)
-    def run_pagewalk(command):
+    def run_pagewalk_cached(command):
         """Run a pagewalk command and cache its raw output for the current stop and CPU."""
         if is_kgdb():
             info("Start `pagewalk`")
@@ -6779,6 +6811,12 @@ class AddrMap:
             gef_print(res)
             return "" # the output is polluted by the traceback, so it must not be parsed
         return res
+
+    @staticmethod
+    def probe_maps(command):
+        """Return the address mappings of a pagewalk `command` that may fail (see run_pagewalk(probe=True)).
+        Unlike get_maps(command=...), the result is not cached, and nothing is warned or echoed."""
+        return AddrMap.parse_pagewalk_output(AddrMap.run_pagewalk(command, probe=True))
 
     @staticmethod
     @Cache.cache_until_next(per_cpu=True)
@@ -6793,7 +6831,11 @@ class AddrMap:
             selected_command = command
             if selected_command is None:
                 if is_arm64():
-                    selected_command = "pagewalk 1 --quiet --no-pager --no-merge --disable-color"
+                    # a VHE host runs the kernel at EL2 (KGDB reads its registers by those of EL1)
+                    if PageTableArm64.is_vhe_host():
+                        selected_command = "pagewalk 2 --quiet --no-pager --no-merge --disable-color"
+                    else:
+                        selected_command = "pagewalk 1 --quiet --no-pager --no-merge --disable-color"
                 elif force_secure is None:
                     selected_command = "pagewalk --quiet --no-pager --no-merge --disable-color"
                 elif force_secure is True:
@@ -6823,8 +6865,17 @@ class AddrMap:
             elif is_arm64():
                 warn("Make sure you are in EL1 (=kernel mode)")
                 warn("Make sure qemu 3.x or higher")
-            elif is_riscv64() or is_riscv32():
+            elif is_riscv():
                 warn("Make sure you are in S-mode (=kernel mode)")
+            return
+
+        # MIPS, PPC32 and SPARC32 read the MMU registers by executing instructions, which the stop() of a breakpoint
+        # (e.g., kmalloc-tracer) cannot do while the thread is running. The maps of the last stop are reused there.
+        thread = gdb.selected_thread()
+        key = (force_secure, command, scope, getattr(thread, "num", None))
+        if is_mips() or is_ppc32() or is_sparc32():
+            if thread is not None and not thread.is_stopped():
+                return AddrMap.last_maps.get(key, [])
 
         if scope == "all":
             if is_arm64() and force_secure is True:
@@ -6840,6 +6891,8 @@ class AddrMap:
 
         if not maps and command is None:
             warn_not_found()
+        if maps:
+            AddrMap.last_maps[key] = maps
         return maps
 
     @staticmethod
@@ -6857,19 +6910,81 @@ class AddrMap:
         return next((entry for entry in maps if entry.contains_physical(address)), None)
 
     @staticmethod
+    def riscv_bare():
+        if not is_riscv():
+            return False
+        if get_register("priv") == 3:
+            return True
+        satp = get_register("satp")
+        if satp is None:
+            return False
+        if is_riscv64():
+            return satp >> 60 == 0
+        return satp >> 31 == 0
+
+    @staticmethod
+    @Cache.cache_until_next(per_cpu=True)
+    def get_kgdb_kernel_mappings():
+        """Return the kernel image and linear map bounds from the loaded symbols."""
+        if not is_kgdb() or not is_in_kernel():
+            return []
+        if is_x86_64():
+            offset_addr = Symbol.resolve_address("page_offset_base")
+            phys_base_addr = Symbol.resolve_address("phys_base")
+            if offset_addr is None or phys_base_addr is None:
+                return []
+            page_offset = read_int_from_memory(offset_addr, safe=True)
+            phys_base = read_int_from_memory(phys_base_addr, safe=True)
+            if phys_base is None:
+                return []
+            # Linux x86_64 __pa_symbol() uses the fixed __START_KERNEL_map with the live phys_base.
+            image_offset = KernelConstsX64.START_KERNEL_MAP - phys_base
+            linear_offset = page_offset
+        elif is_arm64():
+            image_offset_addr = Symbol.resolve_address("kimage_voffset")
+            if image_offset_addr is None:
+                return []
+            image_offset = read_int_from_memory(image_offset_addr, safe=True)
+            page_offset = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
+            linear_offset = KernelAddressHeuristicFinder.consts().physmap_base
+        else:
+            return []
+
+        mappings = []
+        high_memory_addr = Symbol.resolve_address("high_memory")
+        if high_memory_addr is not None and page_offset is not None and linear_offset is not None:
+            high_memory = read_int_from_memory(high_memory_addr, safe=True)
+            if high_memory is not None and linear_offset <= page_offset < high_memory:
+                mappings.append(AddrMap.Entry(page_offset, high_memory, page_offset - linear_offset,
+                                              high_memory - linear_offset, flags="KGDB linear map"))
+        text = Symbol.resolve_address("_text")
+        end = Symbol.resolve_address("_end")
+        if text is not None and end is not None and image_offset is not None and image_offset <= text < end:
+            mappings.append(AddrMap.Entry(text, end, text - image_offset, end - image_offset, flags="KGDB kernel image"))
+        return mappings
+
+    @staticmethod
     def v2p(address, force_secure=None, maps=None):
         """Translate a virtual address to a physical address."""
 
+        if maps is None and force_secure is None and AddrMap.riscv_bare():
+            if 0 <= address < (1 << (runtime.current_arch.ptrsize * 8)):
+                return address
+            return None
+
+        if maps is None and force_secure is None and is_kgdb() and (is_x86_64() or is_arm64()):
+            entry = AddrMap.find_virtual(address, maps=AddrMap.get_kgdb_kernel_mappings())
+            if entry is not None and is_valid_addr(address):
+                return entry.v2p(address)
+            maps = AddrMap.probe_maps("pagewalk --quiet --no-pager --no-merge --disable-color --trace {:#x}".format(address))
+
         # QEMU can translate the active address space without a full page-table walk.
+        # On RISC-V, the monitor CPU can differ from the selected GDB thread.
         # Secure-world translations and explicitly supplied maps must use their selected tables.
-        if maps is None and force_secure is None:
-            try:
-                ret = gdb.execute("monitor gva2gpa {:#x}".format(address), to_string=True)
-                match = re.search(r"gpa: (0x[0-9a-fA-F]+|0)\b", ret)
-                if match:
-                    return int(match.group(1), 16)
-            except (gdb.error, ValueError):
-                pass
+        if maps is None and force_secure is None and not is_riscv():
+            paddr = QemuMonitor.gva2gpa(address)
+            if paddr is not None:
+                return paddr
 
         if maps is None:
             maps = AddrMap.get_maps(force_secure=force_secure)
@@ -6882,15 +6997,13 @@ class AddrMap:
 
     @staticmethod
     def p2v(address, force_secure=None, maps=None):
-        """Return every virtual address mapped to a physical address."""
+        """Return the virtual aliases found for a physical address."""
 
-        return [result[0] for result in AddrMap.p2v_mappings(
-            address, force_secure=force_secure, maps=maps,
-        )]
+        return [result[0] for result in AddrMap.p2v_mappings( address, force_secure=force_secure, maps=maps, )]
 
     @staticmethod
     def p2v_mappings(address, force_secure=None, maps=None, verbose=False):
-        """Return every virtual address and mapping associated with a physical address."""
+        """Return virtual aliases and their mappings; in KGDB, verbose mode walks the full tables."""
 
         def p2v_from_map():
             results = []
@@ -6900,6 +7013,11 @@ class AddrMap:
                     results.append((vaddr, entry))
             return results
 
+        if maps is None and force_secure is None and AddrMap.riscv_bare():
+            size = 1 << (runtime.current_arch.ptrsize * 8)
+            maps = [AddrMap.Entry(0, size, 0, size)]
+            return p2v_from_map()
+
         # Without x86 paging (CR0.PG=0), a 32-bit linear address is the physical address, as `gva2gpa` in `v2p` returns.
         if maps is None and force_secure is None and is_x86():
             cr0 = get_register("cr0", use_monitor=True)
@@ -6907,7 +7025,7 @@ class AddrMap:
                 maps = [AddrMap.Entry(0, 1 << 32, 0, 1 << 32)]
                 return p2v_from_map()
 
-        if maps is None and force_secure is None and (is_arm32() or is_arm64()):
+        if maps is None and force_secure is None and is_arm():
             cpsr = get_register("$cpsr")
             sctlr = None
             hcr = 0
@@ -6941,10 +7059,19 @@ class AddrMap:
                             hcr = hcr or 0
             if sctlr is not None and not sctlr & 1 and not hcr & ((1 << 12) | 1):
                 if AddrMap.v2p(address) == address:
-                    size = 1 << (64 if is_arm64() else 32)
+                    if is_arm64():
+                        size = 1 << 64
+                    else:
+                        size = 1 << 32
                     maps = [AddrMap.Entry(0, size, 0, size)]
                     return p2v_from_map()
 
+        if maps is None and force_secure is None and is_kgdb() and not verbose:
+            maps = AddrMap.get_kgdb_kernel_mappings()
+            results = [(vaddr, entry) for vaddr, entry in p2v_from_map() if is_valid_addr(vaddr)]
+            if results:
+                return results
+            maps = None
         if maps is None:
             maps = AddrMap.get_maps(force_secure=force_secure, verbose=verbose)
         if not maps:
@@ -7044,10 +7171,8 @@ class Ksym:
 
         @staticmethod
         def remove():
-            try:
+            with contextlib.suppress(FileNotFoundError):
                 os.remove(Ksym.Config.name())
-            except FileNotFoundError:
-                pass
             return
 
         @staticmethod
@@ -7110,13 +7235,6 @@ class Ksym:
             if ignore_loaded_vmlinux:
                 return None
 
-            # Check `nm` first for later use (in Vmlinux.parse)
-            try:
-                GefUtil.which(Config.get("gef.nm_command"))
-            except FileNotFoundError as e:
-                Ksym.quiet_err(quiet, "{}".format(e))
-                return None
-
             inferior = gdb.selected_inferior()
             filename = getattr(getattr(inferior, "progspace", None), "filename", None)
             if not filename or not os.path.isfile(filename):
@@ -7124,11 +7242,18 @@ class Ksym:
             if "vmlinux" not in os.path.basename(filename).lower():
                 return None
             try:
-                if Elf(filename).get_shdr(".symtab"):
-                    return filename
+                if not Elf(filename).get_shdr(".symtab"):
+                    return None
             except (OSError, ValueError, struct.error):
-                pass
-            return None
+                return None
+
+            # Check `nm` here for later use (in Vmlinux.parse), so that the memory is scanned without it
+            try:
+                GefUtil.which(Config.get("gef.nm_command"))
+            except FileNotFoundError as e:
+                Ksym.quiet_err(quiet, "{}".format(e))
+                return None
+            return filename
 
         @staticmethod
         def parse(filename, quiet):
@@ -7144,16 +7269,24 @@ class Ksym:
             except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as e:
                 err("Could not read vmlinux: {}".format(e))
                 return None
+            if runtime.current_arch.ptrsize == 8:
+                x86_machine = Elf.EM_X86_64
+                ppc_machine = Elf.EM_PPC64
+            else:
+                x86_machine = Elf.EM_386
+                ppc_machine = Elf.EM_PPC
             machines = {
-                "X86": Elf.EM_X86_64 if runtime.current_arch.ptrsize == 8 else Elf.EM_386,
-                "ARM": Elf.EM_ARM, "ARM64": Elf.EM_AARCH64, "RISCV": Elf.EM_RISCV,
+                "X86": x86_machine, "ARM": Elf.EM_ARM, "ARM64": Elf.EM_AARCH64, "RISCV": Elf.EM_RISCV, "MIPS": Elf.EM_MIPS,
+                "PPC": ppc_machine, "S390X": Elf.EM_S390, "LOONGARCH": Elf.EM_LOONGARCH, "SPARC": Elf.EM_SPARC,
             }
             if Endian.is_big_endian():
                 endian = Elf.BIG_ENDIAN
             else:
                 endian = Elf.LITTLE_ENDIAN
-            if (elf.e_machine != machines.get(runtime.current_arch.arch)
-                    or elf.get_bits() != runtime.current_arch.ptrsize * 8 or elf.e_endianness != endian):
+            if (
+                elf.e_machine != machines.get(runtime.current_arch.arch)
+                or elf.get_bits() != runtime.current_arch.ptrsize * 8 or elf.e_endianness != endian
+            ):
                 err("vmlinux architecture does not match the running kernel")
                 return None
 
@@ -7236,15 +7369,19 @@ class Ksym:
                 targets = ("vector_swi",)
             elif is_arm64():
                 targets = ("vectors",)
-            elif is_riscv32() or is_riscv64():
+            elif is_riscv():
                 targets = ("handle_exception",)
+            elif is_loongarch64():
+                targets = ("exception_handlers",)
+            elif is_mips() or is_ppc() or is_s390x() or is_sparc32():
+                # the exception entry is not resolved, so only linux_banner is used
+                targets = ()
             else:
                 err("Unsupported architecture for {:s}".format(source))
                 return None
 
             names = (*targets, "_text", "_stext", "_end", "linux_banner")
-            symbols = {name: addr for addr, name, typ in kallsyms
-                       if name in names and (typ.lower() != "a" or name == "_end")}
+            symbols = {name: addr for addr, name, typ in kallsyms if name in names and (typ.lower() != "a" or name == "_end")}
             starts = [symbols[name] for name in ("_text", "_stext") if name in symbols]
             image_end = symbols.get("_end")
             if not starts or image_end is None or min(starts) >= image_end:
@@ -7273,6 +7410,11 @@ class Ksym:
                     version = None
                 if version is not None:
                     anchors.append(("linux_banner", version.address - symbols["linux_banner"]))
+
+            # KGDB is used with nokaslr (see SUPPORTED-MODE), so check the linked address of linux_banner instead
+            if banner_address is None and "linux_banner" in symbols and is_kgdb():
+                if read_memory(symbols["linux_banner"], len(b"Linux version "), safe=True) == b"Linux version ":
+                    anchors.append(("linux_banner", 0))
 
             if not anchors:
                 err("Could not resolve the KASLR offset for {:s}".format(source))
@@ -7304,7 +7446,7 @@ class Ksym:
                 Ksym.quiet_info(quiet, "Use slow path")
                 return None
 
-            # This path is more faster because it does not use pagewalk.
+            # This path is faster because it does not use pagewalk.
             # Instead of finding ro_base from pagewalk results, it finds ro_base by scanning the kernel version.
             # It is especially beneficial for ARM64, due to extensive pagetables and pagewalk take a long time.
             # It may work on other architectures but limited to ARM64 as others gain little.
@@ -7317,7 +7459,7 @@ class Ksym:
                 # As kernel version string is near the top of ro_base, it is enough to check the first page.
                 candidate_rodata = read_memory(current, get_pagesize(), safe=True)
                 if candidate_rodata is None:
-                    # reached to the end of ro_base
+                    # reached the end of ro_base
                     Ksym.quiet_info(quiet, "Use slow path")
                     return None
 
@@ -7343,12 +7485,21 @@ class Ksym:
                 return None
 
             # Restore ro_base with considering kASLR.
+            # The saved values may be of another kernel: since v6.1 the first banner lacks the build number and timestamp.
+            ro_base = version_string_address - Ksym.version_string_offset
+            if ro_base & get_pagesize_mask_low():
+                Ksym.quiet_info(quiet, "Use slow path")
+                return None
+            kernel_img = read_memory(ro_base, Ksym.ro_size, safe=True)
+            if kernel_img is None:
+                Ksym.quiet_info(quiet, "Use slow path")
+                return None
             Ksym.quiet_info(quiet, "Use fast path")
-            Ksym.ro_base = version_string_address - Ksym.version_string_offset
+            Ksym.ro_base = ro_base
             Ksym.verbose_info(verbose, "ro_base: {:#x}-{:#x}".format(Ksym.ro_base, Ksym.ro_base + Ksym.ro_size))
 
             # doit
-            Ksym.kernel_img = read_memory(Ksym.ro_base, Ksym.ro_size)
+            Ksym.kernel_img = kernel_img
             ret = Ksym.KsymParse.initialize(rescan, verbose)
             if not ret:
                 Ksym.quiet_info(quiet, "Use slow path")
@@ -7365,6 +7516,12 @@ class Ksym:
                     return kallsyms
 
             # Slow path
+            # KGDB without KDB resolves the layout from the symbols (see KernelLayout.resolve), which come back here
+            # without a loaded vmlinux
+            if is_kgdb() and not is_kdb():
+                if Ksym.Vmlinux.loaded_path(False, True) is None:
+                    Ksym.quiet_err(quiet, "KGDB without KDB cannot scan the memory; load vmlinux, or use -V or -M")
+                    return None
             try:
                 klayout = Kernel.layout(use_iomem=False)
                 if not klayout.is_complete:
@@ -7375,15 +7532,19 @@ class Ksym:
 
             if not klayout.rwx:
                 # On modern kernels, ro_size can be trusted, so it only tries to parse once.
+                kernel_img = read_memory(klayout.ro_base, klayout.ro_size, safe=True)
+                if kernel_img is None:
+                    Ksym.quiet_err(quiet, "Memory read error")
+                    return None
                 Ksym.ro_base = klayout.ro_base
                 Ksym.ro_size = klayout.ro_size
-                Ksym.kernel_img = read_memory(Ksym.ro_base, Ksym.ro_size)
+                Ksym.kernel_img = kernel_img
                 Ksym.verbose_info(verbose, "ro_base: {:#x}-{:#x}".format(Ksym.ro_base, Ksym.ro_base + Ksym.ro_size))
                 ret = Ksym.KsymParse.initialize(rescan, verbose)
                 if not ret:
                     return None
             else:
-                # Older kernel that has the RWX attribute don't trust ro_size.
+                # ro_size of an older kernel that has the RWX attribute is not trusted.
                 # Very large values of ro_size can be detected.
                 # It will take a long time to parse if you just use it.
                 # Gradually increasing ro_size while searching can speed up several times.
@@ -7398,7 +7559,11 @@ class Ksym:
                     for candidate_size in itertools.chain(range(base_size, klayout.ro_size, step), [klayout.ro_size]):
                         Ksym.ro_size = candidate_size
                         # read only the grown part
-                        Ksym.kernel_img.extend(read_memory(Ksym.ro_base + len(Ksym.kernel_img), Ksym.ro_size - len(Ksym.kernel_img)))
+                        data = read_memory(Ksym.ro_base + len(Ksym.kernel_img), Ksym.ro_size - len(Ksym.kernel_img), safe=True)
+                        if data is None:
+                            Ksym.quiet_err(quiet, "Memory read error")
+                            return None
+                        Ksym.kernel_img.extend(data)
                         Ksym.verbose_info(verbose, "ro_base: {:#x}-{:#x}".format(Ksym.ro_base, Ksym.ro_base + Ksym.ro_size))
                         ret = Ksym.KsymParse.initialize(rescan, verbose)
                         if ret:
@@ -7446,7 +7611,8 @@ class Ksym:
             if Ksym.kernel_version[:2] == (6, 1):
                 # e.g., Linux version 6.1.0-28-amd64 (debian-kernel@lists.debian.org) (gcc-12 (Debian 12.2.0-14) 12.2.0,
                 # GNU ld (GNU Binutils for Debian) 2.40) #1 SMP PREEMPT_DYNAMIC Debian 6.1.119-1 (2024-11-22)
-                r = re.findall(rb" 6\.1\.(\d+)", Ksym.version_string)
+                # The version of Raspberry Pi OS has the epoch (e.g., Debian 1:6.1.63-1+rpt1).
+                r = re.findall(rb"[ :]6\.1\.(\d+)", Ksym.version_string)
                 for patch_version in r:
                     patch_version = int(patch_version)
                     if patch_version >= 42:
@@ -7490,6 +7656,71 @@ class Ksym:
             return tokens
 
         @staticmethod
+        def get_token_index_head(position):
+            """Return the bytes kallsyms_token_index starts with, if kallsyms_token_table starts at `position`."""
+            seq_token_table_head = Ksym.kernel_img[position:position + 256]
+
+            token_offsets = [p16(0)]
+            pos = 0
+            while True:
+                pos = seq_token_table_head.find(b"\0", pos + 1)
+                if pos == -1:
+                    break
+                token_offsets.append(p16(pos + 1))
+            return b"".join(token_offsets)
+
+        @staticmethod
+        def get_seqs_of_names(markers):
+            """Return the offset of kallsyms_seqs_of_names if `markers` is the top of kallsyms_markers, otherwise None.
+            kallsyms_markers has an element for each 256 symbols, and kallsyms_seqs_of_names has an element
+            (4 bytes until v6.1.59, 3 bytes since v6.1.60) for each symbol. They are aligned to the pointer size
+            and followed by kallsyms_token_table.
+
+            kallsyms_markers        (1) the top we are checking; its first element is 0
+            kallsyms_seqs_of_names  (2) its size tells where kallsyms_markers ends; it is a permutation of 0..N-1,
+            kallsyms_token_table        so it also contains 0, which is why a plain backward 0 search mislocates it
+            kallsyms_token_index"""
+            element_size = Ksym.kallsyms_markers_table_element_size
+            token_table = Ksym.offset_kallsyms_token_table
+            if Ksym.kernel_img[markers:markers + element_size] != b"\0" * element_size:
+                return None
+
+            # kallsyms_markers are monotonically increasing, and it doesn't increase very dramatically.
+            num_markers = 1
+            position = markers + element_size
+            while position + element_size <= token_table:
+                a = u32(bytes(Ksym.kernel_img[position - element_size:position])) # prev
+                b = u32(bytes(Ksym.kernel_img[position:position + element_size])) # current
+                # the top byte is 0 (it is the first byte on big-endian)
+                if b >> 24:
+                    break
+                if a > b or b - a > 0x10_0000:
+                    break
+                num_markers += 1
+                position += element_size
+
+            # the walk above may go into kallsyms_seqs_of_names, so fewer markers are tried too
+            ptrsize = runtime.current_arch.ptrsize
+            for n in range(num_markers, 0, -1):
+                seqs_of_names = align(markers + n * element_size, ptrsize)
+                for seqs_element_size in (4, 3):
+                    # the number of symbols for which kallsyms_seqs_of_names ends in the padding before kallsyms_token_table
+                    min_num_symbols = (token_table - ptrsize - seqs_of_names) // seqs_element_size + 1
+                    max_num_symbols = min((token_table - seqs_of_names) // seqs_element_size, n * 256)
+                    if max(min_num_symbols, (n - 1) * 256 + 1) > max_num_symbols:
+                        continue
+                    # each element is the index of a symbol (4 bytes in native endian, 3 bytes in big endian),
+                    # and the elements over the number of symbols are the zero padding
+                    data = Ksym.kernel_img[seqs_of_names:seqs_of_names + max_num_symbols * seqs_element_size]
+                    if seqs_element_size == 4:
+                        indices = slice_unpack(data, 4)
+                    else:
+                        indices = [int.from_bytes(data[i:i + 3], "big") for i in range(0, len(data), 3)]
+                    if max(indices) < max_num_symbols:
+                        return seqs_of_names
+            return None
+
+        @staticmethod
         def read_kallsyms():
             tokens = Ksym.KsymParse.get_token_table()
             symbol_names = []
@@ -7528,7 +7759,10 @@ class Ksym:
             """
             [Search strategy]
             - kallsyms_token_table has unique sequences like "30 00 31 00 32 00 33 00 34 00 35 00 36 00 37 00 38 00 39 00".
-            - We search for it from .rodata area, then search backwards for invalid characters to get the top.
+            - We search for it from .rodata area, then go back 48 tokens ("0" is the 48th token) to the first token.
+            - The data before the table can look like a part of the first token (e.g., the end of
+              kallsyms_seqs_of_names without padding), so the top of the aligned table is confirmed
+              with kallsyms_token_index, which follows the table.
 
             [Positional relationship]
             - ...
@@ -7617,8 +7851,8 @@ class Ksym:
             num_tokens_back = ord('0') # 48
             max_token_len = 50
 
-            # find the beginning of a kallsyms_token_table
-            for _ in range(num_tokens_back):
+            # find the end of the first token
+            for _ in range(num_tokens_back - 1):
                 # find the beginning of a token
                 for _ in range(max_token_len):
                     position -= 1
@@ -7635,11 +7869,20 @@ class Ksym:
                     Ksym.verbose_err(verbose, "This structure is not a kallsyms_token_table (token too long)")
                     return False
 
-            position += 1
-            position = align(position, 4)
+            # find the beginning of the first token, which is the beginning of a kallsyms_token_table
+            first_token_end = position
+            for position in range(first_token_end - 1, max(first_token_end - max_token_len, 0) - 1, -1):
+                b = Ksym.kernel_img[position]
+                if b == 0 or b > ord('z'):
+                    break
+                if position % 4 == 0:
+                    token_index_head = Ksym.KsymParse.get_token_index_head(position)
+                    if Ksym.kernel_img.find(token_index_head, position) != -1:
+                        Ksym.KsymParse.set_offset(verbose, "kallsyms_token_table", position)
+                        return True
 
-            Ksym.KsymParse.set_offset(verbose, "kallsyms_token_table", position)
-            return True
+            Ksym.verbose_err(verbose, "Could not find kallsyms_token_table (failed to get top)")
+            return False
 
         @staticmethod
         def find_token_index(rescan, verbose):
@@ -7680,20 +7923,8 @@ class Ksym:
             0xc6e592e4:    0x00dc 0x00de 0x00e0 0x00e3 0x00e7 0x00eb 0x00f0 0x00f5    |  ................  |
             """
 
-            # create expected kallsyms_token_index byte sequqence
-            position = Ksym.offset_kallsyms_token_table
-            seq_token_table_head = Ksym.kernel_img[position:position + 256]
-
-            token_offsets = [p16(0)]
-            pos = 0
-            while True:
-                pos = seq_token_table_head.find(b"\0", pos + 1)
-                if pos == -1:
-                    break
-                token_offsets.append(p16(pos + 1))
-            seq_to_find = b"".join(token_offsets)
-
-            # search for it from memory
+            # search for expected kallsyms_token_index byte sequence from memory
+            seq_to_find = Ksym.KsymParse.get_token_index_head(Ksym.offset_kallsyms_token_table)
             position = Ksym.kernel_img.find(seq_to_find, Ksym.offset_kallsyms_token_table)
             if position == -1:
                 Ksym.verbose_err(verbose, "Could not find kallsyms_token_index (0 candidate)")
@@ -7712,29 +7943,42 @@ class Ksym:
                 # kallsyms_markers is unsigned int[]
                 Ksym.kallsyms_markers_table_element_size = 4
 
-            if Ksym.kernel_version >= (6, 1, 42) and Ksym.kernel_version < (6, 9, 0):
-                if Ksym.KsymParse.load_offsets(rescan, verbose, "kallsyms_markers", "kallsyms_seqs_of_names"):
-                    return True
-            elif Ksym.KsymParse.load_offsets(rescan, verbose, "kallsyms_markers"):
+            has_seqs_of_names = Ksym.kernel_version >= (6, 1, 42) and Ksym.kernel_version < (6, 4, 0)
+            # The banner may show 6.1.0 for a later patch version (see KsymVersion.find),
+            # so whether there is kallsyms_seqs_of_names (v6.1.42~) is checked from the structure.
+            unknown_patch = Ksym.kernel_version == (6, 1, 0)
+            if has_seqs_of_names or unknown_patch:
+                # an offset cached by older versions may point into kallsyms_seqs_of_names, so check it again
+                if Ksym.Config.load(["offset_kallsyms_markers"], rescan):
+                    seqs_of_names = Ksym.KsymParse.get_seqs_of_names(Ksym.offset_kallsyms_markers)
+                    if seqs_of_names is not None:
+                        markers = Ksym.ro_base + Ksym.offset_kallsyms_markers
+                        Ksym.verbose_info(verbose, "kallsyms_markers: {:#x}".format(markers))
+                        Ksym.KsymParse.set_offset(verbose, "kallsyms_seqs_of_names", seqs_of_names)
+                        if unknown_patch:
+                            Ksym.kernel_version = (6, 1, 42)
+                        return True
+            if not has_seqs_of_names and Ksym.KsymParse.load_offsets(rescan, verbose, "kallsyms_markers"):
                 return True
 
             """
             [Search strategy]
             - From kallsyms_token_table, search backwards for 0x00000000.
-            - For kernel v6.1.42~v6.8, there is kallsyms_seqs_of_names between kallsyms_markers and kallsyms_token_table,
-              so this should be skipped.
+            - For kernel v6.1.42~v6.3, there is kallsyms_seqs_of_names between kallsyms_markers and kallsyms_token_table.
+              It can contain 0x00000000 too (its element is 4 bytes until v6.1.59), so a candidate is accepted
+              only when the size of kallsyms_seqs_of_names after it matches the number of kallsyms_markers.
 
             [Positional relationship]
             ...
             - kallsyms_markers
-            - kallsyms_seqs_of_names (v6.1.42~v6.8)
+            - kallsyms_seqs_of_names (v6.1.42~v6.3)
             - kallsyms_token_table
             - kallsyms_token_index
             ...
-            - kallsyms_seqs_of_names (v6.9~)
+            - kallsyms_seqs_of_names (v6.4~)
             ...
 
-            [Sample values for 64bit ~v6.1.41]
+            [Sample values for 64bit ~v6.1.41, v6.4~]
             gef> hexdump -n dword kallsyms_markers
             0xffffffff8b2b4b48:    0x00000000 0x00000ab0 0x000016d3 0x00002316    |  .............#..  | <- kallsyms_markers
             0xffffffff8b2b4b58:    0x00002f38 0x00003cf8 0x00004c4c 0x000059c8    |  8/...<..LL...Y..  |
@@ -7746,7 +7990,7 @@ class Ksym:
             0xffffffff8b2b51a0:    0x00144e55 0x001458d8 0x00146338 0x00000000    |  UN...X..8c......  |
             0xffffffff8b2b51b0:    0x77007565 0x6461005f 0x5f640064 0x6e75665f    |  eu.w_.add.d__fun  | <- kallsyms_token_table
 
-            [Sample values for 64bit v6.1.42~]
+            [Sample values for 64bit v6.1.60~v6.3]
             gef> hexdump -n dword kallsyms_markers
             0xffffffff8d5fcde0:    0x00000000 0x00000b55 0x000017bb 0x000024c3    |  ....U........$..  | <- kallsyms_markers
             0xffffffff8d5fcdf0:    0x000030c1 0x00003dca 0x00004983 0x000058aa    |  .0...=...I...X..  |
@@ -7758,7 +8002,7 @@ class Ksym:
             0xffffffff8d5fd7b0:    0xa400291c 0x10a50024 0x0154a500 0xaa0116aa    |  .)..$.....T.....  |
             0xffffffff8d5fd7c0:    0x87610214 0x01274902 0xb201cbaf 0xbbbc01c9    |  ..a..I'.........  |
 
-            [Sample values for 32bit v6.1.42~]
+            [Sample values for 32bit v6.1.60~v6.3]
             gef> hexdump -n dword kallsyms_markers
             0xc6e0dc98:    0x00000000 0x00000c61 0x0000188f 0x00002641    |  ....a.......A&..  | <- kallsyms_markers
             0xc6e0dca8:    0x00003492 0x000041a7 0x00004e6b 0x00005ace    |  .4...A..kN...Z..  |
@@ -7789,75 +8033,40 @@ class Ksym:
                     return False
                 # check alignment
                 align_diff = needle % Ksym.kallsyms_markers_table_element_size
-                if align_diff == 0:
-                    position = needle
-                    break # ok
-                else:
+                if align_diff != 0:
                     position = needle + Ksym.kallsyms_markers_table_element_size - align_diff
-                    # not aligned, so retry
-
-            if Ksym.kernel_version >= (6, 1, 42) and Ksym.kernel_version < (6, 9, 0):
-                # kallsyms_seqs_of_names was introduced in kernel 6.1.42
-                # In this case, we may find kallsyms_seqs_of_names instead of kallsyms_markers,
-                # so we should search back through memory again.
-                #
-                # kallsyms_markers        (1) we want to find this
-                # kallsyms_seqs_of_names  (3) this may have been found, try the backward search again
-                # kallsyms_token_table    (2) backward search from here
-                # kallsyms_token_index
-                #
-                while position > 0:
-                    # the first some values of kallsyms_markers should be a small number.
-                    # if not, detected kallsyms_markers is incorrect and we'll go back further.
-                    first_10_elements = Ksym.kernel_img[position + Ksym.kallsyms_markers_table_element_size:]
-                    first_10_elements = first_10_elements[:Ksym.kallsyms_markers_table_element_size * 10]
-                    first_10_elements = slice_unpack(first_10_elements, Ksym.kallsyms_markers_table_element_size)
-                    if all((x & 0xfff_0000) == 0 for x in first_10_elements):
-                        break
-
-                    needle = Ksym.kernel_img.rfind(seq_to_find, 0, position)
-                    if needle == -1:
-                        Ksym.verbose_err(verbose, "Could not find kallsyms_markers")
-                        return False
-                    # check alignment
-                    align_diff = needle % Ksym.kallsyms_markers_table_element_size
-                    if align_diff == 0:
-                        position = needle
-                    else:
-                        position = needle + Ksym.kallsyms_markers_table_element_size - align_diff
+                    continue # not aligned, so retry
+                position = needle
+                if unknown_patch:
+                    # kallsyms_markers increase up to kallsyms_token_table, but kallsyms_seqs_of_names do not
+                    element_size = Ksym.kallsyms_markers_table_element_size
+                    end = Ksym.offset_kallsyms_token_table - Ksym.offset_kallsyms_token_table % element_size
+                    elements = list(slice_unpack(Ksym.kernel_img[position:end], element_size))
+                    # drop the padding
+                    while elements[-1:] == [0]:
+                        elements.pop()
+                    for a, b in zip(elements, elements[1:]):
+                        if not 0 < b - a <= 0x10_0000:
+                            has_seqs_of_names = True
+                            Ksym.kernel_version = (6, 1, 42)
+                            break
+                    unknown_patch = False
+                if not has_seqs_of_names:
+                    break # ok
+                # kallsyms_seqs_of_names (v6.1.42~v6.3) sits between kallsyms_markers and kallsyms_token_table and
+                # contains 0 too, so this 0 may be in it instead of being kallsyms_markers[0]. Accept it only when a
+                # valid kallsyms_seqs_of_names follows; otherwise search back further.
+                seqs_of_names = Ksym.KsymParse.get_seqs_of_names(position)
+                if seqs_of_names is not None:
+                    break # ok
 
             if position <= 0:
                 Ksym.verbose_err(verbose, "Could not find kallsyms_markers")
                 return False
 
             Ksym.KsymParse.set_offset(verbose, "kallsyms_markers", position)
-
-            if Ksym.kernel_version >= (6, 1, 42) and Ksym.kernel_version < (6, 9, 0):
-                # locate kallsyms_seqs_of_names to get the table size of kallsyms_markers (used after).
-                #
-                # kallsyms_markers        (1) we found this
-                # kallsyms_seqs_of_names  (2) to know the end of kallsyms_markers, we need to find this
-                # kallsyms_token_table
-                # kallsyms_token_index
-                #
-                position = Ksym.offset_kallsyms_markers + Ksym.kallsyms_markers_table_element_size
-                # check MSB of the element of kallsyms_markers
-                while Ksym.kernel_img[position + (Ksym.kallsyms_markers_table_element_size - 1)] == 0:
-                    previous = Ksym.kernel_img[
-                        position - Ksym.kallsyms_markers_table_element_size:position
-                    ]
-                    current = Ksym.kernel_img[
-                        position:position + Ksym.kallsyms_markers_table_element_size
-                    ]
-                    a = u32(bytes(previous)) # prev
-                    b = u32(bytes(current)) # current
-                    # kallsyms_markers are monotonically increasing.
-                    # and it doesn't increase very dramatically.
-                    if a > b or b - a > 0x10_0000:
-                        break
-                    position += Ksym.kallsyms_markers_table_element_size
-                Ksym.KsymParse.set_offset(verbose, "kallsyms_seqs_of_names", position)
-
+            if has_seqs_of_names:
+                Ksym.KsymParse.set_offset(verbose, "kallsyms_seqs_of_names", seqs_of_names)
             return True
 
         @staticmethod
@@ -7874,11 +8083,11 @@ class Ksym:
             ...
             - kallsyms_names (this is not accurate address in this step)
             - kallsyms_markers
-            - kallsyms_seqs_of_names (v6.1.42~v6.8)
+            - kallsyms_seqs_of_names (v6.1.42~v6.3)
             - kallsyms_token_table
             - kallsyms_token_index
             ...
-            - kallsyms_seqs_of_names (v6.9~)
+            - kallsyms_seqs_of_names (v6.4~)
             ...
 
             [Sample values for 64bit]
@@ -7907,7 +8116,7 @@ class Ksym:
             """
 
             # take the last element of kallsyms_marker
-            if (6, 1, 42) <= Ksym.kernel_version < (6, 9, 0):
+            if (6, 1, 42) <= Ksym.kernel_version < (6, 4, 0):
                 kallsyms_markers_end = Ksym.offset_kallsyms_seqs_of_names
             else:
                 kallsyms_markers_end = Ksym.offset_kallsyms_token_table
@@ -7953,11 +8162,11 @@ class Ksym:
             - kallsyms_num_syms
             - kallsyms_names (to be fixed in this step)
             - kallsyms_markers
-            - kallsyms_seqs_of_names (v6.1.42~v6.8)
+            - kallsyms_seqs_of_names (v6.1.42~v6.3)
             - kallsyms_token_table
             - kallsyms_token_index
             ...
-            - kallsyms_seqs_of_names (v6.9~)
+            - kallsyms_seqs_of_names (v6.4~)
             ...
 
             [Sample values for 64bit]
@@ -8013,29 +8222,29 @@ class Ksym:
                 # 0xffffffffb46b4b48: 0x00*  0x00   0x00   0x00   0xb0   0x0a   0x00   0x00 (*: start of kallsyms_markers)
                 #
                 # 0x0c: number of tokens
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0x44]
+                # gef> pi Ksym.KsymParse.get_token_table()[0x44]
                 # 'D' (= symbol type)
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0xff]
+                # gef> pi Ksym.KsymParse.get_token_table()[0xff]
                 # '__'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0xf5]
+                # gef> pi Ksym.KsymParse.get_token_table()[0xf5]
                 # 'in'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0x8d]
+                # gef> pi Ksym.KsymParse.get_token_table()[0x8d]
                 # 'it_'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0x73]
+                # gef> pi Ksym.KsymParse.get_token_table()[0x73]
                 # 's'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0x63]
+                # gef> pi Ksym.KsymParse.get_token_table()[0x63]
                 # 'c'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0x72]
+                # gef> pi Ksym.KsymParse.get_token_table()[0x72]
                 # 'r'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0xe8]
+                # gef> pi Ksym.KsymParse.get_token_table()[0xe8]
                 # 'at'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0xbf]
+                # gef> pi Ksym.KsymParse.get_token_table()[0xbf]
                 # 'ch'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0x5f]
+                # gef> pi Ksym.KsymParse.get_token_table()[0x5f]
                 # '_'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0xee]
+                # gef> pi Ksym.KsymParse.get_token_table()[0xee]
                 # 'en'
-                # gef> pi GCI["ksymaddr-remote"].get_token_table()[0x64]
+                # gef> pi Ksym.KsymParse.get_token_table()[0x64]
                 # 'd'
                 # (=`__init_scratch_end`)
                 #
@@ -8049,7 +8258,7 @@ class Ksym:
                 # Even in this case, the first byte of kallsyms_markers is always 0, so we use it.
                 #
                 # Check that this structure is correct or not, using bottom-up DP.
-                # dp[i] contains num_syms as interpreted from `kallsyms_makers - i` as the start of kallsyms_names.
+                # dp[i] contains num_syms as interpreted from `kallsyms_markers - i` as the start of kallsyms_names.
                 # dp[i] == -1 means invalid.
                 range_start = position
                 range_end = markers
@@ -8119,7 +8328,7 @@ class Ksym:
                 elif Ksym.kallsyms_markers_table_element_size == 8:
                     seq_to_find = p64(num_symbols)
                 # Depending on the environment, there are many zero padding after seq_to_find (=kallsyms_num_syms).
-                # This is probably because each variable is aligned in units of 256 bytes.
+                # This is because each table is aligned by `.align 8` until v4.20, which means 256 bytes on ARM64.
                 MAX_ALIGNMENT = 256
                 start = max(0, position - MAX_ALIGNMENT)
                 needle = Ksym.kernel_img.rfind(seq_to_find, start, position)
@@ -8148,20 +8357,22 @@ class Ksym:
               - num_symbols offsets are stored, so get them.
             - v6.4~
               - From kallsyms_token_index + 0x200, num_symbols offsets are stored, so get them.
+            - CONFIG_KALLSYMS_BASE_RELATIVE cannot be selected and is always y on the supported architectures
+              (it was removed later), so v4.6~ always uses kallsyms_offsets instead of kallsyms_addresses.
 
             [Positional relationship]
             - ...
-            - kallsyms_offsets (v4.6~v6.3, CONFIG_KALLSYMS_BASE_RELATIVE=y)
-            - kallsyms_relative_base (v4.6~v6.3, CONFIG_KALLSYMS_BASE_RELATIVE=y)
+            - kallsyms_offsets (v4.6~v6.3)
+            - kallsyms_relative_base (v4.6~v6.3)
             - kallsyms_num_syms
             - kallsyms_names
             - kallsyms_markers
-            - kallsyms_seqs_of_names (v6.1.42~v6.8)
+            - kallsyms_seqs_of_names (v6.1.42~v6.3)
             - kallsyms_token_table
             - kallsyms_token_index
-            - kallsyms_offsets (v6.4~, CONFIG_KALLSYMS_BASE_RELATIVE=y)
-            - kallsyms_relative_base (v6.4~v6.19, CONFIG_KALLSYMS_BASE_RELATIVE=y)
-            - kallsyms_seqs_of_names (v6.9~)
+            - kallsyms_offsets (v6.4~)
+            - kallsyms_relative_base (v6.4~v6.19)
+            - kallsyms_seqs_of_names (v6.4~)
             - ...
 
             [Sample values for 64bit ~v6.3, CONFIG_KALLSYMS_ABSOLUTE_PERCPU=n (use positive offset)]
@@ -8193,7 +8404,7 @@ class Ksym:
             ...
             0xffffffff844fa358:    0x0386 0x0389 0x038c 0x038f 0x0392 0x0395 0x0398 0x039b    |  ................  |
             0xffffffff844fa368:    0x039e 0x03a1 0x03a5 0x03a8 0x03ab 0x03ae 0x03b1 0x03b4    |  ................  |
-            gef> hexdump -n dword kallsyms_offset
+            gef> hexdump -n dword kallsyms_offsets
             0xffffffff844fa378:    0x00000000 0x00000000 0x00001000 0x00002000    |  ............. ..  |
             0xffffffff844fa388:    0x00006000 0x0000b000 0x0000c000 0x00014000    |  .`...........@..  |
             ...
@@ -8201,7 +8412,7 @@ class Ksym:
             0xffffffff8461e45c:    0x00000000 0x81000000 0xffffffff 0x02fa0e02    |  ................  |
             relative_base_address: 0xffffffff81000000
 
-            [Sample values for 64bit v6.4~, CONFIG_KALLSYMS_ABSOLUTE_PERCPU=y (use negative offset)]
+            [Sample values for 64bit v6.4~v6.14, CONFIG_KALLSYMS_ABSOLUTE_PERCPU=y (use negative offset)]
             gef> hexdump -n word kallsyms_token_index
             0xffffffff86744a38:    0x0000 0x0004 0x000c 0x0010 0x0014 0x0017 0x001b 0x0020    |  .............. .  |
             0xffffffff86744a48:    0x002d 0x0034 0x0039 0x003d 0x0042 0x0045 0x0048 0x004b    |  -.4.9.=.B.E.H.K.  |
@@ -8209,7 +8420,7 @@ class Ksym:
             ...
             0xffffffff86744c18:    0x0338 0x033b 0x033e 0x0341 0x0349 0x034c 0x034f 0x0357    |  8.;.>.A.I.L.O.W.  |
             0xffffffff86744c28:    0x035a 0x035d 0x0360 0x0363 0x0369 0x036e 0x0372 0x0375    |  Z.].`.c.i.n.r.u.  |
-            gef> hexdump -n dword kallsyms_offset
+            gef> hexdump -n dword kallsyms_offsets
             0xffffffff86744c38:    0xffffffff 0xffffffff 0xffffffff 0xffffffaf    |  ................  |
             0xffffffff86744c48:    0xffffffaa 0xfffffe9f 0xfffffe8f 0xfffffd8f    |  ................  |
             ...
@@ -8219,16 +8430,21 @@ class Ksym:
             """
 
             # const values
-            if Endian.is_big_endian():
-                endianness_marker = ">"
-                endian_str = "big"
-            else:
-                endianness_marker = "<"
-                endian_str = "little"
+            endianness_marker = Endian.arrow_str()
+            endian_str = Endian.endian_str()
             offset_byte_size = 4
             address_byte_size = runtime.current_arch.ptrsize
 
             if Ksym.kernel_version < (7, 0, 0):
+                # The relative base is the lowest symbol. It is `_text`, but `_stext` on MIPS, whose head.S reserves
+                # 0x400 bytes for the exception handlers before it, and the boot code at 0x200 on old s390x (e.g., v4.9).
+                if is_mips():
+                    relative_base_mask = 0x3ff
+                elif is_s390x():
+                    relative_base_mask = 0x1ff
+                else:
+                    relative_base_mask = get_pagesize_mask_low()
+
                 # get relative_base_address
                 if Ksym.kernel_version < (6, 4, 0):
                     # ignore the 0 immediately above offset_kallsyms_num_syms.
@@ -8245,34 +8461,40 @@ class Ksym:
                     # read from kallsyms_relative_base
                     relative_base_address = int.from_bytes(Ksym.kernel_img[position:position + address_byte_size], endian_str)
 
-                    if relative_base_address and (relative_base_address & get_pagesize_mask_low()) == 0:
-                        """
-                        some environment has invalid address as relative_base_address.
-                        so don't use the logic of is_valid_addr(relative_base_address).
+                    """
+                    some environment has invalid address as relative_base_address.
+                    so don't use the logic of is_valid_addr(relative_base_address).
 
-                        gef> hexdump -n qword 0xffffafc5c2adb260-0x10 0x20
-                        0xffffafc5c2adb250:    0xffffafc5c1750000 0x0000000000028193    |  ..u.............  |
-                        0xffffafc5c2adb260:    0x6474107414bc5404 0x6c7463be6270d277    |  .T..t.tdw.pb.ctl  |
-                        gef> x/16xg 0xffffafc5c1750000
-                        0xffffafc5c1750000:     Cannot access memory at address 0xffffafc5c1750000
-                        """
-                        while True:
-                            previous_word = Ksym.kernel_img[position - offset_byte_size:position]
-                            if previous_word != b"\0" * offset_byte_size:
-                                break
-                            position -= offset_byte_size
-                        position -= Ksym.num_symbols * offset_byte_size
+                    gef> hexdump -n qword 0xffffafc5c2adb260-0x10 0x20
+                    0xffffafc5c2adb250:    0xffffafc5c1750000 0x0000000000028193    |  ..u.............  |
+                    0xffffafc5c2adb260:    0x6474107414bc5404 0x6c7463be6270d277    |  .T..t.tdw.pb.ctl  |
+                    gef> x/16xg 0xffffafc5c1750000
+                    0xffffafc5c1750000:     Cannot access memory at address 0xffffafc5c1750000
+                    """
+                    if not (relative_base_address and (relative_base_address & relative_base_mask) == 0):
+                        Ksym.verbose_err(verbose, "Could not find kallsyms_relative_base")
+                        return False
+
+                    while True:
+                        previous_word = Ksym.kernel_img[position - offset_byte_size:position]
+                        if previous_word != b"\0" * offset_byte_size:
+                            break
+                        position -= offset_byte_size
+                    position -= Ksym.num_symbols * offset_byte_size
 
                 else: # kernel_version >= (6, 4):
                     position = Ksym.offset_kallsyms_token_index + 0x200
                     position_relative_base = align_to_ptrsize(position + Ksym.num_symbols * offset_byte_size)
-                    relative_base_address_data = Ksym.kernel_img[position_relative_base:position_relative_base + address_byte_size]
+                    relative_base_address_data = Ksym.kernel_img[
+                        position_relative_base : position_relative_base + address_byte_size
+                    ]
                     if len(relative_base_address_data) == 0:
                         Ksym.verbose_err(verbose, "kernel_img is not long enough.")
                         return False
                     relative_base_address = int.from_bytes(relative_base_address_data, endian_str)
-                    if not (relative_base_address and (relative_base_address & get_pagesize_mask_low()) == 0):
-                        return True
+                    if not (relative_base_address and (relative_base_address & relative_base_mask) == 0):
+                        Ksym.verbose_err(verbose, "Could not find kallsyms_relative_base")
+                        return False
 
                 # Getting here means that the relative_address and position have been detected correctly.
                 Ksym.verbose_info(verbose, "relative_base_address: {:#x}".format(relative_base_address))
@@ -8303,7 +8525,8 @@ class Ksym:
                 # Check the ratio of the null value.
                 number_of_null_items = kernel_addresses.count(0)
                 if number_of_null_items / len(kernel_addresses) >= 0.2:
-                    return True
+                    Ksym.verbose_err(verbose, "Could not find kallsyms_offsets (too many null addresses)")
+                    return False
 
             else: # kernel_version >= (7, 0):
                 position = Ksym.offset_kallsyms_token_index + 0x200
@@ -8316,7 +8539,7 @@ class Ksym:
                     return False
                 ksym_offsets = struct.unpack(fmt, kallsyms_offsets_data)
 
-                # 7.0+: offset_to_ptr style, no kallsyms_relative_base. CONFIG_KALLSYMS_ABSOLUTE_PERCPU is removed.
+                # 7.0+: offset_to_ptr style, no kallsyms_relative_base (CONFIG_KALLSYMS_ABSOLUTE_PERCPU was removed in v6.15).
                 kernel_addresses = []
                 for i, offset in enumerate(ksym_offsets):
                     element_va = Ksym.ro_base + position + i * offset_byte_size
@@ -8324,17 +8547,24 @@ class Ksym:
 
                 # Non-relocatable 32-bit kernels store absolute addresses in the same table.
                 if address_byte_size == offset_byte_size:
-                    text_base = Kernel.layout(use_iomem=False).text_base
+                    klayout = Kernel.layout(use_iomem=False)
+                    text_base = klayout.text_base
                     if text_base not in kernel_addresses:
                         fmt = "{:s}{:d}I".format(endianness_marker, Ksym.num_symbols)
                         absolute_addresses = struct.unpack(fmt, kallsyms_offsets_data)
-                        if text_base in absolute_addresses:
+                        # RISC-V places the PE/COFF header of the EFI stub at text_base, before _text,
+                        # and kallsyms has no symbol on it, so check the lowest one (sorted by address)
+                        if text_base in absolute_addresses or (
+                            klayout.text_size and text_base <= absolute_addresses[0] < klayout.text_end
+                        ):
                             kernel_addresses = absolute_addresses
 
             # It seems ok.
             Ksym.offset_kallsyms_addresses_or_offsets = position
             Ksym.kernel_addresses = kernel_addresses
-            Ksym.verbose_info(verbose, "kallsyms_offsets: {:#x}".format(Ksym.ro_base + Ksym.offset_kallsyms_addresses_or_offsets))
+            Ksym.verbose_info(
+                verbose, "kallsyms_offsets: {:#x}".format(Ksym.ro_base + Ksym.offset_kallsyms_addresses_or_offsets),
+            )
             return True
 
         @staticmethod
@@ -8346,18 +8576,15 @@ class Ksym:
 
             [Positional relationship]
             - ...
-            - kallsyms_addresses (~v6.3, CONFIG_KALLSYMS_BASE_RELATIVE=n)
+            - kallsyms_addresses (~v4.5)
             - kallsyms_num_syms
             - kallsyms_names
             - kallsyms_markers
-            - kallsyms_seqs_of_names (v6.1.42~v6.8)
             - kallsyms_token_table
             - kallsyms_token_index
-            - kallsyms_addresses (v6.4~?, CONFIG_KALLSYMS_BASE_RELATIVE=n) # Unimplemented, as this pattern has not been observed yet.
-            - kallsyms_seqs_of_names (v6.9~)
             - ...
 
-            [Sample values for 64bit ~v6.3]
+            [Sample values for 64bit ~v4.5]
             gef> hexdump -n qword kallsyms_addresses
             0xffffffff81ae3cb8:    0x0000000000000000 0x0000000000000000    |  ................  |
             0xffffffff81ae3cc8:    0x0000000000004000 0x0000000000009000    |  .@..............  |
@@ -8365,7 +8592,7 @@ class Ksym:
             0xffffffff81ae4588:    0xffffffff81000000 0xffffffff81000000    |  ................  |
             0xffffffff81ae4598:    0xffffffff81000110 0xffffffff810001a9    |  ................  |
 
-            [Sample values for 32bit ~v6.3]
+            [Sample values for 32bit ~v4.5]
             gef> hexdump -n dword kallsyms_addresses
             0xc1940888:    0xc1000000 0xc1000000 0xc10000bc 0xc10000cc    |  ................  |
             0xc1940898:    0xc10000ed 0xc1000165 0xc10001e7 0xc1000239    |  ....e.......9...  |
@@ -8374,10 +8601,7 @@ class Ksym:
             """
 
             # const values
-            if Endian.is_big_endian():
-                endianness_marker = ">"
-            else:
-                endianness_marker = "<"
+            endianness_marker = Endian.arrow_str()
             address_byte_size = runtime.current_arch.ptrsize
 
             # ignore the 0 immediately above offset_kallsyms_num_syms.
@@ -8399,7 +8623,9 @@ class Ksym:
             kallsyms_addresses_data = Ksym.kernel_img[position:position + Ksym.num_symbols * address_byte_size]
             Ksym.kernel_addresses = struct.unpack(fmt, kallsyms_addresses_data)
             Ksym.offset_kallsyms_addresses_or_offsets = position
-            Ksym.verbose_info(verbose, "kallsyms_addresses: {:#x}".format(Ksym.ro_base + Ksym.offset_kallsyms_addresses_or_offsets))
+            Ksym.verbose_info(
+                verbose, "kallsyms_addresses: {:#x}".format(Ksym.ro_base + Ksym.offset_kallsyms_addresses_or_offsets),
+            )
             return True
 
         @staticmethod
@@ -8448,17 +8674,13 @@ class Ksym:
             if not ret:
                 return False
 
-            Ksym.offset_kallsyms_addresses_or_offsets = None
             if Ksym.kernel_version >= (4, 6):
-                # On modern kernels, first check the case CONFIG_KALLSYMS_BASE_RELATIVE=y.
+                # CONFIG_KALLSYMS_BASE_RELATIVE=y is always used on the supported architectures.
                 ret = Ksym.KsymParse.find_offsets(verbose)
-                if not ret:
-                    return False
-
-            if not Ksym.offset_kallsyms_addresses_or_offsets:
-                if Ksym.kernel_version < (7, 0):
-                    # the case CONFIG_KALLSYMS_BASE_RELATIVE=n.
-                    Ksym.KsymParse.find_addresses(verbose)
+            else:
+                ret = Ksym.KsymParse.find_addresses(verbose)
+            if not ret:
+                return False
 
             # only a complete scan may be saved; the offsets of a failed one are meaningless
             # and would be restored instead of searching again
@@ -8479,8 +8701,8 @@ class Ksym:
 
     @staticmethod
     def get_location_from_peek(addr):
-        """Return ``(name, offset)`` from already parsed kallsyms, or None.
-        This intentionally consults ``peek()`` rather than ``get_kallsyms()`` so a
+        """Return `(name, offset)` from already parsed kallsyms, or None.
+        This intentionally consults `peek()` rather than `get_kallsyms()` so a
         normal symbol formatter never starts the expensive remote kallsyms scan.
         """
         ret = Ksym.peek()
@@ -8495,19 +8717,28 @@ class Ksym:
                 start = min(starts)
                 end = min((addr for addr in kallsyms_map.get("_end", []) if addr > start), default=None)
                 if end is None:
-                    end = max((addr for addr, name, typ in kallsyms
-                               if addr >= start and (typ or "").lower() != "a"), default=start) + 1
+                    end = min((addr for addr in kallsyms_map.get("_etext", []) if addr > start), default=None)
+                if end is None:
+                    ends = (addr for addr, name, typ in kallsyms if addr >= start and (typ or "").lower() != "a")
+                    end = max(ends, default=start) + 1
                 ranges.append((start, end))
 
+                low = next(iter(kallsyms_map.get("_sinittext", [])), None)
+                high = next(iter(kallsyms_map.get("_einittext", [])), None)
+                if low is not None and high is not None and low < high:
+                    ranges.append((low, high))
+
                 if runtime.current_arch.arch == "RISCV":
-                    head = min(kallsyms_map.get("_start", [start]))
-                    if head < start:
-                        ranges.append((head, start))
+                    head = min(kallsyms_map.get("_start", []), default=start)
+                    head_end = start
+                    if "_end" not in kallsyms_map and low is not None and high is not None and low < high:
+                        head_end = min(head_end, low)
+                    if head < head_end:
+                        ranges.append((head, head_end))
 
             if is_arm32():
                 for base, prefix in ((0xffff0000, "__vectors"), (0xffff1000, "__stubs")):
-                    code = [addr for addr, name, typ in kallsyms
-                            if base <= addr < base + 0x1000 and (typ or "").lower() == "t"]
+                    code = [addr for addr, name, typ in kallsyms if base <= addr < base + 0x1000 and (typ or "").lower() == "t"]
                     if not code:
                         continue
                     low = next(iter(kallsyms_map.get(prefix + "_start", [])), None)
@@ -8521,15 +8752,16 @@ class Ksym:
             start = next(iter(kallsyms_map.get("__per_cpu_start", [])), None)
             end = next(iter(kallsyms_map.get("__per_cpu_end", [])), None)
             percpu = start is not None and end is not None and start < end
-            absolute_percpu = percpu and all((typ or "").lower() == "a" for addr, name, typ in kallsyms
-                                             if start <= addr < end)
+            absolute_percpu = percpu and all((typ or "").lower() == "a" for addr, name, typ in kallsyms if start <= addr < end)
             if percpu:
                 ranges.insert(0, (start, end))
 
             entries = []
             for i, (symbol_addr, name, typ) in enumerate(kallsyms):
-                if ((typ or "").lower() == "a" and name != "_end"
-                        and not (absolute_percpu and start <= symbol_addr < end)):
+                if (
+                    (typ or "").lower() == "a" and name != "_end"
+                    and not (absolute_percpu and start <= symbol_addr < end)
+                ):
                     continue
                 limit = next((high for low, high in ranges if low <= symbol_addr < high), symbol_addr + 1)
                 entries.append((symbol_addr, i, limit))
@@ -8539,6 +8771,8 @@ class Ksym:
         if i < 0:
             return None
 
+        while i > 0 and Ksym.address_index[i - 1][0] == Ksym.address_index[i][0]:
+            i -= 1
         symbol_addr, symbol_index, limit = Ksym.address_index[i]
         if addr >= limit:
             return None
@@ -8552,7 +8786,7 @@ class Ksym:
           "exact"   the name itself, which is not unique (`set_is_seen` can be there 3 times)
           "split"   the name, then the pieces gcc split off it (`foo.part.11`, `foo.cold.3`).
                     The dot keeps an unrelated longer name (`free_vmap_area_noflush`) out, and
-                    the type keeps the statics of `foo` (`foo.__key`, `foo.envp`) out.
+                    the type keeps the statics of `foo` (`foo.__key`, `foo.envp`) out. # codespell:ignore
           "prefix"  the name, then every longer name starting with it
           "in"      every name containing it"""
         ret = Ksym.get_kallsyms()
@@ -8601,7 +8835,7 @@ class Ksym:
             if ret is None:
                 return None
             kallsyms, _kallsyms_map = ret
-            Ksym.name_by_addr = {a: name for a, name, _typ in kallsyms}
+            Ksym.name_by_addr = {a: name for a, name, _typ in reversed(kallsyms)}
         return Ksym.name_by_addr.get(addr)
 
     @staticmethod
@@ -8722,8 +8956,7 @@ class Ksym:
     def get_runtime_kallsyms(quiet=False):
         """Rescan memory without replacing the current kallsyms source or other inferiors' results."""
         Ksym.switch_inferior()
-        state = {name: value for name, value in vars(Ksym).items()
-                 if not name.startswith("__") and not callable(value)}
+        state = {name: value for name, value in vars(Ksym).items() if not name.startswith("__") and not callable(value)}
         state["saved_states"] = Ksym.saved_states.copy()
         updates = Ksym.Config.updates.copy()
         try:
@@ -9492,8 +9725,6 @@ class KernelBuddy:
         return cls(migrate_pcptypes)
 
     def __init__(self, migrate_pcptypes=3):
-        # Late import: command modules sit above core in the layering.
-
         self.meta = []
         self.MIGRATE_PCPTYPES = migrate_pcptypes
         self.list_scan_incomplete = False
@@ -9501,9 +9732,12 @@ class KernelBuddy:
 
     @Cache.cache_this_session(cache_None=False)
     def initialize(self):
-        from gef.commands.kernel.page import PageInfoCommand
-
         self.meta = []
+
+        # e.g., the TLB refill handler of MIPS with XPA is not parsed
+        if Kernel.slab_page_size() is None:
+            self.meta.append(("err", "Could not resolve the page size"))
+            return None
 
         # per_cpu_offset
         self.percpu = Kernel.per_cpu()
@@ -9575,7 +9809,9 @@ class KernelBuddy:
             unsigned long wait_table_bits; // ~v4.8
             ZONE_PADDING(_pad1_)
             spinlock_t lock; // ~v3.19
-            struct free_area free_area[MAX_ORDER];
+            struct free_area free_area[MAX_ORDER]; // ~v6.3
+            struct free_area free_area[MAX_ORDER + 1]; // v6.4~v6.7
+            struct free_area free_area[NR_PAGE_ORDERS]; // v6.8~
             ...
         };
 
@@ -9671,9 +9907,15 @@ class KernelBuddy:
         self.sizeof_free_area = sizeof_list_head * self.MIGRATE_TYPES + runtime.current_arch.ptrsize
         self.meta.append(("info", "sizeof(free_area): {:#x}".format(self.sizeof_free_area)))
 
-        # MAX_ORDER
+        # MAX_ORDER (the number of free_area[]), which v6.4 redefines as the largest order and v6.8 renames
         self.resolve_MAX_ORDER()
-        self.meta.append(("info", "MAX_ORDER: {:d}".format(self.MAX_ORDER)))
+        kversion = Kernel.version()
+        if kversion < "6.4":
+            self.meta.append(("info", "MAX_ORDER: {:d}".format(self.MAX_ORDER)))
+        elif kversion < "6.8":
+            self.meta.append(("info", "MAX_ORDER: {:d}".format(self.MAX_ORDER - 1)))
+        else:
+            self.meta.append(("info", "NR_PAGE_ORDERS: {:d}".format(self.MAX_ORDER)))
 
         """
         struct page { // v5.18~
@@ -9704,12 +9946,14 @@ class KernelBuddy:
         };
         """
         # page->lru
-        self.offset_lru = PageInfoCommand.get_page_layout()["lru"]
+        self.offset_lru = KernelPage.get_page_layout()["lru"]
 
         return True
 
-    def get_nodes(self, *, zone_filter=None, order_filter=None, mtype_filter=None, pcp_index_filter=None,
-                  cpus=None, count=0, only_pcp=False, skip_pcp=False, quiet=True):
+    def get_nodes(
+        self, *, zone_filter=None, order_filter=None, mtype_filter=None, pcp_index_filter=None,
+        cpus=None, count=0, only_pcp=False, skip_pcp=False, quiet=True
+    ):
         """Return the nodes, zones and free lists, or None if initialization fails."""
         if not self.initialize():
             return None
@@ -9725,26 +9969,31 @@ class KernelBuddy:
             nodes.append({"index": self.node_ids[index], "address": node, "zones": self.walk_node(node, options)})
         return nodes
 
-    def get_entry_addresses(self, entry, *, skip_phys=False, for_sort=False, use_physmap=False, maps=None):
-        if for_sort:
-            virt = Kernel.page2virt(entry["page"])
-            phys = None
-            if virt is not None and not skip_phys:
-                if use_physmap:
-                    physmap = None
-                    if is_x86_64():
-                        physmap = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
-                    elif is_arm64():
-                        physmap = KernelAddressHeuristicFinder.consts().physmap_base
-                    if physmap is not None:
-                        phys = virt - physmap
-                else:
-                    phys = AddrMap.v2p(virt, maps=maps)
-            return {"virt": virt, "phys": phys}
+    @staticmethod
+    def get_sorted_entries(nodes):
+        """Return the entries of all per-cpu and free_area lists in `nodes` (see `get_nodes()`) sorted by page."""
+        entries = []
+        for node in nodes:
+            for zone in node["zones"]:
+                for lists in zone.get("per_cpu_pageset", {}).values():
+                    for pcp_list in lists:
+                        entries.extend(pcp_list["entries"])
+                for free_area in zone.get("free_area", []):
+                    for free_list in free_area["free_lists"]:
+                        entries.extend(free_list["entries"])
+        entries.sort(key=lambda entry: entry["page"])
+        return entries
 
+    def get_entry_addresses(self, entry, *, skip_phys=False):
         phys = Kernel.page2phys(entry["page"])
-        result = {"virt": None, "phys": None if skip_phys else phys}
+        result_phys = phys
+        if skip_phys:
+            result_phys = None
+        result = {"virt": None, "phys": result_phys}
         if phys is None or entry["is_highmem"]:
+            return result
+        if is_riscv():
+            result["virt"] = Kernel.page2virt(entry["page"])
             return result
 
         consts = KernelAddressHeuristicFinder.consts()
@@ -9772,50 +10021,38 @@ class KernelBuddy:
         result["virt"] = virt
         return result
 
-    @staticmethod
-    def find_block(nodes, page, sizeof_struct_page):
-
-        def contains(entry):
-            if entry is None:
-                return False
-            npages = entry["size"] // KernelAddressHeuristicFinder.consts().PAGE_SIZE
-            return entry["page"] <= page < entry["page"] + npages * sizeof_struct_page
-
-        for node in nodes:
-            for zone in node["zones"]:
-                for cpu_num, lists in zone.get("per_cpu_pageset", {}).items():
-                    for pcp_list in lists:
-                        for entry in pcp_list["entries"]:
-                            if contains(entry):
-                                return {
-                                    "kind": "pcp", "entry": entry, "node": node, "zone": zone,
-                                    "cpu_num": cpu_num, "list": pcp_list,
-                                }
-                for free_area in zone.get("free_area", []):
-                    for free_list in free_area["free_lists"]:
-                        for entry in free_list["entries"]:
-                            if contains(entry):
-                                return {
-                                    "kind": "free_area", "entry": entry, "node": node, "zone": zone,
-                                    "free_area": free_area, "list": free_list,
-                                }
-        return None
-
     @Cache.cache_this_session
     def get_pageblock_order(self): # for 5.14 ~ 6.10
         kversion = Kernel.version()
         if not ("5.14" <= kversion < "6.10"):
             return None
 
-        PMD_SHIFT = KernelAddressHeuristicFinder.consts().PMD_SHIFT
-        PAGE_SHIFT = KernelAddressHeuristicFinder.consts().PAGE_SHIFT
-        HPAGE_SHIFT = PMD_SHIFT
+        # CONFIG_HUGETLB_PAGE_SIZE_VARIABLE (PPC64 Book3S) makes pageblock_order a variable set from hpage_shift,
+        # e.g., 12 (16MB) on Hash with 4KB pages while PMD_SHIFT gives 9. hpage_shift is used if it is not found.
+        pageblock_order = Ksym.get_addr("pageblock_order")
+        if pageblock_order:
+            return read_int32_from_memory(pageblock_order)
+
+        if is_riscv32():
+            PMD_SHIFT = 22
+        elif is_riscv64():
+            PMD_SHIFT = 21
+        else:
+            PMD_SHIFT = KernelAddressHeuristicFinder.consts().PMD_SHIFT
+        PAGE_SHIFT = Kernel.slab_page_size().bit_length() - 1
+        if is_ppc64() and KernelAddressHeuristicFinder.consts().is_radix:
+            # hpage_shift of Radix is 2MB
+            HPAGE_SHIFT = 21
+        elif is_ppc64():
+            # hpage_shift of Hash is 16MB
+            HPAGE_SHIFT = 24
+        else:
+            HPAGE_SHIFT = PMD_SHIFT
         HUGETLB_PAGE_ORDER = HPAGE_SHIFT - PAGE_SHIFT
 
         CONFIG_HUGETLB_PAGE = bool(
             Ksym.get_addr("hugetlb_fault") or Ksym.get_addr("hugetlbfs_read_iter")
         )
-        # CONFIG_HUGETLB_PAGE_SIZE_VARIABLE is ia64 or ppc only, so ignored
 
         if "5.14" <= kversion < "5.18":
             if CONFIG_HUGETLB_PAGE:
@@ -9833,41 +10070,6 @@ class KernelBuddy:
                 return min(HUGETLB_PAGE_ORDER, MAX_PAGE_ORDER)
             else:
                 return MAX_PAGE_ORDER
-
-    def get_buddy_order(self, page):
-        from gef.commands.kernel.page import PageInfoCommand
-
-        order = read_int_from_memory(page + PageInfoCommand.get_page_layout()["private"], safe=True)
-        if order is None:
-            return None
-        if order >= self.MAX_ORDER:
-            return None
-        return order
-
-    def is_page_buddy(self, page):
-        from gef.commands.kernel.page import PageInfoCommand
-
-        slot6_raw = read_int32_from_memory(page + PageInfoCommand.get_page_layout()["mapcount"], safe=True)
-        if slot6_raw is None:
-            return False
-        slot6_kind = PageInfoCommand.get_slot6_kind(slot6_raw)
-        return PageInfoCommand.is_buddy_free(slot6_raw, slot6_kind)
-
-    def find_head_page(self, page, pfn, sizeof_struct_page):
-        for order in range(self.MAX_ORDER):
-            # Go back order by order to find the head or not if the page is not in the buddy
-            head_pfn = pfn & ~((1 << order) - 1)
-            head_page = page - (pfn - head_pfn) * sizeof_struct_page
-
-            # Just for good measures
-            if not is_valid_addr(head_page):
-                continue
-            if not self.is_page_buddy(head_page):
-                continue
-            if self.get_buddy_order(head_page) != order:
-                continue
-            return head_page, head_pfn, order
-        return None, None, None
 
     def walk_node(self, node, options):
         zones = []
@@ -9905,8 +10107,9 @@ class KernelBuddy:
         per_cpu_pageset = self.percpu.addrs_of(per_cpu_pageset)
         sizeof_list_head = runtime.current_arch.ptrsize * 2
         result = {}
-        for cpu_num, pcp in ProgressBar(enumerate(per_cpu_pageset), desc="cpu", total=len(per_cpu_pageset),
-                                       disable=options["quiet"]):
+        for cpu_num, pcp in ProgressBar(
+            enumerate(per_cpu_pageset), desc="cpu", total=len(per_cpu_pageset), disable=options["quiet"]
+        ):
             if options["cpus"] and cpu_num not in options["cpus"]:
                 continue
             lists = []
@@ -9914,12 +10117,16 @@ class KernelBuddy:
                 if options["pcp_index_filter"] and index not in options["pcp_index_filter"]:
                     continue
                 head = pcp + self.offset_lists + sizeof_list_head * index
-                lists.append(self.walk_pcp_list(head, index, cpu_num, is_highmem, options))
+                pcp_list = self.walk_pcp_list(head, index, cpu_num, is_highmem, options)
+                # filtered by order or mtype
+                if pcp_list is None:
+                    continue
+                lists.append(pcp_list)
             result[cpu_num] = lists
         return result
 
     def walk_free_area(self, free_area, order, is_highmem, options):
-        size = KernelAddressHeuristicFinder.consts().PAGE_SIZE * (2 ** order)
+        size = Kernel.slab_page_size() * (2 ** order)
         sizeof_list_head = runtime.current_arch.ptrsize * 2
         lists = []
         for mtype in ProgressBar(range(self.MIGRATE_TYPES), desc="mtype", disable=options["quiet"]):
@@ -9990,7 +10197,9 @@ class KernelBuddy:
             current = self.nodes[0]
             while current < self.nodes[0] + self.offset_name:
                 val = read_int_from_memory(current)
-                if is_valid_addr(val):
+                # zone_pgdat of node_zones[0] points to the pg_data_t (the identity map of s390x starts at 0,
+                # where a watermark is also a valid address)
+                if val == self.nodes[0]:
                     offset_zone_pgdat = current - self.nodes[0]
                     self.offset_per_cpu_pageset = offset_zone_pgdat + runtime.current_arch.ptrsize
                     return
@@ -10107,7 +10316,7 @@ class KernelBuddy:
             zone = self.nodes[0] + self.sizeof_zone * i
             name_ptr = read_int_from_memory(zone + self.offset_name)
             name = read_cstring_from_memory(name_ptr)
-            if not name:
+            if name not in ("DMA", "DMA32", "Normal", "HighMem", "Movable", "Device"):
                 break
             self.MAX_NR_ZONES += 1
         return
@@ -10148,12 +10357,10 @@ class KernelBuddy:
             pass
 
         # slow path
+        # free_list[] is an array of list_head, which nr_free follows (a small nr_free is also a valid address of s390x)
         current = free_area = self.nodes[0] + self.offset_free_area
-        while True:
-            val = read_int_from_memory(current)
-            if not is_valid_addr(val):
-                break
-            current += runtime.current_arch.ptrsize
+        while is_double_link_list(current):
+            current += runtime.current_arch.ptrsize * 2
         offset_nr_free = current - free_area
         sizeof_list_head = runtime.current_arch.ptrsize * 2
         self.MIGRATE_TYPES = offset_nr_free // sizeof_list_head
@@ -10215,7 +10422,7 @@ class KernelBuddy:
                         "Movable",
                         "Reclaimable",
                         "HighAtomic",
-                        "Contiguous", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
+                        "CMA", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
                         "Isolate",
                     ]
                 else:
@@ -10224,7 +10431,7 @@ class KernelBuddy:
                         "Reclaimable",
                         "Movable",
                         "Reserve",
-                        "Contiguous", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
+                        "CMA", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
                         "Isolate",
                     ]
             else:
@@ -10269,7 +10476,7 @@ class KernelBuddy:
                     "Unmovable",
                     "Movable",
                     "Reclaimable",
-                    "Contiguous", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
+                    "CMA", # CONFIG_CMA needs CONFIG_MEMORY_ISOLATION, so there is only this pattern
                     "HighAtomic",
                     "Isolate",
                 ]
@@ -10339,18 +10546,1425 @@ class KernelBuddy:
             if kversion < "6.10":
                 order = self.get_pageblock_order()
             else:
-                HPAGE_PMD_SHIFT = KernelAddressHeuristicFinder.consts().PMD_SHIFT
-                PAGE_SHIFT = KernelAddressHeuristicFinder.consts().PAGE_SHIFT
+                if is_riscv32():
+                    HPAGE_PMD_SHIFT = 22
+                elif is_riscv64():
+                    HPAGE_PMD_SHIFT = 21
+                else:
+                    HPAGE_PMD_SHIFT = KernelAddressHeuristicFinder.consts().PMD_SHIFT
+                PAGE_SHIFT = Kernel.slab_page_size().bit_length() - 1
                 HPAGE_PMD_ORDER = HPAGE_PMD_SHIFT - PAGE_SHIFT
                 order = HPAGE_PMD_ORDER
 
-        size = KernelAddressHeuristicFinder.consts().PAGE_SIZE * (2 ** order)
-        entries = []
-        if not (options["mtype_filter"] and mtype not in options["mtype_filter"]) and not (
-            options["order_filter"] and order not in options["order_filter"]
-        ):
-            entries = self.walk_list(list_i, size, is_highmem, options["count"], cpu_num)
+        if options["mtype_filter"] and mtype not in options["mtype_filter"]:
+            # the only THP list of 6.0~6.9 takes every migratetype
+            if mtype_str != "THP":
+                return None
+        if options["order_filter"] and order not in options["order_filter"]:
+            return None
+        size = Kernel.slab_page_size() * (2 ** order)
+        entries = self.walk_list(list_i, size, is_highmem, options["count"], cpu_num)
         return {"index": i, "order": order, "size": size, "mtype": mtype, "mtype_name": mtype_str, "entries": entries}
+
+class KernelBuddyContains:
+    """Resolve the buddy block containing a page or virtual address."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls, migrate_pcptypes=3):
+        return cls(migrate_pcptypes)
+
+    def __init__(self, migrate_pcptypes=3):
+        self.buddy = Kernel.buddy(migrate_pcptypes)
+        self.sizeof_struct_page = None
+        return
+
+    def initialize(self):
+        self.sizeof_struct_page = None
+        if not self.buddy.initialize():
+            return None
+        if is_x86() or is_arm():
+            self.sizeof_struct_page = KernelAddressHeuristicFinder.consts().sizeof_struct_page
+        else:
+            page_resolver = Kernel.page()
+            if page_resolver.initialize():
+                self.sizeof_struct_page = page_resolver.sizeof_struct_page
+        return self.sizeof_struct_page is not None
+
+    def get_page(self, address, page_address=False):
+        if page_address:
+            if not is_valid_addr(address):
+                return {"page": None, "error": "Invalid page address"}
+            if Kernel.page2phys(address) is None:
+                return {"page": None, "error": "Invalid or unaligned struct page address"}
+            return {"page": address, "error": None}
+
+        page = Kernel.virt2page(address & get_pagesize_mask_high())
+        if page is None:
+            return {"page": None, "error": "Failed to resolve page from virt"}
+        return {"page": page, "error": None}
+
+    def resolve_target(self, address, page_address=False):
+        target = self.get_page(address, page_address)
+        if target["error"]:
+            return target
+        page = target["page"]
+        virt = Kernel.page2virt(page)
+        page_size = Kernel.slab_page_size()
+        if page_address:
+            offset = 0
+        else:
+            offset = address & (page_size - 1)
+        phys = Kernel.page2phys(page)
+        if phys is None:
+            return {"page": page, "error": "Failed to resolve phys from page"}
+        target.update(virt=virt, phys=phys, pfn=phys >> (page_size.bit_length() - 1), offset=offset)
+        return target
+
+    def get_page_block(self, address, page_address=False):
+        if self.sizeof_struct_page is None and not self.initialize():
+            return {"page": None, "error": "Failed to initialize"}
+        target = self.resolve_target(address, page_address)
+        if target["error"]:
+            return target
+        page, pfn = target["page"], target["pfn"]
+        if self.is_page_buddy(page):
+            order = self.get_buddy_order(page)
+            if order is None:
+                target.update(status="invalid_order", head_page=None, head_pfn=None, order=None)
+                return target
+            head_page, head_pfn = page, pfn
+        else:
+            head_page, head_pfn, order = self.find_head_page(page, pfn)
+        if head_page is None:
+            status = "unknown"
+        elif head_page != page:
+            status = "tail"
+        else:
+            status = "head"
+        target.update(status=status, head_page=head_page, head_pfn=head_pfn, order=order)
+        return target
+
+    def get_free_list_block(self, address, page_address=False, quiet=True):
+        if self.sizeof_struct_page is None and not self.initialize():
+            return {"page": None, "error": "Failed to initialize"}
+        target = self.get_page(address, page_address)
+        if target["error"]:
+            return target
+        nodes = self.buddy.get_nodes(quiet=quiet)
+        if nodes is None:
+            target["error"] = "Failed to initialize"
+            return target
+        block = self.find_block(nodes, target["page"], self.sizeof_struct_page)
+        if block:
+            status = "free"
+        elif self.buddy.list_scan_incomplete:
+            status = "unknown"
+        else:
+            status = "in-use"
+        target.update(block=block, status=status)
+        return target
+
+    @staticmethod
+    def find_block(nodes, page, sizeof_struct_page):
+        page_size = Kernel.slab_page_size()
+
+        def contains(entry):
+            if entry is None:
+                return False
+            npages = entry["size"] // page_size
+            return entry["page"] <= page < entry["page"] + npages * sizeof_struct_page
+
+        for node in nodes:
+            for zone in node["zones"]:
+                for cpu_num, lists in zone.get("per_cpu_pageset", {}).items():
+                    for pcp_list in lists:
+                        for entry in pcp_list["entries"]:
+                            if contains(entry):
+                                return {
+                                    "kind": "pcp", "entry": entry, "node": node, "zone": zone,
+                                    "cpu_num": cpu_num, "list": pcp_list,
+                                }
+                for free_area in zone.get("free_area", []):
+                    for free_list in free_area["free_lists"]:
+                        for entry in free_list["entries"]:
+                            if contains(entry):
+                                return {
+                                    "kind": "free_area", "entry": entry, "node": node, "zone": zone,
+                                    "free_area": free_area, "list": free_list,
+                                }
+        return None
+
+    def get_buddy_order(self, page):
+        order = read_int_from_memory(page + KernelPage.get_page_layout()["private"], safe=True)
+        if order is None or order >= self.buddy.MAX_ORDER:
+            return None
+        return order
+
+    @staticmethod
+    def is_page_buddy(page):
+        slot6_raw = read_int32_from_memory(page + KernelPage.get_page_layout()["mapcount"], safe=True)
+        if slot6_raw is None:
+            return False
+        slot6_kind = KernelPage.get_slot6_kind(slot6_raw)
+        return KernelPage.is_buddy_free(slot6_raw, slot6_kind)
+
+    def find_head_page(self, page, pfn):
+        for order in range(self.buddy.MAX_ORDER):
+            head_pfn = pfn & ~((1 << order) - 1)
+            head_page = page - (pfn - head_pfn) * self.sizeof_struct_page
+            if not is_valid_addr(head_page):
+                continue
+            if not self.is_page_buddy(head_page):
+                continue
+            if self.get_buddy_order(head_page) != order:
+                continue
+            return head_page, head_pfn, order
+        return None, None, None
+
+class KernelIrq:
+    """Resolve the container of irq_desc (array, radix tree, xarray or maple tree) and the layout of irq_desc,
+    irqaction and irq_chip, and read the descriptors."""
+
+    MAX_ACTIONS = 64
+    MAX_NR_IRQS = 0x10000
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def add_offset_meta(self, name, offset, source):
+        if offset is None:
+            self.meta.append(("warn", "{:s}: Not found".format(name)))
+        else:
+            self.meta.append(("info", "{:s}: {:#x} ({:s})".format(name, offset, source)))
+        return
+
+    def find_desc_array_layout(self, base):
+        """Return (offsetof(irq_desc, irq_data.irq), sizeof(irq_desc), NR_IRQS) of irq_desc[] at `base`, or None.
+        early_irq_init() sets irq_desc[i].irq_data.irq = i for every descriptor, so the
+        array ends where the sequence breaks."""
+        offset_irq = GefUtil.offsetof("irq_desc", "irq_data.irq")
+        stride = GefUtil.sizeof("irq_desc")
+        if offset_irq is not None and stride:
+            candidates = [(offset_irq, stride)]
+        else:
+            words = read_memory(base, 0x2000, safe=True)
+            if words is None:
+                return None
+            words = slice_unpack(words, 4)
+            candidates = []
+            for offset in range(0, 0x100 // 4):
+                if words[offset] != 0:
+                    continue
+                for step in range(0x20 // 4, 0x800 // 4):
+                    if offset + step * 3 >= len(words):
+                        break
+                    if all(words[offset + step * i] == i for i in range(1, 4)):
+                        candidates.append((offset * 4, step * 4))
+                        break
+
+        # since v4.3, irq_data.common after irq and hwirq points back to the descriptor,
+        # which small counters next to a tree root cannot mimic like the sequence of irq
+        has_common = "4.3" <= Kernel.version()
+        for offset_irq, stride in candidates:
+            count = 0
+            while count < self.MAX_NR_IRQS:
+                desc = base + stride * count
+                irq = read_int32_from_memory(desc + offset_irq, safe=True)
+                if irq != count:
+                    break
+                if has_common and read_int_from_memory(desc + offset_irq + 4 + runtime.current_arch.ptrsize, safe=True) != desc:
+                    break
+                count += 1
+            if count >= 4:
+                return offset_irq, stride, count
+        return None
+
+    def resolve_array(self, base):
+        """Return the layout of irq_desc[] at `base` (CONFIG_SPARSE_IRQ=n), or None."""
+        if not base:
+            return None
+        array = self.find_desc_array_layout(base)
+        if array is None:
+            return None
+        offset_irq, stride, count = array
+        self.meta.append(("info", "irq_desc[]: {:#x} (CONFIG_SPARSE_IRQ=n)".format(base)))
+        self.meta.append(("info", "sizeof(irq_desc): {:#x}".format(stride)))
+        self.meta.append(("info", "NR_IRQS: {:d}".format(count)))
+        return {"kind": "array", "root": base, "stride": stride, "count": count, "offset_irq": offset_irq}
+
+    def resolve_tree(self, root, root_name):
+        """Return the layout of the tree at `root` (CONFIG_SPARSE_IRQ=y), or None."""
+        kversion = Kernel.version()
+        ptrsize = runtime.current_arch.ptrsize
+        self.meta.append(("info", "{:s}: {:#x}".format(root_name, root)))
+
+        if kversion < "4.20":
+            tree = KernelRadixTree(root, GefUtil.offsetof("radix_tree_root", "rnode"))
+            if tree.find_rnode_offset(ptrsize * 0x20) is None:
+                self.meta.append(("err", "Could not find radix_tree_root->rnode. (maybe uninitialized?)"))
+                return None
+            self.meta.append(("info", "offsetof(radix_tree_root, rnode): {:#x}".format(tree.rnode_offset)))
+            return {"kind": "radix", "root": root, "head_offset": tree.rnode_offset}
+
+        if kversion < "6.5":
+            tree = KernelXArray(root, GefUtil.offsetof("xarray", "xa_head"))
+            if tree.find_head_offset(ptrsize * 0x20) is None:
+                self.meta.append(("err", "Could not find xa_head. (maybe uninitialized?)"))
+                return None
+            self.meta.append(("info", "offsetof(xarray, xa_head): {:#x}".format(tree.head_offset)))
+            return {"kind": "xarray", "root": root, "head_offset": tree.head_offset}
+
+        tree = KernelMapleTree(root, GefUtil.offsetof("maple_tree", "ma_root"))
+        if tree.find_root_offset(ptrsize * 0x20) is None:
+            self.meta.append(("err", "Could not find offsetof(maple_tree, ma_root)"))
+            return None
+        self.meta.append(("info", "offsetof(maple_tree, ma_root): {:#x}".format(tree.root_offset)))
+        return {"kind": "maple", "root": root, "head_offset": tree.root_offset}
+
+    def resolve_container(self):
+        """Return the layout of the container that holds every irq_desc, or None."""
+        if Kernel.version() < "6.5":
+            root = KernelAddressHeuristicFinder.get_irq_desc_tree()
+            root_name = "irq_desc_tree"
+        else:
+            root = KernelAddressHeuristicFinder.get_sparse_irqs()
+            root_name = "sparse_irqs"
+
+        # CONFIG_SPARSE_IRQ=n: irq_to_desc() refers to the static irq_desc[] instead of the tree
+        if root:
+            layout = self.resolve_array(root) or self.resolve_tree(root, root_name)
+            if layout:
+                return layout
+        layout = self.resolve_array(KernelAddressHeuristicFinder.get_irq_desc())
+        if layout:
+            return layout
+        if not root:
+            self.meta.append(("err", "Could not find {:s} or irq_desc[]".format(root_name)))
+        return None
+
+    def iter_descs(self, layout):
+        """Return [(index or None, irq_desc), ...] and whether the walk was complete."""
+        kind = layout["kind"]
+        if kind == "array":
+            return [(i, layout["root"] + layout["stride"] * i) for i in range(layout["count"])], True
+
+        # a tree node may be unreadable (e.g., KGDB), so keep what has been collected
+        descs = []
+        try:
+            if kind == "radix":
+                tree = KernelRadixTree(layout["root"], layout["head_offset"])
+                for index, desc in tree.iter_indexed_entries():
+                    descs.append((index, desc))
+            elif kind == "xarray":
+                tree = KernelXArray(layout["root"], layout["head_offset"])
+                descs = [(None, desc) for desc in tree.parse()]
+            else:
+                tree = KernelMapleTree(layout["root"], layout["head_offset"])
+                for desc in tree.iter_entries():
+                    descs.append((None, desc))
+        except (gdb.MemoryError, OverflowError):
+            return descs, False
+        return descs, not tree.broken
+
+    def resolve_offset_irq(self, layout, indexed_descs, descs):
+        offset = GefUtil.offsetof("irq_desc", "irq_data.irq")
+        if offset is not None:
+            return offset, "debug info"
+        if layout["kind"] == "array":
+            return layout["offset_irq"], "irq_desc[] indices"
+
+        ptrsize = runtime.current_arch.ptrsize
+        if Kernel.version() < "4.3":
+            # Before irq_data->common became a reliable back pointer, use the radix-tree index.
+            indexed = [x for x in indexed_descs if x[0] is not None]
+            if not indexed:
+                return None, None
+            samples = [indexed[i] for i in sorted({0, len(indexed) // 2, len(indexed) - 1})]
+            candidates = set(range(0, ptrsize * 10, 4))
+            for irq, irq_desc in samples:
+                values = slice_unpack(read_memory(irq_desc, ptrsize * 10), 4)
+                candidates &= {i * 4 for i, value in enumerate(values) if value == irq}
+            if len(candidates) != 1:
+                return None, None
+            return candidates.pop(), "radix-tree indices"
+
+        if is_x86():
+            desc = descs[0]
+        else:
+            # ARM may have invalid descs[irq=0]
+            desc = descs[-1]
+        self.meta.append(("info", "desc: {:#x}".format(desc)))
+        for i in range(100):
+            x = read_int_from_memory(desc + ptrsize * i)
+            if x == desc:
+                # irq_data.common points to irq_desc.irq_common_data, followed by u32 mask and irq
+                if is_32bit():
+                    return ptrsize * i - 8, "irq_data.common"
+                return ptrsize * i - 12, "irq_data.common" # for padding
+        return None, None
+
+    def check_action(self, action, irq):
+        """Return None if `action` is not a struct irqaction, else whether it holds `irq`."""
+        if not is_valid_addr(action):
+            return None
+        data = read_memory(action, 0x48, safe=True)
+        if data is None:
+            return None
+        handler = slice_unpack(data[:runtime.current_arch.ptrsize], runtime.current_arch.ptrsize)[0]
+        if not KernelAddressHeuristicFinderUtil.is_kernel_space(handler) or not is_valid_addr(handler):
+            return None
+        # irqaction.irq follows handler and a few pointers in every version
+        return irq in slice_unpack(data[runtime.current_arch.ptrsize:], 4)
+
+    def resolve_offset_flow_action(self, offset_irq, descs):
+        offset_flow = GefUtil.offsetof("irq_desc", "handle_irq")
+        offset_action = GefUtil.offsetof("irq_desc", "action")
+        if offset_flow is not None and offset_action is not None:
+            return offset_flow, offset_action, "debug info"
+
+        # Every descriptor has a flow handler (handle_bad_irq by default) in the kernel text.
+        # It is followed by action, or by preflow_handler (CONFIG_IRQ_PREFLOW_FASTEOI, ~v5.4) and action.
+        # Small flag values cannot be told from pointers by is_valid_addr() on 32-bit, so they are not used.
+        # kstat_irqs before it holds per-cpu pointers, which are also in the kernel text when the per-cpu area
+        # is right below it (e.g., ARM32 v3.0, RISC-V v5.4), so each flow handler must be a function itself.
+        ptrsize = runtime.current_arch.ptrsize
+        klayout = Kernel.layout()
+        irqs = [read_int32_from_memory(d + offset_irq, safe=True) for d in descs]
+        for offset in range(align_to_ptrsize(offset_irq + 4), offset_irq + 0x200, ptrsize):
+            values = [read_int_from_memory(d + offset, safe=True) for d in descs]
+            values = [v for v in values if v is not None]
+            if not values or not all(klayout.text_base <= v < klayout.text_end for v in values):
+                continue
+            if not all(Ksym.get_name(v) for v in set(values)):
+                continue
+            for offset_action in [offset + ptrsize, offset + ptrsize * 2]:
+                actions = [(read_int_from_memory(d + offset_action, safe=True), irq) for d, irq in zip(descs, irqs)]
+                results = [self.check_action(a, irq) for a, irq in actions if a]
+                # the chained IRQs share the static chained_action, whose irq is 0
+                if results and None not in results and results.count(True) * 2 >= len(results):
+                    return offset, offset_action, "heuristic"
+            return offset, offset + ptrsize, "heuristic (no irqaction to verify)"
+        return None, None, None
+
+    def resolve_offset_name(self, actions):
+        offset = GefUtil.offsetof("irqaction", "name")
+        if offset is not None:
+            return offset, "debug info"
+
+        for i in range(100):
+            names = [read_int_from_memory(a + runtime.current_arch.ptrsize * i) for a in actions]
+            names = [x for x in names if is_valid_addr(x) and read_cstring_from_memory(x)]
+            if len(names) * 2 > len(actions):
+                return runtime.current_arch.ptrsize * i, "heuristic"
+        return None, None
+
+    def resolve_offset_next(self):
+        offset = GefUtil.offsetof("irqaction", "next")
+        if offset is not None:
+            return offset, "debug info"
+
+        # handler, [flags (~v3.4)], dev_id, [percpu_dev_id (v3.3~) or affinity (v7.0~)], next
+        kversion = Kernel.version()
+        if "3.3" <= kversion < "3.5":
+            return runtime.current_arch.ptrsize * 4, "version"
+        return runtime.current_arch.ptrsize * 3, "version"
+
+    def resolve_offset_hwirq_chip(self, offset_irq, descs):
+        offset_hwirq = GefUtil.offsetof("irq_desc", "irq_data.hwirq")
+        offset_chip = GefUtil.offsetof("irq_desc", "irq_data.chip")
+        if offset_chip is not None:
+            return offset_hwirq, offset_chip, "debug info"
+
+        kversion = Kernel.version()
+        ptrsize = runtime.current_arch.ptrsize
+        if kversion < "3.1":
+            # irq, node, state_use_accessors, chip
+            return None, align_to_ptrsize(offset_irq + 4 * 3), "version"
+        offset_hwirq = align_to_ptrsize(offset_irq + 4)
+        # irq_data.common points back to the descriptor since v4.2 (backported to v4.1.41).
+        # It follows hwirq since v4.3, but node is still between them before that.
+        for offset_common in [offset_hwirq + ptrsize, offset_hwirq + ptrsize * 2]:
+            backlinks = [d for d in descs if read_int_from_memory(d + offset_common, safe=True) == d]
+            if len(backlinks) * 2 > len(descs):
+                # mask, irq, hwirq, [node], common, chip
+                return offset_hwirq, offset_common + ptrsize, "irq_data.common"
+        # irq, hwirq, node, state_use_accessors, chip
+        return offset_hwirq, align_to_ptrsize(offset_hwirq + ptrsize + 4 * 2), "version"
+
+    def resolve_offset_chip_name(self, chips):
+        offset = GefUtil.offsetof("irq_chip", "name")
+        if offset is not None:
+            return offset, "debug info"
+
+        # parent_device is before name in v4.8 ~ v5.17, but a build in the merge window of v5.18 is still v5.17.
+        # Many chips have no name (e.g., GIC since v5.18), so the version decides when no name is found.
+        if "4.8" <= Kernel.version() < "5.18":
+            candidates = [runtime.current_arch.ptrsize, 0]
+        else:
+            candidates = [0, runtime.current_arch.ptrsize]
+        chips = {x for x in chips if x and is_valid_addr(x)}
+        for offset in candidates:
+            names = [read_int_from_memory(x + offset, safe=True) for x in chips]
+            if any(x and is_valid_addr(x) and read_cstring_from_memory(x, max_length=64, safe=True) for x in names):
+                return offset, "heuristic"
+        return candidates[0], "version"
+
+    def resolve_affinity(self):
+        """Return (offsetof(irq_desc, affinity cpumask), whether it is a pointer) from the debug information."""
+        for member in ["irq_common_data.affinity", "irq_data.affinity"]:
+            offset = GefUtil.offsetof("irq_desc", member)
+            if offset is None:
+                continue
+            try:
+                value_type = gdb.parse_and_eval("((struct irq_desc *)0)->{:s}".format(member)).type.strip_typedefs()
+            except gdb.error:
+                continue
+            return offset, value_type.code == gdb.TYPE_CODE_PTR
+        return None, None
+
+    def initialize(self):
+        """Return the layout of irq_desc and irqaction (see `resolve_layout()`), or None.
+        `meta` tells how the layout has been resolved, or why it has failed."""
+        layout = self.resolve_layout()
+        if layout:
+            self.meta = layout["meta"]
+        return layout
+
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def resolve_layout(self):
+        """Return the layout of the container and the offsets of irq_desc, irqaction and irq_chip with their "meta",
+        or None. A failure is resolved again at the next call."""
+        self.meta = []
+
+        layout = self.resolve_container()
+        if layout is None:
+            return None
+
+        indexed_descs, _complete = self.iter_descs(layout)
+        indexed_descs = [(i, d) for i, d in indexed_descs if is_valid_addr(d)]
+        if not indexed_descs:
+            self.meta.append(("err", "Could not find any valid irq_desc"))
+            return None
+        descs = [d for _, d in indexed_descs]
+        # a long static array is sampled to keep the scan short
+        samples = descs[:0x100]
+
+        # irq_desc->{irq,action}
+        """
+        struct irq_desc {
+            struct irq_common_data {             // v4.2~
+                unsigned int __private state_use_accessors;
+            #ifdef CONFIG_NUMA
+                unsigned int node;
+            #endif
+                void *handler_data;
+                struct msi_desc *msi_desc;
+            #ifdef CONFIG_SMP
+                cpumask_var_t affinity;
+            #endif
+            #ifdef CONFIG_GENERIC_IRQ_EFFECTIVE_AFF_MASK
+                cpumask_var_t effective_affinity;
+            #endif
+            #ifdef CONFIG_GENERIC_IRQ_IPI
+                unsigned int ipi_offset;
+            #endif
+            } irq_common_data;
+            struct irq_data {
+                u32 mask;                        // v3.11~
+                unsigned int irq;
+                unsigned long hwirq;             // v3.1~
+                struct irq_common_data *common;  // v4.2~
+                struct irq_chip *chip;
+                struct irq_domain *domain;
+            #ifdef CONFIG_IRQ_DOMAIN_HIERARCHY
+                struct irq_data *parent_data;
+            #endif
+                void *chip_data;
+            } irq_data;
+            unsigned int __percpu *kstat_irqs;   // struct irqstat __percpu * (v6.10~)
+            irq_flow_handler_t handle_irq;
+        #ifdef CONFIG_IRQ_PREFLOW_FASTEOI        // ~v5.4
+            irq_preflow_handler_t preflow_handler;
+        #endif
+            struct irqaction *action;
+            unsigned int status_use_accessors;
+            unsigned int core_internal_state__do_not_mess_with_it;
+            ...
+        };
+        """
+        layout["offset_irq"], source = self.resolve_offset_irq(layout, indexed_descs, samples)
+        self.add_offset_meta("offsetof(irq_desc, irq_data.irq)", layout["offset_irq"], source)
+        if layout["offset_irq"] is None:
+            return None
+
+        layout["offset_hwirq"], layout["offset_chip"], source = self.resolve_offset_hwirq_chip(layout["offset_irq"], samples)
+        chips = [read_int_from_memory(d + layout["offset_chip"], safe=True) for d in samples]
+        if not any(x and is_valid_addr(x) for x in chips):
+            layout["offset_chip"] = None
+        if layout["offset_hwirq"] is not None:
+            self.add_offset_meta("offsetof(irq_desc, irq_data.hwirq)", layout["offset_hwirq"], source)
+        self.add_offset_meta("offsetof(irq_desc, irq_data.chip)", layout["offset_chip"], source)
+
+        layout["offset_flow"], layout["offset_action"], source = self.resolve_offset_flow_action(layout["offset_irq"], samples)
+        self.add_offset_meta("offsetof(irq_desc, handle_irq)", layout["offset_flow"], source)
+        self.add_offset_meta("offsetof(irq_desc, action)", layout["offset_action"], source)
+        if layout["offset_action"] is None:
+            return None
+
+        # kstat_irqs is right before handle_irq
+        layout["offset_kstat"] = GefUtil.offsetof("irq_desc", "kstat_irqs")
+        source = "debug info"
+        if layout["offset_kstat"] is None:
+            layout["offset_kstat"] = layout["offset_flow"] - runtime.current_arch.ptrsize
+            source = "heuristic"
+        self.add_offset_meta("offsetof(irq_desc, kstat_irqs)", layout["offset_kstat"], source)
+
+        layout["offset_affinity"], layout["affinity_is_pointer"] = self.resolve_affinity()
+        self.add_offset_meta("offsetof(irq_desc, affinity)", layout["offset_affinity"], "debug info")
+
+        layout["offset_chip_name"], source = self.resolve_offset_chip_name(chips)
+        self.add_offset_meta("offsetof(irq_chip, name)", layout["offset_chip_name"], source)
+
+        # irqaction->{handler,next,name}
+        """
+        struct irqaction {
+            irq_handler_t handler;
+            unsigned long flags;                 // ~v3.4
+            void *dev_id;                        // in a union with percpu_dev_id (v7.0~)
+            void __percpu *percpu_dev_id;        // v3.3~
+            const struct cpumask *affinity;      // v7.0~
+            struct irqaction *next;
+            irq_handler_t thread_fn;
+            struct task_struct *thread;
+            struct irqaction *secondary;         // v4.5~
+            unsigned int irq;
+            unsigned int flags;                  // v3.5~
+            unsigned long thread_flags;
+            unsigned long thread_mask;
+            const char *name;
+            struct proc_dir_entry *dir;
+        } ____cacheline_internodealigned_in_smp;
+        """
+        layout["offset_handler"] = GefUtil.offsetof("irqaction", "handler")
+        source = "debug info"
+        if layout["offset_handler"] is None:
+            layout["offset_handler"] = 0
+            source = "fixed"
+        self.add_offset_meta("offsetof(irqaction, handler)", layout["offset_handler"], source)
+
+        layout["offset_next"], source = self.resolve_offset_next()
+        self.add_offset_meta("offsetof(irqaction, next)", layout["offset_next"], source)
+
+        actions = [read_int_from_memory(d + layout["offset_action"], safe=True) for d in samples]
+        actions = [x for x in actions if x and is_valid_addr(x)]
+        if not actions:
+            self.meta.append(("err", "Could not find any irqaction"))
+            return None
+        layout["offset_name"], source = self.resolve_offset_name(actions)
+        self.add_offset_meta("offsetof(irqaction, name)", layout["offset_name"], source)
+        if layout["offset_name"] is None:
+            return None
+
+        layout["meta"] = self.meta
+        return layout
+
+    def read_actions(self, layout, action, irq):
+        """Return [(irqaction, handler, name), ...] of the shared action chain."""
+        actions = []
+        seen = set()
+        while action and action not in seen and len(actions) < self.MAX_ACTIONS:
+            if not is_valid_addr(action):
+                break
+            seen.add(action)
+            handler = read_int_from_memory(action + layout["offset_handler"], safe=True)
+            name_ptr = read_int_from_memory(action + layout["offset_name"], safe=True)
+            if handler is None or name_ptr is None:
+                break
+            # a chained action always has a primary handler (irq_default_primary_handler at least)
+            if actions and not self.check_action(action, irq):
+                break
+            if is_valid_addr(name_ptr):
+                name = read_cstring_from_memory(name_ptr, safe=True)
+            else:
+                name = None
+            actions.append((action, handler, name or "???"))
+            action = read_int_from_memory(action + layout["offset_next"], safe=True)
+        return actions
+
+    def read_chip_name(self, layout, desc):
+        if layout["offset_chip"] is None:
+            return "-"
+        chip = read_int_from_memory(desc + layout["offset_chip"], safe=True)
+        if not chip or not is_valid_addr(chip):
+            return "-"
+        name_ptr = read_int_from_memory(chip + layout["offset_chip_name"], safe=True)
+        if not name_ptr or not is_valid_addr(name_ptr):
+            return "-"
+        name = read_cstring_from_memory(name_ptr, max_length=64, safe=True)
+        if not name or not name.isprintable():
+            return "-"
+        return name
+
+    def read_count(self, layout, desc):
+        if layout["offset_kstat"] is None:
+            return None
+        kstat_irqs = read_int_from_memory(desc + layout["offset_kstat"], safe=True)
+        percpu = Kernel.per_cpu()
+        if not kstat_irqs or not percpu.nr_cpus:
+            return None
+        total = 0
+        for address in percpu.addrs_of(kstat_irqs):
+            count = read_int32_from_memory(address, safe=True)
+            if count is None:
+                return None
+            total += count
+        return total
+
+    def read_affinity(self, layout, desc):
+        """Return the set of the cpus in the affinity of `desc`, or None if it is unknown."""
+        if layout["offset_affinity"] is None:
+            return None
+        address = desc + layout["offset_affinity"]
+        if layout["affinity_is_pointer"]:
+            address = read_int_from_memory(address, safe=True)
+        return Kernel.per_cpu().read_cpu_mask(address)
+
+    def read_flow(self, layout, desc):
+        """Return the flow handler (`handle_irq`) of `desc`, or None if it is unknown."""
+        if layout["offset_flow"] is None:
+            return None
+        return read_int_from_memory(desc + layout["offset_flow"], safe=True)
+
+    def read_entries(self, layout):
+        """Return ({irq: {"desc", "actions", "hwirq", "chip"}}, whether the walk of the container was complete).
+        The descriptors that are unreadable or whose index does not match their irq are skipped."""
+        indexed_descs, complete = self.iter_descs(layout)
+        entries = {}
+        for index, desc in indexed_descs:
+            irq = read_int32_from_memory(desc + layout["offset_irq"], safe=True)
+            action = read_int_from_memory(desc + layout["offset_action"], safe=True)
+            if irq is None or action is None:
+                continue # unreadable, e.g., KGDB
+            if index is not None and irq != index:
+                continue
+            actions = self.read_actions(layout, action, irq)
+            if layout["offset_hwirq"] is not None:
+                hwirq = read_int_from_memory(desc + layout["offset_hwirq"], safe=True)
+            else:
+                hwirq = None
+            entries[irq] = {
+                "desc": desc,
+                "actions": actions,
+                "hwirq": hwirq,
+                "chip": self.read_chip_name(layout, desc),
+            }
+        return entries, complete
+
+class KernelNetDevice:
+    """Resolve the net_device list of init_net and read the net_devices."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def initialize(self):
+        self.meta = []
+
+        # init_net
+        self.init_net = KernelAddressHeuristicFinder.get_init_net()
+        if self.init_net is None:
+            if KernelAddressHeuristicFinderUtil.has_networking_symbols() is False:
+                self.meta.append(("warn", "No core networking symbols found; this kernel may be built with CONFIG_NET=n"))
+            else:
+                self.meta.append(("err", "Could not find init_net"))
+            return None
+        self.meta.append(("info", "init_net: {:#x}".format(self.init_net)))
+
+        """
+        struct net {
+            ...
+            struct list_head dev_base_head;
+            ...
+        };
+
+        struct net_device {
+            char name[IFNAMSIZ];
+            ...
+            struct list_head dev_list;  // dev_base_head points here
+            struct list_head napi_list;
+            struct list_head unreg_list;
+            struct list_head close_list;
+            struct list_head ptype_all;
+            struct list_head ptype_specific; // ~v6.7
+            ...
+        };
+        """
+        # net->dev_base_head, net_device->dev_list
+        offset_head = GefUtil.offsetof("net", "dev_base_head")
+        offset_name = GefUtil.offsetof("net_device", "name")
+        offset_list = GefUtil.offsetof("net_device", "dev_list")
+        if offset_name is not None and offset_list is not None and offset_name <= offset_list:
+            distance = offset_list - offset_name
+        else:
+            distance = None
+
+        head_offsets = list(range(0, runtime.current_arch.ptrsize * 0x100, runtime.current_arch.ptrsize))
+        if offset_head is not None:
+            head_offsets.insert(0, offset_head)
+        name_distances = list(range(0, runtime.current_arch.ptrsize * 0x100, runtime.current_arch.ptrsize))
+        if distance is not None:
+            name_distances.insert(0, distance)
+
+        found = False
+        for candidate_offset in dict.fromkeys(head_offsets):
+            addr = self.init_net + candidate_offset
+            if not is_double_link_list(addr, min_len=1):
+                continue
+
+            nodes = KernelListHead(addr).parse()
+            if not nodes:
+                continue
+            for candidate_distance in dict.fromkeys(name_distances):
+                # dev_valid_name() rejects only "/", ":" and the spaces, so a name may have non-ASCII bytes,
+                # each of which is checked as a char here
+                try:
+                    names = [read_cstring_from_memory(node - candidate_distance, 0x10, raw=True) for node in nodes]
+                except gdb.MemoryError:
+                    continue
+                if any(
+                    not name
+                    or len(name) >= 0x10
+                    or name in (b".", b"..")
+                    or any(c.isspace() or c in "/:" for c in String.bytes2str(name))
+                    for name in names
+                ):
+                    continue
+                if b"lo" not in names:
+                    continue
+
+                self.offset_dev_base_head = candidate_offset
+                self.distance_dev_list_name = candidate_distance
+                if candidate_distance == distance:
+                    self.offset_name = offset_name
+                else:
+                    self.offset_name = None
+                if self.offset_name is not None:
+                    self.offset_dev_list = offset_list
+                else:
+                    self.offset_dev_list = None
+                found = True
+                break
+            if found:
+                break
+        else:
+            self.meta.append(("err", "Could not find net->dev_base_head"))
+            return None
+
+        self.meta.append(("info", "offsetof(net, dev_base_head): {:#x}".format(self.offset_dev_base_head)))
+        if self.offset_name is not None:
+            self.meta.append(("info", "offsetof(net_device, name): {:#x}".format(self.offset_name)))
+            self.meta.append(("info", "offsetof(net_device, dev_list): {:#x}".format(self.offset_dev_list)))
+        else:
+            self.meta.append(("info", "distance(dev_list, name): {:#x}".format(self.distance_dev_list_name)))
+
+        return True
+
+    def get_devices(self, napi=False):
+        """Return the net_devices of init_net as a list of dicts. A field is None if its layout is not verified.
+        "net_device" is &net_device.name if offsetof(net_device, name) is unknown. "napi" is read only if `napi`.
+        """
+        head = self.init_net + self.offset_dev_base_head
+        entries = list(KernelListHead(head, self.distance_dev_list_name).iter_entries())
+        offsets = {}
+        if self.offset_name is None:
+            offsets = self.infer_offsets(entries)
+        devices = []
+        for name_addr in entries:
+            name = read_cstring_from_memory(name_addr, 0x10, safe=True, allow_non_ascii=True)
+            if self.offset_name is not None:
+                netdev = name_addr - self.offset_name
+                device = GefUtil.typed_struct(netdev, "struct net_device")
+            else:
+                netdev = name_addr
+                device = None
+
+            members = (
+                "ifindex", "mtu", "flags", "operstate", "state", "type", "addr_len", "dev_addr",
+                "netdev_ops", "rx_handler", "real_num_tx_queues", "real_num_rx_queues",
+            )
+            fields = {member: GefUtil.field_int(device, member) for member in members}
+            if device is None:
+                for member, offset in offsets.items():
+                    address = name_addr + offset
+                    if member == "type":
+                        fields[member] = read_int16_from_memory(address, safe=True)
+                    elif member in ("ifindex", "mtu", "flags"):
+                        fields[member] = read_int32_from_memory(address, safe=True)
+                    else:
+                        fields[member] = read_int_from_memory(address, safe=True)
+                if fields["type"] == 1:
+                    fields["addr_len"] = 6
+            fields["net_device"] = netdev
+            fields["name"] = name
+            addr_len = fields["addr_len"]
+            fields["hwaddr"] = None
+            if fields["dev_addr"] and addr_len and 0 < addr_len <= 32:
+                fields["hwaddr"] = read_memory(fields["dev_addr"], addr_len, safe=True)
+            if napi:
+                napi_head = name_addr + self.distance_dev_list_name + runtime.current_arch.ptrsize * 2
+                fields["napi"] = KernelListHead(napi_head).parse()
+            devices.append(fields)
+        return devices
+
+    def infer_offsets(self, entries):
+        """Find net_device fields from list and hash links when no type layout is loaded."""
+        offsets = {}
+        ptrsize = runtime.current_arch.ptrsize
+        lo = None
+        for entry in entries:
+            if read_cstring_from_memory(entry, 0x10, allow_non_ascii=True) == "lo":
+                lo = entry
+                break
+        if lo is None or len(entries) < 2:
+            return offsets
+
+        type_candidates = []
+        for offset in range(self.distance_dev_list_name + ptrsize * 2, self.distance_dev_list_name + 0x380, 2):
+            if read_int16_from_memory(lo + offset, safe=True) != 772:
+                continue
+            values = [read_int16_from_memory(entry + offset, safe=True) for entry in entries]
+            # ARPHRD_* are below 0x400, except ARPHRD_NONE (0xfffe) and ARPHRD_VOID (0xffff, e.g., teql0)
+            if all(value is not None and (value < 0x400 or value >= 0xfffe) for value in values):
+                type_candidates.append(offset)
+        if len(type_candidates) == 1:
+            offsets["type"] = type_candidates[0]
+
+        flags_candidates = []
+        lo_index = entries.index(lo)
+        for offset in range(-0x180, self.distance_dev_list_name + 0x300, 4):
+            values = [read_int32_from_memory(entry + offset, safe=True) for entry in entries]
+            other_values = values[:lo_index] + values[lo_index + 1:]
+            if (
+                all(value is not None and value < 0x80000 for value in values)
+                and values[lo_index] & 8
+                and all(not (value & 8) for value in other_values)
+                and any(value & (0x2 | 0x10 | 0x80 | 0x1000) for value in other_values)
+            ):
+                flags_candidates.append((offset, values))
+        # a registered device has some of IFF_*, while another field may be 0 for most of them (e.g., s390x v5.4)
+        if len(flags_candidates) > 1:
+            flags_candidates = [(offset, values) for offset, values in flags_candidates if all(values)]
+        # mtu is near flags. Two or more flags that remain (e.g., lo is down and only two devices are on PPC32 v6.1) are
+        # decided by the one whose mtu is found.
+        found = []
+        for flag_offset, _ in flags_candidates:
+            if Kernel.version() < "6.8":
+                bounds = range(flag_offset + 4, min(flag_offset + 0x100, offsets.get("type", flag_offset + 0x100)), 4)
+            else:
+                bounds = range(flag_offset - 0x100, flag_offset, 4)
+            mtu_candidates = []
+            for offset in bounds:
+                values = [read_int32_from_memory(entry + offset, safe=True) for entry in entries]
+                if (
+                    all(value is not None and 68 <= value <= 65536 for value in values)
+                    and len(set(values)) > 1
+                ):
+                    mtu_candidates.append(offset)
+            if len(mtu_candidates) == 1:
+                found.append((flag_offset, mtu_candidates[0]))
+            else:
+                found.append((flag_offset, None))
+        if len(found) > 1:
+            found = [(flag_offset, mtu_offset) for flag_offset, mtu_offset in found if mtu_offset is not None]
+        if len(found) == 1:
+            offsets["flags"] = found[0][0]
+            if found[0][1] is not None:
+                offsets["mtu"] = found[0][1]
+
+        state_candidates = {self.distance_dev_list_name - ptrsize}
+        if "flags" in offsets:
+            state_candidates.add(offsets["flags"] - ptrsize)
+        valid_states = []
+        for state_offset in state_candidates:
+            values = [read_int_from_memory(entry + state_offset, safe=True) for entry in entries]
+            if all(value is not None and value < 0x40 and value & 2 for value in values):
+                valid_states.append(state_offset)
+        if len(valid_states) == 1:
+            offsets["state"] = valid_states[0]
+
+        index_candidates = []
+        fmt = Endian.arrow_str() + ("Q" if ptrsize == 8 else "I")
+        for net_offset in range(0, ptrsize * 0x100, ptrsize):
+            array = read_int_from_memory(self.init_net + net_offset, safe=True)
+            if not array or array % ptrsize:
+                continue
+            data = read_memory(array, 256 * ptrsize, safe=True)
+            if data is None:
+                continue
+            buckets = [(i, struct.unpack_from(fmt, data, i * ptrsize)[0]) for i in range(256)]
+            first = []
+            for i, node in buckets:
+                if node:
+                    first.append((i, node))
+            if not 0 < len(first) <= len(entries):
+                continue
+            for entry in entries:
+                delta = first[0][1] - entry
+                expected = {item + delta for item in entries}
+                seen = set()
+                bucket_by_entry = {}
+                for bucket, node in first:
+                    while node and node in expected and node not in seen:
+                        pprev = read_int_from_memory(node + ptrsize, safe=True)
+                        if pprev is None or read_int_from_memory(pprev, safe=True) != node:
+                            break
+                        seen.add(node)
+                        bucket_by_entry[node - delta] = bucket
+                        node = read_int_from_memory(node, safe=True)
+                    if node:
+                        break
+                if seen != expected:
+                    continue
+                if Kernel.version() < "6.8":
+                    start, stop = self.distance_dev_list_name, self.distance_dev_list_name + 0x300
+                else:
+                    start, stop = -0x200, 0
+                for offset in range(start, stop, 4):
+                    values = [read_int32_from_memory(item + offset, safe=True) for item in entries]
+                    if (
+                        all(value is not None and 0 < value < 0x80000000 for value in values)
+                        and len(set(values)) == len(entries)
+                        and all(value & 255 == bucket_by_entry[item] for item, value in zip(entries, values))
+                    ):
+                        index_candidates.append((offset, tuple(values)))
+        if index_candidates and len({values for offset, values in index_candidates}) == 1:
+            offsets["ifindex"] = min(offset for offset, values in index_candidates)
+
+        ops_candidates = []
+        for offset in range(-0x180, 0x600, ptrsize):
+            ptr = read_int_from_memory(lo + offset, safe=True)
+            if not ptr:
+                continue
+            xmit = read_int_from_memory(ptr + ptrsize * 4, safe=True)
+            name = Ksym.get_name(xmit) if xmit is not None else None
+            if name is None or "xmit" not in name:
+                continue
+            pointers = [read_int_from_memory(entry + offset, safe=True) for entry in entries]
+            if all(pointer and read_int_from_memory(pointer + ptrsize * 4, safe=True) for pointer in pointers):
+                ops_candidates.append(offset)
+        if len(ops_candidates) == 1:
+            offsets["netdev_ops"] = ops_candidates[0]
+
+        addr_candidates = []
+        for offset in range(-0x180, 0x700, ptrsize):
+            pointers = [read_int_from_memory(entry + offset, safe=True) for entry in entries]
+            valid = True
+            for entry, pointer in zip(entries, pointers):
+                if not pointer or pointer % ptrsize != 0 or not KernelAddressHeuristicFinderUtil.is_kernel_space(pointer):
+                    valid = False
+                    break
+                if entry - 0x200 <= pointer < entry + 0x1000:
+                    valid = False
+                    break
+            if not valid:
+                continue
+            for distance in range(ptrsize * 2, 0x60, ptrsize):
+                heads = []
+                for entry, pointer in zip(entries, pointers):
+                    node = pointer - distance
+                    head = read_int_from_memory(node, safe=True)
+                    if (
+                        head is None or head != read_int_from_memory(node + ptrsize, safe=True)
+                        or not entry - 0x180 <= head < entry + 0x700
+                        or read_int_from_memory(head, safe=True) != node
+                        or read_int_from_memory(head + ptrsize, safe=True) != node
+                    ):
+                        break
+                    heads.append(head - entry)
+                if len(heads) == len(entries) and len(set(heads)) == 1:
+                    if "type" in offsets and offsets["type"] < heads[0] < offsets["type"] + 0x200:
+                        addr_candidates.append((offset, heads[0], distance))
+        # dev_addr points to netdev_hw_addr.addr after `list` (and `node` of rb_node since v5.15). The pointer to an object
+        # that SLOB places right after netdev_hw_addr also passes (e.g., SPARC32 v5.15), so the distance decides it.
+        if len(addr_candidates) > 1:
+            narrowed = [candidate for candidate in addr_candidates if candidate[2] in (ptrsize * 2, ptrsize * 5)]
+            if narrowed:
+                addr_candidates = narrowed
+        if addr_candidates and len({head for offset, head, _ in addr_candidates}) == 1:
+            offsets["dev_addr"] = max(offset for offset, head, _ in addr_candidates)
+        return offsets
+
+class KernelVmalloc:
+    """Resolve vmalloc area lists and return their ranges."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    @Cache.cache_this_session(cache_None=False)
+    def initialize(self):
+        """
+        struct vmap_area {
+            unsigned long va_start;
+            unsigned long va_end;
+            unsigned long subtree_max_size; // v5.2~v5.3
+            unsigned long flags;            // ~v5.3
+            struct rb_node {
+                unsigned long __rb_parent_color;
+                struct rb_node *rb_right;
+                struct rb_node *rb_left;
+            } rb_node;
+            struct list_head list;
+            union {                             // v5.4~
+                unsigned long subtree_max_size; // v5.4~
+                struct vm_struct *vm;           // v5.4~
+                struct llist_node purge_list;   // v5.4~v5.10
+            };                                  // v5.4~
+            struct llist_node purge_list; // v4.7~v5.3
+            struct list_head purge_list;  // ~v4.6
+            struct vm_struct *vm;         // ~v5.3
+            unsigned long flags; // v6.3~
+        };
+
+        struct vm_struct {
+            struct vm_struct *next;
+            void *addr;
+            unsigned long size;
+            unsigned long flags;
+            struct page **pages;
+        #ifdef CONFIG_HAVE_ARCH_HUGE_VMALLOC // v5.13~
+            unsigned int page_order;         // v5.13~
+        #endif                               // v5.13~
+            unsigned int nr_pages;
+            phys_addr_t phys_addr;
+            const void *caller;
+            unsigned long requested_size; // v6.12~
+        };
+
+        struct vmap_node { // v6.9~
+            struct vmap_pool {
+                struct list_head head;
+                unsigned long len;
+            } pool[MAX_VA_SIZE_PAGES]; // 256
+            spinlock_t pool_lock;
+            bool skip_populate;
+            struct rb_list {
+                struct rb_root root;
+                struct list_head head;
+                spinlock_t lock;
+            } busy;
+            struct rb_list lazy;
+            struct list_head purge_list;
+            struct work_struct purge_work;
+            unsigned long nr_purged;
+        };
+        """
+
+        kversion = Kernel.version()
+
+        # vmap_area->list
+        if kversion and "5.4" <= kversion:
+            self.offset_list = runtime.current_arch.ptrsize * 5
+        elif kversion and "5.2" <= kversion:
+            self.offset_list = runtime.current_arch.ptrsize * 7
+        else:
+            self.offset_list = runtime.current_arch.ptrsize * 6
+
+        # vmap_area->vm
+        if kversion and "5.4" <= kversion:
+            self.offset_vm = self.offset_list + runtime.current_arch.ptrsize * 2
+        elif kversion and "4.7" <= kversion:
+            self.offset_vm = self.offset_list + runtime.current_arch.ptrsize * 3
+        else:
+            self.offset_vm = self.offset_list + runtime.current_arch.ptrsize * 4
+
+        # vmap_area->flags (~v5.3)
+        self.offset_va_flags = self.offset_list - runtime.current_arch.ptrsize * 4
+
+        # vmap_area->purge_list (~v5.10)
+        self.offset_purge_list = self.offset_list + runtime.current_arch.ptrsize * 2
+
+        # vm_struct->flags
+        self.offset_flags = runtime.current_arch.ptrsize * 3
+
+        self.vmap_area_lists = []
+        self.lazy_lists = []
+        self.vmap_nodes = []
+        self.sizeof_vmap_node = None
+        if kversion is None:
+            pass
+        elif kversion < "6.9":
+            x = KernelAddressHeuristicFinder.get_vmap_area_list()
+            if x:
+                self.vmap_area_lists.append(("vmap_area_list", x))
+            if "5.11" <= kversion:
+                x = KernelAddressHeuristicFinder.get_purge_vmap_area_list()
+                if x:
+                    self.lazy_lists.append(("purge_vmap_area_list", x))
+        else:
+            x = KernelAddressHeuristicFinder.get_vmap_nodes_busy_head()
+            if x:
+                self.vmap_area_lists = self.get_vmap_nodes_busy_heads(x)
+                self.lazy_lists = self.get_vmap_nodes_lazy_heads(x)
+
+        # v4.7~v5.10 link lazily freed areas to vmap_purge_list, and ~v5.3 keep them in vmap_area_list too
+        if kversion and "4.7" <= kversion < "5.11":
+            self.vmap_purge_list = KernelAddressHeuristicFinder.get_vmap_purge_list()
+        else:
+            self.vmap_purge_list = None
+
+        if kversion and "5.2" <= kversion:
+            self.free_vmap_area_list = KernelAddressHeuristicFinder.get_free_vmap_area_list()
+        else:
+            self.free_vmap_area_list = None
+
+        if not self.vmap_area_lists and not self.free_vmap_area_list:
+            return None
+        return True
+
+    def get_vmap_nodes_busy_heads(self, head):
+        heads = [("vmap_nodes[0].busy.head", head)]
+
+        # vmap_nodes[0] starts at the pool array, and `busy` is behind `pool_lock` (see get_vmap_nodes_busy_head)
+        ptrsize = runtime.current_arch.ptrsize
+        for i in range(32):
+            node = head - ptrsize * (3 * 256 + i)
+            if self.is_vmap_node(node, None):
+                break
+        else:
+            return heads
+        busy_offset = head - node
+        self.vmap_nodes = [node]
+
+        # 32-bit kernels have only one node
+        if is_32bit():
+            return heads
+
+        # sizeof(struct vmap_node) depends on spinlock_t and work_struct, so find vmap_nodes[1]
+        start = node + busy_offset + ptrsize * 2
+        data = read_memory(start, ptrsize * 130, safe=True)
+        if data is None:
+            return heads
+        data = slice_unpack(data, ptrsize)
+        for i in range(128):
+            # the first pool list of vmap_nodes[1] is empty or points to vmap_areas
+            next_node = start + ptrsize * i
+            if data[i] != next_node and (data[i] == 0 or data[i + 1] == 0 or next_node in data[i:i + 2]):
+                continue
+            if self.is_vmap_node(next_node, busy_offset):
+                break
+        else:
+            return heads
+        self.sizeof_vmap_node = next_node - node
+
+        # nr_vmap_nodes is up to 128
+        for i in range(1, 128):
+            node_i = node + self.sizeof_vmap_node * i
+            if not self.is_vmap_node(node_i, busy_offset):
+                break
+            self.vmap_nodes.append(node_i)
+            heads.append(("vmap_nodes[{:d}].busy.head".format(i), node_i + busy_offset))
+        return heads
+
+    def get_vmap_nodes_lazy_heads(self, head):
+        if not self.vmap_nodes:
+            return []
+
+        # `lazy` follows `busy` (struct rb_list { root; head; lock; }). The gap between pool[] and `busy.head` tells
+        # sizeof(spinlock_t) only up to ptrsize, so try both. The wrong one is `lazy.root` or `lazy.head.prev`.
+        ptrsize = runtime.current_arch.ptrsize
+        busy_offset = head - self.vmap_nodes[0]
+        gap = busy_offset - ptrsize * (3 * 256 + 1)
+        for lazy_offset in (busy_offset + ptrsize * 2 + gap, busy_offset + ptrsize * 3 + gap):
+            if is_double_link_list(self.vmap_nodes[0] + lazy_offset):
+                break
+        else:
+            return []
+        return [("vmap_nodes[{:d}].lazy.head".format(i), node + lazy_offset) for i, node in enumerate(self.vmap_nodes)]
+
+    def get_vmap_nodes_pool_heads(self):
+        heads = []
+        ptrsize = runtime.current_arch.ptrsize
+        for i, node in enumerate(self.vmap_nodes):
+            data = read_memory(node, ptrsize * 3 * 256, safe=True)
+            if data is None:
+                continue
+            data = slice_unpack(data, ptrsize)
+            for j in range(256):
+                head = node + ptrsize * 3 * j
+                if data[j * 3] != head:
+                    heads.append(("vmap_nodes[{:d}].pool[{:d}].head".format(i, j), head))
+        return heads
+
+    def is_vmap_node(self, node, busy_offset):
+        ptrsize = runtime.current_arch.ptrsize
+        data = read_memory(node, ptrsize * 3 * 256, safe=True)
+        if data is None:
+            return False
+        data = slice_unpack(data, ptrsize)
+
+        # pool[] lists
+        for i in range(256):
+            head = node + ptrsize * 3 * i
+            next_entry, prev_entry = data[i * 3], data[i * 3 + 1]
+            if next_entry == prev_entry == head:
+                continue
+            # an initialized list is not NULL, which is also a valid address of s390x
+            if next_entry == 0 or prev_entry == 0:
+                return False
+            if head in (next_entry, prev_entry) or not is_valid_addr(next_entry) or not is_valid_addr(prev_entry):
+                return False
+
+        if busy_offset is None:
+            return True
+
+        # busy.head
+        head = node + busy_offset
+        next_entry = read_int_from_memory(head, safe=True)
+        if next_entry is None or not is_valid_addr(next_entry):
+            return False
+        return read_int_from_memory(next_entry + ptrsize, safe=True) == head
+
+    def get_areas(self, only_used=False, only_freed=False):
+        if not self.initialize():
+            return None
+        areas = []
+        errors = []
+
+        kversion = Kernel.version()
+
+        # parse used list
+        if not only_freed:
+            unpurged, error = self.parse_vmap_purge_list()
+            if error:
+                errors.append("vmap_purge_list: the walk stopped ({:s})".format(error))
+            elif kversion and "4.7" <= kversion < "5.4" and not self.vmap_purge_list:
+                errors.append("Could not find vmap_purge_list; lazily freed areas may be shown as in-use")
+            elif kversion and "5.4" <= kversion < "5.11" and not self.vmap_purge_list:
+                errors.append("Could not find vmap_purge_list; lazily freed areas are not shown")
+            elif kversion and "5.11" <= kversion and not self.lazy_lists:
+                if kversion < "6.9":
+                    name = "purge_vmap_area_list"
+                else:
+                    name = "vmap_nodes[0].lazy.head"
+                errors.append("Could not find {:s}; lazily freed areas are not shown".format(name))
+
+            if not self.vmap_area_lists:
+                if kversion and kversion < "6.9":
+                    name = "vmap_area_list"
+                else:
+                    name = "vmap_nodes[0].busy.head"
+                errors.append("Could not find {:s}".format(name))
+
+            # v5.4~v5.10 link lazily freed areas only to vmap_purge_list
+            if kversion and "5.4" <= kversion < "5.11":
+                parsed, error = self.parse_vmap_areas(unpurged, "unpurged")
+                areas += parsed
+                if error:
+                    errors.append("vmap_purge_list: the walk stopped ({:s})".format(error))
+
+            lists = [(name, head, "in-use") for name, head in self.vmap_area_lists]
+            lists += [(name, head, "unpurged") for name, head in self.lazy_lists]
+            lists += [(name, head, "pooled") for name, head in self.get_vmap_nodes_pool_heads()]
+            for name, head, state in lists:
+                parsed, error = self.parse_vmap_area_list(head, state, unpurged)
+                areas += parsed
+                if error:
+                    errors.append("{:s}: the walk stopped ({:s})".format(name, error))
+
+        # parse free list
+        if not only_used:
+            if kversion and "5.2" <= kversion:
+                if self.free_vmap_area_list:
+                    parsed, error = self.parse_vmap_area_list(self.free_vmap_area_list, "free")
+                    areas += parsed
+                    if error:
+                        errors.append("free_vmap_area_list: the walk stopped ({:s})".format(error))
+                else:
+                    errors.append("Could not find free_vmap_area_list")
+            elif only_freed:
+                errors.append("free_vmap_area_list does not exist before v5.2")
+
+        return {"areas": sorted(areas, key=lambda area: area[1]), "errors": errors}
+
+    def parse_vmap_purge_list(self):
+        unpurged = set()
+        if not self.vmap_purge_list:
+            return unpurged, None
+
+        node = read_int_from_memory(self.vmap_purge_list, safe=True)
+        while node:
+            vmap_area = node - self.offset_purge_list
+            if vmap_area in unpurged:
+                return unpurged, "cyclic at {:#x}".format(vmap_area)
+            unpurged.add(vmap_area)
+            node = read_int_from_memory(node, safe=True)
+        if node is None:
+            if unpurged:
+                return unpurged, "unreadable at {:#x}".format(vmap_area)
+            else:
+                return unpurged, "unreadable at {:#x}".format(self.vmap_purge_list)
+        return unpurged, None
+
+    def parse_vmap_area_list(self, head, state, unpurged=()):
+        lh = KernelListHead(head, self.offset_list)
+        areas, error = self.parse_vmap_areas(lh.iter_entries(), state, unpurged)
+        if lh.broken:
+            return areas, "{:s} at {:#x}".format(lh.broken_reason, lh.broken_at)
+        return areas, error
+
+    def parse_vmap_areas(self, vmap_areas, state, unpurged=()):
+        kversion = Kernel.version()
+
+        areas = []
+        for vmap_area in vmap_areas:
+            va_start = read_int_from_memory(vmap_area, safe=True)
+            va_end = read_int_from_memory(vmap_area + runtime.current_arch.ptrsize, safe=True)
+            if va_start is None or va_end is None:
+                return areas, "unreadable at {:#x}".format(vmap_area)
+            va_size = va_end - va_start
+
+            if state != "in-use":
+                areas.append([state, va_start, va_end, va_size, None])
+                continue
+
+            vm = read_int_from_memory(vmap_area + self.offset_vm, safe=True)
+            if kversion and kversion < "5.4":
+                # VM_LAZY_FREE|VM_LAZY_FREEING (~v4.6) or VM_LAZY_FREE (v4.13~v5.3) marks a lazily freed area,
+                # and ~v3.9 leave VM_VM_AREA and `vm` as they are. ~v3.4 give VM_IOREMAP etc. to the early areas.
+                va_flags = read_int_from_memory(vmap_area + self.offset_va_flags, safe=True) or 0
+                if vmap_area in unpurged or (va_flags & 0x3 and (vm or not va_flags & 0x4)):
+                    areas.append(["unpurged", va_start, va_end, va_size, None])
+                    continue
+                # ~v3.4 import the early areas by `va->flags = tmp->flags | VM_VM_AREA` and leave `vm` NULL,
+                # so their flags of vm_struct are in va_flags (VM_VM_AREA overlaps VM_MAP, which they do not use)
+                if not vm and va_flags & 0x4:
+                    areas.append(["in-use", va_start, va_end, va_size, va_flags & ~0x4])
+                    continue
+                # `vm` of the vm_map_ram area is not initialized
+                if not va_flags & 0x4:
+                    vm = 0
+
+            if is_valid_addr(vm):
+                flags = read_int_from_memory(vm + self.offset_flags, safe=True)
+            else:
+                flags = 0
+            areas.append(["in-use", va_start, va_end, va_size, flags])
+        return areas, None
 
 
 class KernelBlockDevice:
