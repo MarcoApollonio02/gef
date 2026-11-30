@@ -39,6 +39,7 @@ from gef.core.cache import Cache
 from gef.core.color import Color, err, info, warn
 from gef.core.color import gef_print  # noqa: F401  (re-export for GefUtil.show_last_exception users)
 from gef.core.config import Config
+from gef.core.display import ProgressBar
 from gef.core.errors import show_last_exception  # noqa: F401  (re-export)
 from gef.core.memory import (is_double_link_list, is_single_link_list, is_valid_addr, p16, p32, p64, p8,
                               read_int32_from_memory, read_int_from_memory, read_memory, u128, u16, u32, u64,
@@ -358,6 +359,41 @@ class GefUtil:
     namedtuple_classes = {}
 
     @staticmethod
+    def iter_readable_chunks(start, end, chunk_size, reader, merge_adjacent=False, show_progress=False):
+        """Yield address and data, or None for an unreadable page, within a range."""
+        joined = bytearray()
+        joined_addr = start
+        page_size = get_pagesize()
+        for chunk_addr in ProgressBar(range(start, end, chunk_size), disable=not show_progress):
+            size = min(chunk_size, end - chunk_addr)
+            mem = reader(chunk_addr, size)
+            if mem is None and size > page_size - chunk_addr % page_size:
+                chunk_end = chunk_addr + size
+                next_page = chunk_addr + page_size - chunk_addr % page_size
+                parts = itertools.chain(
+                    ((chunk_addr, reader(chunk_addr, next_page - chunk_addr)),),
+                    ((addr, reader(addr, min(page_size, chunk_end - addr))) for addr in range(next_page, chunk_end, page_size)),
+                )
+            else:
+                parts = ((chunk_addr, mem),)
+
+            for addr, data in parts:
+                if merge_adjacent and data is not None:
+                    if joined and addr != joined_addr + len(joined):
+                        yield joined_addr, bytes(joined)
+                        joined.clear()
+                    if not joined:
+                        joined_addr = addr
+                    joined.extend(data)
+                    continue
+                if joined:
+                    yield joined_addr, bytes(joined)
+                    joined.clear()
+                yield addr, data
+        if joined:
+            yield joined_addr, bytes(joined)
+
+    @staticmethod
     def quote_gdb_argument(value):
         """Quote an argv-style GDB argument, preserving backslashes on older GDB too."""
         return '"{:s}"'.format(value.replace("\\", "\\\\").replace('"', '\\"'))
@@ -388,7 +424,13 @@ class GefUtil:
     @staticmethod
     def bytes_to_ascii(data, separator="."):
         """Return printable ASCII, replacing nonprintable bytes with the separator."""
-        return "".join(chr(b) if 0x20 <= b < 0x7f else separator for b in data)
+        chars = []
+        for byte in data:
+            if 0x20 <= byte < 0x7f:
+                chars.append(chr(byte))
+            else:
+                chars.append(separator)
+        return "".join(chars)
 
     @staticmethod
     def hexdump_diff(data1, data2, label1, label2=None, full=False):
@@ -1064,8 +1106,18 @@ class GefUtil:
         return s.rstrip()
 
     @staticmethod
+    def extract_bitfield(value, unit_bits, bitpos, bitsize):
+        """Return the bitfield at `bitpos` of the little-endian layout from the `unit_bits`-bit storage unit `value`.
+        GCC allocates the bitfields from the MSB on big-endian."""
+        if Endian.is_big_endian():
+            bitpos = unit_bits - bitpos - bitsize
+        return (value >> bitpos) & ((1 << bitsize) - 1)
+
+    @staticmethod
     def fromhex_ignore_invalid(value, to_str=False):
         """Convert a hex string to bytes or string, ignoring invalid characters."""
+        # the 0x of each token (e.g., "0x41 0x42") is not a part of the value
+        value = re.sub(r"(?<![0-9a-fA-F])0[xX]", "", value)
         sanitized_value = ""
         for c in value.lower():
             if c in "0123456789abcdef":
@@ -1110,6 +1162,14 @@ class GefUtil:
                     return exe_file
 
         raise FileNotFoundError("Missing file `{:s}`".format(program))
+
+    @staticmethod
+    def which_python():
+        """Locate the Python whose packages Gef.fix_venv loads (the dedicated environment of the installers first)."""
+        pythonbin = os.path.join(os.path.dirname(GEF_FILEPATH), "venv-gef", "bin", "python")
+        if os.path.isfile(pythonbin):
+            return pythonbin
+        return GefUtil.which("python3")
 
     @staticmethod
     def show_last_exception():
@@ -1206,6 +1266,9 @@ class GefUtil:
             outer_maps = ProcessMap.get_process_maps(outer=True)
             paths = [m.path for m in outer_maps if m.path == section.path]
             paths += [m.path for m in outer_maps if GefUtil.is_same_filename(m.path, section.path)]
+            # the explored maps have the path in the guest (from link_map), which is under the sysroot of `qemu -L`
+            if section.path.startswith("/"):
+                paths += [m.path for m in outer_maps if m.path.endswith(section.path)]
             if not paths:
                 return None, None
             path = paths[0]
