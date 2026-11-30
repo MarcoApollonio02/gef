@@ -15,9 +15,9 @@ from gef.core.elf import Elf
 from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_memory, write_memory, is_valid_addr,
                              u8, u16, u32, u64)
-from gef.core.process import is_alive
+from gef.core.process import get_arch, is_alive
 from gef.core.registers import get_register
-from gef.core.utils import GefUtil
+from gef.core.utils import GefUtil, u2i
 
 
 class ARC(Architecture):
@@ -50,21 +50,19 @@ class ARC(Architecture):
     }
 
     flag_register = "$status32"
-    flags_table = {
-        0: "halt",
-        1: "e1",
-        2: "e2",
-        3: "a1",
-        4: "a2",
-        5: "ae",
-        6: "de",
-        7: "user",
-        8: "overflow",
-        9: "carry",
-        10: "negative",
-        11: "zero",
-        12: "loop",
-    }
+    @property
+    def flags_table(self):
+        if get_arch().upper() in ("ARC600", "ARC601", "ARC700"):
+            return {
+                0: "halt", 1: "e1", 2: "e2", 3: "a1", 4: "a2", 5: "ae",
+                6: "de", 7: "user", 8: "overflow", 9: "carry",
+                10: "negative", 11: "zero", 12: "loop",
+            }
+        return {
+            0: "halt", 5: "ae", 6: "de", 7: "user", 8: "overflow",
+            9: "carry", 10: "negative", 11: "zero", 12: "loop",
+            13: "dz", 14: "sc", 15: "es", 19: "ad", 20: "us", 31: "ie",
+        }
     return_register = "$r0"
     function_parameters = ["$r0", "$r1", "$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]
     syscall_register = "$r8"
@@ -128,13 +126,17 @@ class ARC(Architecture):
             return True
         if insn.mnemonic in ["b", "b.d", "b_s"]:
             return True
-        if insn.mnemonic in ["j", "j.d"]:
+        if insn.mnemonic in ["j", "j.d", "j_s", "j_s.d"]:
             if insn.operands != ["[blink]"]:
                 return True
         return False
 
     def is_ret(self, insn):
-        if insn.mnemonic in ["j", "j_s", "j_s.d"] and insn.operands == ["[blink]"]:
+        if insn.operands != ["[blink]"]:
+            return False
+        if insn.mnemonic in ["j", "j.d", "j_s", "j_s.d"]:
+            return True
+        if insn.mnemonic.startswith("j") and self.is_conditional_branch(insn):
             return True
         return False
 
@@ -199,26 +201,25 @@ class ARC(Architecture):
         carry = bool(val & (1 << flags["carry"]))
 
         if len(ops) >= 2:
-            pI = lambda a: struct.pack("<I", a & 0xffff_ffff)
-            ui = lambda a: struct.unpack("<i", a)[0]
-            u2i = lambda a: ui(pI(a))
-            v0u = get_register(ops[0])
-            if v0u is None:
+            try:
                 v0u = int(ops[0], 0)
-            v1u = get_register(ops[1])
-            if v1u is None:
+            except ValueError:
+                v0u = get_register(ops[0])
+            try:
                 v1u = int(ops[1], 0)
-            v0s = u2i(v0u)
-            v1s = u2i(v1u)
+            except ValueError:
+                v1u = get_register(ops[1])
+            v0s = u2i(v0u, self.bit_length)
+            v1s = u2i(v1u, self.bit_length)
 
         taken, reason = False, ""
-        if mnemo.startswith(("beq", "breq", "jeq")):
+        if mnemo.startswith(("beq", "breq", "jeq", "bz")):
             if len(ops) >= 2:
                 taken, reason = v0u == v1u, "{:s}=={:s}".format(ops[0], ops[1])
             else:
                 taken, reason = zero, "Z"
 
-        elif mnemo.startswith(("bne", "brne", "jne")):
+        elif mnemo.startswith(("bne", "brne", "jne", "bnz")):
             if len(ops) >= 2:
                 taken, reason = v0u != v1u, "{:s}!={:s}".format(ops[0], ops[1])
             else:
@@ -255,13 +256,13 @@ class ARC(Architecture):
             else:
                 taken, reason = not carry and not zero, "!C && !Z"
 
-        elif mnemo.startswith(("bhs", "brhs", "jhs")):
+        elif mnemo.startswith(("bhs", "brhs", "jhs", "bnc", "bcc")):
             if len(ops) >= 2:
                 taken, reason = v0u >= v1u, "{:s}>={:s}".format(ops[0], ops[1])
             else:
                 taken, reason = not carry, "!C"
 
-        elif mnemo.startswith(("blo", "brlo", "jlo")):
+        elif mnemo.startswith(("blo", "brlo", "jlo", "bc")):
             if len(ops) >= 2:
                 taken, reason = v0u < v1u, "{:s}<{:s}".format(ops[0], ops[1])
             else:
@@ -272,6 +273,23 @@ class ARC(Architecture):
                 taken, reason = v0u <= v1u, "{:s}<={:s}".format(ops[0], ops[1])
             else:
                 taken, reason = carry or zero, "C || Z"
+
+        elif mnemo.startswith(("bal", "bra")):
+            taken, reason = True, "Always True"
+        elif mnemo.startswith("bpnz"):
+            taken, reason = not negative and not zero, "!N && !Z"
+        elif mnemo.startswith("bp"):
+            taken, reason = not negative, "!N"
+        elif mnemo.startswith(("bvc", "bnv")):
+            taken, reason = not overflow, "!V"
+        elif mnemo.startswith("bv"):
+            taken, reason = overflow, "V"
+        elif mnemo.startswith(("bmi", "bn")):
+            taken, reason = negative, "N"
+        elif mnemo.startswith("bbit0"):
+            taken, reason = (v0u >> v1u) & 1 == 0, "{:s}&1<<{:s}==0".format(ops[0], ops[1])
+        elif mnemo.startswith("bbit1"):
+            taken, reason = (v0u >> v1u) & 1 != 0, "{:s}&1<<{:s}!=0".format(ops[0], ops[1])
 
         return taken, reason
 
@@ -294,12 +312,6 @@ class ARC(Architecture):
 
     def get_tls(self):
         return get_register("$r25")
-
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
 
     def decode_cookie_legacy(self, value, cookie):
         return value
