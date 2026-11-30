@@ -37,6 +37,14 @@ from gef.core.utils import get_libc_version
 class GlibcHeapBinsDump:
     """Manage glibc heap bins dumper."""
 
+    # Corrupt heaps can form an acyclic chain through readable memory. Cycle
+    # detection alone cannot bound debugger work or output in that case.
+    MAX_BIN_NODES = 4096
+
+    @staticmethod
+    def _truncated_walk_message(limit):
+        return " [Traversal truncated after {:d} chunks] [Corrupted]".format(limit)
+
     def print_tcache(self, arena, verbose=False, index_filter=None):
         """Pretty-print tcache bins for the given arena, detecting loops and chunk corruption."""
         if get_libc_version() < (2, 26):
@@ -142,6 +150,13 @@ class GlibcHeapBinsDump:
                 if chunk is None:
                     break
 
+                if len(chunk_addresses) >= self.MAX_BIN_NODES:
+                    m.append(Color.colorify(
+                        self._truncated_walk_message(self.MAX_BIN_NODES),
+                        corrupted_msg_color,
+                    ))
+                    break
+
                 try:
                     m.append(" -> {!s}".format(chunk))
                     if chunk.address in chunk_addresses:
@@ -223,6 +238,13 @@ class GlibcHeapBinsDump:
         seen_bk = set()
         nb_chunk = 0
         while bk != head:
+            if len(seen_bk) >= self.MAX_BIN_NODES:
+                mb.append(Color.colorify(
+                    self._truncated_walk_message(self.MAX_BIN_NODES),
+                    corrupted_msg_color,
+                ))
+                corrupted = True
+                break
             chunk = GlibcHeap.GlibcChunk(arena, bk, from_base=True)
             if chunk.address in seen_bk:
                 mb.append(Color.colorify(
@@ -269,6 +291,12 @@ class GlibcHeapBinsDump:
             mf = []
             seen_fw = set()
             while fw != head:
+                if len(seen_fw) >= self.MAX_BIN_NODES:
+                    mf.append(Color.colorify(
+                        self._truncated_walk_message(self.MAX_BIN_NODES),
+                        corrupted_msg_color,
+                    ))
+                    break
                 chunk = GlibcHeap.GlibcChunk(arena, fw, from_base=True)
                 if chunk.address in seen_bk:
                     break
