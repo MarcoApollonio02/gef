@@ -45870,7 +45870,7 @@ class KernelLocks(KernelLayoutReader):
         if info["rt"]:
             root = info["address"] + self.lock_layout(info["kind"])["owner"] - 2 * ptr
             tree = KernelRBTree(root)
-            nodes = tree.parse()
+            nodes = tree.parse(limit=0x1000)
             if tree.broken:
                 return set()
             base = info["address"]

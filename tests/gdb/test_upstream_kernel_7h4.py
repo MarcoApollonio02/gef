@@ -36,6 +36,40 @@ def test_lock_owner_decoders_preserve_state_and_flags():
     }) == (0, "readers", "READER_OWNED")
 
 
+def test_rt_lock_waiter_tree_rejects_deep_chains_and_cycles():
+    reader = kernel.KernelLocks()
+    original_offsetof = kernel.GefUtil.offsetof
+    original_is_valid_addr = kernel.is_valid_addr
+    original_read_int = kernel.read_int_from_memory
+    reader.lock_layout = lambda kind: {"owner": 0x20}
+    info = {"address": 0x1000, "kind": "mutex", "rt": True}
+    root = info["address"] + 0x20 - 2 * runtime.current_arch.ptrsize
+    first = 0x2000
+    node_count = 0x1001
+
+    def make_memory(cyclic):
+        memory = {root: first}
+        for index in range(node_count):
+            node = first + index * 0x20
+            memory[node + 8] = node + 0x20 if index + 1 < node_count else (first if cyclic else 0)
+            memory[node + 16] = 0
+        return memory
+
+    kernel.GefUtil.offsetof = staticmethod(
+        lambda type_name, member: {"rb_right": 8, "rb_left": 16}.get(member)
+    )
+    kernel.is_valid_addr = lambda address: True
+    try:
+        for cyclic in (False, True):
+            memory = make_memory(cyclic)
+            kernel.read_int_from_memory = lambda address, safe=False, signed=False: memory.get(address)
+            assert reader.lock_waiters(info, set()) == set()
+    finally:
+        kernel.GefUtil.offsetof = original_offsetof
+        kernel.is_valid_addr = original_is_valid_addr
+        kernel.read_int_from_memory = original_read_int
+
+
 def test_packet_block_reader_is_bounded_and_handles_unreadable_vectors():
     reader = kernel.KernelPacket()
     reader.MAX_ITEMS = 3
@@ -77,6 +111,7 @@ def test_rcu_callback_walker_rejects_cycles_and_unreadable_nodes():
 
 try:
     test_lock_owner_decoders_preserve_state_and_flags()
+    test_rt_lock_waiter_tree_rejects_deep_chains_and_cycles()
     test_packet_block_reader_is_bounded_and_handles_unreadable_vectors()
     test_rcu_callback_walker_rejects_cycles_and_unreadable_nodes()
 except Exception as exc:
