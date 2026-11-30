@@ -111,6 +111,7 @@ for _name, _fn in sorted(globals().items()):
         _failures.append("{}: {}: {}".format(_name, type(_error).__name__, _error))
 
 if _failures:
-    raise AssertionError("\n".join(_failures))
+    print("\n".join(_failures), file=sys.stderr)
+    gdb.execute("quit 1")
 
 print("UPSTREAM UTILS DATA PASS")
