@@ -3007,6 +3007,9 @@ class KernelConfig:
     MAGIC_START = b"IKCFG_ST"
     MAGIC_END = b"IKCFG_ED"
     MAX_CONFIG_GZ_SIZE = 0x100000
+    # Kernel configurations are normally far smaller; this is a hard safety
+    # bound for corrupt or hostile gzip streams read from inferior memory.
+    MAX_CONFIG_SIZE = 0x100000
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -3039,6 +3042,7 @@ class KernelConfig:
         else:
             limit = pos + self.MAX_CONFIG_GZ_SIZE
         configs = []
+        config_size = 0
         while not decompressor.eof:
             if pos >= limit:
                 self.meta.append(("warn", "Truncated gzip stream at {:#x}".format(addr)))
@@ -3049,9 +3053,19 @@ class KernelConfig:
                 self.meta.append(("warn", "Failed to read the gzip stream at {:#x}".format(pos)))
                 return None
             try:
-                configs.append(decompressor.decompress(data))
+                output = decompressor.decompress(data, self.MAX_CONFIG_SIZE - config_size)
             except zlib.error as e:
                 self.meta.append(("warn", "Gzip decompress error at {:#x}: {}".format(addr, e)))
+                return None
+            configs.append(output)
+            config_size += len(output)
+            if config_size >= self.MAX_CONFIG_SIZE and not decompressor.eof:
+                self.meta.append((
+                    "warn",
+                    "Kernel config exceeds {:#x} uncompressed bytes at {:#x}".format(
+                        self.MAX_CONFIG_SIZE, addr
+                    ),
+                ))
                 return None
             pos += size
         end_pos = pos - len(decompressor.unused_data)
@@ -3611,15 +3625,23 @@ class KernelRadixTree:
         if self.rnode_offset is None:
             return False
 
-        self.rnode = read_int_from_memory(self.address + self.rnode_offset)
+        root_address = self.address + self.rnode_offset
+        self.rnode = read_int_from_memory(root_address, safe=True)
+        if self.rnode is None:
+            self.broken[root_address] = "unreadable"
+            return False
         self.height = None
         if type(self).use_height() and self.rnode_offset >= 8:
             # ~v4.6: struct radix_tree_root starts with `unsigned int height`.
-            height = read_int32_from_memory(self.address + self.rnode_offset - 8)
+            height_address = self.address + self.rnode_offset - 8
+            height = read_int32_from_memory(height_address, safe=True)
+            if height is None:
+                self.broken[height_address] = "unreadable"
+                return False
             if 0 < height <= type(self).MAX_HEIGHT:
                 self.height = height
             elif self.rnode & 3 == type(self).RADIX_TREE_INDIRECT_PTR:
-                self.broken[self.address + self.rnode_offset - 8] = "invalid height"
+                self.broken[height_address] = "invalid height"
                 return False
         return True
 
@@ -3763,7 +3785,10 @@ class KernelRadixTree:
             return
 
         if height is None:
-            shift = read_int8_from_memory(node)
+            shift = read_int8_from_memory(node, safe=True)
+            if shift is None:
+                self.broken[node] = "unreadable"
+                return
         else:
             shift = (height - 1) * (self.num_slots.bit_length() - 1)
 
