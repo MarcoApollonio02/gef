@@ -76,14 +76,15 @@ def gef_print(x="", less=False, redirect=None, skip_color=False, *args, **kwargs
     return
 
 
-def titlify(text, color=None, msg_color=None, horizontal_line="-"):
+def titlify(text, color=None, msg_color=None, horizontal_line="-", cols=None):
     """Print a centered title."""
-    from gef.core.utils import GefUtil
-    cols = GefUtil.get_terminal_size()[1]
+    if cols is None:
+        from gef.core.utils import GefUtil
+        cols = GefUtil.get_terminal_size()[1]
     if color is None:
-        color = Config.get_gef_setting("theme.default_title_line")
+        color = Config.get("theme.default_title_line")
     if msg_color is None:
-        msg_color = Config.get_gef_setting("theme.default_title_message")
+        msg_color = Config.get("theme.default_title_message")
 
     msg = []
     if text:
@@ -631,24 +632,21 @@ class Color:
         if Config.get("gef.disable_color") is True:
             return True
         if Color.NO_COLOR is None:
-            if os.environ.get("NO_COLOR", None):
-                Color.NO_COLOR = True
-            else:
-                Color.NO_COLOR = False
-        if Color.NO_COLOR:
-            return True
-        return False
+            Color.NO_COLOR = bool(os.environ.get("NO_COLOR"))
+        return bool(Color.NO_COLOR)
 
     @staticmethod
-    def colorify(text, attrs):
+    def colorify(text, attrs, *, force=False):
         """Color text according to the given attributes."""
-        if Color.disable_color():
+        if not force and Color.disable_color():
             return str(text)
 
         escapes = Color.cached_escapes.get(attrs)
         if escapes is None:
             colors = Color.colors
             escapes = "".join([colors[attr] for attr in attrs.split() if attr in colors])
+            # GDB 17.1 replaces the previous style when it reads a new SGR sequence.
+            escapes = escapes.replace("m\033[", ";")
             Color.cached_escapes[attrs] = escapes
         if not escapes:
             return str(text)

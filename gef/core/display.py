@@ -292,10 +292,7 @@ class DisplayHook:
 class ProgressBar:
     """A progress bar for a slow loop. This is a substitute of the `tqdm` package."""
 
-    # If non-ASCII characters are included, they will affect
-    # the processing of dev/update-syscalls/update-syscalls.py and
-    # other programs for developing, so they should be written in hexadecimal.
-    BLOCKS = b" \xe2\x96\x8f\xe2\x96\x8e\xe2\x96\x8d\xe2\x96\x8c\xe2\x96\x8b\xe2\x96\x8a\xe2\x96\x89\xe2\x96\x88".decode()
+    BLOCKS = " ▏▎▍▌▋▊▉█"
     MIN_INTERVAL = 0.1 # the same value as the default of tqdm
 
     def __init__(self, iterable=None, total=None, desc=None, disable=False):
