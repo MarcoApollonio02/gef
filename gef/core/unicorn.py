@@ -1450,6 +1450,7 @@ class UnicornEmulator:
                 return False
             newly_mapped = []
             newly_unmapped = []
+            unmapped_state = {}
 
             def rollback_mapped_pages():
                 errors = []
@@ -1466,12 +1467,19 @@ class UnicornEmulator:
             def restore_unmapped_pages():
                 errors = []
                 for unmapped_page in reversed(newly_unmapped):
+                    data, permission, was_synthetic = unmapped_state[unmapped_page]
                     try:
-                        self.emu.mem_map(unmapped_page, self.page_size, Permission.ALL)
+                        self.emu.mem_map(unmapped_page, self.page_size, permission)
                     except Exception as cleanup_error:
                         errors.append("{:#x}: {!s}".format(unmapped_page, cleanup_error))
                     else:
                         self.mapped.add(unmapped_page)
+                        if was_synthetic:
+                            self.synthetic_pages.add(unmapped_page)
+                        try:
+                            self.emu.mem_write(unmapped_page, data)
+                        except Exception as cleanup_error:
+                            errors.append("{:#x}: {!s}".format(unmapped_page, cleanup_error))
                 if errors:
                     self.last_map_error = "brk restore failed: {:s}".format("; ".join(errors))
 
@@ -1487,6 +1495,24 @@ class UnicornEmulator:
                     self.mapped.add(page)
                     newly_mapped.append(page)
             else:
+                try:
+                    regions = list(self.emu.mem_regions())
+                    for page in range(new_end, old_end, self.page_size):
+                        if page not in self.mapped:
+                            continue
+                        permission = Permission.ALL
+                        for start, end, region_permission in regions:
+                            if start <= page <= end:
+                                permission = region_permission
+                                break
+                        unmapped_state[page] = (
+                            bytes(self.emu.mem_read(page, self.page_size)),
+                            permission,
+                            page in self.synthetic_pages,
+                        )
+                except Exception as snapshot_error:
+                    self.last_map_error = "brk snapshot failed: {!s}".format(snapshot_error)
+                    return False
                 for page in range(new_end, old_end, self.page_size):
                     if page not in self.mapped:
                         continue
@@ -1496,6 +1522,7 @@ class UnicornEmulator:
                         restore_unmapped_pages()
                         return False
                     self.mapped.discard(page)
+                    self.synthetic_pages.discard(page)
                     newly_unmapped.append(page)
 
             try:

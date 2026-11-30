@@ -154,13 +154,19 @@ class FakeEntry:
 
 
 class FakeSyscallUc:
-    def __init__(self, values, fail_write=False, fail_map_at=None, fail_unmap=False):
+    def __init__(
+        self, values, fail_write=False, fail_map_at=None, fail_unmap=False,
+        memory=None, permissions=None, fail_read_at=None,
+    ):
         self.values = values
         self.fail_write = fail_write
         self.fail_map_at = fail_map_at
         self.fail_unmap = fail_unmap
         self.map_calls = []
         self.unmap_calls = []
+        self.memory = dict(memory or {})
+        self.permissions = dict(permissions or {})
+        self.fail_read_at = fail_read_at
 
     def reg_read(self, reg):
         return self.values[reg]
@@ -170,17 +176,31 @@ class FakeSyscallUc:
             raise FakeUcError("reg_write failed")
 
     def mem_regions(self):
-        return [(0x100000, 0x100fff, 7)]
+        regions = [(address, address + len(data) - 1, self.permissions.get(address, 7))
+                   for address, data in self.memory.items()]
+        return regions or [(0x100000, 0x100fff, 7)]
 
     def mem_map(self, address, size, permission):
         self.map_calls.append((address, size, permission))
         if self.fail_map_at is not None and len(self.map_calls) == self.fail_map_at:
             raise FakeUcError("mem_map failed")
+        self.memory[address] = b"\x00" * size
+        self.permissions[address] = permission
 
     def mem_unmap(self, address, size):
         self.unmap_calls.append((address, size))
         if self.fail_unmap:
             raise FakeUcError("mem_unmap failed")
+        self.memory.pop(address, None)
+        self.permissions.pop(address, None)
+
+    def mem_read(self, address, size):
+        if address == self.fail_read_at:
+            raise FakeUcError("mem_read failed")
+        return self.memory[address][:size]
+
+    def mem_write(self, address, data):
+        self.memory[address] = bytes(data)
 
 
 def make_syscall_emulator(engine):
@@ -273,16 +293,45 @@ try:
     assert "brk rollback" in emulator.last_map_error
     assert emulator.current_brk == 0x1000
 
-    engine = FakeSyscallUc({0: 0x1000}, fail_write=True)
+    original_memory = {
+        0x1000: b"A" * 0x1000,
+        0x2000: b"B" * 0x1000,
+        0x3000: b"C" * 0x1000,
+    }
+    original_permissions = {0x1000: 1, 0x2000: 3, 0x3000: 5}
+    engine = FakeSyscallUc(
+        {0: 0x1000}, fail_write=True,
+        memory=original_memory, permissions=original_permissions,
+    )
     emulator = make_syscall_emulator(engine)
     emulator.current_brk = 0x4000
     emulator.mapped = {0x1000, 0x2000, 0x3000}
+    emulator.synthetic_pages = {0x2000}
     emulator.brk_entry = FakeEntry(12, 1)
     assert not emulator.emulate_brk(12)
     assert emulator.mapped == {0x1000, 0x2000, 0x3000}
     assert [call[0] for call in engine.unmap_calls] == [0x1000, 0x2000, 0x3000]
     assert [call[0] for call in engine.map_calls] == [0x3000, 0x2000, 0x1000]
+    assert engine.memory == original_memory
+    assert engine.permissions == original_permissions
+    assert emulator.synthetic_pages == {0x2000}
     assert emulator.current_brk == 0x4000
+
+    engine = FakeSyscallUc(
+        {0: 0x1000}, memory=original_memory,
+        permissions=original_permissions, fail_read_at=0x2000,
+    )
+    emulator = make_syscall_emulator(engine)
+    emulator.current_brk = 0x4000
+    emulator.mapped = {0x1000, 0x2000, 0x3000}
+    emulator.synthetic_pages = {0x2000}
+    emulator.brk_entry = FakeEntry(12, 1)
+    assert not emulator.emulate_brk(12)
+    assert engine.unmap_calls == []
+    assert engine.memory == original_memory
+    assert emulator.mapped == {0x1000, 0x2000, 0x3000}
+    assert emulator.synthetic_pages == {0x2000}
+    assert "brk snapshot" in emulator.last_map_error
 finally:
     unicorn_core.ProcessMap.get_process_maps = saved_maps
     unicorn_core.is_64bit = saved_is_64bit
