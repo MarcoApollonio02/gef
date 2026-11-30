@@ -12,11 +12,13 @@ imported lazily inside the referencing method.
 """
 import abc
 import gdb
+import re
 
 from gef.core import runtime
 from gef.core.address import AddressUtil
+from gef.core.auxv import Auxv
 from gef.core.cache import Cache
-from gef.core.color import Color, err
+from gef.core.color import Color, err, warn
 from gef.core.config import Config
 from gef.core.memory import (
     is_valid_addr,
@@ -1546,8 +1548,10 @@ class GlibcHeap:
             regions = None
             if not self.is_main_arena:
                 try:
+                    from gef.commands.heap.glibc import GlibcHeapTimelineCommand
+
                     regions = GlibcHeapTimelineCommand.heap_regions(self, self.top)
-                except (OSError, gdb.MemoryError):
+                except (ImportError, OSError, gdb.MemoryError):
                     # The mapping is unknown, or heap_info or top is broken.
                     # Then it is walked to top as one heap, and the walk shows the corruption.
                     pass

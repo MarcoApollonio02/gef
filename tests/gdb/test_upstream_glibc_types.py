@@ -17,9 +17,76 @@ import gdb  # noqa: E402
 gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
+from gef.core.auxv import Auxv  # noqa: E402
+from gef.core.process import ProcessMap  # noqa: E402
+from gef.core.symbols import Symbol  # noqa: E402
 from gef.core.types import GlibcHeap  # noqa: E402
 
 Gef.main()
+
+
+def test_invalid_arena_next_warns_and_returns_none():
+    class InvalidArena:
+        next = 1
+
+    assert GlibcHeap.GlibcArena.get_next(InvalidArena()) is None
+
+
+def test_resolve_function_uses_auxv_and_loader_fallback():
+    class Section:
+        def __init__(self, path):
+            self.path = path
+
+    class Mapping:
+        def __init__(self, path):
+            self.section = Section(path)
+
+    original_resolve = Symbol.resolve_address
+    original_auxv = Auxv.get_auxiliary_values
+    original_lookup = ProcessMap.lookup
+    original_execute = gdb.execute
+    try:
+        Symbol.resolve_address = staticmethod(lambda _name: 0x2000)
+        Auxv.get_auxiliary_values = staticmethod(lambda: {"AT_BASE": 0x1000})
+        ProcessMap.lookup = staticmethod(
+            lambda address: Mapping("ld.so") if address in (0x1000, 0x2000) else Mapping("libc.so")
+        )
+        gdb.execute = lambda *_args, **_kwargs: "0x3000 malloc\n"
+        assert GlibcHeap.resolve_function("malloc") == 0x3000
+    finally:
+        Symbol.resolve_address = original_resolve
+        Auxv.get_auxiliary_values = original_auxv
+        ProcessMap.lookup = original_lookup
+        gdb.execute = original_execute
+
+
+def test_non_main_arena_timeline_helper_absent_and_present():
+    import gef.commands.heap.glibc as glibc_commands
+
+    class TimelineStub:
+        @staticmethod
+        def heap_regions(_arena, top):
+            return [{"start": 0x1000, "end": top, "top": top}]
+
+    class ThreadArena:
+        is_main_arena = False
+        top = 0x2000
+        heap_base = 0x1000
+
+    had_timeline = hasattr(glibc_commands, "GlibcHeapTimelineCommand")
+    original_timeline = getattr(glibc_commands, "GlibcHeapTimelineCommand", None)
+    try:
+        if had_timeline:
+            del glibc_commands.GlibcHeapTimelineCommand
+        assert GlibcHeap.GlibcArena.get_heaps(ThreadArena()) == [(0x1000, 0x2000, 0x2000)]
+
+        glibc_commands.GlibcHeapTimelineCommand = TimelineStub
+        assert GlibcHeap.GlibcArena.get_heaps(ThreadArena()) == [(0x1000, 0x2000, 0x2000)]
+    finally:
+        if had_timeline:
+            glibc_commands.GlibcHeapTimelineCommand = original_timeline
+        elif hasattr(glibc_commands, "GlibcHeapTimelineCommand"):
+            del glibc_commands.GlibcHeapTimelineCommand
 
 
 def test_upstream_glibc_heap_surface_and_layout():
