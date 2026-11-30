@@ -39168,7 +39168,10 @@ class KernelSlabVirtual:
         """Return whether the resolved slab-virtual geometry is usable."""
         return (
             getattr(self, "slab_meta_entry_size", 0) > 0
+            and getattr(self, "sizeof_struct_page", 0) > 0
             and getattr(self, "PAGE_SHIFT", 0) > 0
+            and getattr(self, "slab_offset_compound_slab_head", -1) >= 0
+            and getattr(self, "slab_offset_backing_folio", -1) >= 0
             and getattr(self, "SLAB_BASE_ADDR", 0) < getattr(self, "SLAB_DATA_BASE_ADDR", 0)
             and getattr(self, "SLAB_DATA_BASE_ADDR", 0) < getattr(self, "SLAB_END_ADDR", 0)
         )
@@ -39471,7 +39474,8 @@ class KernelSlabVirtual:
             messages.append(("info", "Wait for memory scan"))
             entry_size = self.slab_meta_entry_size
             slabs = range(slab_of_slub_addr_base, slab_of_slub_addr_current + entry_size, entry_size)
-            if len(slabs) > self.MAX_VMEMMAP_SCAN:
+            truncated = len(slabs) > self.MAX_VMEMMAP_SCAN
+            if truncated:
                 slabs = itertools.islice(slabs, self.MAX_VMEMMAP_SCAN)
                 messages.append(("warn", "Slab metadata scan limit reached"))
             if progress is not None:
@@ -39481,6 +39485,8 @@ class KernelSlabVirtual:
                 if not is_valid_addr(backing_folio):
                     continue
                 vmemmap_entries.append(backing_folio)
+            if truncated:
+                return None, messages
             # The masked address of min page may be vmemmap_base(likely plan 3 of `KF.get_VMEMMAP_START()`)
             if not vmemmap_entries:
                 return None, messages
@@ -39492,6 +39498,8 @@ class KernelSlabVirtual:
     def page_to_slab(self, page, progress=None):
         """Convert page (aka backing_folio) into slab (aka slab-meta/slab-virtual).
         Return (slab, [(level, message), ...]), where slab is None on an error. See `get_vmemmap_base()` for `progress`."""
+        if not self.has_valid_layout():
+            return None, [("err", "Invalid slab layout")]
         if not is_valid_addr(page):
             return None, [("err", "Memory error")]
 
