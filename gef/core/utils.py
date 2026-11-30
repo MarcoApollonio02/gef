@@ -24,6 +24,7 @@ import itertools
 import math
 import os
 import re
+import signal
 import shlex
 import struct
 import subprocess
@@ -41,10 +42,12 @@ from gef.core.color import gef_print  # noqa: F401  (re-export for GefUtil.show_
 from gef.core.config import Config
 from gef.core.display import ProgressBar
 from gef.core.errors import show_last_exception  # noqa: F401  (re-export)
+from gef.core.events import EventHandler
+from gef.core.http import http_get
 from gef.core.memory import (is_double_link_list, is_single_link_list, is_valid_addr, p16, p32, p64, p8,
                               read_int32_from_memory, read_int_from_memory, read_memory, u128, u16, u32, u64,
                               u8)
-from gef.core.process import (Path, ProcessMap, get_pagesize, is_alive, is_container_attach, is_emulated32,
+from gef.core.process import (Path, ProcessMap, get_pagesize, is_alive, is_container_attach, is_core_file, is_emulated32,
                               is_pin, is_qemu_system, is_qemu_user, is_remote_debug, is_vmware, is_wine,
                               is_x86_32, is_x86_64)
 from gef.core.qemu import QemuMonitor
@@ -560,13 +563,13 @@ class GefUtil:
     @staticmethod
     def get_user_base(name):
         inferior = gdb.selected_inferior()
-        context = (inferior, inferior.pid, inferior.connection_num, inferior.progspace)
+        context = (inferior, inferior.pid, getattr(inferior, "connection_num", None), inferior.progspace) # GDB 11+
         return GefUtil.user_bases.get(context, {}).get(name)
 
     @staticmethod
     def set_user_base(name, address):
         inferior = gdb.selected_inferior()
-        context = (inferior, inferior.pid, inferior.connection_num, inferior.progspace)
+        context = (inferior, inferior.pid, getattr(inferior, "connection_num", None), inferior.progspace) # GDB 11+
         bases = GefUtil.user_bases.setdefault(context, {})
         if address is None:
             bases.pop(name, None)
@@ -590,19 +593,32 @@ class GefUtil:
     def get_owned_breakpoints(owner):
         if owner is None:
             return []
-        return [bp for bp in gdb.breakpoints() or ()
-                if any(getattr(bp, name, None) is owner for name in ("owner", "option", "watcher"))]
+        breakpoints = gdb.breakpoints() or ()
+        attributes = ("owner", "option", "watcher")
+        return [bp for bp in breakpoints if any(getattr(bp, name, None) is owner for name in attributes)]
 
     @staticmethod
     def is_nested_call(owner, names, task_addr):
-        from gef.core.kernel import Kernel
+        """Return True if the hooked function of a pending return breakpoint of `names` makes this call, i.e., the
+        return address is in that function, or is the pending one with the same stack pointer (a tail call).
+        So an interrupt or a softirq during the call is not nested."""
         if not task_addr:
             return False
-        interrupt_context = Kernel.get_interrupt_context()
-        if interrupt_context[-1] is None:
-            return False
-        return any(bp.__class__.__name__ in names and bp.enabled and bp.task_addr == task_addr
-                   and bp.interrupt_context == interrupt_context for bp in GefUtil.get_owned_breakpoints(owner))
+        from gef.core.kernel import Kernel, Ksym
+        return_address = Kernel.get_return_address()
+        call_context = Kernel.get_call_context(task_addr)
+        for bp in GefUtil.get_owned_breakpoints(owner):
+            if bp.__class__.__name__ not in names or not bp.enabled or bp.task_addr != task_addr:
+                continue
+            if bp.call_context == call_context and return_address in GefUtil.get_breakpoint_addresses(bp):
+                return True
+            func_addr = Ksym.get_addr(bp.sym)
+            func_size = Ksym.get_func_size(bp.sym)
+            if func_addr is None or func_size is None:
+                continue
+            if func_addr <= return_address < func_addr + func_size:
+                return True
+        return False
 
     @staticmethod
     def delete_breakpoints(owner, report_pending=False):
@@ -629,6 +645,17 @@ class GefUtil:
                     addresses.append(int(bp.location[1:], 16))
                 except ValueError:
                     pass
+            elif bp.location:
+                # e.g., `b main` and `b file.c:10`. gdb.decode_line returns the address before the prologue, so do not use it
+                try:
+                    res = gdb.execute("info breakpoints {:d}".format(bp.number), to_string=True)
+                except gdb.error:
+                    res = ""
+                for line in res.splitlines():
+                    # e.g., `1       breakpoint     keep y   0x0000555555555139 in main at t.c:3` and `1.2  y  0x...`
+                    m = re.match(r"{:d}(?:\.\d+)?\s.*?\s[yn]\s+(0x[0-9a-f]+)\s".format(bp.number), line)
+                    if m:
+                        addresses.append(int(m.group(1), 16))
         return addresses
 
     @staticmethod
@@ -653,6 +680,19 @@ class GefUtil:
                 res = gdb.execute("info program", to_string=True)
         except gdb.error:
             return None
+        if is_core_file():
+            try:
+                signame = signal.Signals(int(gdb.parse_and_eval("$_siginfo.si_signo"))).name
+            except (gdb.error, ValueError):
+                return {
+                    "reason": "STOPPED", "selected_thread": False, "stepped": False,
+                    "breakpoints": [], "signal": None,
+                }
+            else:
+                return {
+                    "reason": signame, "selected_thread": True, "stepped": False,
+                    "breakpoints": [], "signal": signame,
+                }
         thread = re.search(r"^(?:Last stopped for|Selected) thread (?:(\d+)\.)?(\d+) ", res, re.M)
         if thread: # gdb 14.1~
             selected = gdb.selected_thread()
@@ -660,15 +700,17 @@ class GefUtil:
         else:
             pc = re.search(r"^Program stopped at (0x[0-9a-f]+)\.", res, re.M)
             is_selected = bool(pc) and int(pc.group(1), 16) == get_register("$pc")
+            if is_selected and not gdb.parameter("non-stop") and getattr(EventHandler, "last_stop_thread", None) is not None:
+                is_selected = gdb.selected_thread() == EventHandler.last_stop_thread
         breakpoints = re.findall(r"^It stopped at (?:breakpoint (\d+)|a breakpoint that has since been deleted)\.", res, re.M)
-        signal = re.search(r"^It stopped with signal (\w+),", res, re.M)
+        signal_match = re.search(r"^It stopped with signal (\w+),", res, re.M)
         stepped = "It stopped after being stepped." in res
         if "The program being debugged is not being run." in res:
             reason = "NOT RUNNING"
         elif not is_selected:
             reason = "STOPPED"
-        elif signal:
-            reason = signal.group(1)
+        elif signal_match:
+            reason = signal_match.group(1)
         elif breakpoints:
             if breakpoints[0]:
                 reason = "BREAKPOINT"
@@ -678,12 +720,22 @@ class GefUtil:
             reason = "SINGLE STEP"
         else:
             reason = "STOPPED"
+        parsed_breakpoints = []
+        for number in breakpoints:
+            if number:
+                parsed_breakpoints.append(int(number))
+            else:
+                parsed_breakpoints.append(None)
+        if signal_match:
+            signal_name = signal_match.group(1)
+        else:
+            signal_name = None
         return {
             "reason": reason,
             "selected_thread": is_selected,
             "stepped": stepped,
-            "breakpoints": [int(num) if num else None for num in breakpoints],
-            "signal": signal.group(1) if signal else None,
+            "breakpoints": parsed_breakpoints,
+            "signal": signal_name,
         }
 
     @staticmethod
@@ -1066,6 +1118,32 @@ class GefUtil:
             return gdb.selected_inferior().architecture()
         return gdb.selected_frame().architecture()
 
+    @staticmethod
+    def get_frame_level(frame):
+        """Return its level in the backtrace, or None for a frame from `frame view`."""
+        newest = gdb.newest_frame()
+        level = 0
+        while frame:
+            if frame == newest:
+                return level
+            frame = frame.newer()
+            level += 1
+        return None
+
+    @staticmethod
+    def select_frame(frame):
+        level = GefUtil.get_frame_level(frame)
+        if level is not None:
+            try:
+                # Notify MI and TUI of the change, without printing the frame.
+                gdb.execute("select-frame {:#x}".format(level))
+                return
+            except gdb.error:
+                # The frame can be beyond GDB's backtrace limit.
+                pass
+        frame.select()
+        return
+
     __gef_convenience_vars_index__ = 0 # $_gef1, $_gef2, ...
 
     @staticmethod
@@ -1082,15 +1160,14 @@ class GefUtil:
     @staticmethod
     def get_terminal_size(redirect=""):
         """Return the current terminal size."""
-        if redirect and os.getenv("TMUX"):
-            res = subprocess.check_output([
-                GefUtil.which("tmux"), "list-panes", "-F#{pane_tty}:#{pane_height}:#{pane_width}",
-            ]).decode("utf-8").strip()
-
-            for line in res.splitlines():
-                tty, height, width = line.split(":")
-                if tty == redirect:
-                    return int(height) or 600, int(width) or 100
+        if redirect:
+            # ask the redirect target itself, which may be outside tmux or in another window of it
+            try:
+                with open(redirect, "w") as f:
+                    tty_columns, tty_rows = os.get_terminal_size(f.fileno())
+                return tty_rows or 600, tty_columns or 100
+            except OSError: # e.g., not a terminal
+                pass
 
         try:
             tty_columns, tty_rows = os.get_terminal_size()
@@ -1102,6 +1179,12 @@ class GefUtil:
     def get_source(function):
         """Return the source of function."""
         import inspect
+
+        function = inspect.unwrap(function)
+        code = getattr(function, "__code__", None)
+        if code is not None and code.co_filename == http_get.__code__.co_filename and code.co_filename != GEF_FILEPATH:
+            # GDB can load gef.py by a relative path and change directories later.
+            function = code.replace(co_filename=GEF_FILEPATH)
         s = inspect.getsource(function)
         return s.rstrip()
 
@@ -1172,6 +1255,17 @@ class GefUtil:
         return GefUtil.which("python3")
 
     @staticmethod
+    def show_commands(arg=""):
+        """Return command history output, escaping undecodable bytes."""
+        command = "show commands"
+        if arg:
+            command += " " + arg
+        try:
+            return gdb.execute(command, to_string=True)
+        except UnicodeDecodeError as e:
+            return e.object.decode(e.encoding, errors="backslashreplace")
+
+    @staticmethod
     def show_last_exception():
         """Display the last Python exception."""
 
@@ -1237,9 +1331,9 @@ class GefUtil:
         return String.bytes2str(res)
 
     @staticmethod
-    def walk(directory):
+    def walk(directory, onerror=None):
         """Return all file path excluding directories and symbolic links."""
-        for root, _dirs, files in os.walk(directory):
+        for root, _dirs, files in os.walk(directory, onerror=onerror):
             for f in sorted(files):
                 path = os.path.join(root, f)
                 if os.path.islink(path):
