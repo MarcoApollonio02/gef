@@ -28,6 +28,37 @@ GROUP_1_HASHES = (
 )
 
 
+class FakeFFI:
+    def __init__(self, fail_verify=False, fail_new=False):
+        self.fail_verify = fail_verify
+        self.fail_new = fail_new
+        self.verify_tmpdirs = []
+        self.new_calls = 0
+
+    def cdef(self, _declarations):
+        return None
+
+    def verify(self, _source, **kwargs):
+        self.verify_tmpdirs.append(kwargs.get("tmpdir"))
+        if self.fail_verify:
+            raise RuntimeError("synthetic CFFI compilation failure")
+        return object()
+
+    def new(self, _declaration, _initializer=None):
+        self.new_calls += 1
+        if self.fail_new:
+            raise RuntimeError("synthetic CFFI packing failure")
+        raise AssertionError("unexpected successful fake allocation")
+
+
+def install_fake_cffi(monkeypatch, **kwargs):
+    ffi = FakeFFI(**kwargs)
+    module = types.ModuleType("cffi")
+    module.FFI = lambda: ffi
+    monkeypatch.setitem(sys.modules, "cffi", module)
+    return ffi
+
+
 def test_module_imports_without_gdb():
     # Importing must not pull in gdb (the unit tier runs outside a GDB session).
     assert hash_mod is not None
@@ -96,6 +127,46 @@ def test_group_1_hashes_fall_back_after_cached_cffi_failure(
     instance = hash_class()
     assert instance.USE_CFFI is False
     assert instance.update(b"abc").hexdigest() == expected
+
+
+@pytest.mark.parametrize("base_class,hash_class,_expected", GROUP_1_HASHES)
+def test_group_1_hashes_cache_cffi_verify_failure(
+    monkeypatch, base_class, hash_class, _expected
+):
+    ffi = install_fake_cffi(monkeypatch, fail_verify=True)
+    cache = {}
+    monkeypatch.setattr(base_class, "cffi_cache", cache, raising=False)
+
+    first = hash_class()
+    second = hash_class()
+
+    assert ffi.verify_tmpdirs == [hash_mod.os.path.join(hash_mod.GEF_TEMP_DIR, "cffi")]
+    assert cache[hash_class] is None
+    assert first.USE_CFFI is False
+    assert second.USE_CFFI is False
+
+
+@pytest.mark.parametrize(
+    "base_class,hash_class",
+    (
+        (Hash.ECOHBase, Hash.ECOH224),
+        (Hash.ESSENCEBase, Hash.ESSENCE256),
+        (Hash.HamsiBase, Hash.Hamsi256),
+    ),
+)
+def test_group_1_hashes_cache_cffi_packing_failure(monkeypatch, base_class, hash_class):
+    ffi = install_fake_cffi(monkeypatch, fail_new=True)
+    cache = {}
+    monkeypatch.setattr(base_class, "cffi_cache", cache, raising=False)
+
+    first = hash_class()
+    second = hash_class()
+
+    assert ffi.verify_tmpdirs == [hash_mod.os.path.join(hash_mod.GEF_TEMP_DIR, "cffi")]
+    assert ffi.new_calls == 1
+    assert cache[hash_class] is None
+    assert first.USE_CFFI is False
+    assert second.USE_CFFI is False
 
 
 @pytest.mark.parametrize("_base_class,hash_class,_expected", GROUP_1_HASHES)
