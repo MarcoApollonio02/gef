@@ -19838,6 +19838,22 @@ class KernelSlabAllocator:
     """The common part of the slab allocator resolvers (KernelSlub, KernelSlubTiny, KernelSlab and KernelSlob).
     The subclass resolves `slab_caches`, `kmem_cache_offset_list` and `kmem_cache_offset_name`."""
 
+    # Kernel slab orders and per-cache object arrays are normally much smaller.
+    # These deliberately generous ceilings keep corrupt target metadata from
+    # turning an inspection command into an effectively unbounded host loop.
+    MAX_SLAB_ORDER = 12
+    MAX_SLAB_OBJECTS = 0x10000
+
+    @classmethod
+    def is_valid_geometry(cls, chunk_size, object_size, objects=None, order=None):
+        if not 0 < object_size <= chunk_size:
+            return False
+        if objects is not None and not 0 < objects <= cls.MAX_SLAB_OBJECTS:
+            return False
+        if order is not None and not 0 <= order <= cls.MAX_SLAB_ORDER:
+            return False
+        return True
+
     @Cache.cache_until_next
     def parse_kmem_caches_for_initialize(self):
         # `slab_caches` is a static list head, so it should not be broken.
@@ -21992,6 +22008,15 @@ class KernelSlub(KernelSlabAllocator):
         assert sheaf["kmem_cache"] in [0, kmem_cache_addr]
         sheaf["size"] = read_int32_from_memory(sheaf["address"] + self.slab_sheaf_offset_size)
         sheaf["objects"] = []
+        capacity = self.MAX_SLAB_OBJECTS
+        # A prefilled sheaf has no cache and overlays `barn_list` with its capacity.
+        if sheaf["kmem_cache"] == 0:
+            capacity = min(capacity, read_int32_from_memory(
+                sheaf["address"] + self.slab_sheaf_offset_barn_list,
+            ))
+        if not 0 <= sheaf["size"] <= capacity:
+            sheaf["error"] = "invalid size"
+            return sheaf
         for i in range(sheaf["size"]):
             v = read_int_from_memory(sheaf["address"] + self.slab_sheaf_offset_objects + runtime.current_arch.ptrsize * i)
             sheaf["objects"].append(v)
@@ -22089,6 +22114,9 @@ class KernelSlub(KernelSlabAllocator):
             kmem_cache["flags_str"] = KernelSlub.get_flags_str(kmem_cache["flags"])
             kmem_cache["size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_size)
             kmem_cache["object_size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_object_size)
+            if not self.is_valid_geometry(kmem_cache["size"], kmem_cache["object_size"]):
+                warn("Corrupted kmem_cache geometry at {:#x}".format(current_kmem_cache))
+                break
             kmem_cache["offset"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_offset)
             kmem_cache["red_left_pad"] = 0
             if self.kmem_cache_offset_red_left_pad is not None:
@@ -22699,6 +22727,9 @@ class KernelSlubTiny(KernelSlabAllocator):
             kmem_cache["flags_str"] = KernelSlub.get_flags_str(kmem_cache["flags"])
             kmem_cache["size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_size)
             kmem_cache["object_size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_object_size)
+            if not self.is_valid_geometry(kmem_cache["size"], kmem_cache["object_size"]):
+                warn("Corrupted kmem_cache geometry at {:#x}".format(current_kmem_cache))
+                break
             kmem_cache["offset"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_offset)
             kmem_cache["red_left_pad"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_red_left_pad)
             kmem_cache["next"] = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
@@ -23469,6 +23500,9 @@ class KernelSlab(KernelSlabAllocator):
         parsed["avail"] = read_int32_from_memory(array_cache + self.array_cache_offset_avail)
         parsed["limit"] = read_int32_from_memory(array_cache + self.array_cache_offset_limit)
         parsed["freelist"] = []
+        if not 0 <= parsed["avail"] <= parsed["limit"] <= self.MAX_SLAB_OBJECTS:
+            parsed["error"] = "invalid avail/limit"
+            return parsed
         if simple:
             return parsed
 
@@ -23584,6 +23618,11 @@ class KernelSlab(KernelSlabAllocator):
                 else:
                     kmem_cache["freelist_idx_size"] = 2
             gfporder = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_gfporder)
+            if not self.is_valid_geometry(
+                kmem_cache["size"], kmem_cache["object_size"], kmem_cache["objperslab"], gfporder,
+            ):
+                warn("Corrupted kmem_cache geometry at {:#x}".format(current_kmem_cache))
+                break
             kmem_cache["pagesperslab"] = 1 << gfporder
             kmem_cache["next"] = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
             parsed_caches.append(kmem_cache)
@@ -24189,6 +24228,9 @@ class KernelSlob(KernelSlabAllocator):
             kmem_cache["flags_str"] = KernelSlub.get_flags_str(kmem_cache["flags"])
             kmem_cache["size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_size)
             kmem_cache["object_size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_object_size)
+            if not self.is_valid_geometry(kmem_cache["size"], kmem_cache["object_size"]):
+                warn("Corrupted kmem_cache geometry at {:#x}".format(current_kmem_cache))
+                break
             kmem_cache["next"] = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
             parsed_caches.append(kmem_cache)
             # goto next
@@ -24214,6 +24256,8 @@ class KernelSlob(KernelSlabAllocator):
 
 class KernelSlabContains:
     """Resolve the slab object containing a kernel virtual address."""
+
+    MAX_COMPOUND_PAGES = 1 << KernelSlabAllocator.MAX_SLAB_ORDER
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -24377,7 +24421,7 @@ class KernelSlabContains:
         kversion = Kernel.version()
         current = address & -pagesize
         try:
-            while True:
+            for _ in range(self.MAX_COMPOUND_PAGES):
                 page = self.virt2page_wrapper(current)
                 if page is None:
                     obj["error"] = "Invalid address"
@@ -24426,6 +24470,9 @@ class KernelSlabContains:
                 obj["kmem_cache"] = kmem_cache
                 obj["base"] = current
                 break
+            else:
+                obj["error"] = "Corrupted slab metadata (compound head not found)"
+                return obj
         except (gdb.MemoryError, ZeroDivisionError):
             obj["error"] = "Memory read error"
             return obj
@@ -24441,6 +24488,9 @@ class KernelSlabContains:
 
             slab_cache_size = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_size)
             slab_cache_object_size = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_object_size)
+            if not 0 < slab_cache_object_size <= slab_cache_size:
+                obj["error"] = "Invalid slab object/chunk size"
+                return obj
 
             if allocator in ["SLUB", "SLUB_TINY"]:
                 if self.kmem_cache_offset_red_left_pad is not None:
@@ -24460,6 +24510,9 @@ class KernelSlabContains:
                             color_offset = kfence_addr - current
                 _, objects, _ = KernelSlabAllocator.read_inuse_objects_frozen(page + self.page_offset_inuse_objects_frozen)
                 pages_needed = (slab_cache_size * objects + (pagesize - 1)) // pagesize
+                if pages_needed > 1 << KernelSlabAllocator.MAX_SLAB_ORDER:
+                    obj["error"] = "Invalid slab order"
+                    return obj
                 # Round the required page count up to 2^n.
                 if pages_needed:
                     num_pages = 1 << (pages_needed - 1).bit_length()
@@ -24471,8 +24524,15 @@ class KernelSlabContains:
                 s_mem = read_int_from_memory(page + self.page_offset_s_mem)
                 color_offset = s_mem - current
                 gfporder = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_gfporder)
+                if not 0 <= gfporder <= KernelSlabAllocator.MAX_SLAB_ORDER:
+                    obj["error"] = "Invalid slab order"
+                    return obj
                 num_pages = 1 << gfporder
                 objects = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_num)
+
+            if not 0 < objects <= KernelSlabAllocator.MAX_SLAB_OBJECTS:
+                obj["error"] = "Invalid slab object count"
+                return obj
 
             # `inuse` is not resolved because it is not a reliable reference value.
             # The value of `slab->inuse` also includes the number of chunks registered in `kmem_cache_cpu->freelist` etc.
