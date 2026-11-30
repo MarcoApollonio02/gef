@@ -41604,6 +41604,8 @@ class KernelCfi:
 
     def read_preambles(self, addrs, size=12, gap=0x1000):
         """Read `size` bytes at each address with few bulk reads; return {addr: bytes}."""
+        if size <= 0 or size > self.MAX_PREAMBLE_BULK:
+            raise ValueError("invalid kCFI preamble size: {!r}".format(size))
         result = {}
         addrs = sorted(set(addrs))
         i = 0

@@ -42,6 +42,20 @@ def check_cfi_bulk_reads_are_bounded():
     assert len(result) == 0x201
     assert max(sizes) <= kernel.KernelCfi.MAX_PREAMBLE_BULK
 
+    calls = []
+    kernel.read_memory = lambda *args, **kwargs: calls.append((args, kwargs))
+    try:
+        for invalid_size in (-1, 0, kernel.KernelCfi.MAX_PREAMBLE_BULK + 1):
+            try:
+                kernel.KernelCfi().read_preambles([0x1000], size=invalid_size)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid kCFI preamble size was accepted: {!r}".format(invalid_size))
+    finally:
+        kernel.read_memory = original
+    assert calls == []
+
 
 def check_lsm_string_reader_rejects_malformed_data():
     original_valid = kernel.is_valid_addr
