@@ -13,6 +13,7 @@ gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
 from gef.core import kernel  # noqa: E402
+from gef.commands import base as command_base  # noqa: E402
 
 Gef.main()
 
@@ -72,6 +73,68 @@ def test_task_lookup_interfaces_filter_entries_and_find_pid_safely():
         kernel.KernelTask.get_task_list = original_task_list
 
 
+def test_task_comm_offset_retries_other_non_x86_cpus():
+    original_arm = kernel.is_arm
+    original_riscv = kernel.is_riscv
+    original_mips = kernel.is_mips
+    original_ppc = kernel.is_ppc
+    original_s390x = kernel.is_s390x
+    original_loongarch64 = kernel.is_loongarch64
+    original_sparc32 = kernel.is_sparc32
+    original_in_kernel = kernel.is_in_kernel
+    original_selected_thread = kernel.gdb.selected_thread
+    original_cpu_threads = kernel.KernelPerCpu.__dict__["get_cpu_threads"]
+    original_resolver = kernel.KernelTask.__dict__["resolve_offset_comm"]
+    original_context_manager = command_base.ContextManager
+    selected = object()
+    first_cpu = object()
+    second_cpu = object()
+    entered = []
+
+    class FakeContextManager:
+        @staticmethod
+        def threads(threads):
+            candidates = list(threads)
+
+            class ThreadContext:
+                def __enter__(self):
+                    entered.extend(candidates)
+                    return iter(candidates)
+
+                def __exit__(self, exc_type, exc_value, traceback):
+                    return False
+
+            return ThreadContext()
+
+    offsets = iter((None, None, 0x2a0))
+    try:
+        kernel.is_arm = lambda: True
+        kernel.is_riscv = kernel.is_mips = kernel.is_ppc = lambda: False
+        kernel.is_s390x = kernel.is_loongarch64 = kernel.is_sparc32 = lambda: False
+        kernel.is_in_kernel = lambda: True
+        kernel.gdb.selected_thread = lambda: selected
+        kernel.KernelPerCpu.get_cpu_threads = staticmethod(
+            lambda: [selected, first_cpu, second_cpu]
+        )
+        kernel.KernelTask.resolve_offset_comm = staticmethod(lambda: next(offsets))
+        command_base.ContextManager = FakeContextManager
+        assert kernel.KernelTask.resolve_offset_comm_on_any_cpu() == 0x2a0
+        assert entered == [first_cpu, second_cpu]
+    finally:
+        kernel.is_arm = original_arm
+        kernel.is_riscv = original_riscv
+        kernel.is_mips = original_mips
+        kernel.is_ppc = original_ppc
+        kernel.is_s390x = original_s390x
+        kernel.is_loongarch64 = original_loongarch64
+        kernel.is_sparc32 = original_sparc32
+        kernel.is_in_kernel = original_in_kernel
+        kernel.gdb.selected_thread = original_selected_thread
+        kernel.KernelPerCpu.get_cpu_threads = original_cpu_threads
+        kernel.KernelTask.resolve_offset_comm = original_resolver
+        command_base.ContextManager = original_context_manager
+
+
 def test_malformed_nftables_and_keyring_inputs_are_rejected():
     nft_set = object.__new__(kernel.KernelNftablesSet)
     nft_set.knft = type("Nft", (), {"read_bytes": staticmethod(lambda *args: b"x")})()
@@ -129,6 +192,7 @@ def test_sysctl_and_nftables_safe_decode_boundaries():
 
 test_module_name_read_is_bounded_and_kernel_text_lookup_uses_ranges()
 test_task_lookup_interfaces_filter_entries_and_find_pid_safely()
+test_task_comm_offset_retries_other_non_x86_cpus()
 test_malformed_nftables_and_keyring_inputs_are_rejected()
 test_sysctl_and_nftables_safe_decode_boundaries()
 print("UPSTREAM KERNEL 7D PASS")

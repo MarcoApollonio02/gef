@@ -13894,6 +13894,9 @@ class KernelTask:
         """Return `offsetof(task_struct, comm)` resolved on the selected CPU, or None.
         If the selected CPU cannot resolve it (e.g., it is halted in userland), it is retried on the other CPUs
         in the kernel, except on x86. This must not be called while another thread is temporarily selected."""
+        # runtime-only core -> commands dependency, allowed by layering rule 1
+        from gef.commands.base import ContextManager
+
         offset_comm = KernelTask.resolve_offset_comm()
         if offset_comm is None and (
             is_arm() or is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32()
