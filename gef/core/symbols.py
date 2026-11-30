@@ -220,7 +220,7 @@ class Symbol:
     @staticmethod
     def lookup(address, ksym="cached"):
         """ksym="off": query GDB only.
-        ksym="cached" (default): query GDB first; on a miss for a kernel address, use already parsed kallsyms without scanning.
+        ksym="cached" (default): query GDB first; on a miss for a kernel address, use parsed kallsyms without scanning.
         ksym="prefer": try an exact kallsyms address first (parsing if needed), then use the "cached" policy.
 
         lookup(0x401042, ksym="off") -> ("main", 0x42).
