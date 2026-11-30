@@ -47,9 +47,10 @@ from gef.core.process import (LinuxSignal, Pid, ProcessMap, get_pagesize, get_pa
 from gef.core.qemu import QemuMonitor
 from gef.core.unicorn import UnicornEmulator
 from gef.core.registers import get_register, to_unsigned_long
-from gef.core.instruction import Disasm
+from gef.core.instruction import Disasm, get_insn
 from gef.core.strings import String
 from gef.core.symbols import ModuleLoader, Symbol
+from gef.core.syscall import Syscall, sparc_syscall_tbl
 from gef.core.utils import (GEF_TEMP_DIR, GefUtil, align, align_to_pagesize, align_to_ptrsize, byteswap,
                             slice_unpack, switch_to_intel_syntax, u2i)
 
@@ -32985,3 +32986,2247 @@ class KernelDevice:
             if is_valid_addr(name) and read_cstring_from_memory(name) == "mem":
                 return offset_devt, offset
         return offset_devt, None
+
+
+class KernelTimer:
+    """Resolve the timer wheel (timer_list/tvec_base/timer_base) and the hrtimer bases, and walk the queued timers."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.incomplete = []
+        return
+
+    def initialize(self, classic=True, high_resolution=True):
+        """Resolve the layouts of the timer wheel (`classic`) and the hrtimer bases (`high_resolution`).
+        Return True if either of them is resolved. `classic_timer_initialized` and `hrtimer_initialized` tell which."""
+        self.meta = []
+        self.incomplete = []
+        self.klayout = Kernel.layout()
+        self.text = KernelText(self.klayout)
+
+        # resolve __per_cpu_offset
+        self.percpu = Kernel.per_cpu()
+        if self.percpu.per_cpu_offset is None:
+            self.meta.append(("info", "__per_cpu_offset: Not found"))
+        else:
+            self.meta.append(("info", "__per_cpu_offset: {:#x}".format(self.percpu.per_cpu_offset)))
+        self.classic = None
+        self.classic_bases = []
+        self.hrtimer = None
+        if classic:
+            self.classic = self.get_classic_layout()
+        if high_resolution:
+            self.hrtimer = self.get_hrtimer_layout()
+        self.classic_timer_initialized = self.classic is not None
+        self.hrtimer_initialized = self.hrtimer is not None
+        return self.classic_timer_initialized or self.hrtimer_initialized
+
+    def get_classic_layout(self):
+        layout = self.resolve_classic_layout()
+        if layout is not None and not self.verify_classic_layout(layout):
+            # the target has been replaced since the layout was cached
+            Cache.clear_cache_for(self.resolve_classic_layout)
+            layout = self.resolve_classic_layout()
+        if layout is None:
+            self.meta.extend(self.classic_meta)
+            return None
+        if not layout["verified"]:
+            # resolve it again the next time
+            Cache.clear_cache_for(self.resolve_classic_layout)
+        self.meta.extend(layout["meta"])
+        return layout
+
+    def get_hrtimer_layout(self):
+        layout = self.resolve_hrtimer_bases()
+        if layout is not None and not self.verify_hrtimer_bases(layout, self.percpu.addr_of(layout["hrtimer_bases"], 0)):
+            Cache.clear_cache_for(self.resolve_hrtimer_bases)
+            Cache.clear_cache_for(self.resolve_hrtimer_members)
+            layout = self.resolve_hrtimer_bases()
+        if layout is None:
+            self.meta.extend(self.hrtimer_meta)
+            return None
+        self.meta.extend(layout["meta"])
+
+        members = self.resolve_hrtimer_members()
+        if members is None:
+            # every rbtree is empty now, so the offsets are not verified and must not be cached
+            members = self.guess_hrtimer_members()
+        self.meta.extend(members["meta"])
+        return {**layout, **members}
+
+    def resolve_timer_list(self, meta, kind):
+        """Return the offsets of `struct timer_list`.
+
+        struct timer_list {
+            struct hlist_node entry; // struct list_head (~v4.1)
+            unsigned long expires;
+            struct tvec_base *base; // ~v4.1
+            void (*function)(struct timer_list *); // (unsigned long) ~v4.14
+            unsigned long data; // ~v4.14
+            u32 flags; // v4.2~
+        #ifdef CONFIG_LOCKDEP
+            struct lockdep_map lockdep_map;
+        #endif
+        };
+        """
+        ptrsize = runtime.current_arch.ptrsize
+        offsets = {}
+        if kind == "tvec_list":
+            function_offset = ptrsize * 4
+        else:
+            function_offset = ptrsize * 3
+        fixed = {"expires": ptrsize * 2, "function": function_offset}
+        for name, value in fixed.items():
+            offset = GefUtil.offsetof("timer_list", name)
+            source = "debug info"
+            if offset is None:
+                offset, source = value, "fixed"
+            offsets["offset_" + name] = offset
+            meta.append(("info", "offsetof(timer_list, {:s}): {:#x} ({:s})".format(name, offset, source)))
+        return offsets
+
+    def is_timer_base_header(self, timer_base, cpu, offset_clk):
+        """Check the members of `struct timer_base` that never change after the initialization."""
+        ptrsize = runtime.current_arch.ptrsize
+        try:
+            clk = read_int_from_memory(timer_base + offset_clk)
+            next_expiry = read_int_from_memory(timer_base + offset_clk + ptrsize)
+            data = read_memory(timer_base + offset_clk + ptrsize * 2, 7)
+        except gdb.MemoryError:
+            return False
+        if clk == 0 or u32(data[:4]) != cpu or any(x > 1 for x in data[4:]):
+            return False
+        # see `find_timer_base_layout()`
+        return not next_expiry or abs(self.time_to_expire(next_expiry, clk)) < 1 << 30
+
+    def count_timer_bases(self, cpu_addrs, offset_clk, stride, limit):
+        nr_bases = 1
+        while nr_bases < limit:
+            if not all(self.is_timer_base_header(addr + stride * nr_bases, cpu, offset_clk) for cpu, addr in cpu_addrs[:4]):
+                break
+            nr_bases += 1
+        return nr_bases
+
+    def resolve_timer_base(self, timer_bases, meta):
+        """Return the layout of `timer_bases[NR_BASES]` (v4.8~), or None.
+
+        struct timer_base {
+            raw_spinlock_t lock;
+            struct timer_list *running_timer;
+        #ifdef CONFIG_PREEMPT_RT
+            spinlock_t expiry_lock;
+            atomic_t timer_waiters;
+        #endif
+            unsigned long clk;
+            unsigned long next_expiry;
+            unsigned int cpu;
+            bool next_expiry_recalc;
+            bool is_idle;
+            bool timers_pending;
+            DECLARE_BITMAP(pending_map, WHEEL_SIZE);
+            struct hlist_head vectors[WHEEL_SIZE];
+        } ____cacheline_aligned;
+        """
+        ptrsize = runtime.current_arch.ptrsize
+        cpu_addrs = self.percpu.possible_addrs_of(timer_bases)
+        if not cpu_addrs or cpu_addrs[0][0] != 0:
+            meta.append(("err", "per-cpu timer_bases: Not found"))
+            return None
+
+        offset_vectors = GefUtil.offsetof("timer_base", "vectors")
+        offset_cpu = GefUtil.offsetof("timer_base", "cpu")
+        offset_clk = GefUtil.offsetof("timer_base", "clk")
+        sizeof_timer_base = GefUtil.sizeof("timer_base")
+        sizeof_vectors = GefUtil.sizeof("((struct timer_base *)0)->vectors")
+        if None not in (offset_vectors, offset_cpu, offset_clk, sizeof_timer_base, sizeof_vectors):
+            if all(self.is_timer_base_header(addr, cpu, offset_clk) for cpu, addr in cpu_addrs[:4]):
+                try:
+                    sizeof_timer_bases = GefUtil.type_size(gdb.parse_and_eval("timer_bases").type)
+                except gdb.error:
+                    sizeof_timer_bases = None
+                if sizeof_timer_bases:
+                    nr_bases = sizeof_timer_bases // sizeof_timer_base
+                    source_nr_bases = "debug info"
+                else:
+                    nr_bases = self.count_timer_bases(cpu_addrs, offset_clk, sizeof_timer_base, 3)
+                    source_nr_bases = "heuristic"
+                return {
+                    "nr_bases": (nr_bases, source_nr_bases),
+                    "sizeof_timer_base": (sizeof_timer_base, "debug info"),
+                    "offset_vectors": (offset_vectors, "debug info"),
+                    "offset_cpu": (offset_cpu, "debug info"),
+                    "nr_vectors": (sizeof_vectors // ptrsize, "debug info"),
+                }
+            meta.append(("warn", "The debug information of struct timer_base does not match the memory"))
+
+        found = KernelAddressHeuristicFinder.find_timer_base_layout(cpu_addrs[0][1], 0)
+        if found is None:
+            meta.append(("err", "Could not determine the layout of struct timer_base"))
+            return None
+        offset_clk, wheels = found
+        offset_cpu = offset_clk + ptrsize * 2
+
+        # NR_BASES is 1 without CONFIG_NO_HZ_COMMON, 2 (BASE_STD, BASE_DEF) before v6.10,
+        # and 3 (BASE_LOCAL, BASE_GLOBAL, BASE_DEF) after. Each of them is cacheline aligned.
+        # `tick_nohz_idle_enter` is a global function that exists only with CONFIG_NO_HZ_COMMON=y.
+        # (`sysctl_timer_migration` is a data symbol, so it is invisible with CONFIG_KALLSYMS_ALL=n)
+        if not Ksym.get_addr("tick_nohz_idle_enter"):
+            limit = 1
+        elif Kernel.version() < "6.10":
+            limit = 2
+        else:
+            limit = 3
+        if len(cpu_addrs) > 1:
+            # the cpu number of each base is a strong evidence, which a vendor backport cannot break
+            limit = 3
+
+        # An empty wheel matches both WHEEL_SIZEs, so every base of every cpu is checked.
+        # The stride found from the next base also tells the right one.
+        candidates = []
+        for offset_vectors, wheel_size in wheels:
+            end = offset_vectors + wheel_size * ptrsize
+            stride, nr_bases = align(end, 64), 1
+            for cacheline in (64, 128, 32, 256):
+                size = align(end, cacheline)
+                if all(self.is_timer_base_header(addr + size, cpu, offset_clk) for cpu, addr in cpu_addrs[:4]):
+                    stride = size
+                    nr_bases = self.count_timer_bases(cpu_addrs, offset_clk, stride, limit)
+                    break
+            nonempty = 0
+            for _cpu, addr in cpu_addrs:
+                for n in range(nr_bases):
+                    result = KernelAddressHeuristicFinder.check_timer_wheel(
+                        addr + stride * n, offset_cpu + 8, offset_vectors, wheel_size,
+                    )
+                    if result is None or result[0] > 1:
+                        break
+                    nonempty += result[1]
+                else:
+                    continue
+                break
+            else:
+                candidates.append((nr_bases, nonempty, stride, offset_vectors, wheel_size))
+        if not candidates:
+            meta.append(("err", "Could not determine the layout of struct timer_base"))
+            return None
+
+        candidates.sort(reverse=True)
+        nr_bases, nonempty, stride, offset_vectors, wheel_size = candidates[0]
+        verified = len(candidates) == 1 or candidates[1][:2] != (nr_bases, nonempty)
+        if not verified:
+            meta.append(("warn", "Every timer wheel is empty, so WHEEL_SIZE is not verified"))
+        return {
+            "verified": (verified, "heuristic"),
+            "nr_bases": (nr_bases, "heuristic"),
+            "sizeof_timer_base": (stride, "heuristic"),
+            "offset_vectors": (offset_vectors, "heuristic"),
+            "offset_cpu": (offset_cpu, "heuristic"),
+            "nr_vectors": (wheel_size, "heuristic"),
+        }
+
+    def resolve_tvec_base(self, tvec_bases, meta):
+        """Return the layout of `tvec_bases` (~v4.7), or None. See `find_tvec_base_layout()`."""
+        ptrsize = runtime.current_arch.ptrsize
+        slot = self.percpu.addr_of(tvec_bases, 0)
+        if slot is None:
+            meta.append(("err", "per-cpu tvec_bases: Not found"))
+            return None
+
+        # ~v4.1 holds a pointer to the struct, and v4.2~ holds the struct itself
+        for pointer in (True, False):
+            if pointer:
+                base = read_int_from_memory(slot, safe=True)
+            else:
+                base = slot
+            if not base or not is_valid_addr(base):
+                continue
+            offset_tv1 = GefUtil.offsetof("tvec_base", "tv1")
+            offset_tv5 = GefUtil.offsetof("tvec_base", "tv5")
+            sizeof_tv5 = GefUtil.sizeof("((struct tvec_base *)0)->tv5")
+            sizeof_head = GefUtil.sizeof("((struct tvec_base *)0)->tv1.vec[0]")
+            if None not in (offset_tv1, offset_tv5, sizeof_tv5, sizeof_head):
+                nr_vectors = (offset_tv5 + sizeof_tv5 - offset_tv1) // sizeof_head
+                found = (offset_tv1, nr_vectors, sizeof_head == ptrsize)
+                source = "debug info"
+            else:
+                found = KernelAddressHeuristicFinder.find_tvec_base_layout(base, 0)
+                source = "heuristic"
+            if found is None:
+                continue
+            offset_vectors, nr_vectors, is_hlist = found
+            # `int cpu` is followed by 2 bools with hlist_head (v4.2~)
+            if is_hlist:
+                offset_cpu = offset_vectors - 8
+            else:
+                offset_cpu = None
+            return {
+                "pointer": (pointer, source),
+                "offset_vectors": (offset_vectors, source),
+                "nr_vectors": (nr_vectors, source),
+                "hlist": (is_hlist, source),
+                "offset_cpu": (offset_cpu, source),
+            }
+        meta.append(("err", "Could not determine the layout of struct tvec_base"))
+        return None
+
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def resolve_classic_layout(self):
+        """Return the layout of the timer wheel, verified by the memory, or None."""
+        self.classic_meta = meta = []
+
+        kind = None
+        timer_bases = KernelAddressHeuristicFinder.get_timer_bases()
+        if timer_bases:
+            meta.append(("info", "timer_bases: {:#x}".format(timer_bases)))
+            base_layout = self.resolve_timer_base(timer_bases, meta)
+            kind = "wheel"
+        else:
+            tvec_bases = KernelAddressHeuristicFinder.get_tvec_bases()
+            if not tvec_bases:
+                meta.append(("err", "timer_bases: Not found"))
+                return None
+            meta.append(("info", "tvec_bases: {:#x}".format(tvec_bases)))
+            base_layout = self.resolve_tvec_base(tvec_bases, meta)
+            if base_layout:
+                if base_layout["hlist"][0]:
+                    kind = "tvec_hlist"
+                else:
+                    kind = "tvec_list"
+        if base_layout is None:
+            return None
+
+        layout = {"kind": kind, "verified": True}
+        if kind == "wheel":
+            layout["timer_bases"] = timer_bases
+            struct_name = "timer_base"
+        else:
+            layout["tvec_bases"] = tvec_bases
+            struct_name = "tvec_base"
+        for name, (value, source) in base_layout.items():
+            layout[name] = value
+            if name in ("offset_cpu", "hlist", "verified"):
+                continue
+            label = {
+                "nr_bases": "NR_BASES",
+                "sizeof_timer_base": "sizeof(timer_base)",
+                "offset_vectors": "offsetof({:s}, vectors)".format(struct_name),
+                "nr_vectors": "the number of the buckets",
+                "pointer": "tvec_bases is a pointer",
+            }[name]
+            if name == "pointer":
+                fmt = "{:s}: {!s} ({:s})"
+            elif name.startswith("nr_"):
+                fmt = "{:s}: {:d} ({:s})"
+            else:
+                fmt = "{:s}: {:#x} ({:s})"
+            meta.append(("info", fmt.format(label, value, source)))
+        layout.update(self.resolve_timer_list(meta, kind))
+
+        # jiffies
+        jiffies = KernelAddressHeuristicFinder.get_jiffies()
+        if not jiffies:
+            meta.append(("err", "jiffies: Not found"))
+            return None
+        meta.append(("info", "jiffies: {:#x}".format(jiffies)))
+        layout["jiffies"] = jiffies
+        layout["meta"] = meta
+        return layout
+
+    def iter_classic_bases(self, layout, record=True):
+        """Yield (cpu, the index of timer_base or None, the address of timer_base/tvec_base).
+        The cpus whose tvec_base is unreadable are skipped, and added to self.incomplete if `record` is True."""
+        if layout["kind"] == "wheel":
+            for cpu, addr in self.percpu.possible_addrs_of(layout["timer_bases"]):
+                for n in range(layout["nr_bases"]):
+                    yield cpu, n, addr + layout["sizeof_timer_base"] * n
+            return
+
+        for cpu, slot in self.percpu.possible_addrs_of(layout["tvec_bases"]):
+            base = slot
+            if layout["pointer"]:
+                base = read_int_from_memory(slot, safe=True)
+                if not base or not is_valid_addr(base):
+                    if record:
+                        self.incomplete.append("tvec_bases of cpu{:d} is unreadable".format(cpu))
+                    continue
+            yield cpu, None, base
+        return
+
+    def verify_classic_base(self, layout, cpu, base):
+        ptrsize = runtime.current_arch.ptrsize
+        if layout["offset_cpu"] is not None:
+            return read_int32_from_memory(base + layout["offset_cpu"], safe=True) == cpu
+        # the empty list_head of tv1 links to itself
+        head = base + layout["offset_vectors"]
+        first = read_int_from_memory(head, safe=True)
+        return bool(first) and read_int_from_memory(first + ptrsize, safe=True) == head
+
+    def verify_classic_layout(self, layout):
+        # collect_classic_timers() records the unreadable tvec_bases
+        for cpu, _n, base in self.iter_classic_bases(layout, record=False):
+            return self.verify_classic_base(layout, cpu, base)
+        return False
+
+    def walk_hlist(self, head):
+        """Return the nodes of the hlist at `head` verified by `pprev`, and the reason if the walk stopped."""
+        ptrsize = runtime.current_arch.ptrsize
+        nodes = []
+        link = head
+        node = read_int_from_memory(head, safe=True)
+        while node:
+            # it also stops at a cycle, where `pprev` does not point to the current link
+            if not is_valid_addr(node) or read_int_from_memory(node + ptrsize, safe=True) != link:
+                return nodes, "broken at {:#x}".format(node)
+            nodes.append(node)
+            link = node
+            node = read_int_from_memory(node, safe=True)
+        if node is None:
+            return nodes, "unreadable at {:#x}".format(link)
+        return nodes, None
+
+    def collect_classic_timers(self):
+        """Return [{"cpu", "base", "timer", "expires", "function"}, ...] of every queued timer_list.
+        The bases visited are kept in self.classic_bases as [(cpu, the index of timer_base or None, address), ...]."""
+        layout = self.classic
+        ptrsize = runtime.current_arch.ptrsize
+        is_hlist = layout["kind"] != "tvec_list"
+        if is_hlist:
+            sizeof_head = ptrsize
+        else:
+            sizeof_head = ptrsize * 2
+        timers = []
+        self.classic_bases = []
+        for cpu, n, base in self.iter_classic_bases(layout):
+            self.classic_bases.append((cpu, n, base))
+            if n is not None:
+                name = "cpu{:d} {:s}".format(cpu, "timer_base[{:d}]".format(n))
+            else:
+                name = "cpu{:d} {:s}".format(cpu, "tvec_base")
+            if not self.verify_classic_base(layout, cpu, base):
+                self.incomplete.append("{:s} ({:#x}) does not match the layout".format(name, base))
+                continue
+            vectors = base + layout["offset_vectors"]
+            heads = read_memory(vectors, layout["nr_vectors"] * sizeof_head, safe=True)
+            if heads is None:
+                self.incomplete.append("{:s} ({:#x}) is unreadable".format(name, base))
+                continue
+            heads = slice_unpack(heads, ptrsize)
+            for i in range(layout["nr_vectors"]):
+                head = vectors + i * sizeof_head
+                if is_hlist:
+                    if heads[i] == 0:
+                        continue
+                    nodes, reason = self.walk_hlist(head)
+                else:
+                    if heads[i * 2] == head:
+                        continue
+                    lh = KernelListHead(head)
+                    nodes = list(lh.iter_entries())
+                    if lh.broken:
+                        reason = "{:s} at {:#x}".format(lh.broken_reason, lh.broken_at)
+                    else:
+                        reason = None
+                if reason:
+                    self.incomplete.append("the bucket {:d} of {:s} is {:s}".format(i, name, reason))
+                for timer in nodes:
+                    expires = read_int_from_memory(timer + layout["offset_expires"], safe=True)
+                    function = read_int_from_memory(timer + layout["offset_function"], safe=True)
+                    if expires is None or function is None:
+                        self.incomplete.append("timer_list {:#x} is unreadable".format(timer))
+                        continue
+                    timers.append({"cpu": cpu, "base": n, "timer": timer, "expires": expires, "function": function})
+        return timers
+
+    def get_classic_timers(self):
+        """Return {"timers": [{"cpu", "base", "timer", "expires", "function"}, ...], "incomplete": [reason, ...]}
+        of every queued timer_list without printing, or None if the timer wheel is not resolved."""
+        if not self.initialize(classic=True, high_resolution=False):
+            return None
+        timers = self.collect_classic_timers()
+        return {"timers": timers, "incomplete": self.incomplete}
+
+    @staticmethod
+    def time_to_expire(expires, now):
+        """Return `expires - now` as the kernel does in `time_after()`, which wraps in unsigned long."""
+        bits = runtime.current_arch.ptrsize * 8
+        return u2i(expires - now, bits)
+
+    def verify_hrtimer_bases(self, layout, cpu_base):
+        """Check `clock_base[i].cpu_base == cpu_base` and `clock_base[i].index == i`."""
+        if cpu_base is None:
+            return False
+        for n in range(layout["nr_clock_bases"]):
+            htb = cpu_base + layout["offset_clock_base"] + layout["sizeof_clock_base"] * n
+            if read_int_from_memory(htb + layout["offset_cpu_base"], safe=True) != cpu_base:
+                return False
+            if read_int32_from_memory(htb + layout["offset_index"], safe=True) != n:
+                return False
+        return True
+
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def resolve_hrtimer_bases(self):
+        """Return the layout of `hrtimer_cpu_base.clock_base[]`, verified by the memory, or None.
+
+        struct hrtimer_cpu_base {
+            raw_spinlock_t lock;
+            unsigned int cpu;
+            unsigned int active_bases;
+            unsigned int clock_was_set_seq;
+            unsigned int hres_active : 1, in_hrtirq : 1, hang_detected : 1,      // ~v7.0
+                         softirq_activated : 1, online : 1;                      // ~v7.0
+            bool hres_active, deferred_rearm, deferred_needs_update,             // v7.1~
+                 hang_detected, softirq_activated, online;                       // v7.1~
+        #ifdef CONFIG_HIGH_RES_TIMERS
+            unsigned int nr_events;
+            unsigned short nr_retries;
+            unsigned short nr_hangs;
+            unsigned int max_hang_time;
+        #endif
+        #ifdef CONFIG_PREEMPT_RT
+            spinlock_t softirq_expiry_lock;
+            atomic_t timer_waiters;
+        #endif
+            ktime_t expires_next;
+            struct hrtimer *next_timer;
+            ktime_t softirq_expires_next;
+            struct hrtimer *softirq_next_timer;
+            ktime_t deferred_expires_next; // v7.1~
+            struct hrtimer_clock_base {
+                struct hrtimer_cpu_base *cpu_base;
+                unsigned int index;
+                clockid_t clockid;
+                seqcount_raw_spinlock_t seq; // v4.16~
+                ktime_t expires_next; // v7.1~ (== the expires of active.rb_root.rb_leftmost)
+                struct hrtimer *running; // v4.16~
+                struct timerqueue_head { // struct timerqueue_linked_head at v7.1~
+                    struct rb_root_cached {          // v5.4~ (struct rb_root_linked at v7.1~;
+                        struct rb_root rb_root;      // v5.4~  the layout is the same, only
+                        struct rb_node *rb_leftmost; // v5.4~  rb_leftmost gets the _linked type)
+                    } rb_root;                       // v5.4~
+                    struct rb_root head;             // ~v5.3
+                    struct timerqueue_node *next;    // ~v5.3
+                } active;
+                ktime_t resolution; // ~v4.1
+                ktime_t (*get_time)(void); // ~v6.17
+                ktime_t softirq_time; // ~v4.1
+                ktime_t offset;
+            } __hrtimer_clock_base_align clock_base[HRTIMER_MAX_CLOCK_BASES];
+            call_single_data_t csd;
+        } ____cacheline_aligned;
+
+        The members before `clock_base[]` differ a lot between the versions (e.g., `clock_base[]` is
+        right after `lock` before v3.10), but `clock_base[]` is found by its `cpu_base` and `index`.
+
+        DEFINE_PER_CPU(struct hrtimer_cpu_base, hrtimer_bases) =
+        {
+            .lock = __RAW_SPIN_LOCK_UNLOCKED(hrtimer_bases.lock),
+            .clock_base =
+            {
+                {
+                    .index = HRTIMER_BASE_MONOTONIC,
+                    .clockid = CLOCK_MONOTONIC,
+                    .get_time = &ktime_get,               -------
+                },                                              ^
+                {                                               | calc this
+                    .index = HRTIMER_BASE_REALTIME,             |
+                    .clockid = CLOCK_REALTIME,                  v
+                    .get_time = &ktime_get_real,          -------
+                },
+                {
+                    .index = HRTIMER_BASE_BOOTTIME,
+                    .clockid = CLOCK_BOOTTIME,
+                    .get_time = &ktime_get_boottime,
+                },
+                {                                         // v3.10~
+                    .index = HRTIMER_BASE_TAI,
+                    .clockid = CLOCK_TAI,
+                    .get_time = &ktime_get_clocktai,
+                },
+                {                                         // v4.16~
+                    .index = HRTIMER_BASE_MONOTONIC_SOFT,
+                    .clockid = CLOCK_MONOTONIC,
+                    .get_time = &ktime_get,
+                },
+                ...                                       // v4.16~ (REALTIME_SOFT, BOOTTIME_SOFT, TAI_SOFT)
+            }
+        };
+        """
+        self.hrtimer_meta = meta = []
+        ptrsize = runtime.current_arch.ptrsize
+        kversion = Kernel.version()
+
+        hrtimer_bases = KernelAddressHeuristicFinder.get_hrtimer_bases()
+        if not hrtimer_bases:
+            meta.append(("err", "hrtimer_bases: Not found"))
+            return None
+        meta.append(("info", "hrtimer_bases: {:#x}".format(hrtimer_bases)))
+        hrtimer_cpu_base = self.percpu.addr_of(hrtimer_bases, 0)
+        if hrtimer_cpu_base is None:
+            meta.append(("err", "per-cpu hrtimer_bases: Not found"))
+            return None
+
+        layout = {"hrtimer_bases": hrtimer_bases}
+        offset_clock_base = GefUtil.offsetof("hrtimer_cpu_base", "clock_base")
+        sizeof_clock_base = GefUtil.sizeof("hrtimer_clock_base")
+        sizeof_clock_bases = GefUtil.sizeof("((struct hrtimer_cpu_base *)0)->clock_base")
+        members = {name: GefUtil.offsetof("hrtimer_clock_base", name) for name in ("cpu_base", "index", "clockid", "get_time")}
+        source = None
+        if None not in (
+            offset_clock_base,
+            sizeof_clock_base,
+            sizeof_clock_bases,
+            members["cpu_base"],
+            members["index"],
+            members["clockid"],
+        ):
+            layout.update({
+                "offset_clock_base": offset_clock_base,
+                "sizeof_clock_base": sizeof_clock_base,
+                "nr_clock_bases": sizeof_clock_bases // sizeof_clock_base,
+                "offset_cpu_base": members["cpu_base"],
+                "offset_index": members["index"],
+                "offset_clockid": members["clockid"],
+                "offset_get_time": members["get_time"],
+            })
+            if self.verify_hrtimer_bases(layout, hrtimer_cpu_base):
+                source = "debug info"
+            else:
+                meta.append(("warn", "The debug information of struct hrtimer_clock_base does not match the memory"))
+
+        if source is None:
+            source = "heuristic"
+            layout.update({"offset_cpu_base": 0, "offset_index": ptrsize, "offset_clockid": ptrsize + 4})
+
+            # `clock_base[i].cpu_base` points back to the `hrtimer_cpu_base` itself, so it gives the
+            # head and the stride of `clock_base[]` directly. Unlike the calculation from `get_time`
+            # below, it is exact even when the tail of `struct hrtimer_clock_base` is padded up to
+            # the alignment (~v4.15), and it is the only way for v6.18 or later where `get_time`
+            # has been removed.
+            anchor = KernelAddressHeuristicFinder.find_clock_base_anchor(hrtimer_cpu_base)
+            if anchor:
+                layout["offset_clock_base"], layout["sizeof_clock_base"], _ = anchor
+
+            # A merge-window build names the previous release (`6.17.0-11846-g...`) but already has
+            # the next layout, so look for `get_time` instead of deciding by version alone.
+            ktime_get = Ksym.get_addr("ktime_get")
+            ktime_get_real = Ksym.get_addr("ktime_get_real")
+            ktime_get_ofs = None
+            ktime_get_real_ofs = None
+            if kversion < "6.18" and ktime_get and ktime_get_real:
+                if anchor:
+                    limit = layout["offset_clock_base"] + layout["sizeof_clock_base"] * 2
+                else:
+                    limit = 0x400
+                for ofs in range(0, limit, ptrsize):
+                    v = read_int_from_memory(hrtimer_cpu_base + ofs, safe=True)
+                    if v is None:
+                        break
+                    if v == ktime_get:
+                        ktime_get_ofs = ofs
+                    elif v == ktime_get_real:
+                        ktime_get_real_ofs = ofs
+                    if ktime_get_ofs and ktime_get_real_ofs:
+                        break
+
+            if ktime_get_ofs and ktime_get_real_ofs:
+                if not anchor:
+                    # fallback: `get_time` and `offset` are the last members of the structure
+                    layout["sizeof_clock_base"] = ktime_get_real_ofs - ktime_get_ofs
+                    clock_base_1 = ktime_get_ofs + ptrsize + 8 # get_time, offset
+                    layout["offset_clock_base"] = clock_base_1 - layout["sizeof_clock_base"]
+                layout["offset_get_time"] = ktime_get_ofs - layout["offset_clock_base"]
+            elif anchor:
+                layout["offset_get_time"] = None # removed at v6.18
+            else:
+                meta.append(("err", "clock_base: Not found"))
+                return None
+
+            # HRTIMER_MAX_CLOCK_BASES is 3 (~v3.9), 4 (v3.10~) or 8 (v4.16~)
+            nr_clock_bases = 0
+            while nr_clock_bases < 8:
+                layout["nr_clock_bases"] = nr_clock_bases + 1
+                if not self.verify_hrtimer_bases(layout, hrtimer_cpu_base):
+                    break
+                nr_clock_bases += 1
+            layout["nr_clock_bases"] = nr_clock_bases
+            if nr_clock_bases < 3:
+                meta.append(("err", "clock_base: Not found"))
+                return None
+
+        layout["source"] = source
+        meta.append(
+            ("info", "offsetof(hrtimer_cpu_base, clock_base): {:#x} ({:s})".format(layout["offset_clock_base"], source))
+        )
+        meta.append(("info", "sizeof(hrtimer_clock_base): {:#x} ({:s})".format(layout["sizeof_clock_base"], source)))
+        meta.append(("info", "HRTIMER_MAX_CLOCK_BASES: {:d} ({:s})".format(layout["nr_clock_bases"], source)))
+        meta.append(("info", "offsetof(hrtimer_clock_base, clockid): {:#x} ({:s})".format(layout["offset_clockid"], source)))
+        if layout["offset_get_time"] is not None:
+            meta.append(
+                ("info", "offsetof(hrtimer_clock_base, get_time): {:#x} ({:s})".format(layout["offset_get_time"], source))
+            )
+        layout["meta"] = meta
+        return layout
+
+    def iter_clock_bases(self):
+        """Yield (cpu, hrtimer_cpu_base, index, hrtimer_clock_base)."""
+        layout = self.resolve_hrtimer_bases()
+        for cpu, cpu_base in self.percpu.possible_addrs_of(layout["hrtimer_bases"]):
+            for n in range(layout["nr_clock_bases"]):
+                yield cpu, cpu_base, n, cpu_base + layout["offset_clock_base"] + layout["sizeof_clock_base"] * n
+        return
+
+    def is_rb_root_cached(self, htbs, ofs):
+        """Check whether `htb + ofs` looks like a `struct rb_root_cached` (or `timerqueue_head`) for all `htbs`."""
+        found = False
+        for htb in htbs:
+            try:
+                rb_root = read_int_from_memory(htb + ofs)
+                rb_leftmost = read_int_from_memory(htb + ofs + runtime.current_arch.ptrsize)
+                if rb_root == 0 and rb_leftmost == 0:
+                    continue # empty rbtree, no information
+                if not is_valid_addr(rb_root) or not is_valid_addr(rb_leftmost):
+                    return False
+                if read_int_from_memory(rb_root) & ~0b11: # the root node has no parent
+                    return False
+                if read_int_from_memory(rb_leftmost + runtime.current_arch.ptrsize * 2): # rb_left
+                    return False
+            except gdb.MemoryError:
+                return False
+            found = True
+        return found
+
+    def is_callback(self, address):
+        """Return True if `address` is in the kernel text or the text of a loaded module."""
+        return self.text.contains(address)
+
+    def guess_offset_active(self):
+        """Return the offset of `active` in `struct hrtimer_clock_base` expected from the version."""
+        ptrsize = runtime.current_arch.ptrsize
+        kversion = Kernel.version()
+        if is_x86_32():
+            align_u64 = 4
+        else:
+            align_u64 = 8
+        offset = align(ptrsize + 4 + 4, ptrsize) # cpu_base, index, clockid
+        if kversion >= "4.16":
+            offset += 4 # seq (without CONFIG_LOCKDEP)
+            if kversion >= "7.1":
+                offset = align(offset, align_u64) + 8 # expires_next
+            offset = align(offset, ptrsize) + ptrsize # running
+        return offset
+
+    def find_hrtimer_members(self, samples):
+        """Resolve the offsets of `expires`, `function` and `base` in `struct hrtimer` from the queued ones.
+        `struct timerqueue_node` has gained a sorted list at v7.1, which shifts the members
+        placed after it. `base`, which points back to the hrtimer_clock_base, is used as
+        an anchor to absorb such a difference."""
+        ptrsize = runtime.current_arch.ptrsize
+        if not samples:
+            return None
+        for i in range(3, 0x80 // ptrsize):
+            offset_base = ptrsize * i
+            if not all(read_int_from_memory(hrtimer + offset_base, safe=True) == htb for hrtimer, htb in samples):
+                continue
+            if all(
+                self.is_callback(read_int_from_memory(hrtimer + offset_base - ptrsize, safe=True)) for hrtimer, _ in samples
+            ):
+                # `..., expires}, _softexpires, function, base` (~v7.0)
+                # `function` is right before `base`
+                return offset_base - ptrsize - 8 * 2, offset_base - ptrsize, offset_base
+            # `..., prev, next, expires}, base, is_queued, ..., is_lazy,
+            #  _softexpires, function` (v7.1~); `expires` is right before `base`
+            for j in range(i + 1, 0x80 // ptrsize):
+                if all(self.is_callback(read_int_from_memory(hrtimer + ptrsize * j, safe=True)) for hrtimer, _ in samples):
+                    return offset_base - 8, ptrsize * j, offset_base
+            return None
+        return None
+
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def resolve_hrtimer_members(self):
+        """Return the offsets of `hrtimer_clock_base.active` and `struct hrtimer`, verified by the queued
+        hrtimers, or None if they are not verified (e.g., every rbtree is empty).
+
+        struct hrtimer { // ~v7.0
+            struct timerqueue_node {
+                struct rb_node {
+                    unsigned long __rb_parent_color;
+                    struct rb_node *rb_right;
+                    struct rb_node *rb_left;
+                } node;
+                ktime_t expires;
+            } node;
+            ktime_t _softexpires;
+            enum hrtimer_restart (*function)(struct hrtimer *);
+            struct hrtimer_clock_base *base;
+            u8 state;
+            u8 is_rel;
+            u8 is_soft;
+            u8 is_hard;
+        };
+
+        struct hrtimer { // v7.1~
+            struct timerqueue_linked_node {
+                struct rb_node_linked {
+                    struct rb_node node;         // same as above, so the rbtree walk is common
+                    struct rb_node_linked *prev; // sorted by expires, NULL terminated,
+                    struct rb_node_linked *next; // so they are not list_head
+                } node;
+                ktime_t expires;
+            } node;
+            struct hrtimer_clock_base *base;
+            bool is_queued; // was `u8 state`
+            bool is_rel;
+            bool is_soft;
+            bool is_hard;
+            bool is_lazy;
+            ktime_t _softexpires;
+            enum hrtimer_restart (*function)(struct hrtimer *);
+        };
+
+        `qemu-buildroot-x64-7.0-rc7` still uses the old layout, and
+        `qemu-buildroot-x64-7.1.1` uses the new one.
+        """
+        layout = self.resolve_hrtimer_bases()
+        if layout is None:
+            return None
+        meta = []
+
+        offsets = self.get_hrtimer_member_type_info(layout)
+        htbs = [htb for _cpu, _cpu_base, _n, htb in self.iter_clock_bases()]
+        ptrsize = runtime.current_arch.ptrsize
+        # `active` follows cpu_base, index, clockid (, seq, (expires_next,) running).
+        # It is just a calculation, so verify it and scan if it is wrong (e.g., CONFIG_LOCKDEP=y).
+        candidates = [self.guess_offset_active()] + list(range(ptrsize * 2, layout["sizeof_clock_base"] - 8, ptrsize))
+        if offsets is not None:
+            candidates.insert(0, offsets["offset_active"])
+        for offset_active in candidates:
+            if self.is_rb_root_cached(htbs, offset_active):
+                break
+        else:
+            return None
+        samples = self.collect_hrtimer_samples(htbs, offset_active)
+
+        if offsets is not None:
+            if offsets["offset_active"] == offset_active and all(
+                read_int_from_memory(hrtimer + offsets["offset_base"], safe=True) == htb for hrtimer, htb in samples
+            ):
+                source = "debug info"
+            else:
+                meta.append(("warn", "The debug information of struct hrtimer does not match the memory"))
+                offsets = None
+        if offsets is None:
+            source = "heuristic"
+            members = self.find_hrtimer_members(samples)
+            if members is None:
+                return None
+            offsets = {"offset_active": offset_active}
+            offsets["offset_expires"], offsets["offset_function"], offsets["offset_base"] = members
+
+        meta.append(("info", "offsetof(hrtimer_clock_base, active): {:#x} ({:s})".format(offsets["offset_active"], source)))
+        meta.append(("info", "offsetof(hrtimer, node.expires): {:#x} ({:s})".format(offsets["offset_expires"], source)))
+        meta.append(("info", "offsetof(hrtimer, function): {:#x} ({:s})".format(offsets["offset_function"], source)))
+        meta.append(("info", "offsetof(hrtimer, base): {:#x} ({:s})".format(offsets["offset_base"], source)))
+        offsets["meta"] = meta
+        return offsets
+
+    def get_hrtimer_member_type_info(self, layout):
+        """Return the offsets of `hrtimer_clock_base.active` and `struct hrtimer` from the debug information,
+        or None if they are unavailable or `clock_base[]` does not match it."""
+        offsets = {
+            "offset_active": GefUtil.offsetof("hrtimer_clock_base", "active"),
+            "offset_expires": GefUtil.offsetof("hrtimer", "node.expires"),
+            "offset_function": GefUtil.offsetof("hrtimer", "function"),
+            "offset_base": GefUtil.offsetof("hrtimer", "base"),
+        }
+        if None in offsets.values() or layout["source"] != "debug info":
+            return None
+        return offsets
+
+    def collect_hrtimer_samples(self, htbs, offset_active):
+        """Return [(hrtimer, hrtimer_clock_base), ...] of some queued hrtimers."""
+        samples = []
+        for htb in htbs:
+            nodes, _reason = self.walk_rbtree(htb + offset_active)
+            samples += [(hrtimer, htb) for hrtimer in nodes[:4]]
+            if len(samples) >= 16:
+                break
+        return samples
+
+    def guess_hrtimer_members(self):
+        """Return the offsets from the debug information or expected from the version, used only while
+        they cannot be verified."""
+        offsets = self.get_hrtimer_member_type_info(self.resolve_hrtimer_bases())
+        if offsets is not None:
+            offsets["meta"] = [
+                ("warn", "Every hrtimer rbtree is empty, so the following offsets are not verified"),
+                ("info", "offsetof(hrtimer_clock_base, active): {:#x} (debug info)".format(offsets["offset_active"])),
+                ("info", "offsetof(hrtimer, node.expires): {:#x} (debug info)".format(offsets["offset_expires"])),
+                ("info", "offsetof(hrtimer, function): {:#x} (debug info)".format(offsets["offset_function"])),
+                ("info", "offsetof(hrtimer, base): {:#x} (debug info)".format(offsets["offset_base"])),
+            ]
+            return offsets
+
+        ptrsize = runtime.current_arch.ptrsize
+        if is_x86_32():
+            align_u64 = 4
+        else:
+            align_u64 = 8
+        offset_active = self.guess_offset_active()
+        if Kernel.version() < "7.1":
+            offset_expires = align(ptrsize * 3, align_u64) # rb_node
+            offset_function = offset_expires + 8 * 2 # expires, _softexpires
+            offset_base = offset_function + ptrsize
+        else:
+            offset_expires = align(ptrsize * 5, align_u64) # rb_node, prev, next
+            offset_base = offset_expires + 8
+            offset_function = align(offset_base + ptrsize + 5, align_u64) + 8 # base, 5 bools, _softexpires
+        meta = [
+            ("warn", "Every hrtimer rbtree is empty, so the following offsets are not verified"),
+            ("info", "offsetof(hrtimer_clock_base, active): {:#x} (version)".format(offset_active)),
+            ("info", "offsetof(hrtimer, node.expires): {:#x} (version)".format(offset_expires)),
+            ("info", "offsetof(hrtimer, function): {:#x} (version)".format(offset_function)),
+            ("info", "offsetof(hrtimer, base): {:#x} (version)".format(offset_base)),
+        ]
+        return {
+            "offset_active": offset_active,
+            "offset_expires": offset_expires,
+            "offset_function": offset_function,
+            "offset_base": offset_base,
+            "meta": meta,
+        }
+
+    def walk_rbtree(self, root):
+        """Return the nodes of the rbtree at `root` in order, verified by their parent, and the reason if the walk stopped."""
+        ptrsize = runtime.current_arch.ptrsize
+        nodes = []
+        stack = []
+        seen = set()
+        parent = 0
+        node = read_int_from_memory(root, safe=True)
+        if node is None:
+            return nodes, "unreadable at {:#x}".format(root)
+        while stack or node:
+            while node:
+                if node in seen or not is_valid_addr(node):
+                    return nodes, "broken at {:#x}".format(node)
+                parent_color = read_int_from_memory(node, safe=True)
+                if parent_color is None or parent_color & ~0b11 != parent:
+                    return nodes, "broken at {:#x}".format(node)
+                seen.add(node)
+                stack.append(node)
+                parent = node
+                node = read_int_from_memory(node + ptrsize * 2, safe=True) # rb_left
+                if node is None:
+                    return nodes, "unreadable at {:#x}".format(parent)
+            node = stack.pop()
+            nodes.append(node)
+            parent = node
+            node = read_int_from_memory(node + ptrsize, safe=True) # rb_right
+            if node is None:
+                return nodes, "unreadable at {:#x}".format(parent)
+        return nodes, None
+
+    def read_jiffies(self):
+        """Return the current `jiffies` of the resolved timer wheel, or None if it is unreadable."""
+        return read_int_from_memory(self.classic["jiffies"], safe=True)
+
+    def iter_hrtimer_clock_bases(self):
+        """Yield {"cpu", "index", "address", "clockid", "get_time"} of each hrtimer_clock_base that matches the layout.
+        `get_time` is None if the member does not exist (v6.18 or later). The ones that do not match the layout or are
+        unreadable are skipped and recorded in `incomplete`."""
+        layout = self.hrtimer
+        for cpu, cpu_base, n, htb in self.iter_clock_bases():
+            name = "cpu{:d} hrtimer_clock_base[{:d}]".format(cpu, n)
+            if (
+                read_int_from_memory(htb + layout["offset_cpu_base"], safe=True) != cpu_base or
+                read_int32_from_memory(htb + layout["offset_index"], safe=True) != n
+            ):
+                self.incomplete.append("{:s} ({:#x}) does not match the layout".format(name, htb))
+                continue
+            clockid = read_int32_from_memory(htb + layout["offset_clockid"], safe=True)
+            if clockid is None:
+                self.incomplete.append("{:s} clockid is unreadable".format(name))
+                continue
+            if layout["offset_get_time"] is None: # v6.18 or later
+                get_time = None
+            else:
+                get_time = read_int_from_memory(htb + layout["offset_get_time"], safe=True)
+                if get_time is None:
+                    self.incomplete.append("{:s} get_time is unreadable".format(name))
+                    continue
+            yield {"cpu": cpu, "index": n, "address": htb, "clockid": clockid, "get_time": get_time}
+        return
+
+    def read_hrtimers(self, clock_base):
+        """Return [{"hrtimer", "expires", "function"}, ...] of the hrtimers queued to `clock_base` (yielded by
+        `iter_hrtimer_clock_bases()`) in the order of the rbtree. A broken rbtree and the hrtimers that are unreadable
+        or do not point back to `clock_base` are recorded in `incomplete`. An hrtimer whose callback is outside the
+        kernel/module text is recorded there too, but it is still returned."""
+        layout = self.hrtimer
+        htb = clock_base["address"]
+        name = "cpu{:d} hrtimer_clock_base[{:d}]".format(clock_base["cpu"], clock_base["index"])
+        timers = []
+        nodes, reason = self.walk_rbtree(htb + layout["offset_active"])
+        if reason:
+            self.incomplete.append("the rbtree of {:s} is {:s}".format(name, reason))
+        for hrtimer in nodes:
+            expires = read_int64_from_memory(hrtimer + layout["offset_expires"], safe=True)
+            function = read_int_from_memory(hrtimer + layout["offset_function"], safe=True)
+            if expires is None or function is None:
+                self.incomplete.append("hrtimer {:#x} is unreadable".format(hrtimer))
+                continue
+            timer_base = read_int_from_memory(hrtimer + layout["offset_base"], safe=True)
+            if timer_base != htb:
+                self.incomplete.append("hrtimer {:#x} does not point back to {:s}".format(hrtimer, name))
+                continue
+            if not self.is_callback(function):
+                self.incomplete.append(
+                    "hrtimer {:#x} callback {:#x} is outside kernel/module text".format(hrtimer, function)
+                )
+            timers.append({"hrtimer": hrtimer, "expires": expires, "function": function})
+        return timers
+class KernelWorkqueue:
+    """Resolve the work_struct/workqueue_struct/pool_workqueue/worker_pool layout, and collect the queued,
+    running and delayed works."""
+
+    BUSY_WORKER_HASH_SIZE = 64
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.incomplete = []
+        return
+
+    def is_callback(self, address):
+        """Return True if `address` is the entry of a function in the kernel or module text."""
+        if not address or not is_valid_addr(address):
+            return False
+        if self.text.in_kernel_text(address):
+            # a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
+            if is_arm32():
+                address &= ~1
+            # a work function is a function entry, not an address in the middle of one
+            return not self.kallsyms_text or address in self.kallsyms_text
+        # the type of kallsyms alone is not enough (e.g., `workqueues` is `t` in some v6.14+ builds)
+        return self.text.in_module_text(address)
+
+    def read_work(self, work, check_function=True):
+        try:
+            data = read_int_from_memory(work + self.offset_work_data)
+            function = read_int_from_memory(work + self.offset_work_func)
+            if check_function and not self.is_callback(function):
+                return None
+            entry = work + self.offset_work_entry
+            next_entry = read_int_from_memory(entry)
+            prev_entry = read_int_from_memory(entry + runtime.current_arch.ptrsize)
+        except gdb.MemoryError:
+            return None
+        return {
+            "work": work,
+            "data": data,
+            "function": function,
+            "next": next_entry,
+            "prev": prev_entry,
+        }
+
+    def find_name_offset(self, workqueues):
+
+        def has_names(offset, is_pointer):
+            # The window also covers the following objects, where SLAB places the older `events`,
+            # so the offset must give a name to every workqueue.
+            self.offset_wq_name = offset
+            self.name_is_pointer = is_pointer
+            return all(self.read_workqueue_name(workqueue) != "???" for workqueue in workqueues)
+
+        offset = GefUtil.offsetof("struct workqueue_struct", "name")
+        if offset is not None:
+            # `const char *name` before v3.3, and `char name[]` after
+            self.name_is_pointer = GefUtil.member_type_code("struct workqueue_struct", "name") == gdb.TYPE_CODE_PTR
+            return offset
+
+        byteorder = Endian.endian_str()
+        for workqueue in workqueues:
+            data = read_memory(workqueue, 0x800, safe=True)
+            if data is None:
+                continue
+            offset = data.find(b"events\x00")
+            if offset >= 0 and has_names(offset, False):
+                self.system_wq = workqueue
+                return offset
+
+            for offset in range(0, len(data) - runtime.current_arch.ptrsize + 1, runtime.current_arch.ptrsize):
+                name_address = int.from_bytes(data[offset:offset + runtime.current_arch.ptrsize], byteorder)
+                if not is_valid_addr(name_address):
+                    continue
+                if read_cstring_from_memory(name_address, safe=True) == "events" and has_names(offset, True):
+                    self.system_wq = workqueue
+                    return offset
+        return None
+
+    def read_workqueue_name(self, workqueue):
+        if self.offset_wq_name is None:
+            return "???"
+        try:
+            address = workqueue + self.offset_wq_name
+            if self.name_is_pointer:
+                address = read_int_from_memory(address)
+            name = read_cstring_from_memory(address)
+            if name and len(name) <= 256 and name.isprintable():
+                return name
+        except gdb.MemoryError:
+            pass
+        return "???"
+
+    def find_pwq_from_node(self, node, workqueue):
+        if self.offset_pwqs_node is not None:
+            candidate = AddressUtil.normalize_address(node - self.offset_pwqs_node)
+        else:
+            # pool_workqueue is aligned to 1 << WORK_STRUCT_PWQ_SHIFT (at least 256) for work_struct.data,
+            # and pwqs_node is within the first 256 bytes
+            candidate = node & ~0xff
+        owner = read_int_from_memory(candidate + self.offset_pwq_wq, safe=True)
+        pool = read_int_from_memory(candidate + self.offset_pwq_pool, safe=True)
+        if owner != workqueue or not pool or not is_valid_addr(pool):
+            return None
+        return candidate
+
+    def work_belongs_to_pool(self, work, pool):
+        """Return True if `work` is a queued work whose pool_workqueue belongs to `pool`."""
+        parsed = self.read_work(work)
+        if parsed is None or not parsed["data"] & 1: # WORK_STRUCT_PENDING
+            return False
+        if not parsed["data"] & 4: # WORK_STRUCT_PWQ (WORK_STRUCT_CWQ before v3.9)
+            return False
+        for mask in (0xff, 0x1ff):
+            pwq = parsed["data"] & ~mask
+            if read_int_from_memory(pwq + self.offset_pwq_pool, safe=True) == pool:
+                return True
+        return False
+
+    def is_worklist(self, head, pool):
+        """Return True if `head` is an empty list or a list of the works queued to `pool`."""
+        try:
+            if not is_double_link_list(head):
+                return False
+        except (gdb.MemoryError, OverflowError):
+            return False
+        works = list(itertools.islice(KernelListHead(head, self.offset_work_entry).iter_entries(), 8))
+        return all(self.work_belongs_to_pool(work, pool) for work in works)
+
+    def find_worklist(self, pool):
+        if self.offset_pool_worklist is not None:
+            return pool + self.offset_pool_worklist
+
+        if self.worklist_offset is None:
+            # worklist is the first list_head of worker_pool (global_cwq before v3.6) in every version.
+            # It is verified by the works linked there, since the idle workers also form a list.
+            pools = sorted({unit["pool"] for unit in self.units})
+            for offset in range(0, 0x180, runtime.current_arch.ptrsize):
+                if pools and all(self.is_worklist(p + offset, p) for p in pools):
+                    self.worklist_offset = offset
+                    self.meta.append(("info", "offsetof(worker_pool, worklist): {:#x} (heuristic)".format(offset)))
+                    break
+            else:
+                self.worklist_offset = False
+                self.meta.append(("warn", "offsetof(worker_pool, worklist): Not found"))
+        if self.worklist_offset is False:
+            return None
+        return pool + self.worklist_offset
+
+    def find_pool_cpu(self, pool, worklist):
+        if self.offset_pool_cpu is not None:
+            return read_int32_from_memory(pool + self.offset_pool_cpu, signed=True, safe=True)
+
+        # a per-cpu pool is in the per-cpu area of its cpu; an unbound one is not
+        percpu = Kernel.per_cpu()
+        resolved = percpu.resolve(pool)
+        if resolved is not None and percpu.is_smp:
+            return resolved[0]
+        # the per-cpu pools are in a static per-cpu variable (`cpu_worker_pools`, `global_cwq` before v3.9),
+        # so a pool outside the units is unbound
+        if percpu.is_smp and percpu.unit_ranges():
+            return -1
+
+        end = worklist - pool
+        if self.kversion < "3.9":
+            return self.pool_cpu_hints.get(pool)
+
+        # v3.9 has cpu, id and flags before worklist; v3.10 adds node after cpu.
+        # Between flags and worklist (aligned to the pointer size), `unsigned long watchdog_ts` (v4.5~),
+        # `bool cpu_stall` (v6.4~) and `int nr_running` (v5.17~) may follow.
+        if self.kversion < "3.10":
+            field_count = 3
+        else:
+            field_count = 4
+        ptrsize = runtime.current_arch.ptrsize
+        # cpu follows `lock`, which is empty only on UP without CONFIG_DEBUG_SPINLOCK, 4 bytes of arch_spinlock_t,
+        # or aligned to the pointer size with the debug members (owner, dep_map). An unlocked lock reads as cpu 0,
+        # and the other offsets would read the middle of the lock (e.g., the upper half of dep_map.name).
+        if percpu.is_up:
+            offsets = [0, 4]
+        else:
+            offsets = [4]
+        offsets.extend(range(8, end, ptrsize))
+        for offset in offsets:
+            tail = end - align(offset + field_count * 4, ptrsize)
+            if tail not in (0, ptrsize, align(ptrsize + 4, ptrsize), align(ptrsize + 8, ptrsize)):
+                continue
+            try:
+                values = [read_int32_from_memory(pool + offset + 4 * i, signed=True) for i in range(field_count)]
+            except gdb.MemoryError:
+                continue
+            cpu = values[0]
+            if field_count == 4:
+                node = values[1]
+            else:
+                node = -1
+            pool_id = values[-2]
+            flags = values[-1] & 0xffff_ffff
+            if (
+                -1 <= cpu < self.max_cpu and -1 <= node < 0x1_0000 and
+                0 <= pool_id < 0x10_0000 and flags < 0x10_0000
+            ):
+                return cpu
+        return None
+
+    def collect_old_units(self, workqueues):
+        percpu = Kernel.per_cpu()
+
+        units = []
+        for workqueue in workqueues:
+            try:
+                flags = read_int32_from_memory(workqueue + self.offset_wq_flags)
+                base = read_int_from_memory(workqueue + self.offset_wq_cpu_wq)
+            except gdb.MemoryError:
+                self.incomplete.append("workqueue {:#x} is unreadable".format(workqueue))
+                continue
+            # a WQ_UNBOUND workqueue holds one shared pool instead of a per-cpu one
+            if flags & 2:
+                cpu_addresses = [base]
+            else:
+                cpu_addresses = percpu.addrs_of(base)
+            for cpu, unit in enumerate(cpu_addresses):
+                try:
+                    if read_int_from_memory(unit + self.offset_pwq_wq) != workqueue:
+                        continue
+                    pool = read_int_from_memory(unit + self.offset_pwq_pool)
+                except gdb.MemoryError:
+                    continue
+                if not is_valid_addr(pool):
+                    continue
+                if flags & 2:
+                    cpu_number = -1
+                else:
+                    cpu_number = cpu
+                units.append({
+                    "address": unit,
+                    "wq": workqueue,
+                    "name": self.read_workqueue_name(workqueue),
+                    "pool": pool,
+                    "cpu": cpu_number,
+                })
+                self.pool_cpu_hints.setdefault(pool, cpu_number)
+        return units
+
+    def collect_new_units(self, workqueues):
+        units = []
+        for workqueue in workqueues:
+            head = workqueue + self.offset_wq_pwqs
+            lh = KernelListHead(head)
+            for node in lh.iter_entries():
+                pwq = self.find_pwq_from_node(node, workqueue)
+                if pwq is None:
+                    continue
+                pool = read_int_from_memory(pwq + self.offset_pwq_pool, safe=True)
+                if pool is None:
+                    continue
+                units.append({
+                    "address": pwq,
+                    "wq": workqueue,
+                    "name": self.read_workqueue_name(workqueue),
+                    "pool": pool,
+                    "cpu": None,
+                })
+            if lh.broken:
+                self.incomplete.append("the pwqs list of {:#x} is broken at {:#x}".format(workqueue, lh.broken_at))
+        return units
+
+    def owner_for_data(self, data):
+        if not data & 4:
+            return None
+        for mask in (0xff, 0x1ff, 0x3ff):
+            address = data & ~mask
+            owner = self.units_by_address.get(address)
+            if owner is not None:
+                return owner
+        return None
+
+    def append_record(self, records, work, state, owner=None, pool=None, timer=None, expires=None, function=None):
+        parsed = self.read_work(work, check_function=function is None)
+        if parsed is None:
+            return
+        if function is not None:
+            parsed["function"] = function
+        if owner is None:
+            owner = self.owner_for_data(parsed["data"])
+        if owner is not None:
+            cpu = owner["cpu"]
+        else:
+            cpu = None
+        if cpu is None and pool is not None:
+            worklist = self.find_worklist(pool)
+            if worklist is not None:
+                cpu = self.find_pool_cpu(pool, worklist)
+        # A running work may be queued again (e.g., by itself). `__queue_work` puts it on the pool that runs it,
+        # so it is both in `worker.current_work` and in a worklist (or a timer). Keep both states.
+        if work in records:
+            if state == "running":
+                state = "running+" + records[work]["state"]
+            else:
+                state = records[work]["state"] + "+" + state
+        records[work] = {
+            **parsed,
+            "state": state,
+            "owner": owner,
+            "cpu": cpu,
+            "timer": timer,
+            "expires": expires,
+        }
+        return
+
+    def collect_list_records(self, records):
+        pools = {}
+        for unit in self.units:
+            pools.setdefault(unit["pool"], []).append(unit)
+
+        for pool in pools:
+            worklist = self.find_worklist(pool)
+            if worklist is None:
+                self.incomplete.append("the worklist of pool {:#x} is not found".format(pool))
+                continue
+            lh = KernelListHead(worklist, self.offset_work_entry)
+            for work in lh.iter_entries():
+                data = read_int_from_memory(work + self.offset_work_data, safe=True)
+                if data is None:
+                    continue
+                owner = self.owner_for_data(data)
+                self.append_record(records, work, "pending", owner, pool)
+            if lh.broken:
+                self.incomplete.append("the worklist of pool {:#x} is broken at {:#x}".format(pool, lh.broken_at))
+
+        # Throttled work is linked from pool_workqueue.delayed_works/inactive_works.
+        for unit in self.units:
+            heads = []
+            if self.offset_pwq_inactive is not None:
+                heads.append(unit["address"] + self.offset_pwq_inactive)
+            else:
+                for offset in range(runtime.current_arch.ptrsize * 2, 0x180, runtime.current_arch.ptrsize):
+                    head = unit["address"] + offset
+                    try:
+                        if is_double_link_list(head, min_len=1):
+                            heads.append(head)
+                    except gdb.MemoryError:
+                        continue
+            for head in heads:
+                for work in KernelListHead(head, self.offset_work_entry).iter_entries():
+                    parsed = self.read_work(work)
+                    if parsed is None or self.owner_for_data(parsed["data"]) is not unit:
+                        continue
+                    self.append_record(records, work, "inactive", unit, unit["pool"])
+        return
+
+    def iter_busy_workers(self, pool):
+        """Iterate the workers in the busy_hash of `pool`, each linked back through hentry.pprev."""
+        ptrsize = runtime.current_arch.ptrsize
+        if self.offset_pool_busy_hash is not None:
+            buckets = [pool + self.offset_pool_busy_hash + ptrsize * i for i in range(self.BUSY_WORKER_HASH_SIZE)]
+        else:
+            # busy_hash is in worker_pool since v3.9, and in global_cwq, which contains the pools, before that
+            if self.kversion < "3.9":
+                start = pool - 0x1000
+            else:
+                start = pool
+            data = read_memory(start, 0x2000, safe=True)
+            if data is None:
+                start = pool
+                data = read_memory(start, 0x1000, safe=True)
+                if data is None:
+                    self.incomplete.append("the busy_hash of pool {:#x} is unreadable".format(pool))
+                    return
+            words = slice_unpack(data, ptrsize)
+            buckets = [start + ptrsize * i for i, word in enumerate(words) if word and is_valid_addr(word)]
+
+        seen = set()
+        for bucket in buckets:
+            link = bucket
+            worker = read_int_from_memory(bucket, safe=True)
+            while worker and worker not in seen and is_valid_addr(worker):
+                if read_int_from_memory(worker + ptrsize, safe=True) != link: # hlist_node.pprev
+                    break
+                seen.add(worker)
+                yield worker
+                link = worker
+                worker = read_int_from_memory(worker, safe=True)
+        return
+
+    def read_running_work(self, worker, pools, pool):
+        """Return (current_work, current_pwq, the pool, the running function) of a busy worker, or None."""
+        work = read_int_from_memory(worker + self.offset_worker_current_work, safe=True)
+        if not work or not is_valid_addr(work):
+            return None
+        worker_layouts = [(self.offset_worker_current_func, self.offset_worker_current_pwq)]
+        if self.offset_worker_current_func is None and GefUtil.offsetof("worker", "current_cwq") is None:
+            # current_func (v3.9) is also backported to some v3.8.y
+            worker_layouts.insert(0, (runtime.current_arch.ptrsize * 3, runtime.current_arch.ptrsize * 4))
+        for offset_func, offset_pwq in worker_layouts:
+            pwq = read_int_from_memory(worker + offset_pwq, safe=True)
+            if not pwq or not is_valid_addr(pwq):
+                continue
+            # current_pwq links back to the pool (a global_cwq shares one busy_hash between its pools)
+            pwq_pool = read_int_from_memory(pwq + self.offset_pwq_pool, safe=True)
+            if pwq_pool not in pools:
+                continue
+            if self.kversion >= "3.9" and pwq_pool != pool:
+                continue
+            if offset_func is not None:
+                function = read_int_from_memory(worker + offset_func, safe=True)
+            else:
+                function = read_int_from_memory(work + self.offset_work_func, safe=True)
+            if self.is_callback(function):
+                return work, pwq, pwq_pool, function
+        return None
+
+    def collect_running_records(self, records):
+        pools = {unit["pool"] for unit in self.units}
+        seen_workers = set()
+        for pool in pools:
+            for worker in self.iter_busy_workers(pool):
+                if worker in seen_workers:
+                    continue
+                # the window of a pool may cover the busy_hash of the next one
+                running = self.read_running_work(worker, pools, pool)
+                if running is None:
+                    continue
+                seen_workers.add(worker)
+                work, pwq, pwq_pool, function = running
+                owner = self.units_by_address.get(pwq)
+                if owner is None:
+                    wq = read_int_from_memory(pwq + self.offset_pwq_wq, safe=True)
+                    owner = self.workqueues_by_address.get(wq)
+                # current_func is what runs; the work may already be reinitialized or freed
+                self.append_record(records, work, "running", owner, pwq_pool, function=function)
+        return
+
+    def find_delayed_work(self, timer):
+        if self.offset_delayed_timer is not None:
+            work = timer - self.offset_delayed_timer
+            if self.read_work(work) is not None:
+                return work
+            return None
+
+        for offset in range(runtime.current_arch.ptrsize * 4, 0x200, runtime.current_arch.ptrsize):
+            work = timer - offset
+            parsed = self.read_work(work)
+            if parsed is not None and parsed["data"] & 1:
+                return work
+        return None
+
+    def find_delayed_owner(self, work, timer):
+        parsed = self.read_work(work)
+        if parsed is not None:
+            owner = self.owner_for_data(parsed["data"])
+            if owner is not None:
+                return owner
+
+        if self.offset_delayed_wq is not None:
+            try:
+                wq = read_int_from_memory(work + self.offset_delayed_wq)
+                return self.workqueues_by_address.get(wq)
+            except gdb.MemoryError:
+                return None
+
+        for offset in range(runtime.current_arch.ptrsize * 4, 0x180, runtime.current_arch.ptrsize):
+            wq = read_int_from_memory(timer + offset, safe=True)
+            if wq is None:
+                continue
+            owner = self.workqueues_by_address.get(wq)
+            if owner is not None:
+                return owner
+        return None
+
+    def collect_delayed_records(self, records):
+        if not self.delayed_timer_functions:
+            return
+        classic_timers = Kernel.timer().get_classic_timers()
+        if classic_timers is None:
+            self.incomplete.append("delayed works are not scanned since the timer wheel is not resolved")
+            return
+        self.incomplete.extend("the timer wheel: {:s}".format(reason) for reason in classic_timers["incomplete"])
+
+        for timer in classic_timers["timers"]:
+            if timer["function"] not in self.delayed_timer_functions:
+                continue
+            work = self.find_delayed_work(timer["timer"])
+            if work is None:
+                continue
+            owner = self.find_delayed_owner(work, timer["timer"])
+            self.append_record(records, work, "delayed", owner, None, timer["timer"], timer["expires"])
+            records[work]["cpu"] = timer["cpu"]
+        return
+
+    def scan_address_range(self, records, address, size):
+        """Add the initialized work_structs (and delayed_works) found in `[address, address+size)` to `records`."""
+        end = AddressUtil.normalize_address(address + size)
+        for work in range(address, end, runtime.current_arch.ptrsize):
+            if work in records:
+                continue
+            parsed = self.read_work(work)
+            if parsed is None:
+                continue
+            owner = self.owner_for_data(parsed["data"])
+            linked = (
+                parsed["next"] == work + self.offset_work_entry and
+                parsed["prev"] == work + self.offset_work_entry
+            )
+            pending = bool(parsed["data"] & 1)
+            if not pending and not linked:
+                continue
+
+            timer = None
+            expires = None
+            if pending:
+                state = "pending"
+            else:
+                state = "idle"
+            # The timer of a delayed_work follows its work_struct. Do not search after it, where the timer of the next
+            # delayed_work may be. CONFIG_LOCKDEP puts lockdep_map between them, which needs the debug information.
+            if self.offset_delayed_timer is not None:
+                candidate_timer = work + self.offset_delayed_timer
+            else:
+                candidate_timer = work + self.offset_work_func + runtime.current_arch.ptrsize
+            function = read_int_from_memory(candidate_timer + self.offset_timer_func, safe=True)
+            if function in self.delayed_timer_functions:
+                expires = read_int_from_memory(candidate_timer + self.offset_timer_expires, safe=True)
+            if expires is not None:
+                timer = candidate_timer
+                owner = self.find_delayed_owner(work, timer) or owner
+                if pending and read_int_from_memory(timer + self.offset_timer_pending, safe=True):
+                    state = "delayed"
+            self.append_record(records, work, state, owner, None, timer, expires)
+        return
+
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def resolve_layout(self):
+        """Return {name: (offset, source)} of the workqueue structures, preferring the type information.
+        An offset that is None is searched in memory at each call."""
+        kversion = Kernel.version()
+        ptrsize = runtime.current_arch.ptrsize
+        layout = {}
+
+        def member(name, candidates, fallback, fallback_source="fixed"):
+            label = "offsetof({:s}, {:s})".format(*candidates[0])
+            for type_name, member_name in candidates:
+                offset = GefUtil.offsetof(type_name, member_name)
+                if offset is not None:
+                    layout[name] = (offset, "debug info", "offsetof({:s}, {:s})".format(type_name, member_name))
+                    return
+            if fallback is not None:
+                source = fallback_source
+            else:
+                source = "searched"
+            layout[name] = (fallback, source, label)
+            return
+
+        if kversion >= "3.9":
+            pwq_type = "pool_workqueue"
+        else:
+            pwq_type = "cpu_workqueue_struct"
+        if kversion >= "3.6":
+            pool_type = "worker_pool"
+        else:
+            pool_type = "global_cwq"
+        member("offset_work_data", [("work_struct", "data")], 0)
+        member("offset_work_entry", [("work_struct", "entry")], ptrsize)
+        member("offset_work_func", [("work_struct", "func")], ptrsize * 3)
+        member("offset_wq_list", [("workqueue_struct", "list")], ptrsize * 2)
+        if kversion >= "3.10":
+            member("offset_wq_pwqs", [("workqueue_struct", "pwqs")], 0)
+            layout["offset_wq_flags"] = layout["offset_wq_cpu_wq"] = (None, "unused", None)
+        else:
+            layout["offset_wq_pwqs"] = (None, "unused", None)
+            member("offset_wq_flags", [("workqueue_struct", "flags")], 0)
+            member("offset_wq_cpu_wq", [("workqueue_struct", "pool_wq"), ("workqueue_struct", "cpu_wq")], ptrsize)
+        member("offset_pwq_pool", [(pwq_type, "pool"), (pwq_type, "gcwq")], 0)
+        member("offset_pwq_wq", [(pwq_type, "wq")], ptrsize)
+        if kversion >= "3.10":
+            member("offset_pwqs_node", [(pwq_type, "pwqs_node")], None, "aligned pool_workqueue")
+        else:
+            layout["offset_pwqs_node"] = (None, "unused", None)
+        # delayed_works is renamed to inactive_works in v5.15
+        inactive_members = [(pwq_type, "inactive_works"), (pwq_type, "delayed_works")]
+        if kversion < "5.15":
+            inactive_members.reverse()
+        member("offset_pwq_inactive", inactive_members, None)
+        member("offset_pool_worklist", [(pool_type, "worklist")], None)
+        member("offset_pool_cpu", [(pool_type, "cpu")], None, "per-cpu area")
+        if kversion >= "3.9" or kversion < "3.6":
+            member("offset_pool_busy_hash", [(pool_type, "busy_hash")], None)
+        else:
+            layout["offset_pool_busy_hash"] = (None, "searched", "offsetof(global_cwq, busy_hash)")
+        member("offset_worker_current_work", [("worker", "current_work")], ptrsize * 2)
+        if kversion >= "3.9":
+            member("offset_worker_current_func", [("worker", "current_func")], ptrsize * 3)
+            member("offset_worker_current_pwq", [("worker", "current_pwq")], ptrsize * 4)
+        else:
+            layout["offset_worker_current_func"] = (None, "unused", None)
+            member("offset_worker_current_pwq", [("worker", "current_cwq")], ptrsize * 3)
+        member("offset_delayed_timer", [("delayed_work", "timer")], None)
+        member("offset_delayed_wq", [("delayed_work", "wq")], None)
+        if kversion < "4.2":
+            member("offset_timer_pending", [("timer_list", "entry.next")], 0)
+        else:
+            member("offset_timer_pending", [("timer_list", "entry.pprev")], ptrsize)
+        member("offset_timer_expires", [("timer_list", "expires")], ptrsize * 2)
+        # v3.0-v4.1 has `struct tvec_base *base` between `expires` and `function`;
+        # v4.2 dropped it when timer_list.entry became an hlist_node.
+        if kversion < "4.2":
+            member("offset_timer_func", [("timer_list", "function")], ptrsize * 4)
+        else:
+            member("offset_timer_func", [("timer_list", "function")], ptrsize * 3)
+
+        workqueues = KernelAddressHeuristicFinder.get_workqueues()
+        layout["workqueues"] = (workqueues, None, None)
+        return layout
+
+    def initialize(self):
+        """Resolve the layout and collect the workqueues and their pool_workqueues (cpu_workqueue_structs).
+        Return None if `workqueues` is not found, else whether any workqueue is found."""
+        self.meta = []
+        self.incomplete = []
+        self.kversion = Kernel.version()
+        self.klayout = Kernel.layout()
+        cpu_offsets = Kernel.per_cpu().offsets
+        if cpu_offsets:
+            self.max_cpu = max(len(cpu_offsets), 1)
+        else:
+            self.max_cpu = 0x2000
+        self.pool_cpu_hints = {}
+        self.worklist_offset = None
+        self.text = KernelText(self.klayout)
+        kallsyms = Ksym.get_kallsyms()
+        if kallsyms:
+            self.kallsyms_text = {
+                address: name for address, name, symbol_type in kallsyms[0] if symbol_type.lower() in ("t", "w")
+            }
+        else:
+            self.kallsyms_text = {}
+
+        layout = self.resolve_layout()
+        for name, (value, source, label) in layout.items():
+            setattr(self, name, value)
+            if label is not None:
+                if value is not None:
+                    value = "{:#x}".format(value)
+                else:
+                    value = "-"
+                self.meta.append(("info", "{:s}: {:s} ({:s})".format(label, value, source)))
+        self.delayed_timer_functions = set(Ksym.get_addrs("delayed_work_timer_fn") or [])
+        # timer_list.function of a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
+        if is_arm32():
+            self.delayed_timer_functions |= {address | 1 for address in self.delayed_timer_functions}
+
+        self.workqueues_by_address = {}
+        self.units = []
+        self.units_by_address = {}
+        self.system_wq = None
+        self.offset_wq_name = None
+        self.name_is_pointer = False
+        if self.workqueues is None:
+            # resolve it again the next time (e.g., `system_wq` is still NULL in the early boot)
+            Cache.clear_cache_for(self.resolve_layout)
+            self.meta.append(("err", "workqueues: Not found"))
+            return None
+        self.meta.append(("info", "workqueues: {:#x}".format(self.workqueues)))
+
+        lh = KernelListHead(self.workqueues, self.offset_wq_list)
+        workqueues = list(lh.iter_entries())
+        if lh.broken:
+            self.incomplete.append("the workqueues list is broken at {:#x}".format(lh.broken_at))
+        system_wq_ptr = Ksym.get_addr("system_wq")
+        if system_wq_ptr is not None:
+            self.system_wq = read_int_from_memory(system_wq_ptr, safe=True)
+        self.offset_wq_name = self.find_name_offset(workqueues)
+        if self.offset_wq_name is None:
+            self.meta.append(("warn", "offsetof(workqueue_struct, name): Not found"))
+        else:
+            self.meta.append(("info", "offsetof(workqueue_struct, name): {:#x}".format(
+                self.offset_wq_name,
+            )))
+
+        for workqueue in workqueues:
+            self.workqueues_by_address[workqueue] = {
+                "wq": workqueue,
+                "name": self.read_workqueue_name(workqueue),
+                "cpu": None,
+            }
+
+        if self.kversion < "3.10":
+            self.units = self.collect_old_units(workqueues)
+        else:
+            self.units = self.collect_new_units(workqueues)
+        self.units_by_address = {unit["address"]: unit for unit in self.units}
+
+        self.meta.append(("info", "workqueue count: {:d}".format(len(workqueues))))
+        self.meta.append(("info", "pool_workqueue/cpu_workqueue count: {:d}".format(len(self.units))))
+        self.meta.append(("info", "worker_pool count: {:d}".format(len({unit["pool"] for unit in self.units}))))
+        return bool(workqueues)
+
+    def collect_records(self):
+        """Return {work: record} of the pending, inactive, running and delayed works."""
+        records = {}
+        if self.units:
+            self.collect_list_records(records)
+            self.collect_running_records(records)
+        self.collect_delayed_records(records)
+        return records
+class KernelDmesg:
+    """Detect the printk format of the running kernel, and resolve its active ring (KernelDmesg*Ring)."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    @staticmethod
+    def get_vmcoreinfo():
+        """Read size and offset metadata from the running kernel."""
+        values = {}
+        size_addr = Ksym.get_addr("vmcoreinfo_size")
+        data_addr = Ksym.get_addr("vmcoreinfo_data")
+        if not size_addr or not data_addr:
+            return values
+        size = read_int_from_memory(size_addr, safe=True)
+        if not size or size > 0x10000:
+            return values
+        try:
+            prefix = b"OSRELEASE="[:runtime.current_arch.ptrsize]
+            if read_memory(data_addr, len(prefix)) != prefix:
+                data_addr = read_int_from_memory(data_addr, safe=True)
+                if not data_addr:
+                    return values
+            text = read_memory(data_addr, size).decode("ascii", errors="ignore")
+        except gdb.error:
+            return values
+        if not text.startswith("OSRELEASE="):
+            return values
+        for line in text.splitlines():
+            match = re.match(r"(SIZE|OFFSET)\(([^)]+)\)=(\S+)", line)
+            if not match:
+                continue
+            name = match.group(2)
+            if name.startswith("struct "):
+                name = name[7:]
+            name = name.replace(",", ".").replace(" ", "")
+            try:
+                values[(match.group(1), name)] = int(match.group(3), 0)
+            except ValueError:
+                continue
+        return values
+
+    def get_ring(self):
+        """Return the resolved KernelDmesg*Ring of the printk format in use, or None (see self.meta).
+        It is detected and resolved again every time."""
+        self.meta = []
+        kversion = Kernel.version()
+        vmcoreinfo = self.get_vmcoreinfo()
+        has_ringbuffer_type = GefUtil.cached_lookup_type("struct printk_ringbuffer") is not None
+        is_modern = (
+            has_ringbuffer_type
+            or ("SIZE", "printk_ringbuffer") in vmcoreinfo
+            or (kversion is not None and kversion >= "5.10")
+        )
+        is_legacy_text = kversion is not None and kversion < "3.5"
+        if kversion is None and not is_modern:
+            log_end_addr = Ksym.get_addr("log_end")
+            log_buf_len_addr = Ksym.get_addr("log_buf_len")
+            is_legacy_text = bool((log_end_addr and log_buf_len_addr) or Ksym.get_addr("emit_log_char"))
+            has_log_type = GefUtil.cached_lookup_type("struct printk_log") is not None
+            if not has_log_type and ("SIZE", "printk_log") not in vmcoreinfo and not is_legacy_text:
+                self.meta.append(("err", "Could not determine the Linux printk layout"))
+                return None
+
+        if is_modern:
+            ring = KernelDmesgModernRing(vmcoreinfo)
+        elif is_legacy_text:
+            ring = KernelDmesgOldestRing(vmcoreinfo)
+        else:
+            ring = KernelDmesgLegacyRing(vmcoreinfo)
+        if not ring.resolve():
+            self.meta.extend(ring.meta)
+            return None
+        return ring
+class KernelSyscall:
+    """Resolve the syscall tables and the validity of each entry."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def get_tables(self, filters=None):
+        """Return the syscall tables of the current arch. "address" is None if the table is not found.
+        With `filters`, the tables without any matching entry are omitted."""
+        defs = []
+        stride = runtime.current_arch.ptrsize
+        shared_indices = []
+        # ~v5.3 has the x32 only entries at 512~ of sys_call_table (x64), whose numbers drop __X32_SYSCALL_BIT
+        kversion = Kernel.version()
+        x32_in_x64 = is_x86_64() and kversion is not None and kversion < "5.4"
+        if is_x86_32():
+            defs = [
+                ("sys_call_table (x86)", "x86", KernelAddressHeuristicFinder.get_sys_call_table_x86,
+                 Syscall.get_syscall_table("X86", "N32"), 0),
+            ]
+        elif is_x86_64():
+            defs = [
+                ("sys_call_table (x64)", "x86_64", KernelAddressHeuristicFinder.get_sys_call_table_x64,
+                 Syscall.get_syscall_table("X86", "64"), 0),
+                ("ia32_sys_call_table", "x86_32", KernelAddressHeuristicFinder.get_sys_call_table_x86,
+                 Syscall.get_syscall_table("X86", "32"), 0),
+                ("x32_sys_call_table", "x86_x32", KernelAddressHeuristicFinder.get_sys_call_table_x32,
+                 Syscall.get_syscall_table("X86", "64"), 0x4000_0000),
+            ]
+        elif is_arm32():
+            defs = [
+                ("sys_call_table (arm32)", "arm32", KernelAddressHeuristicFinder.get_sys_call_table_arm32,
+                 Syscall.get_syscall_table("ARM", "N32"), 0),
+            ]
+        elif is_arm64():
+            defs = [
+                ("sys_call_table (arm64)", "arm64", KernelAddressHeuristicFinder.get_sys_call_table_arm64,
+                 Syscall.get_syscall_table("ARM64", "ARM"), 0),
+                ("compat_sys_call_table (arm32)", "arm64_32", KernelAddressHeuristicFinder.get_sys_call_table_arm64_compat,
+                 Syscall.get_syscall_table("ARM", "32"), 0),
+            ]
+        elif is_riscv32():
+            defs = [
+                ("sys_call_table (riscv32)", "riscv32", KernelAddressHeuristicFinder.get_sys_call_table_riscv,
+                 Syscall.get_syscall_table("RISCV", "32"), 0),
+            ]
+        elif is_riscv64():
+            defs = [
+                ("sys_call_table (riscv64)", "riscv64", KernelAddressHeuristicFinder.get_sys_call_table_riscv,
+                 Syscall.get_syscall_table("RISCV", "64"), 0),
+                ("compat_sys_call_table (riscv32)", "riscv64_32",
+                 lambda: KernelAddressHeuristicFinder.get_sys_call_table_riscv(compat=True),
+                 Syscall.get_syscall_table("RISCV", "32"), 0),
+            ]
+        elif is_mips32():
+            defs = [
+                ("sys_call_table (o32)", "o32", lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("o32"),
+                 Syscall.get_syscall_table("MIPS", "32"), 4000),
+            ]
+        elif is_mips64():
+            defs = [
+                ("sys_call_table (n64)", "n64", lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("n64"),
+                 Syscall.get_syscall_table("MIPS", "64"), 5000),
+                ("sysn32_call_table (n32)", "n32", lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("n32"),
+                 Syscall.get_syscall_table("MIPS", "n32"), 6000),
+                ("sys32_call_table (o32)", "mips64_o32",
+                 lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("mips64_o32"),
+                 Syscall.get_syscall_table("MIPS", "32"), 4000),
+            ]
+        elif is_ppc32():
+            defs = [
+                ("sys_call_table (ppc32)", "ppc32", lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("ppc32"),
+                 Syscall.get_syscall_table("PPC", "32"), 0),
+            ]
+        elif is_ppc64():
+            defs = [
+                ("sys_call_table (ppc64)", "ppc64", lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("ppc64"),
+                 Syscall.get_syscall_table("PPC", "64"), 0),
+                ("compat_sys_call_table (ppc32)", "ppc64_32",
+                 lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("ppc64_32"),
+                 Syscall.get_syscall_table("PPC", "32"), 0),
+            ]
+            # ~v4.x interleaves the entries of the native and compat ones, so the compat one begins at the second entry
+            native = KernelAddressHeuristicFinder.get_sys_call_table_other("ppc64")
+            compat = KernelAddressHeuristicFinder.get_sys_call_table_other("ppc64_32")
+            if native and compat == native + runtime.current_arch.ptrsize:
+                stride = runtime.current_arch.ptrsize * 2
+        elif is_s390x():
+            defs = [
+                ("sys_call_table (s390x)", "s390x", lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("s390x"),
+                 Syscall.get_syscall_table("S390X", "64"), 0),
+            ]
+        elif is_loongarch64():
+            defs = [
+                ("sys_call_table (loongarch64)", "loongarch64",
+                 lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("loongarch64"),
+                 Syscall.get_syscall_table("LOONGARCH", "64"), 0),
+            ]
+        elif is_sparc32():
+            defs = [
+                ("sys_call_table (sparc32)", "sparc32",
+                 lambda: KernelAddressHeuristicFinder.get_sys_call_table_other("sparc32"),
+                 Syscall.get_syscall_table("SPARC", "32"), 0),
+            ]
+            # some numbers share a function (e.g., lstat and oldlstat are sys_newlstat), which is not a duplication
+            funcs = {}
+            for entry in Syscall.parse_syscall_table_defs(sparc_syscall_tbl):
+                nr, abi, _, func = entry[:4]
+                if abi in ("common", "32") and func not in ("sys_ni_syscall", "sys_nis_syscall"):
+                    funcs.setdefault(func, []).append(nr)
+            shared_indices = [tuple(nrs) for nrs in funcs.values() if len(nrs) > 1]
+
+        tables = []
+        for title, abi, address_getter, syscall_list, nr_base in defs:
+            table = {"title": title, "abi": abi, "syscall_list": syscall_list, "address": None, "entries": []}
+
+            # check syscall_list
+            if syscall_list is None:
+                tables.append(table)
+                continue
+
+            # filter exists check
+            selection = None
+            if filters:
+                selection = self.get_filtered_indices(syscall_list, nr_base, filters, abi == "x86_64" and x32_in_x64)
+                _, filtered_indices = selection
+                if not filtered_indices:
+                    continue
+
+            # check sys_call_table_addr
+            sys_call_table_addr = address_getter()
+            if sys_call_table_addr is None:
+                tables.append(table)
+                continue
+            table["address"] = sys_call_table_addr
+
+            # sys_call_table_emu of s390x follows sys_call_table, so it ends the latter even with filters
+            if abi == "s390x":
+                emu = KernelAddressHeuristicFinder.get_sys_call_table_other("s390x_emu")
+                if emu and sys_call_table_addr < emu:
+                    count = (emu - sys_call_table_addr) // runtime.current_arch.ptrsize
+                    if selection is None:
+                        all_indices = tuple(range(count))
+                        filtered_indices = all_indices
+                    else:
+                        all_indices, filtered_indices = selection
+                        all_indices = tuple(i for i in all_indices if i < count)
+                        filtered_indices = tuple(i for i in filtered_indices if i < count)
+                    selection = (all_indices, filtered_indices)
+
+            # parse with filtering
+            if selection is not None:
+                all_indices, filtered_indices = selection
+                function_addrs = self.scan_syscall_function_addrs(sys_call_table_addr, max(all_indices) + 1, stride)
+                filtered_indices = tuple(i for i in filtered_indices if i < len(function_addrs))
+                parsed = self.parse_syscall_table(sys_call_table_addr, stride, filtered_indices)
+            else:
+                parsed = self.parse_syscall_table(sys_call_table_addr, stride)
+                function_addrs = tuple(row[2] for row in parsed)
+            if selection is not None and not parsed:
+                continue
+
+            ni_syscalls = self.get_ni_syscalls(abi)
+
+            # for duplication check
+            seen_indices = {}
+            for i, syscall_function_addr in enumerate(function_addrs):
+                seen_indices.setdefault(syscall_function_addr, []).append(i)
+
+            for i, addr, syscall_function_addr, symbol, is_valid in parsed:
+                if is_arm32():
+                    symbol_addr = syscall_function_addr & ~1
+                else:
+                    symbol_addr = syscall_function_addr
+                if symbol_addr in ni_syscalls:
+                    symbol = "<{:s}>".format(ni_syscalls[symbol_addr])
+                nr = nr_base + i
+                if abi == "x86_64" and x32_in_x64 and i >= 512:
+                    nr += 0x4000_0000
+                if nr in syscall_list.nr_table:
+                    expected_name = syscall_list.nr_table[nr].name
+                else:
+                    expected_name = "<UNDEFINED_IN_THIS_ARCH>"
+                indices = seen_indices[syscall_function_addr]
+                unique = len(indices) == 1 or tuple(indices) in shared_indices
+                table["entries"].append({
+                    "index": i, "address": addr, "function": syscall_function_addr, "symbol": symbol,
+                    "name": expected_name, "valid": unique and is_valid,
+                })
+            tables.append(table)
+        return tables
+
+    def get_validity(self, name):
+        """Return the validity of each entry of the syscall `name`. An empty list means it is in no table, and None means
+        that no table which can have it is found (e.g., s390x ~v4.x)."""
+        tables = self.get_tables([re.compile("^{:s}$".format(name))])
+        if tables and not any(table["address"] for table in tables):
+            return None
+        return [entry["valid"] for table in tables for entry in table["entries"]]
+
+    @staticmethod
+    def is_plausible_address(addr):
+        """Check an address without issuing a remote memory read."""
+        if not isinstance(addr, int) or not 0 <= addr < AddressUtil.get_vmem_end():
+            return False
+        if is_arm32():
+            return bool(addr & 1) or addr % 4 == 0
+        if is_arm64():
+            return addr % 4 == 0
+        return True
+
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_ni_syscalls(self, abi):
+        ni_syscall_names = {
+            "x86": ["__ia32_sys_ni_syscall", "sys_ni_syscall"],
+            "x86_64": ["__x64_sys_ni_syscall", "sys_ni_syscall"],
+            "x86_32": ["__ia32_sys_ni_syscall", "sys_ni_syscall"],
+            "x86_x32": ["__x64_sys_ni_syscall", "sys_ni_syscall"],
+            "arm64": ["__arm64_sys_ni_syscall", "sys_ni_syscall"],
+            "arm64_32": ["__arm64_sys_ni_syscall", "sys_ni_syscall"],
+            "riscv32": ["__riscv_sys_ni_syscall", "sys_ni_syscall"],
+            "riscv64": ["__riscv_sys_ni_syscall", "sys_ni_syscall"],
+            "riscv64_32": ["__riscv_sys_ni_syscall", "sys_ni_syscall"],
+            "ppc32": ["__powerpc_sys_ni_syscall", "sys_ni_syscall"],
+            "ppc64": ["__powerpc_sys_ni_syscall", "sys_ni_syscall"],
+            "ppc64_32": ["__powerpc_sys_ni_syscall", "sys_ni_syscall"],
+            "s390x": ["__s390x_sys_ni_syscall", "sys_ni_syscall"],
+        }.get(abi, ["sys_ni_syscall"])
+        ni_syscalls = {}
+        for name in ni_syscall_names:
+            address = Ksym.get_addr(name)
+            if address is not None:
+                ni_syscalls[address] = name
+        return ni_syscalls
+
+    @staticmethod
+    def get_insn_pair(addr):
+        try:
+            if is_arm32() and Config.get("context_code.use_capstone"):
+                read_memory(addr & ~1, 1)
+                if addr & 1:
+                    mode = "THUMB"
+                else:
+                    mode = "ARM"
+                insns = list(Disasm.capstone_disassemble(addr, 2, mode=mode))
+            else:
+                insns = list(Disasm.gef_disassemble(addr, 2))
+        except (gdb.error, gdb.MemoryError):
+            return None, None
+        if len(insns) < 2:
+            return None, None
+        return insns[0], insns[1]
+
+    # the table and the functions may be rewritten (e.g., syscall hooks), so the results are cached until the next stop
+    @Cache.cache_until_next(per_inferior=True)
+    def analyze_syscall_function(self, syscall_function_addr):
+        try:
+            if is_arm32():
+                symbol_addr = syscall_function_addr & ~1
+            else:
+                symbol_addr = syscall_function_addr
+            symbol = Symbol.format(symbol_addr, missing="NO_SYMBOL")
+        except (gdb.error, gdb.MemoryError):
+            return None
+        if "+" in symbol:
+            return None
+        # the table may be followed by other pointers, e.g., gpr_get of native_regsets (PPC64 v6.6),
+        # read_const_counter of clocksource_const (LoongArch) and clock_probe of clock_driver (SPARC32)
+        if is_riscv():
+            pattern = r"<(?:__riscv_)?(?:compat_)?sys_"
+        elif is_ppc():
+            # ~v4.x also has ppc_fork, ppc32_fadvise64, ppc64_personality and so on
+            pattern = r"<(?:__powerpc_)?(?:compat_)?(?:sys|ppc|ppc32|ppc64)_"
+        elif is_loongarch64():
+            pattern = r"<sys_"
+        elif is_sparc32():
+            # the label flush_patch_four of entry.S shares the address of sys_vfork
+            pattern = r"<(?:sys_|__sys_clone3|sunos_execv|flush_patch_four)"
+        else:
+            pattern = None
+        if pattern and not re.match(pattern, symbol):
+            return None
+
+        insn, insn2 = self.get_insn_pair(syscall_function_addr)
+        if insn is None or insn2 is None:
+            return None
+
+        if is_x86():
+            prefix_mnemonics = ["endbr64", "endbr32"]
+            call_mnemonics = ["call"]
+        elif is_arm64():
+            prefix_mnemonics = ["bti"]
+            call_mnemonics = ["bl"]
+        elif is_arm32():
+            prefix_mnemonics = []
+            call_mnemonics = ["bl", "blx"]
+        else:
+            prefix_mnemonics = []
+            call_mnemonics = []
+
+        # Skip control-flow instrumentation before the actual syscall body.
+        if insn.mnemonic in prefix_mnemonics:
+            insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
+        while insn and insn2 and (insn.mnemonic in call_mnemonics or (is_x86() and insn.mnemonic == "nop")):
+            insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
+        # CONFIG_FRAME_POINTER can put mov rbp, rsp before or after the -ENOSYS return value.
+        if insn and is_x86() and insn.mnemonic == "push" and insn.operands[-1] in ("rbp", "ebp"):
+            insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
+            if insn and insn2 and insn.mnemonic == "mov" and insn.operands in (["rbp", "rsp"], ["ebp", "esp"]):
+                insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
+
+        if insn is None or insn2 is None:
+            return None
+
+        # check if the target system call is disabled
+        is_valid = True
+        if is_x86():
+            if is_x86_64():
+                err = "0xffffffffffffffda"
+            else:
+                err = "0xffffffda"
+            if len(insn.operands) == 2 and insn.operands[-1] == err:
+                while insn2 and (
+                    insn2.mnemonic in ("pop", "leave") or (insn2.mnemonic == "mov" and insn2.operands[-1] in ("rsp", "esp"))
+                ):
+                    insn2 = self.get_insn_pair(insn2.address + len(insn2.opcodes))[0]
+                if insn2 is None:
+                    pass
+                elif insn2.mnemonic == "ret":
+                    is_valid = False
+                elif insn2.mnemonic == "jmp":
+                    try:
+                        insn3 = get_insn(AddressUtil.parse_address(insn2.operands[-1]))
+                        if insn3 and insn3.mnemonic == "ret":
+                            is_valid = False
+                    except (gdb.error, gdb.MemoryError, ValueError):
+                        pass
+        elif is_arm64():
+            if len(insn.operands) == 2 and insn.operands[-1].split()[0] == "#0xffffffffffffffda":
+                is_valid = False
+            elif len(insn.operands) == 3 and insn.operands[-1] == "// #-38":
+                is_valid = False
+        elif is_riscv() or is_ppc():
+            # The COND_SYSCALL of the syscall wrappers (RISC-V v6.6~, PPC v6.1~) is not an alias of sys_ni_syscall,
+            # but a function that returns -ENOSYS between the prologue and the epilogue (frame pointer, ftrace).
+            if is_riscv():
+                enosys = ["a0", "-38"]
+                ret_mnemonic = "ret"
+                frame_mnemonics = ["addi", "sd", "sw", "ld", "lw", "nop"]
+            else:
+                enosys = ["r3", "-38"]
+                ret_mnemonic = "blr"
+                frame_mnemonics = ["stwu", "stdu", "addi", "mflr", "mtlr", "nop"]
+            # the frame pointer saves and restores ra and s0 (9 instructions with -38), and ftrace adds nops
+            try:
+                insns = list(Disasm.gef_disassemble(syscall_function_addr, 16))
+            except (gdb.error, gdb.MemoryError):
+                insns = []
+            found = False
+            for insn in insns:
+                if insn.mnemonic == ret_mnemonic:
+                    is_valid = not found
+                    break
+                if insn.mnemonic == "li" and insn.operands == enosys:
+                    found = True
+                    continue
+                # anything else (e.g., a branch or a load from the arguments) means a real syscall
+                if insn.mnemonic not in frame_mnemonics:
+                    break
+        return symbol, is_valid
+
+    @Cache.cache_until_next(per_inferior=True)
+    def scan_syscall_function_addrs(self, sys_call_table_addr, count, stride):
+        try:
+            data = read_memory(sys_call_table_addr, count * stride)
+            candidates = slice_unpack(data, runtime.current_arch.ptrsize)[::stride // runtime.current_arch.ptrsize]
+        except gdb.MemoryError:
+            candidates = []
+            for i in range(count):
+                try:
+                    addr = sys_call_table_addr + i * stride
+                    candidates.append(read_int_from_memory(addr))
+                except gdb.MemoryError:
+                    break
+
+        function_addrs = []
+        for syscall_function_addr in candidates:
+            if not self.is_plausible_address(syscall_function_addr):
+                break
+            try:
+                if is_arm32():
+                    symbol_addr = syscall_function_addr & ~1
+                else:
+                    symbol_addr = syscall_function_addr
+                symbol = Symbol.format(symbol_addr, missing="NO_SYMBOL")
+            except (gdb.error, gdb.MemoryError):
+                break
+            if "+" in symbol:
+                break
+            if symbol == "<NO_SYMBOL>":
+                insn, insn2 = self.get_insn_pair(syscall_function_addr)
+                if insn is None or insn2 is None:
+                    break
+            function_addrs.append(syscall_function_addr)
+        return tuple(function_addrs)
+
+    @Cache.cache_until_next(per_inferior=True)
+    @switch_to_intel_syntax
+    def parse_syscall_table(self, sys_call_table_addr, stride, indices=None):
+        table = []
+        if indices is None:
+            index_iter = itertools.count()
+        else:
+            index_iter = indices
+        for i in index_iter:
+            addr = sys_call_table_addr + i * stride
+            syscall_function_addr = read_int_from_memory(addr, safe=True)
+            if syscall_function_addr is None:
+                if indices is None:
+                    break
+                continue
+            if not self.is_plausible_address(syscall_function_addr):
+                if indices is None:
+                    break
+                continue
+
+            parsed = self.analyze_syscall_function(syscall_function_addr)
+            if parsed is None:
+                if indices is None:
+                    break
+                continue
+            symbol, is_valid = parsed
+            table.append([i, addr, syscall_function_addr, symbol, is_valid])
+        return table
+
+    @staticmethod
+    def get_filtered_indices(syscall_list, nr_base, filters, x32_in_x64=False):
+        all_indices = []
+        filtered_indices = []
+        for nr, entry in syscall_list.nr_table.items():
+            i = nr - nr_base
+            if x32_in_x64 and 0x4000_0000 + 512 <= nr:
+                i = nr - 0x4000_0000
+            # x86-64 definitions contain both native and x32 numbers.
+            if not 0 <= i < 0x10000:
+                continue
+            all_indices.append(i)
+            if GefUtil.matches_regex(entry.name, filters):
+                filtered_indices.append(i)
+        return tuple(sorted(all_indices)), tuple(sorted(filtered_indices))
