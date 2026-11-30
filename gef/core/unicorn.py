@@ -1318,6 +1318,7 @@ class UnicornEmulator:
 
         def emulate_mmap(self, sysno):
             """Best-effort emulation of an anonymous private mmap (for main_arena expansion)."""
+            self.last_map_error = None
             entry = self.mmap_entry
             if sysno != entry.nr:
                 return False
@@ -1370,8 +1371,11 @@ class UnicornEmulator:
             except Exception:
                 try:
                     self.emu.mem_unmap(map_start, a2)
-                except Exception:
-                    pass
+                except Exception as cleanup_error:
+                    for page in range(map_start & self.page_mask, map_start + a2, self.page_size):
+                        self.mapped.add(page)
+                        self.synthetic_pages.add(page)
+                    self.last_map_error = "mmap rollback failed: {!s}".format(cleanup_error)
                 return False
             for page in range(map_start & self.page_mask, map_start + a2, self.page_size):
                 self.mapped.add(page)
@@ -1418,6 +1422,7 @@ class UnicornEmulator:
 
         def emulate_brk(self, sysno):
             """Best-effort emulation of brk (for main_arena expansion)."""
+            self.last_map_error = None
             entry = self.brk_entry
             if sysno != entry.nr:
                 return False
@@ -1444,6 +1449,32 @@ class UnicornEmulator:
             if abs(new_end - old_end) > self.MAX_SYSCALL_MAPPING_SIZE:
                 return False
             newly_mapped = []
+            newly_unmapped = []
+
+            def rollback_mapped_pages():
+                errors = []
+                for mapped_page in reversed(newly_mapped):
+                    try:
+                        self.emu.mem_unmap(mapped_page, self.page_size)
+                    except Exception as cleanup_error:
+                        errors.append("{:#x}: {!s}".format(mapped_page, cleanup_error))
+                    else:
+                        self.mapped.discard(mapped_page)
+                if errors:
+                    self.last_map_error = "brk rollback failed: {:s}".format("; ".join(errors))
+
+            def restore_unmapped_pages():
+                errors = []
+                for unmapped_page in reversed(newly_unmapped):
+                    try:
+                        self.emu.mem_map(unmapped_page, self.page_size, Permission.ALL)
+                    except Exception as cleanup_error:
+                        errors.append("{:#x}: {!s}".format(unmapped_page, cleanup_error))
+                    else:
+                        self.mapped.add(unmapped_page)
+                if errors:
+                    self.last_map_error = "brk restore failed: {:s}".format("; ".join(errors))
+
             if new_end > old_end:
                 for page in range(old_end, new_end, self.page_size):
                     if page in self.mapped:
@@ -1451,12 +1482,7 @@ class UnicornEmulator:
                     try:
                         self.emu.mem_map(page, self.page_size, Permission.ALL)
                     except Exception:
-                        for mapped_page in reversed(newly_mapped):
-                            try:
-                                self.emu.mem_unmap(mapped_page, self.page_size)
-                            except Exception:
-                                pass
-                            self.mapped.discard(mapped_page)
+                        rollback_mapped_pages()
                         return False
                     self.mapped.add(page)
                     newly_mapped.append(page)
@@ -1467,18 +1493,16 @@ class UnicornEmulator:
                     try:
                         self.emu.mem_unmap(page, self.page_size)
                     except Exception:
+                        restore_unmapped_pages()
                         return False
                     self.mapped.discard(page)
+                    newly_unmapped.append(page)
 
             try:
                 self.emu.reg_write(self.regs[entry.ret_regs[0]], a1)
             except Exception:
-                for mapped_page in reversed(newly_mapped):
-                    try:
-                        self.emu.mem_unmap(mapped_page, self.page_size)
-                    except Exception:
-                        pass
-                    self.mapped.discard(mapped_page)
+                rollback_mapped_pages()
+                restore_unmapped_pages()
                 return False
             if not self.kwargs["quiet"]:
                 gef_print("  --> syscall={:d} (emulated)".format(sysno))

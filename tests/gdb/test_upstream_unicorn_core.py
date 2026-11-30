@@ -154,10 +154,11 @@ class FakeEntry:
 
 
 class FakeSyscallUc:
-    def __init__(self, values, fail_write=False, fail_map_at=None):
+    def __init__(self, values, fail_write=False, fail_map_at=None, fail_unmap=False):
         self.values = values
         self.fail_write = fail_write
         self.fail_map_at = fail_map_at
+        self.fail_unmap = fail_unmap
         self.map_calls = []
         self.unmap_calls = []
 
@@ -178,6 +179,8 @@ class FakeSyscallUc:
 
     def mem_unmap(self, address, size):
         self.unmap_calls.append((address, size))
+        if self.fail_unmap:
+            raise FakeUcError("mem_unmap failed")
 
 
 def make_syscall_emulator(engine):
@@ -248,6 +251,38 @@ try:
     assert engine.unmap_calls == [(0x1000, 0x1000)]
     assert emulator.mapped == set()
     assert emulator.current_brk == 0x1000
+
+    engine = FakeSyscallUc(
+        {0: 0, 1: 0x1000, 2: 7, 3: 0x22, 4: 0xffffffff, 5: 0},
+        fail_write=True,
+        fail_unmap=True,
+    )
+    emulator = make_syscall_emulator(engine)
+    emulator.mmap_entry = FakeEntry(9, 6)
+    assert not emulator.emulate_mmap(9)
+    leaked_page = engine.map_calls[0][0]
+    assert emulator.mapped == {leaked_page}
+    assert emulator.synthetic_pages == {leaked_page}
+    assert "mmap rollback" in emulator.last_map_error
+
+    engine = FakeSyscallUc({0: 0x4000}, fail_map_at=2, fail_unmap=True)
+    emulator = make_syscall_emulator(engine)
+    emulator.brk_entry = FakeEntry(12, 1)
+    assert not emulator.emulate_brk(12)
+    assert emulator.mapped == {0x1000}
+    assert "brk rollback" in emulator.last_map_error
+    assert emulator.current_brk == 0x1000
+
+    engine = FakeSyscallUc({0: 0x1000}, fail_write=True)
+    emulator = make_syscall_emulator(engine)
+    emulator.current_brk = 0x4000
+    emulator.mapped = {0x1000, 0x2000, 0x3000}
+    emulator.brk_entry = FakeEntry(12, 1)
+    assert not emulator.emulate_brk(12)
+    assert emulator.mapped == {0x1000, 0x2000, 0x3000}
+    assert [call[0] for call in engine.unmap_calls] == [0x1000, 0x2000, 0x3000]
+    assert [call[0] for call in engine.map_calls] == [0x3000, 0x2000, 0x1000]
+    assert emulator.current_brk == 0x4000
 finally:
     unicorn_core.ProcessMap.get_process_maps = saved_maps
     unicorn_core.is_64bit = saved_is_64bit
