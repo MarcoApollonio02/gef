@@ -186,7 +186,7 @@ def slice_unpack(data, n):
     elif n == 16:
         return [u128(data[i:i + 16]) for i in range(0, len(data), 16)]
     else:
-        raise
+        raise ValueError("slice_unpack: unsupported size: {!r}".format(n))
 
 
 def align(value, align):

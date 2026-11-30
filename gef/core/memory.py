@@ -891,8 +891,12 @@ def u64(x, s=False):
 @Cache.cache_this_session
 def u128(x):
     """Unpack one oword respecting the current architecture endianness."""
-    upper = struct.unpack("{}Q".format(Endian.endian_str()), x[8:])[0]
-    lower = struct.unpack("{}Q".format(Endian.endian_str()), x[:8])[0]
+    if Endian.is_big_endian():
+        upper = struct.unpack(">Q", x[:8])[0]
+        lower = struct.unpack(">Q", x[8:])[0]
+    else:
+        upper = struct.unpack("<Q", x[8:])[0]
+        lower = struct.unpack("<Q", x[:8])[0]
     return (upper << 64) | lower
 
 
