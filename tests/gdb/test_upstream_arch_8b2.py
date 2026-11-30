@@ -13,6 +13,7 @@ gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
 from gef.arch import hppa, m68k, mips, ppc  # noqa: E402
+from gef.commands.debugging.syscall import SyscallSearchCommand  # noqa: E402
 from gef.core import runtime, syscall  # noqa: E402
 from gef.core.instruction import Instruction  # noqa: E402
 
@@ -29,6 +30,13 @@ def test_hppa64_is_removed_without_removing_hppa32():
     assert all(cls.__name__ != "HPPA64" for cls in runtime.ArchRegistry.all())
     assert runtime.ArchRegistry.find("HPPA64") is None
     assert runtime.ArchRegistry.find("HPPA32") is hppa.HPPA
+
+
+def test_syscall_search_help_does_not_advertise_removed_hppa64():
+    example = SyscallSearchCommand._example_
+    assert "HPPA -m 32" in example
+    assert "HPPA -m 64" not in example
+    assert "hppa64" not in example.lower()
 
 
 def test_hppa_stack_arguments_use_explicit_stack_pointer():
@@ -124,6 +132,7 @@ def test_ppc_encoded_conditions_scv_and_elf_abi_stack_layouts():
 
 try:
     test_hppa64_is_removed_without_removing_hppa32()
+    test_syscall_search_help_does_not_advertise_removed_hppa64()
     test_hppa_stack_arguments_use_explicit_stack_pointer()
     test_m68k_trap_and_floating_point_branch_forms()
     test_mips_compact_branches_and_n32_stack_slots()

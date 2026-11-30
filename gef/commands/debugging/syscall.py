@@ -1141,7 +1141,6 @@ class SyscallSearchCommand(GenericCommand, BufferingOutput):
         '{0:s} -a M68K -m 32      "^writev?"  # m68k',
         '{0:s} -a ALPHA           "^writev?"  # alpha',
         '{0:s} -a HPPA -m 32      "^writev?"  # hppa32',
-        '{0:s} -a HPPA -m 64      "^writev?"  # hppa64',
         '{0:s} -a OR1K            "^writev?"  # or1k',
         '{0:s} -a NIOS2           "^writev?"  # nios2',
         '{0:s} -a MICROBLAZE      "^writev?"  # microblaze',
