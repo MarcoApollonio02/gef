@@ -38072,3 +38072,1442 @@ class KernelSyscall:
             if GefUtil.matches_regex(entry.name, filters):
                 filtered_indices.append(i)
         return tuple(sorted(all_indices)), tuple(sorted(filtered_indices))
+
+
+class KernelPage:
+    """Resolve struct page layouts and convert page, physical, and virtual addresses."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    @Cache.cache_this_session(cache_None=False)
+    def initialize(self):
+        self.meta = []
+
+        # the range of pfn (in kallsyms with KALLSYMS_ALL), which rejects an address out of the page array
+        self.min_pfn = self.max_pfn = None
+        min_low_pfn = Ksym.get_addr("min_low_pfn")
+        max_pfn = Ksym.get_addr("max_pfn")
+        if min_low_pfn and max_pfn:
+            self.min_pfn = read_int_from_memory(min_low_pfn, safe=True)
+            self.max_pfn = read_int_from_memory(max_pfn, safe=True)
+        elif (is_qemu_system() or is_vmware()) and KernelAddressHeuristicFinder.consts():
+            # or the System RAM of iomem, which is not walked on KGDB (too slow) as in KernelLayout.refine_by_iomem
+            root = KernelAddressHeuristicFinder.get_iomem_resource()
+            if root:
+                layout = KernelResourceLayout.get_layout(root, "PCI mem", 0x200)
+                if layout:
+                    resources, _ = KernelResourceLayout.walk(root, layout)
+                    rams = [(start, end) for _, start, end, name, _ in resources if name == "System RAM"]
+                    if rams:
+                        page_size = Kernel.slab_page_size()
+                        self.min_pfn = min(start for start, _ in rams) // page_size
+                        # the end is inclusive
+                        self.max_pfn = (max(end for _, end in rams) + page_size) // page_size
+                        # x86 reserves pfn 0 (min_low_pfn is 0), which the page array still has
+                        if is_x86():
+                            self.min_pfn = 0
+        if self.min_pfn is None or not self.max_pfn or self.max_pfn <= self.min_pfn:
+            self.min_pfn = self.max_pfn = None
+
+        # FLATMEM and SPARSEMEM_VMEMMAP place the page array linearly by PFN
+        if is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+            layout = self.get_linear_page_layout()
+            if layout is None:
+                self.meta.append(("err", "Could not resolve the page array"))
+                return None
+            self.PAGE_SHIFT = Kernel.slab_page_size().bit_length() - 1
+            self.mode = "LINEAR"
+            self.page_base, self.sizeof_struct_page = layout
+            return True
+
+        if KernelAddressHeuristicFinder.consts() is None:
+            self.meta.append(("err", "Failed to resolve kernel version"))
+            return None
+
+        self.PAGE_SHIFT = KernelAddressHeuristicFinder.consts().PAGE_SHIFT
+        self.mode = "VMEMMAP"
+        self.sections_per_root = 1
+        self.NR_MEM_SECTIONS = None
+
+        if is_arm64():
+            configs = Kernel.config().get_configs()
+            if not configs or configs.get("CONFIG_SPARSEMEM_VMEMMAP") != "y":
+                layout = KernelAddressHeuristicFinder.get_arm64_sparsemem()
+                if layout:
+                    for name, value in layout.items():
+                        setattr(self, name, value)
+                    return True
+                if configs and configs.get("CONFIG_SPARSEMEM") == "y":
+                    self.meta.append(("err", "Could not resolve the sparse memory page arrays"))
+                    return None
+
+        if is_x86_64():
+            self.VMEMMAP_START = KernelAddressHeuristicFinder.get_VMEMMAP_START()
+            if self.VMEMMAP_START is None:
+                self.meta.append(("err", "Could not find VMEMMAP_START"))
+                return None
+
+            self.sizeof_struct_page = KernelAddressHeuristicFinder.consts().sizeof_struct_page
+            if self.sizeof_struct_page is None:
+                self.meta.append(("err", "Could not find sizeof(struct page)"))
+                return None
+
+        elif is_x86_32():
+            if KernelAddressHeuristicFinder.consts().CONFIG_FLATMEM:
+                self.mode = "FLATMEM"
+                self.mem_map = KernelAddressHeuristicFinder.consts().mem_map
+                sizeof_struct_page = KernelAddressHeuristicFinder.consts().sizeof_struct_page
+                if sizeof_struct_page is None:
+                    return None
+                self.sizeof_struct_page = sizeof_struct_page
+
+            elif KernelAddressHeuristicFinder.consts().CONFIG_SPARSEMEM:
+                self.mode = "SPARSEMEM"
+                self.mem_section = KernelAddressHeuristicFinder.consts().mem_section
+                sizeof_struct_page = KernelAddressHeuristicFinder.consts().sizeof_struct_page
+                if sizeof_struct_page is None:
+                    return None
+                self.sizeof_struct_page = sizeof_struct_page
+                self.SECTION_HAS_MEM_MAP = KernelAddressHeuristicFinder.consts().SECTION_HAS_MEM_MAP
+                self.sizeof_mem_section = KernelAddressHeuristicFinder.consts().sizeof_mem_section
+                self.SECTIONS_PGSHIFT = KernelAddressHeuristicFinder.consts().SECTIONS_PGSHIFT
+                self.SECTIONS_MASK = KernelAddressHeuristicFinder.consts().SECTIONS_MASK
+                self.SECTION_MAP_MASK = KernelAddressHeuristicFinder.consts().SECTION_MAP_MASK
+                self.PFN_SECTION_SHIFT = KernelAddressHeuristicFinder.consts().PFN_SECTION_SHIFT
+
+            else:
+                self.meta.append(("err", "Could not find mem_map and mem_section"))
+                return None
+
+        elif is_arm64():
+            self.VMEMMAP_START = KernelAddressHeuristicFinder.get_VMEMMAP_START()
+            if self.VMEMMAP_START is None:
+                self.meta.append(("err", "Could not find VMEMMAP_START"))
+                return None
+            # e.g., the linear map is above vmemmap before v5.4
+            self.VMEMMAP_END = KernelAddressHeuristicFinder.get_VMEMMAP_END()
+
+            self.sizeof_struct_page = KernelAddressHeuristicFinder.consts().sizeof_struct_page
+            if self.sizeof_struct_page is None:
+                self.meta.append(("err", "Could not find sizeof(struct page)"))
+                return None
+
+            memstart_addr = KernelAddressHeuristicFinder.consts().memstart_addr
+            if memstart_addr is None:
+                self.meta.append(("err", "Could not find memstart_addr"))
+                return None
+
+            self.memstart_addr = u2i(memstart_addr)
+
+        elif is_arm32():
+            if KernelAddressHeuristicFinder.consts().CONFIG_FLATMEM:
+                self.mode = "FLATMEM"
+                self.mem_map = KernelAddressHeuristicFinder.consts().mem_map
+                sizeof_struct_page = KernelAddressHeuristicFinder.consts().sizeof_struct_page
+                if sizeof_struct_page is None:
+                    self.meta.append(("err", "Could not find sizeof(struct page)"))
+                    return None
+                self.sizeof_struct_page = sizeof_struct_page
+                self.PHYS_PFN_OFFSET = KernelAddressHeuristicFinder.consts().PHYS_PFN_OFFSET
+
+            elif KernelAddressHeuristicFinder.consts().CONFIG_SPARSEMEM:
+                self.mode = "SPARSEMEM"
+                self.mem_section = KernelAddressHeuristicFinder.consts().mem_section
+                sizeof_struct_page = KernelAddressHeuristicFinder.consts().sizeof_struct_page
+                if sizeof_struct_page is None:
+                    self.meta.append(("err", "Could not find sizeof(struct page)"))
+                    return None
+                self.sizeof_struct_page = sizeof_struct_page
+                self.sizeof_mem_section = KernelAddressHeuristicFinder.consts().sizeof_mem_section
+                self.SECTION_HAS_MEM_MAP = KernelAddressHeuristicFinder.consts().SECTION_HAS_MEM_MAP
+                self.SECTIONS_PGSHIFT = KernelAddressHeuristicFinder.consts().SECTIONS_PGSHIFT
+                self.SECTIONS_MASK = KernelAddressHeuristicFinder.consts().SECTIONS_MASK
+                self.SECTION_MAP_MASK = KernelAddressHeuristicFinder.consts().SECTION_MAP_MASK
+                self.PFN_SECTION_SHIFT = KernelAddressHeuristicFinder.consts().PFN_SECTION_SHIFT
+                self.PHYS_PFN_OFFSET = KernelAddressHeuristicFinder.consts().PHYS_PFN_OFFSET
+
+            else:
+                self.meta.append(("err", "Could not find mem_map and mem_section"))
+                return None
+
+        return True
+
+    @staticmethod
+    def get_linear_page_layout():
+        allocator = Kernel.get_slab_type()
+        names = ["kmalloc-8", "kmalloc-16", "kmalloc-32", "kmalloc-64", "kmalloc-128", "kmalloc-256"]
+        # MIPS starts at kmalloc-128 (ARCH_DMA_MINALIGN), and the sheaves of v7.0~ leave few slabs in the lists
+        names += ["kmalloc-512", "kmalloc-1k", "kmalloc-1024", "kmalloc-2k", "kmalloc-2048"]
+        if allocator == "SLUB":
+            resolver = Kernel.slub()
+            if not resolver.initialize():
+                return None
+            caches = resolver.walk_caches(
+                names, list(range(resolver.ncpus)), simple=True, skip_page2virt=True, cpu_sheaves=False
+            )[1:]
+            pages = [page for cache in caches for page, _ in KernelSlub.get_cache_pages(cache)]
+        elif allocator == "SLUB_TINY":
+            resolver = Kernel.slub_tiny()
+            if not resolver.initialize():
+                return None
+            caches = resolver.walk_caches(names, simple=True, skip_page2virt=True)[1:]
+            pages = [page for cache in caches for page in KernelSlubTiny.get_cache_pages(cache)]
+        elif allocator == "SLAB":
+            resolver = Kernel.slab()
+            if not resolver.initialize():
+                return None
+            caches = resolver.walk_caches(names, [], simple=True, skip_page2virt=True)[1:]
+            pages = [page for cache in caches for page in KernelSlab.get_cache_pages(cache)]
+        elif allocator == "SLOB":
+            resolver = Kernel.slob()
+            if not resolver.initialize():
+                return None
+            _, freelists = resolver.walk_caches([], simple=True)
+            pages = [page for page_list in freelists.values() for page in page_list]
+        else:
+            return None
+
+        pairs = set()
+        pagesize = Kernel.slab_page_size()
+        for page in pages:
+            virt = page.get("virt_addr") or page.get("s_mem_base")
+            if not page.get("address") or not virt:
+                continue
+            phys = AddrMap.v2p(virt & -pagesize)
+            if phys is not None:
+                pairs.add((page["address"], phys // pagesize))
+                if len(pairs) >= 32:
+                    break
+
+        best = None
+        for (page1, pfn1), (page2, pfn2) in itertools.combinations(pairs, 2):
+            if pfn1 == pfn2:
+                continue
+            size, remainder = divmod(page2 - page1, pfn2 - pfn1)
+            if remainder or not 24 <= size <= 256 or size % runtime.current_arch.ptrsize:
+                continue
+            base = page1 - pfn1 * size
+            matches = sum(page == base + pfn * size for page, pfn in pairs)
+            if matches >= 2 and (best is None or matches > best[0]):
+                best = (matches, base, size)
+        if best is None:
+            return None
+        return best[1:]
+
+    def get_section_mem_map(self, section_id):
+        limit = self.NR_MEM_SECTIONS
+        if limit is None:
+            limit = KernelAddressHeuristicFinder.consts().NR_MEM_SECTIONS
+        if section_id < 0 or limit is None or section_id >= limit:
+            return None
+        if self.sections_per_root > 1:
+            root = read_int_from_memory(
+                self.mem_section + section_id // self.sections_per_root * runtime.current_arch.ptrsize, safe=True,
+            )
+            if not root:
+                return None
+            section = root + section_id % self.sections_per_root * self.sizeof_mem_section
+        else:
+            section = self.mem_section + section_id * self.sizeof_mem_section
+        encoded = read_int_from_memory(section, safe=True)
+        if encoded is None or not encoded & self.SECTION_HAS_MEM_MAP:
+            return None
+        return encoded & self.SECTION_MAP_MASK
+
+    def page2phys(self, page):
+        if not is_valid_addr(page):
+            return None
+
+        if is_x86_64():
+            delta = page - self.VMEMMAP_START
+            # the vmemmap region is 1TiB, above which the kernel text, modules and fixmap are
+            if delta < 0 or delta >= 1 << 40:
+                return None
+            if delta % self.sizeof_struct_page != 0:
+                return None
+            pfn = delta // self.sizeof_struct_page
+
+        elif is_x86_32():
+            if self.mode == "FLATMEM":
+                delta = page - self.mem_map
+                if delta < 0:
+                    return None
+                if delta % self.sizeof_struct_page != 0:
+                    return None
+                pfn = (delta // self.sizeof_struct_page)
+
+            elif self.mode == "SPARSEMEM":
+                return self.sparse_page2phys(page)
+            else:
+                return None
+
+        elif is_arm64():
+            if self.mode == "SPARSEMEM":
+                return self.sparse_page2phys(page)
+            delta = page - self.VMEMMAP_START
+            if delta < 0:
+                return None
+            if self.VMEMMAP_END is not None and page >= self.VMEMMAP_END:
+                return None
+            if delta % self.sizeof_struct_page != 0:
+                return None
+            memstart_pfn = self.memstart_addr >> self.PAGE_SHIFT
+            pfn = (delta // self.sizeof_struct_page) + memstart_pfn
+
+        elif is_arm32():
+            if self.mode == "FLATMEM":
+                delta = page - self.mem_map
+                if delta < 0:
+                    return None
+                if delta % self.sizeof_struct_page != 0:
+                    return None
+                pfn = (delta // self.sizeof_struct_page) + self.PHYS_PFN_OFFSET
+
+            elif self.mode == "SPARSEMEM":
+                return self.sparse_page2phys(page)
+            else:
+                return None
+
+        elif self.mode == "LINEAR":
+            delta = page - self.page_base
+            if delta < 0 or delta % self.sizeof_struct_page:
+                return None
+            pfn = delta // self.sizeof_struct_page
+
+        else:
+            return None
+
+        if pfn < 0:
+            return None
+        if self.max_pfn is not None and not self.min_pfn <= pfn < self.max_pfn:
+            return None
+        return pfn << self.PAGE_SHIFT
+
+    def sparse_page2phys(self, page):
+        flags = read_int_from_memory(page, safe=True)
+        if flags is None:
+            return None
+        section_id = (flags >> self.SECTIONS_PGSHIFT) & self.SECTIONS_MASK
+        biased_map = self.get_section_mem_map(section_id)
+        if biased_map is None:
+            return None
+        delta = AddressUtil.normalize_address(page - biased_map)
+        pfn, remainder = divmod(delta, self.sizeof_struct_page)
+        if remainder or pfn >> self.PFN_SECTION_SHIFT != section_id:
+            return None
+        return pfn << self.PAGE_SHIFT
+
+    def phys2page(self, phys):
+        if phys < 0:
+            return None
+        if phys & ((1 << self.PAGE_SHIFT) - 1):
+            return None
+
+        pfn = phys >> self.PAGE_SHIFT
+        if self.max_pfn is not None and not self.min_pfn <= pfn < self.max_pfn:
+            return None
+
+        if is_x86_64():
+            # the vmemmap region is 1TiB
+            if pfn * self.sizeof_struct_page >= 1 << 40:
+                return None
+            page = self.VMEMMAP_START + (pfn * self.sizeof_struct_page)
+
+        elif is_x86_32():
+            if self.mode == "FLATMEM":
+                if pfn < 0:
+                    return None
+                page = self.mem_map + (pfn * self.sizeof_struct_page)
+
+            elif self.mode == "SPARSEMEM":
+                biased_map = self.get_section_mem_map(pfn >> self.PFN_SECTION_SHIFT)
+                if biased_map is None:
+                    return None
+                page = AddressUtil.normalize_address(biased_map + pfn * self.sizeof_struct_page)
+            else:
+                return None
+
+        elif is_arm64():
+            if self.mode == "SPARSEMEM":
+                biased_map = self.get_section_mem_map(pfn >> self.PFN_SECTION_SHIFT)
+                if biased_map is None:
+                    return None
+                page = AddressUtil.normalize_address(biased_map + pfn * self.sizeof_struct_page)
+            else:
+                memstart_pfn = self.memstart_addr >> self.PAGE_SHIFT
+                if pfn < memstart_pfn:
+                    return None
+                page = self.VMEMMAP_START + ((pfn - memstart_pfn) * self.sizeof_struct_page)
+                if self.VMEMMAP_END is not None and page >= self.VMEMMAP_END:
+                    return None
+
+        elif is_arm32():
+            if self.mode == "FLATMEM":
+                if pfn < self.PHYS_PFN_OFFSET:
+                    return None
+                page = self.mem_map + ((pfn - self.PHYS_PFN_OFFSET) * self.sizeof_struct_page)
+
+            elif self.mode == "SPARSEMEM":
+                biased_map = self.get_section_mem_map(pfn >> self.PFN_SECTION_SHIFT)
+                if biased_map is None:
+                    return None
+                page = AddressUtil.normalize_address(biased_map + pfn * self.sizeof_struct_page)
+            else:
+                return None
+
+        elif self.mode == "LINEAR":
+            page = AddressUtil.normalize_address(self.page_base + pfn * self.sizeof_struct_page)
+
+        else:
+            return None
+
+        if not is_valid_addr(page):
+            return None
+        return page
+
+    def page2virt(self, page):
+        phys = self.page2phys(page)
+        if phys is None:
+            return None
+        return AddrMap.p2v(phys)
+
+    def virt2page(self, virt):
+        mask = -(1 << self.PAGE_SHIFT)
+        phys = AddrMap.v2p(virt & mask)
+        if phys is None:
+            return None
+        return self.phys2page(phys & mask)
+
+    """
+    struct page { // v4.18~
+        memdesc_flags_t flags;
+        union { ... }; // 5 words (8-byte aligned on v5.1~v5.12 with 64-bit dma_addr_t except x86_32)
+        union {
+            unsigned int page_type;
+            atomic_t _mapcount;
+            unsigned int active; // SLAB (~v6.7)
+            int units; // SLOB (~v6.3)
+        };
+        atomic_t _refcount;
+        ...
+    };
+
+    struct page { // v3.1~v4.17
+        unsigned long flags;
+        union { struct address_space *mapping; atomic_t compound_mapcount; ... };
+        union { pgoff_t index; void *freelist; };
+        union { // 8 bytes
+            unsigned counters; // SLUB
+            unsigned int active; // SLAB
+            struct {
+                union { atomic_t _mapcount; int units; ... }; // SLOB uses units
+                atomic_t _refcount; // _count before v4.6
+            };
+        };
+        union { struct list_head lru; struct { unsigned long compound_head; unsigned char compound_dtor; ... }; ... };
+        union { unsigned long private; struct page *first_page; ... }; // first_page is ~v4.3
+        ...
+    };
+
+    struct page { // ~v3.0
+        unsigned long flags;
+        atomic_t _count;
+        union { atomic_t _mapcount; ... };
+        union { struct { unsigned long private; struct address_space *mapping; }; struct page *first_page; ... };
+        ...
+    };
+    """
+
+    @staticmethod
+    def get_flags_dic():
+        kversion = Kernel.version()
+
+        # PG_uncached, PG_hwpoison, PG_young, PG_idle, PG_arch_2, PG_arch3:
+        # Because it varies depending on the environment, GEF does not support it
+        if kversion < "4.4":
+            # CONFIG_PAGEFLAGS_EXTENDED is y if 64BIT || SPARSEMEM_VMEMMAP || !SPARSEMEM
+            consts = KernelAddressHeuristicFinder.consts()
+            if is_64bit() or consts is None or not consts.CONFIG_SPARSEMEM:
+                flags_dic = {
+                    0x0000_0000_0000_0001: "PG_locked",
+                    0x0000_0000_0000_0002: "PG_error",
+                    0x0000_0000_0000_0004: "PG_referenced",
+                    0x0000_0000_0000_0008: "PG_uptodate",
+                    0x0000_0000_0000_0010: "PG_dirty",
+                    0x0000_0000_0000_0020: "PG_lru",
+                    0x0000_0000_0000_0040: "PG_active",
+                    0x0000_0000_0000_0080: "PG_slab",
+                    0x0000_0000_0000_0100: "PG_owner_priv_1",
+                    0x0000_0000_0000_0200: "PG_arch_1",
+                    0x0000_0000_0000_0400: "PG_reserved",
+                    0x0000_0000_0000_0800: "PG_private",
+                    0x0000_0000_0000_1000: "PG_private_2",
+                    0x0000_0000_0000_2000: "PG_writeback",
+                    0x0000_0000_0000_4000: "PG_head",
+                    0x0000_0000_0000_8000: "PG_tail",
+                    0x0000_0000_0001_0000: "PG_swapcache",
+                    0x0000_0000_0002_0000: "PG_mappedtodisk",
+                    0x0000_0000_0004_0000: "PG_reclaim",
+                    0x0000_0000_0008_0000: "PG_swapbacked",
+                    0x0000_0000_0010_0000: "PG_unevictable",
+                    0x0000_0000_0020_0000: "PG_mlocked", # CONFIG_MMU is always defined
+                }
+            else:
+                flags_dic = {
+                    0x0000_0000_0000_0001: "PG_locked",
+                    0x0000_0000_0000_0002: "PG_error",
+                    0x0000_0000_0000_0004: "PG_referenced",
+                    0x0000_0000_0000_0008: "PG_uptodate",
+                    0x0000_0000_0000_0010: "PG_dirty",
+                    0x0000_0000_0000_0020: "PG_lru",
+                    0x0000_0000_0000_0040: "PG_active",
+                    0x0000_0000_0000_0080: "PG_slab",
+                    0x0000_0000_0000_0100: "PG_owner_priv_1",
+                    0x0000_0000_0000_0200: "PG_arch_1",
+                    0x0000_0000_0000_0400: "PG_reserved",
+                    0x0000_0000_0000_0800: "PG_private",
+                    0x0000_0000_0000_1000: "PG_private_2",
+                    0x0000_0000_0000_2000: "PG_writeback",
+                    0x0000_0000_0000_4000: "PG_compound",
+                    0x0000_0000_0000_8000: "PG_swapcache",
+                    0x0000_0000_0001_0000: "PG_mappedtodisk",
+                    0x0000_0000_0002_0000: "PG_reclaim",
+                    0x0000_0000_0004_0000: "PG_swapbacked",
+                    0x0000_0000_0008_0000: "PG_unevictable",
+                    0x0000_0000_0010_0000: "PG_mlocked", # CONFIG_MMU is always defined
+                }
+        elif "4.4" <= kversion < "4.10":
+            flags_dic = {
+                0x0000_0000_0000_0001: "PG_locked",
+                0x0000_0000_0000_0002: "PG_error",
+                0x0000_0000_0000_0004: "PG_referenced",
+                0x0000_0000_0000_0008: "PG_uptodate",
+                0x0000_0000_0000_0010: "PG_dirty",
+                0x0000_0000_0000_0020: "PG_lru",
+                0x0000_0000_0000_0040: "PG_active",
+                0x0000_0000_0000_0080: "PG_slab",
+                0x0000_0000_0000_0100: "PG_owner_priv_1",
+                0x0000_0000_0000_0200: "PG_arch_1",
+                0x0000_0000_0000_0400: "PG_reserved",
+                0x0000_0000_0000_0800: "PG_private",
+                0x0000_0000_0000_1000: "PG_private_2",
+                0x0000_0000_0000_2000: "PG_writeback",
+                0x0000_0000_0000_4000: "PG_head",
+                0x0000_0000_0000_8000: "PG_swapcache",
+                0x0000_0000_0001_0000: "PG_mappedtodisk",
+                0x0000_0000_0002_0000: "PG_reclaim",
+                0x0000_0000_0004_0000: "PG_swapbacked",
+                0x0000_0000_0008_0000: "PG_unevictable",
+                0x0000_0000_0010_0000: "PG_mlocked", # CONFIG_MMU is always defined
+            }
+        elif "4.10" <= kversion < "4.20":
+            flags_dic = {
+                0x0000_0000_0000_0001: "PG_locked",
+                0x0000_0000_0000_0002: "PG_error",
+                0x0000_0000_0000_0004: "PG_referenced",
+                0x0000_0000_0000_0008: "PG_uptodate",
+                0x0000_0000_0000_0010: "PG_dirty",
+                0x0000_0000_0000_0020: "PG_lru",
+                0x0000_0000_0000_0040: "PG_active",
+                0x0000_0000_0000_0080: "PG_waiters",
+                0x0000_0000_0000_0100: "PG_slab",
+                0x0000_0000_0000_0200: "PG_owner_priv_1",
+                0x0000_0000_0000_0400: "PG_arch_1",
+                0x0000_0000_0000_0800: "PG_reserved",
+                0x0000_0000_0000_1000: "PG_private",
+                0x0000_0000_0000_2000: "PG_private_2",
+                0x0000_0000_0000_4000: "PG_writeback",
+                0x0000_0000_0000_8000: "PG_head",
+                0x0000_0000_0001_0000: "PG_mappedtodisk",
+                0x0000_0000_0002_0000: "PG_reclaim",
+                0x0000_0000_0004_0000: "PG_swapbacked",
+                0x0000_0000_0008_0000: "PG_unevictable",
+                0x0000_0000_0010_0000: "PG_mlocked", # CONFIG_MMU is always defined
+            }
+        elif "4.20" <= kversion < "6.6":
+            flags_dic = {
+                0x0000_0000_0000_0001: "PG_locked",
+                0x0000_0000_0000_0002: "PG_referenced",
+                0x0000_0000_0000_0004: "PG_uptodate",
+                0x0000_0000_0000_0008: "PG_dirty",
+                0x0000_0000_0000_0010: "PG_lru",
+                0x0000_0000_0000_0020: "PG_active",
+                0x0000_0000_0000_0040: "PG_workingset",
+                0x0000_0000_0000_0080: "PG_waiters",
+                0x0000_0000_0000_0100: "PG_error",
+                0x0000_0000_0000_0200: "PG_slab",
+                0x0000_0000_0000_0400: "PG_owner_priv_1",
+                0x0000_0000_0000_0800: "PG_arch_1",
+                0x0000_0000_0000_1000: "PG_reserved",
+                0x0000_0000_0000_2000: "PG_private",
+                0x0000_0000_0000_4000: "PG_private_2",
+                0x0000_0000_0000_8000: "PG_writeback",
+                0x0000_0000_0001_0000: "PG_head",
+                0x0000_0000_0002_0000: "PG_mappedtodisk",
+                0x0000_0000_0004_0000: "PG_reclaim",
+                0x0000_0000_0008_0000: "PG_swapbacked",
+                0x0000_0000_0010_0000: "PG_unevictable",
+                0x0000_0000_0020_0000: "PG_mlocked", # CONFIG_MMU is always defined
+            }
+        elif "6.6" <= kversion < "6.10":
+            flags_dic = {
+                0x0000_0000_0000_0001: "PG_locked",
+                0x0000_0000_0000_0002: "PG_writeback",
+                0x0000_0000_0000_0004: "PG_referenced",
+                0x0000_0000_0000_0008: "PG_uptodate",
+                0x0000_0000_0000_0010: "PG_dirty",
+                0x0000_0000_0000_0020: "PG_lru",
+                0x0000_0000_0000_0040: "PG_head",
+                0x0000_0000_0000_0080: "PG_waiters",
+                0x0000_0000_0000_0100: "PG_active",
+                0x0000_0000_0000_0200: "PG_workingset",
+                0x0000_0000_0000_0400: "PG_error",
+                0x0000_0000_0000_0800: "PG_slab",
+                0x0000_0000_0000_1000: "PG_owner_priv_1",
+                0x0000_0000_0000_2000: "PG_arch_1",
+                0x0000_0000_0000_4000: "PG_reserved",
+                0x0000_0000_0000_8000: "PG_private",
+                0x0000_0000_0001_0000: "PG_private_2",
+                0x0000_0000_0002_0000: "PG_mappedtodisk",
+                0x0000_0000_0004_0000: "PG_reclaim",
+                0x0000_0000_0008_0000: "PG_swapbacked",
+                0x0000_0000_0010_0000: "PG_unevictable",
+                0x0000_0000_0020_0000: "PG_mlocked", # CONFIG_MMU is always defined
+            }
+        elif "6.10" <= kversion < "6.12":
+            flags_dic = {
+                0x0000_0000_0000_0001: "PG_locked",
+                0x0000_0000_0000_0002: "PG_writeback",
+                0x0000_0000_0000_0004: "PG_referenced",
+                0x0000_0000_0000_0008: "PG_uptodate",
+                0x0000_0000_0000_0010: "PG_dirty",
+                0x0000_0000_0000_0020: "PG_lru",
+                0x0000_0000_0000_0040: "PG_head",
+                0x0000_0000_0000_0080: "PG_waiters",
+                0x0000_0000_0000_0100: "PG_active",
+                0x0000_0000_0000_0200: "PG_workingset",
+                0x0000_0000_0000_0400: "PG_error",
+                0x0000_0000_0000_0800: "PG_owner_priv_1",
+                0x0000_0000_0000_1000: "PG_arch_1",
+                0x0000_0000_0000_2000: "PG_reserved",
+                0x0000_0000_0000_4000: "PG_private",
+                0x0000_0000_0000_8000: "PG_private_2",
+                0x0000_0000_0001_0000: "PG_mappedtodisk",
+                0x0000_0000_0002_0000: "PG_reclaim",
+                0x0000_0000_0004_0000: "PG_swapbacked",
+                0x0000_0000_0008_0000: "PG_unevictable",
+                0x0000_0000_0010_0000: "PG_mlocked", # CONFIG_MMU is always defined
+            }
+        elif "6.12" <= kversion < "6.14":
+            flags_dic = {
+                0x0000_0000_0000_0001: "PG_locked",
+                0x0000_0000_0000_0002: "PG_writeback",
+                0x0000_0000_0000_0004: "PG_referenced",
+                0x0000_0000_0000_0008: "PG_uptodate",
+                0x0000_0000_0000_0010: "PG_dirty",
+                0x0000_0000_0000_0020: "PG_lru",
+                0x0000_0000_0000_0040: "PG_head",
+                0x0000_0000_0000_0080: "PG_waiters",
+                0x0000_0000_0000_0100: "PG_active",
+                0x0000_0000_0000_0200: "PG_workingset",
+                0x0000_0000_0000_0400: "PG_owner_priv_1",
+                0x0000_0000_0000_0800: "PG_owner_2",
+                0x0000_0000_0000_1000: "PG_arch_1",
+                0x0000_0000_0000_2000: "PG_reserved",
+                0x0000_0000_0000_4000: "PG_private",
+                0x0000_0000_0000_8000: "PG_private_2",
+                0x0000_0000_0001_0000: "PG_reclaim",
+                0x0000_0000_0002_0000: "PG_swapbacked",
+                0x0000_0000_0004_0000: "PG_unevictable",
+                0x0000_0000_0008_0000: "PG_mlocked", # CONFIG_MMU is always defined
+            }
+        elif "6.14" <= kversion:
+            flags_dic = {
+                0x0000_0000_0000_0001: "PG_locked",
+                0x0000_0000_0000_0002: "PG_writeback",
+                0x0000_0000_0000_0004: "PG_referenced",
+                0x0000_0000_0000_0008: "PG_uptodate",
+                0x0000_0000_0000_0010: "PG_dirty",
+                0x0000_0000_0000_0020: "PG_lru",
+                0x0000_0000_0000_0040: "PG_head",
+                0x0000_0000_0000_0080: "PG_waiters",
+                0x0000_0000_0000_0100: "PG_active",
+                0x0000_0000_0000_0200: "PG_workingset",
+                0x0000_0000_0000_0400: "PG_owner_priv_1",
+                0x0000_0000_0000_0800: "PG_owner_2",
+                0x0000_0000_0000_1000: "PG_arch_1",
+                0x0000_0000_0000_2000: "PG_reserved",
+                0x0000_0000_0000_4000: "PG_private",
+                0x0000_0000_0000_8000: "PG_private_2",
+                0x0000_0000_0001_0000: "PG_reclaim",
+                0x0000_0000_0002_0000: "PG_swapbacked",
+                0x0000_0000_0004_0000: "PG_unevictable",
+                0x0000_0000_0008_0000: "PG_dropbehind",
+                0x0000_0000_0010_0000: "PG_mlocked", # CONFIG_MMU is always defined
+            }
+        return flags_dic
+
+    @staticmethod
+    def has_flag(flags_value, name):
+        return any(flags_value & k for k, v in KernelPage.get_flags_dic().items() if v == name)
+
+    @staticmethod
+    def get_flags_str(flags_value):
+        flags, _ = GefUtil.flags_to_names(flags_value, KernelPage.get_flags_dic())
+
+        flags_str = "|".join(flags)
+        if flags_str == "":
+            flags_str = "none"
+        return flags_str
+
+    @staticmethod
+    def get_pagetype_str(flags_value):
+        kversion = Kernel.version()
+        if kversion < "4.18":
+            # _mapcount itself is PAGE_*_MAPCOUNT_VALUE
+            flags_dic = {
+                -128: "PG_buddy",
+                -256: "PG_balloon", # 3.18~
+                -512: "PG_kmemcg", # 4.8~
+            }
+            return flags_dic.get(u2i(flags_value, 32), "none")
+        elif "4.18" <= kversion < "5.1":
+            flags_dic = {
+                0x0000_0080: "PG_buddy",
+                0x0000_0100: "PG_balloon",
+                0x0000_0200: "PG_kmemcg",
+                0x0000_0400: "PG_table",
+            }
+        elif "5.1" <= kversion < "5.3":
+            flags_dic = {
+                0x0000_0080: "PG_buddy",
+                0x0000_0100: "PG_offline",
+                0x0000_0200: "PG_kmemcg",
+                0x0000_0400: "PG_table",
+            }
+        elif "5.3" <= kversion < "5.11":
+            flags_dic = {
+                0x0000_0080: "PG_buddy",
+                0x0000_0100: "PG_offline",
+                0x0000_0200: "PG_kmemcg",
+                0x0000_0400: "PG_table",
+                0x0000_0800: "PG_guard",
+            }
+        elif "5.11" <= kversion < "6.9":
+            flags_dic = {
+                0x0000_0080: "PG_buddy",
+                0x0000_0100: "PG_offline",
+                0x0000_0200: "PG_table",
+                0x0000_0400: "PG_guard",
+                0x0000_0800: "PG_hugetlb", # backported to 6.6.y
+            }
+        elif "6.9" <= kversion < "6.10":
+            flags_dic = {
+                0x0000_0080: "PG_buddy",
+                0x0000_0100: "PG_offline",
+                0x0000_0200: "PG_table",
+                0x0000_0400: "PG_guard",
+                0x0000_0800: "PG_hugetlb",
+            }
+        elif "6.10" <= kversion < "6.11":
+            flags_dic = {
+                0x0000_0080: "PG_buddy",
+                0x0000_0100: "PG_offline",
+                0x0000_0200: "PG_table",
+                0x0000_0400: "PG_guard",
+                0x0000_0800: "PG_hugetlb",
+                0x0000_1000: "PG_slab",
+            }
+        elif "6.11" <= kversion < "6.12":
+            flags_dic = {
+                0x4000_0000: "PG_buddy",
+                0x2000_0000: "PG_offline",
+                0x1000_0000: "PG_table",
+                0x0800_0000: "PG_guard",
+                0x0400_0000: "PG_hugetlb",
+                0x0200_0000: "PG_slab",
+                0x0100_0000: "PG_zsmalloc",
+            }
+        elif "6.12" <= kversion:
+            flags_dic = {
+                0xf0: "PGTY_buddy",
+                0xf1: "PGTY_offline",
+                0xf2: "PGTY_table",
+                0xf3: "PGTY_guard",
+                0xf4: "PGTY_hugetlb",
+                0xf5: "PGTY_slab",
+                0xf6: "PGTY_zsmalloc",
+                0xf7: "PGTY_unaccepted",
+                0xf8: "PGTY_large_kmalloc", # 6.15~
+            }
+
+        if kversion < "6.12":
+            flags, _ = GefUtil.flags_to_names(~flags_value, flags_dic)
+            flags_str = "|".join(flags)
+            if flags_str == "":
+                flags_str = "none"
+        else:
+            type_value = (flags_value >> 24) & 0xff
+            flags_str = flags_dic.get(type_value, "none")
+        return flags_str
+
+    @staticmethod
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def get_sizeof_struct_page():
+        size = GefUtil.sizeof("page")
+        if size is None:
+            consts = KernelAddressHeuristicFinder.consts()
+            if consts is not None:
+                size = consts.sizeof_struct_page
+        return size
+
+    @staticmethod
+    def get_union_offset():
+        for member in ("compound_head", "compound_info"):
+            offset = GefUtil.offsetof("page", member)
+            if offset:
+                return offset
+
+        # A 64-bit dma_addr_t (e.g., ARM LPAE) aligns the first union to 8 on v5.1~v5.12, except x86_32.
+        # Since stable kernels backported its replacement with unsigned long[2], the data decides it, not the version.
+        ptrsize = runtime.current_arch.ptrsize
+        if ptrsize == 8 or is_x86_32():
+            return ptrsize
+        ret = Kernel.get_page_virt_pair()
+        sizeof_struct_page = KernelPage.get_sizeof_struct_page()
+        if not ret or not sizeof_struct_page:
+            return ptrsize
+        # The padding before the union is never written, but the first word of the union usually is.
+        written = set()
+        for i in range(-16, 17):
+            for offset in (4, 8):
+                if read_int32_from_memory(ret[0] + sizeof_struct_page * i + offset, safe=True):
+                    written.add(offset)
+        if written == {8}:
+            return 8
+        return ptrsize
+
+    @staticmethod
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def get_page_layout():
+        kversion = Kernel.version()
+        if kversion is None:
+            return None
+
+        ptrsize = runtime.current_arch.ptrsize
+        layout = {}
+        if kversion < "3.1":
+            layout.update(refcount=ptrsize, mapcount=ptrsize + 4, private=ptrsize + 8, mapping=ptrsize * 2 + 8)
+            layout.update(first_page=ptrsize + 8, lru=ptrsize * 4 + 8)
+        elif kversion < "4.18":
+            layout.update(mapping=ptrsize, mapcount=ptrsize * 3, refcount=ptrsize * 3 + 4, private=ptrsize * 5 + 8)
+            layout["lru"] = ptrsize * 3 + 8
+            if kversion < "4.4":
+                layout["first_page"] = ptrsize * 5 + 8
+            else:
+                layout.update(compound_head=ptrsize * 3 + 8, compound_dtor=ptrsize * 4 + 8)
+            if kversion >= "4.5":
+                layout["entire_mapcount"] = (1, ptrsize) # page[1].compound_mapcount
+        else:
+            union = KernelPage.get_union_offset()
+            mapcount = union + align(ptrsize * 5, union)
+            layout.update(lru=union, compound_head=union, mapping=union + ptrsize * 2, private=union + ptrsize * 4)
+            layout.update(mapcount=mapcount, refcount=mapcount + 4)
+            # (index of struct page, offset) of compound_mapcount (~v6.2) or folio->_entire_mapcount (v6.3~)
+            if kversion < "6.6":
+                layout["compound_dtor"] = union + ptrsize
+                layout["entire_mapcount"] = (1, union + ptrsize + 4)
+            elif kversion < "6.10":
+                layout["entire_mapcount"] = (1, ptrsize * 3)
+            elif kversion < "6.15":
+                layout["entire_mapcount"] = (1, ptrsize * 2 + 4)
+            elif ptrsize == 8:
+                layout["entire_mapcount"] = (1, ptrsize * 2 + 8)
+            else:
+                layout["entire_mapcount"] = (2, ptrsize * 4)
+        return layout
+
+    @staticmethod
+    def decode_compound_info(page_addr, compound_info):
+        # Old encoding: compound_info == head_page | 1
+        head_page = AddressUtil.normalize_address(compound_info - 1)
+        if head_page < page_addr and is_valid_addr(head_page):
+            return head_page
+
+        # New encoding: compound_info == mask | 1
+        head_page = page_addr & compound_info
+        if head_page != page_addr and is_valid_addr(head_page):
+            return head_page
+        return None
+
+    @staticmethod
+    def get_head_page(page_addr):
+        layout = KernelPage.get_page_layout()
+        flags = read_int_from_memory(page_addr)
+
+        # ~v4.3: PG_tail (or PG_compound with PG_reclaim) and page->first_page
+        if "first_page" in layout:
+            is_tail = KernelPage.has_flag(flags, "PG_tail")
+            if KernelPage.has_flag(flags, "PG_compound"):
+                is_tail = KernelPage.has_flag(flags, "PG_reclaim")
+            if not is_tail:
+                return page_addr
+            head_page = read_int_from_memory(page_addr + layout["first_page"])
+            if head_page < page_addr and is_valid_addr(head_page):
+                return head_page
+            return None
+
+        compound_info = read_int_from_memory(page_addr + layout["compound_head"])
+        if compound_info & 1:
+            return KernelPage.decode_compound_info(page_addr, compound_info)
+
+        # HugeTLB vmemmap optimization (v5.18~v7.0) maps the struct pages of tail pages to those of the head page,
+        # so a tail page may look like a head page. The next struct page has the true link (page_fixed_fake_head).
+        if KernelPage.has_flag(flags, "PG_head") and KernelPage.get_sizeof_struct_page():
+            next_page = page_addr + KernelPage.get_sizeof_struct_page()
+            next_info = read_int_from_memory(next_page + layout["compound_head"], safe=True)
+            if next_info and next_info & 1:
+                head_page = KernelPage.decode_compound_info(next_page, next_info)
+                if head_page is not None and head_page < page_addr:
+                    return head_page
+        return page_addr
+
+    @staticmethod
+    def get_pfn(page, page_shift):
+        """Return the page frame number of the struct page `page`, or None."""
+        if not is_valid_addr(page):
+            return None
+        phys = Kernel.page2phys(page)
+        if phys is None:
+            return None
+        return phys >> page_shift
+
+    @staticmethod
+    def get_folio_order(folio, sizeof_struct_page):
+        """Return folio_order() of the struct folio (= the head struct page) `folio`."""
+        # folio_order(): a large folio keeps its order in the low byte of _flags_1 (the flags of page[1])
+        if not KernelPage.has_flag(read_int_from_memory(folio), "PG_head"):
+            return 0
+        return read_int_from_memory(folio + sizeof_struct_page) & 0xff
+
+    @staticmethod
+    def get_direct_map_virt(page, phys):
+        """Return the virtual address of the physical address `phys` of the struct page `page`, or None."""
+        # the same resolution as buddy-dump: physmap + phys, or page2virt when it falls outside the direct map
+        if is_riscv():
+            return Kernel.page2virt(page)
+        consts = KernelAddressHeuristicFinder.consts()
+        page_offset = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
+        if is_arm64():
+            physmap = consts.physmap_base
+        elif is_arm32():
+            phys_offset = consts.PHYS_OFFSET
+            if page_offset is None or phys_offset is None:
+                physmap = None
+            else:
+                physmap = page_offset - phys_offset
+        else:
+            physmap = page_offset
+        if physmap is not None:
+            # check the range before normalizing, or a 32-bit PA of 4 GiB or more wraps into the direct map
+            virt = physmap + phys
+            page_offset_end = KernelAddressHeuristicFinder.get_PAGE_OFFSET_END()
+            if page_offset is None or page_offset_end is None:
+                return AddressUtil.normalize_address(virt)
+            if page_offset <= virt < page_offset_end:
+                return virt
+        return Kernel.page2virt(page)
+
+    @staticmethod
+    def get_slot6_kind(slot6_raw):
+        slot6_s32 = u2i(slot6_raw, 32)
+        kversion = Kernel.version()
+
+        if kversion >= "6.12":
+            pgty_mapcount_underflow_shifted = u2i(0xff << 24, 32)
+            has_type = slot6_s32 < pgty_mapcount_underflow_shifted
+        elif  kversion >= "6.11":
+            page_mapcount_reserve = u2i(0xffff0000, 32)
+            has_type = slot6_s32 < page_mapcount_reserve
+        elif kversion >= "4.18":
+            page_mapcount_reserve = -128
+            has_type = slot6_s32 < page_mapcount_reserve
+        else:
+            # PAGE_BUDDY_MAPCOUNT_VALUE, PAGE_BALLOON_MAPCOUNT_VALUE, PAGE_KMEMCG_MAPCOUNT_VALUE
+            has_type = slot6_s32 in (-128, -256, -512)
+
+        if has_type:
+            return "type"
+        return "mapcount"
+
+    @staticmethod
+    def get_userspace_mapcount_info(page_addr, head_page, slot6_raw, slot6_kind):
+        # the same as page_mapcount() (~v6.10) or folio_precise_page_mapcount() (v6.11~)
+        layout = KernelPage.get_page_layout()
+        kversion = Kernel.version()
+
+        head_flags = read_int_from_memory(head_page)
+        is_compound = head_page != page_addr
+        is_compound |= KernelPage.has_flag(head_flags, "PG_head") or KernelPage.has_flag(head_flags, "PG_compound")
+        if slot6_kind == "slab":
+            return None, None, None
+        if slot6_kind == "type" and (not is_compound or "slab" in KernelPage.get_pagetype_str(slot6_raw)):
+            return None, None, None
+
+        mapcount_raw = read_int32_from_memory(page_addr + layout["mapcount"])
+        if slot6_kind == "type" and head_page == page_addr:
+            mapcount = 0 # page_type of a large folio (e.g., hugetlb)
+        else:
+            # Defensive clamp. In normal cases, _mapcount raw starts at -1,
+            # so decoded mapcount should never be negative.
+            mapcount = max(u2i(mapcount_raw, 32) + 1, 0)
+
+        sizeof_struct_page = KernelPage.get_sizeof_struct_page()
+        if not is_compound or "entire_mapcount" not in layout or not sizeof_struct_page:
+            return mapcount_raw, None, mapcount
+
+        second_page = head_page + sizeof_struct_page
+        if "4.8" <= kversion < "6.2":
+            # file THP counts its PMD mappings in page->_mapcount; PageAnon(), PageHuge() (HUGETLB_PAGE_DTOR)
+            is_anon = read_int_from_memory(head_page + layout["mapping"]) & 1
+            # unsigned char (v4.18~), unsigned int (64-bit) or unsigned short (32-bit) compound_dtor
+            if kversion >= "4.18":
+                compound_dtor = read_int8_from_memory(second_page + layout["compound_dtor"])
+            elif is_64bit():
+                compound_dtor = read_int32_from_memory(second_page + layout["compound_dtor"])
+            else:
+                compound_dtor = read_int16_from_memory(second_page + layout["compound_dtor"])
+            is_hugetlb = compound_dtor == 2
+            if not is_anon and not (is_hugetlb and Ksym.get_addr("hugetlb_fault")):
+                return mapcount_raw, None, mapcount
+
+        index, offset = layout["entire_mapcount"]
+        if index == 2 and read_int_from_memory(second_page) & 0xff == 1:
+            entire_mapcount = 0 # an order-1 folio has no page[2] on 32-bit (v6.15~)
+        else:
+            entire_mapcount = u2i(read_int32_from_memory(head_page + sizeof_struct_page * index + offset), 32) + 1
+        mapcount += entire_mapcount
+        if "4.5" <= kversion < "6.2":
+            # PageDoubleMap() adds one to each _mapcount of the PMD-mapped THP that is also mapped by PTEs
+            if kversion < "5.10":
+                pg_double_map = "PG_private_2"
+            else:
+                pg_double_map = "PG_workingset"
+            if KernelPage.has_flag(read_int_from_memory(second_page), pg_double_map):
+                mapcount -= 1
+        return mapcount_raw, entire_mapcount, max(mapcount, 0)
+
+    @staticmethod
+    def is_buddy_free(slot6_raw, slot6_kind):
+        if slot6_kind != "type":
+            return False
+        kversion = Kernel.version()
+        if kversion < "4.18":
+            return u2i(slot6_raw, 32) == -128
+        if "4.18" <= kversion < "6.11":
+            return bool((~slot6_raw) & 0x0000_0080)
+        if "6.11" <= kversion < "6.12":
+            return bool((~slot6_raw) & 0x4000_0000)
+        if "6.12" <= kversion:
+            return ((slot6_raw >> 24) & 0xff) == 0xf0
+        return False
+
+    @staticmethod
+    def get_page_info(page_addr):
+        """Return the decoded fields of the struct page `page_addr` as a dict, or None if its compound head
+        page cannot be resolved. The fields except `head_page` and `is_tailpage` are read from the head page."""
+        layout = KernelPage.get_page_layout()
+        if layout is None:
+            return None
+        info_page_addr = KernelPage.get_head_page(page_addr)
+        if info_page_addr is None:
+            return None
+        is_tailpage = info_page_addr != page_addr
+
+        flags = read_int_from_memory(info_page_addr)
+        slot6_raw = read_int32_from_memory(info_page_addr + layout["mapcount"])
+        slot6_kind = KernelPage.get_slot6_kind(slot6_raw)
+        # SLUB's counters (~v4.17), SLAB's active and SLOB's units share _mapcount, and PG_slab is a page flag until v6.10
+        if KernelPage.has_flag(flags, "PG_slab"):
+            slot6_kind = "slab"
+        mapcount_raw, entire_mapcount, userspace_mapcount = KernelPage.get_userspace_mapcount_info(
+            page_addr, info_page_addr, slot6_raw, slot6_kind,
+        )
+        refcount = read_int32_from_memory(info_page_addr + layout["refcount"])
+        buddy_free = KernelPage.is_buddy_free(slot6_raw, slot6_kind)
+        return {
+            "head_page": info_page_addr, "is_tailpage": is_tailpage, "flags": flags,
+            "slot6_raw": slot6_raw, "slot6_kind": slot6_kind, "mapcount_raw": mapcount_raw,
+            "entire_mapcount": entire_mapcount, "userspace_mapcount": userspace_mapcount,
+            "refcount": refcount, "in_buddy_list": buddy_free,
+        }
+
+
+class KernelSlabVirtual:
+    """Resolve the layout of CONFIG_SLAB_VIRTUAL and convert slab-virtual addresses."""
+
+    MAX_VMEMMAP_SCAN = 0x10000
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def has_valid_layout(self):
+        """Return whether the resolved slab-virtual geometry is usable."""
+        return (
+            getattr(self, "slab_meta_entry_size", 0) > 0
+            and getattr(self, "PAGE_SHIFT", 0) > 0
+            and getattr(self, "SLAB_BASE_ADDR", 0) < getattr(self, "SLAB_DATA_BASE_ADDR", 0)
+            and getattr(self, "SLAB_DATA_BASE_ADDR", 0) < getattr(self, "SLAB_END_ADDR", 0)
+        )
+
+    @Cache.cache_this_session(cache_None=False)
+    def initialize(self):
+        self.meta = []
+
+        self.PAGE_SHIFT = 12
+        P4D_SHIFT = 39
+
+        self.SLAB_BASE_ADDR = (-3 << P4D_SHIFT) & 0xffff_ffff_ffff_ffff
+        self.meta.append(("info", "SLAB_BASE_ADDR: {:#x}".format(self.SLAB_BASE_ADDR)))
+
+        self.SLAB_END_ADDR = self.SLAB_BASE_ADDR + (1 << P4D_SHIFT)
+        self.meta.append(("info", "SLAB_END_ADDR: {:#x}".format(self.SLAB_END_ADDR)))
+
+        SLAB_VPAGES = (self.SLAB_END_ADDR - self.SLAB_BASE_ADDR) >> self.PAGE_SHIFT
+        self.meta.append(("info", "SLAB_VPAGES: {:#x}".format(SLAB_VPAGES)))
+
+        self.sizeof_struct_page = 0x40
+
+        kversion = Kernel.version()
+
+        def align_kernel(x, alignment_size):
+            mask = alignment_size - 1
+            return (x + mask) & (mask ^ 0xffff_ffff_ffff_ffff)
+
+        # size of a single slab meta unit, SLAB_META_SIZE
+        if kversion < "6.1.56":
+            # branch: slub-virtual-v6.1, slub-virtual-v6.1-lts
+            # include/linux/slab.h
+            STRUCT_SLAB_SIZE = 24 * runtime.current_arch.ptrsize
+            self.SLAB_META_SIZE = align_kernel(SLAB_VPAGES * STRUCT_SLAB_SIZE, 1 << self.PAGE_SHIFT)
+            # mm/slub.c
+            self.slab_meta_entry_size = STRUCT_SLAB_SIZE
+        elif "6.1.56" <= kversion < "6.6":
+            # branch: mitigations-v6.1.56
+            # arch/x86/include/asm/pgtable_64_types.h
+            STRUCT_SLAB_SIZE = 32 * runtime.current_arch.ptrsize
+            self.SLAB_META_SIZE = align_kernel(SLAB_VPAGES * STRUCT_SLAB_SIZE, 1 << self.PAGE_SHIFT)
+            # mm/slab.h
+            """
+            gef> dt slab
+            struct slab {
+                /* offset | size   */
+                /* 0x0000 | 0x0008 */    struct slab * compound_slab_head;
+                /* 0x0008 | 0x0008 */    struct folio * backing_folio;
+                /* 0x0010 | 0x0004 */    struct kmem_cache_order_objects oo;
+                /* 0x0014 | 0x0004 */    spinlock_t slab_lists_lock;
+                /* 0x0018 | 0x0010 */    struct list_head flush_list_elem;
+                /* 0x0028 | 0x0008 */    unsigned long align_mask;
+                /* 0x0030 | 0x0004 */    atomic_t pinstate;
+                /* 0x0038 | 0x0010 */    union {...} ;
+                /* 0x0048 | 0x0008 */    struct kmem_cache * slab_cache;
+                /* 0x0050 | 0x0010 */    struct {...} ;
+                /* 0x0060 | 0x0004 */    unsigned int __unused;
+                /* 0x0068 | 0x0008 */    unsigned long memcg_data;
+            } // total: 0x70 bytes
+            gef>
+            """
+            self.slab_meta_entry_size = 0x70 # sizeof(struct slab)
+        elif "6.6" <= kversion < "6.12":
+            # branch: slub-virtual-v6.6
+            # arch/x86/include/asm/pgtable_64_types.h
+            STRUCT_VIRTUAL_SLAB_SIZE = 32 * runtime.current_arch.ptrsize
+            self.SLAB_META_SIZE = align_kernel(SLAB_VPAGES * STRUCT_VIRTUAL_SLAB_SIZE, 1 << self.PAGE_SHIFT)
+            # mm/slab.h
+            """
+            gef> dt slab
+            struct slab {
+                /* offset | size   */
+                /* 0x0000 | 0x0008 */    union {...} ;
+                /* 0x0008 | 0x0008 */    struct kmem_cache * slab_cache;
+                /* 0x0010 | 0x0020 */    union {...} ;
+                /* 0x0030 | 0x0004 */    struct kmem_cache_order_objects oo;
+                /* 0x0034 | 0x0004 */    union {...} ;
+                /* 0x0038 | 0x0008 */    unsigned long memcg_data;
+            } // total: 0x40 bytes
+            gef> dt virtual_slab
+            struct virtual_slab {
+                /* offset | size   */
+                /* 0x0000 | 0x0040 */    struct slab slab;
+                /* 0x0040 | 0x0008 */    struct virtual_slab * compound_slab_head;
+                /* 0x0048 | 0x0008 */    unsigned long align_mask;
+            } // total: 0x50 bytes
+            gef>
+            """
+            self.slab_meta_entry_size = 0x50 # sizeof(struct virtual_slab)
+        else: # 6.12~
+            # branch: mitigations-next (linux-6.12 base)
+            # arch/x86/include/asm/pgtable_64_types.h
+            STRUCT_SLAB_SIZE = 32 * runtime.current_arch.ptrsize
+            self.SLAB_META_SIZE = align_kernel(SLAB_VPAGES * STRUCT_SLAB_SIZE, 1 << self.PAGE_SHIFT)
+            # mm/slab.h
+            """
+            gef> dt slab
+            struct slab {
+                /* offset | size   */
+                /* 0x0000 | 0x0008 */    struct slab * compound_slab_head;
+                /* 0x0008 | 0x0008 */    struct folio * backing_folio;
+                /* 0x0010 | 0x0004 */    struct kmem_cache_order_objects oo;
+                /* 0x0018 | 0x0010 */    struct list_head flush_list_elem;
+                /* 0x0028 | 0x0008 */    unsigned long align_mask;
+                /* 0x0030 | 0x0004 */    spinlock_t slab_lock;
+                /* 0x0038 | 0x0008 */    struct kmem_cache * slab_cache;
+                /* 0x0040 | 0x0020 */    union {...} ;
+                /* 0x0060 | 0x0008 */    unsigned long obj_exts;
+            } // total: 0x70 bytes
+            gef>
+            """
+            self.slab_meta_entry_size = 0x70 # sizeof(struct slab)
+
+        self.meta.append(("info", "SLAB_META_SIZE: {:#x}".format(self.SLAB_META_SIZE)))
+
+        # offsetof(slab, compound_slab_head)         if kernel != 6.6
+        # offsetof(virtual_slab, compound_slab_head) if kernel == 6.6
+        # offsetof(slab, backing_folio)
+        if kversion < "6.6" or "6.12" <= kversion:
+            self.slab_offset_compound_slab_head = 0
+            self.slab_offset_backing_folio = runtime.current_arch.ptrsize
+        else: # 6.6
+            self.slab_offset_compound_slab_head = runtime.current_arch.ptrsize * 8
+            self.slab_offset_backing_folio = 0
+
+        if "6.6" <= kversion < "6.12":
+            slab_type = "virtual_slab"
+        else:
+            slab_type = "slab"
+        for candidate in ("virtual_slab", "slab"):
+            if GefUtil.offsetof(candidate, "compound_slab_head") is not None:
+                slab_type = candidate
+                break
+        page_size = GefUtil.sizeof("struct page")
+        entry_size = GefUtil.sizeof("struct " + slab_type)
+        compound = GefUtil.offsetof(slab_type, "compound_slab_head")
+        backing = GefUtil.offsetof("slab", "backing_folio")
+        if entry_size is not None and (compound is None or backing is None):
+            self.meta.append(("err", "Unsupported slab-virtual layout in the loaded debug information"))
+            return None
+        if page_size is not None:
+            self.sizeof_struct_page = page_size
+        if entry_size is not None:
+            # v6.1~v6.1.55 places the slab meta at intervals of STRUCT_SLAB_SIZE, not sizeof(struct slab)
+            if "6.1.56" <= kversion:
+                self.slab_meta_entry_size = entry_size
+            self.slab_offset_compound_slab_head = compound
+            self.slab_offset_backing_folio = backing
+        if kversion < "6.1.56":
+            branch = "slub-virtual-v6.1"
+        elif kversion < "6.6":
+            branch = "mitigations-v6.1.56"
+        elif kversion < "6.12":
+            branch = "slub-virtual-v6.6"
+        else:
+            branch = "mitigations-next (v6.12)"
+        if entry_size is not None:
+            field_source = "debug information"
+        else:
+            field_source = "branch constants"
+        self.layout_source = "{:s}; fields: {:s}; reservation: branch constants".format(branch, field_source)
+        self.meta.append(("info", "layout: " + self.layout_source))
+        self.meta.append(("info", "sizeof(struct page): {:#x}".format(self.sizeof_struct_page)))
+        self.meta.append(("info", "single slab meta size: {:#x}".format(self.slab_meta_entry_size)))
+        self.meta.append(("info", "offsetof({:s}, compound_slab_head): {:#x}".format(
+            slab_type, self.slab_offset_compound_slab_head,
+        )))
+        self.meta.append(("info", "offsetof(slab, backing_folio): {:#x}".format(self.slab_offset_backing_folio)))
+
+        self.SLAB_DATA_BASE_ADDR = self.SLAB_BASE_ADDR + self.SLAB_META_SIZE
+        self.meta.append(("info", "SLAB_DATA_BASE_ADDR: {:#x}".format(self.SLAB_DATA_BASE_ADDR)))
+
+        return True
+
+    def is_slab_virtual_meta(self, slab):
+        return slab in range(self.SLAB_BASE_ADDR, self.SLAB_DATA_BASE_ADDR)
+
+    def is_slab_virtual_addr(self, address): # for developer
+        return address in range(self.SLAB_DATA_BASE_ADDR, self.SLAB_END_ADDR)
+
+    def slab_to_virt(self, slab):
+        """Convert slab-meta (aka slab-virtual) into virt (aka slab-data).
+        Return (virt, [(level, message), ...]), where virt is None on an error."""
+        if not self.has_valid_layout():
+            return None, [("err", "Invalid slab layout")]
+        if not is_valid_addr(slab):
+            return None, [("err", "Memory Error")]
+
+        if not self.is_slab_virtual_meta(slab):
+            return None, [("err", "Address is not in valid range")]
+
+        kversion = Kernel.version()
+        if kversion < "6.1.56":
+            slab_base = slab_data_base = self.SLAB_BASE_ADDR
+        else:
+            slab_base = self.SLAB_BASE_ADDR
+            slab_data_base = self.SLAB_DATA_BASE_ADDR
+
+        slab_idx, is_not_aligned = divmod(slab - slab_base, self.slab_meta_entry_size)
+        messages = []
+        if is_not_aligned:
+            messages.append(("warn", "Address is not aligned for the size of slab ({:#x})".format(self.slab_meta_entry_size)))
+        return slab_data_base + (1 << self.PAGE_SHIFT) * slab_idx, messages
+
+    def virt_to_slab(self, virt):
+        """Convert virt (aka slab-data) into slab (aka slab-meta or slab-virtual).
+        Return (slab, [(level, message), ...]), where slab is None on an error."""
+        if not self.has_valid_layout():
+            return None, [("err", "Invalid slab layout")]
+        if not is_valid_addr(virt):
+            return None, [("err", "Memory error")]
+
+        if not self.is_slab_virtual_addr(virt):
+            return None, [("err", "Address is not slab address")]
+
+        messages = []
+        if virt & 0xfff:
+            messages.append(("warn", "Address is NOT aligned"))
+
+        kversion = Kernel.version()
+        if kversion < "6.1.56":
+            slab_base = slab_data_base = self.SLAB_BASE_ADDR
+        else:
+            slab_base = self.SLAB_BASE_ADDR
+            slab_data_base = self.SLAB_DATA_BASE_ADDR
+
+        slab_idx = (virt - slab_data_base) >> self.PAGE_SHIFT
+        slab = slab_base + slab_idx * self.slab_meta_entry_size
+        return read_int_from_memory(slab + self.slab_offset_compound_slab_head), messages # s->compound_head
+
+    def slab_to_page(self, slab):
+        """Convert slab (aka slab-meta) into page (aka backing_folio).
+        Return (page, [(level, message), ...]), where page is None on an error."""
+        if not self.has_valid_layout():
+            return None, [("err", "Invalid slab layout")]
+        if not is_valid_addr(slab):
+            return None, [("err", "Memory error")]
+
+        if not self.is_slab_virtual_meta(slab):
+            return None, [("err", "Address is not in valid range")]
+        return read_int_from_memory(slab + self.slab_offset_backing_folio), []
+
+    def get_vmemmap_base(self, progress=None):
+        """Return (vmemmap_base, [(level, message), ...]), where vmemmap_base is None if it is not found.
+        `progress` wraps the iterable of the slow memory scan of plan 3 (e.g., in a progress bar)."""
+        messages = []
+
+        # Do NOT use `KF.get_VMEMMAP_START()` here.
+        # If CONFIG_KALLSYMS_ALL=n, `KF.get_VMEMMAP_START()` uses plan 3, which follows `backing_folio`
+        # only when the SLUB resolver detects CONFIG_SLAB_VIRTUAL (it needs `slub_tlbflush_worker`).
+        # Otherwise it returns slab-virtual address (NOT page address).
+        # The returned value may be the first entry address of slab-virtual.
+
+        # plan 1 (directly)
+        addr = Ksym.get_addr("vmemmap_base")
+        if addr:
+            return read_int_from_memory(addr), messages
+
+        # plan 2 (from `slab_virt_to_phys`)
+        addr = Ksym.get_addr("slab_virt_to_phys")
+        if addr:
+            res = gdb.execute("x/30i {:#x}".format(addr), to_string=True)
+            g = KernelAddressHeuristicFinderUtil.x64_qword_ptr_rip_base(res, read_valid=True)
+            for x in g:
+                return read_int_from_memory(x), messages
+
+        kversion = Kernel.version()
+
+        # plan 3 (available in 6.6-based only from `slub_addr_base` and `slub_addr_current`)
+        # In 6.6-based, `slub_addr_base` is fixed after setup KASLR, and uses
+        # `slub_addr_current` as watermark of once-allocated slabs.
+        # Active range of slab-data area is [slub_addr_base, slub_addr_current).
+        # So, slab-meta area in
+        #    virt_to_slab(slub_addr_base) ~ virt_to_slab(slub_addr_current - 1)
+        # points vmemmmap area via member `backing_folio` in struct `slab`/`slab_virtual`.
+        if "6.6" <= kversion < "6.12":
+            addr = KernelAddressHeuristicFinder.get_slub_addr_base()
+            if not addr:
+                return None, messages
+            messages.append(("info", "slub_addr_base @ {:#x}".format(addr)))
+            slub_addr_base = read_int_from_memory(addr)
+
+            slab_of_slub_addr_base, sub_messages = self.virt_to_slab(slub_addr_base)
+            messages += sub_messages
+            addr = KernelAddressHeuristicFinder.get_slub_addr_current()
+            if not addr:
+                return None, messages
+            messages.append(("info", "slub_addr_current @ {:#x}".format(addr)))
+
+            slub_addr_current = read_int_from_memory(addr)
+            if slub_addr_current <= slub_addr_base:
+                return None, messages
+            slab_of_slub_addr_current, sub_messages = self.virt_to_slab(slub_addr_current - 1)
+            messages += sub_messages
+            if slab_of_slub_addr_base is None or slab_of_slub_addr_current is None:
+                return None, messages
+
+            # Scan backing_folio referenced from slab-virtual area (so slow)
+            vmemmap_entries = []
+            messages.append(("info", "Wait for memory scan"))
+            entry_size = self.slab_meta_entry_size
+            slabs = range(slab_of_slub_addr_base, slab_of_slub_addr_current + entry_size, entry_size)
+            if len(slabs) > self.MAX_VMEMMAP_SCAN:
+                slabs = itertools.islice(slabs, self.MAX_VMEMMAP_SCAN)
+                messages.append(("warn", "Slab metadata scan limit reached"))
+            if progress is not None:
+                slabs = progress(slabs)
+            for slab in slabs:
+                backing_folio = read_int_from_memory(slab + self.slab_offset_backing_folio, safe=True)
+                if not is_valid_addr(backing_folio):
+                    continue
+                vmemmap_entries.append(backing_folio)
+            # The masked address of min page may be vmemmap_base(likely plan 3 of `KF.get_VMEMMAP_START()`)
+            if not vmemmap_entries:
+                return None, messages
+            vmemmap_base = min(vmemmap_entries) & 0xffff_ffff_c000_0000 # ~((1 << PUD_SHIFT) - 1)
+            return vmemmap_base, messages
+
+        return None, messages
+
+    def page_to_slab(self, page, progress=None):
+        """Convert page (aka backing_folio) into slab (aka slab-meta/slab-virtual).
+        Return (slab, [(level, message), ...]), where slab is None on an error. See `get_vmemmap_base()` for `progress`."""
+        if not is_valid_addr(page):
+            return None, [("err", "Memory error")]
+
+        # Step1: find `vmemmap_base`
+        vmemmap_base, messages = self.get_vmemmap_base(progress)
+        if vmemmap_base is None:
+            return None, messages
+        messages.append(("info", "vmemmap_base: {:#x}".format(vmemmap_base)))
+
+        # Step2: get physical addr and mapped virtual address
+        pfn = (page - vmemmap_base) // self.sizeof_struct_page
+        phys_addr = pfn << self.PAGE_SHIFT
+
+        # `p2v` returns 2 results (direct mapping area and slab data)
+        r = AddrMap.p2v(phys_addr)
+        if not r or len(r) < 2:
+            return None, messages
+        slab, sub_messages = self.virt_to_slab(max(r))
+        return slab, messages + sub_messages
