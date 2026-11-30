@@ -148,7 +148,7 @@ class X86(Architecture):
             return True
         if mnemo in ["sysret", "sysexit"]:
             return True
-        if mnemo == "iret":
+        if mnemo in ["iret"]:
             return True
         return False
 
@@ -177,7 +177,10 @@ class X86(Architecture):
         if X86.is_loop(insn):
             bits = self.bit_length
             if 0x67 in insn.opcodes[:-2]:
-                bits = 16 if bits == 32 else 32
+                if bits == 32:
+                    bits = 16
+                else:
+                    bits = 32
             reg = {16: "$cx", 32: "$ecx", 64: "$rcx"}[bits]
             count = (int(gdb.parse_and_eval(reg)) - 1) & ((1 << bits) - 1)
             if len(insn.opcodes) >= 2:

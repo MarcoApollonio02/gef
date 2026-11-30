@@ -28,8 +28,6 @@ from gef.core.utils import GefUtil
 class ARM(Architecture):
     """GEF representation of ARM-32 architecture."""
 
-    RE_CONDITION_SUFFIX = re.compile(r"(?:eq|ne|lt|le|gt|ge|vs|vc|mi|pl|hi|ls|cs|cc|hs|lo|al)(?=(?:\.[nw])?$)")
-
     arch = "ARM"
 
     load_condition = [
@@ -51,6 +49,9 @@ class ARM(Architecture):
         "ARMV6T2",
         "ARMV7",
     ]
+
+    # the condition code of a mnemonic, e.g. `popne`, `ldmiane.w`
+    RE_CONDITION_SUFFIX = re.compile(r"(?:eq|ne|lt|le|gt|ge|vs|vc|mi|pl|hi|ls|cs|cc|hs|lo|al)(?=(?:\.[nw])?$)")
 
     cached_is_cortex_m = None
 
@@ -204,41 +205,25 @@ class ARM(Architecture):
         }
         return insns[name][int(thumb)]
 
-    # http://infocenter.arm.com/help/index.jsp?topic=/com.arm.doc.dui0041c/Caccegih.html
     @property
     def nop_insn(self):
-        if self.is_thumb():
-            return b"\x00\xbf" # nop
-        else:
-            return b"\x01\x10\xa0\xe1" # mov r1, r1
+        return self.get_mode_insn("nop", self.is_thumb())
 
     @property
     def infloop_insn(self):
-        if self.is_thumb():
-            return b"\xfe\xe7" # b #0
-        else:
-            return b"\xfe\xff\xff\xea" # b #0
+        return self.get_mode_insn("infloop", self.is_thumb())
 
     @property
     def trap_insn(self):
-        if self.is_thumb():
-            return b"\x00\xbe" # bkpt #0
-        else:
-            return b"\x70\x00\x20\xe1" # bkpt #0
+        return self.get_mode_insn("trap", self.is_thumb())
 
     @property
     def ret_insn(self):
-        if self.is_thumb():
-            return b"\xf7\x46" # mov pc, lr
-        else:
-            return b"\x0e\xf0\xa0\xe1" # mov pc, lr
+        return self.get_mode_insn("ret", self.is_thumb())
 
     @property
     def syscall_insn(self):
-        if self.is_thumb():
-            return b"\x00\xdf" # svc 0x0
-        else:
-            return b"\x00\x00\x00\xef" # svc 0x0
+        return self.get_mode_insn("syscall", self.is_thumb())
 
     @property
     def pc(self):
@@ -262,7 +247,7 @@ class ARM(Architecture):
         return False
 
     def is_jump(self, insn):
-        if self.is_ret(insn):
+        if self.is_ret(insn) or self.is_call(insn):
             return False
         if self.is_conditional_branch(insn):
             return True
@@ -282,7 +267,7 @@ class ARM(Architecture):
             "ldm.w", "ldmea.w", "ldmed.w", "ldmfa.w",
             "ldmfd.w", "ldmia.w", "ldmib.w", "ldmda.w", "ldmdb.w",
         ]
-        mnemo = insn.mnemonic
+        mnemo = self.RE_CONDITION_SUFFIX.sub("", insn.mnemonic)
         if mnemo in load_mnemos:
             return "pc}" in "".join(insn.operands)
         if mnemo in ["b", "b.n", "b.w", "bx", "bx.n", "bx.w"]:
@@ -305,7 +290,13 @@ class ARM(Architecture):
                 return True
         if insn.mnemonic in ["cbnz", "cbz", "tbnz", "tbz"]:
             return True
-        return False
+        # the other branches with a condition code, e.g. `blne label`, `popne {pc}`, `ldrne pc, [r0]`
+        mnemo = self.RE_CONDITION_SUFFIX.sub("", insn.mnemonic)
+        if mnemo == insn.mnemonic:
+            return False
+        if mnemo in ["mov", "mov.n", "mov.w", "ldr", "ldr.n", "ldr.w", "add", "add.n", "add.w"]:
+            return insn.operands[0] == "pc"
+        return self.is_call(insn) or self.is_ret(insn)
 
     def is_branch_taken(self, insn):
         mnemo, operands = insn.mnemonic, insn.operands
@@ -566,7 +557,7 @@ class AARCH64(ARM):
             if scr is None:
                 mode = " [EL={:d},SP={:d}]".format((val >> 2) & 0b11, val & 0b11)
             else:
-                secure_state = ["Secure", "Non-Secure"][scr & 1]
+                secure_state = ["Secure", "Non-Secure"][scr & 1 and (val & 0b11100) != 0b01100]
                 mode = " [EL={:d},SP={:d},{:s}]".format((val >> 2) & 0b11, val & 0b11, secure_state)
         return Architecture.flags_to_human(val, self.flags_table) + mode
 

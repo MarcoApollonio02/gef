@@ -79,6 +79,68 @@ def test_arm_register_and_bit_test_branches():
         arm.get_register = original_get_register
 
 
+def test_arm_mode_instructions_delegate_to_interworking_policy():
+    arch = arm.ARM()
+    arch.is_thumb = lambda: False
+    expected_arm = {
+        "nop_insn": b"\x01\x10\xa0\xe1",
+        "infloop_insn": b"\xfe\xff\xff\xea",
+        "trap_insn": b"\x70\x00\x20\xe1",
+        "syscall_insn": b"\x00\x00\x00\xef",
+    }
+    for name, expected in expected_arm.items():
+        assert getattr(arch, name) == expected
+
+    arch.supports_interworking = lambda: True
+    assert arch.ret_insn == b"\x1e\xff\x2f\xe1"
+    arch.supports_interworking = lambda: False
+    assert arch.ret_insn == b"\x0e\xf0\xa0\xe1"
+    arch.supports_interworking = lambda: None
+    assert arch.ret_insn is None
+
+    arch.is_thumb = lambda: True
+    assert arch.nop_insn == b"\x00\xbf"
+    assert arch.infloop_insn == b"\xfe\xe7"
+    assert arch.trap_insn == b"\x00\xbe"
+    assert arch.ret_insn == b"\x70\x47"
+    assert arch.syscall_insn == b"\x00\xdf"
+
+
+def test_arm_conditional_returns_pc_writes_and_calls():
+    arch = arm.ARM()
+    cases = [
+        ("popne", ("{r4", "pc}"), True, False),
+        ("ldrne", ("pc", "[r0]"), False, True),
+        ("movne", ("pc", "r0"), False, True),
+        ("addne", ("pc", "r0", "#4"), False, True),
+    ]
+    for mnemonic, operands, is_ret, is_conditional in cases:
+        instruction = insn(mnemonic, operands)
+        assert arch.is_ret(instruction) is is_ret
+        assert arch.is_conditional_branch(instruction) is is_conditional or is_ret
+        assert arch.is_jump(instruction) is (not is_ret)
+
+    call = insn("blne", ("0x2000",))
+    assert arch.is_call(call)
+    assert arch.is_conditional_branch(call)
+    assert not arch.is_jump(call)
+
+
+def test_aarch64_secure_state_distinguishes_el3_from_lower_levels():
+    arch = arm.AARCH64()
+    original_secure_world = arm.is_support_secure_world
+    original_get_register = arm.get_register
+    arm.is_support_secure_world = lambda: True
+    arm.get_register = lambda register: 1 if register == "$SCR_EL3" else None
+    try:
+        assert "Secure" in arch.flag_register_to_human(0b01100)
+        assert "Non-Secure" not in arch.flag_register_to_human(0b01100)
+        assert "Non-Secure" in arch.flag_register_to_human(0b01000)
+    finally:
+        arm.is_support_secure_world = original_secure_world
+        arm.get_register = original_get_register
+
+
 def test_vvar_batches_avoid_stack_and_frame_registers():
     original_exec = x86.ExecAsm
 
@@ -128,6 +190,9 @@ try:
     test_x86_branch_forms_and_loop_conditions()
     test_arch_switch_keeps_stack_parameter_reads_late_bound()
     test_arm_register_and_bit_test_branches()
+    test_arm_mode_instructions_delegate_to_interworking_policy()
+    test_arm_conditional_returns_pc_writes_and_calls()
+    test_aarch64_secure_state_distinguishes_el3_from_lower_levels()
     test_vvar_batches_avoid_stack_and_frame_registers()
     test_16_bit_flags_and_aarch64_exception_return()
 except Exception as exc:
