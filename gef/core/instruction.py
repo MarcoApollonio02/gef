@@ -336,7 +336,7 @@ class Instruction:
             text = re.sub(r"\([^(]+?\)", "__MARKER_GEF__", text)
             if text == old_text:
                 break
-            old_text = text[::]
+            old_text = text
         text = re.sub("__MARKER_GEF__", "(...)", text)
 
         m = re.match(r"^(\s*\<)(.*)(\>\s*)$", text)
@@ -349,7 +349,7 @@ class Instruction:
             text = re.sub(r"\<[^<]+?\>", "__MARKER_GEF__", text)
             if text == old_text:
                 break
-            old_text = text[::]
+            old_text = text
         text = re.sub("__MARKER_GEF__", "<...>", text)
         if text_0:
             text = text_0 + text
