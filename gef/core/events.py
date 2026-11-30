@@ -39,6 +39,13 @@ def only_if_events_supported(event_type):
     return wrap
 
 
+def _update_inferior_call(event):
+    """Compatibility handler until the context-register command owns this state."""
+    from gef.commands.debugging.context import ContextRegistersCommand
+    ContextRegistersCommand.in_inferior_call = isinstance(event, gdb.InferiorCallPreEvent)
+    return
+
+
 class EventHandler:
     """A collection of handler functions that are called when the specified events occur."""
 
@@ -56,22 +63,37 @@ class EventHandler:
         return
 
     __gef_check_once__ = True # the flag to process only once at startup
+    __gef_check_target_once__ = True # the flag to detect MIPS, PPC and s390x only once, since the first stop is too late
     continue_hooks_enabled = False
     kpti_transition_active = False
+    last_stop_thread = None # `info program` of gdb 13 and older does not tell the thread
     qemu_pipe_pids = {}
     __gef_check_disabled_bp__ = False # the flag to remove unnecessary breakpoints
 
     @staticmethod
     def hook_stop_handler(event):
         """GDB event handler for stop cases."""
+        from gef.commands.debugging.context import ContextCommand, ContextRegistersCommand
+        from gef.commands.debugging.other import ContinueForQemuUserCommand
         from gef.core.exec import ExecAsm
         from gef.core.utils import GefUtil
+        stop_monitor = getattr(ContinueForQemuUserCommand, "stop_monitor", None)
+        if stop_monitor is not None:
+            stop_monitor()
         Cache.reset_gef_caches()
         thread = getattr(event, "inferior_thread", None) or gdb.selected_thread()
+        EventHandler.last_stop_thread = thread
         if isinstance(event, gdb.SignalEvent):
             ExecAsm.queued_signals[thread] = event.stop_signal
         else:
             ExecAsm.queued_signals.pop(thread, None)
+        reason = getattr(event, "details", {}).get("reason")
+        if reason == "syscall-entry":
+            ContextRegistersCommand.no_syscall_result_thread = thread
+        elif reason == "syscall-return" and is_qemu_user():
+            ContextRegistersCommand.no_syscall_result_thread = thread
+        else:
+            ContextRegistersCommand.no_syscall_result_thread = None
         EventHandler.track_qemu_pipe()
 
         # There appears to be a bug on some architectures (e.g., i386) where temporary breakpoints
@@ -100,6 +122,10 @@ class EventHandler:
         if runtime.current_arch is None or runtime.current_arch_context != get_arch_context():
             set_arch()
 
+        auto_switch = ContextCommand.__dict__.get("i386_auto_switch")
+        if isinstance(auto_switch, staticmethod):
+            ContextCommand.i386_auto_switch()
+
         kpti_transition = is_in_kpti_transition()
         if kpti_transition and not EventHandler.kpti_transition_active:
             warn("Stopped during a KPTI page-table transition; continue briefly and retry.")
@@ -108,17 +134,20 @@ class EventHandler:
         # set `c`, `ni` and `si` command hooks for qemu-user and pin
         if EventHandler.__gef_check_once__:
             if is_qemu_user() or is_pin():
-                gdb.execute("define c\n"
-                            "if $argc == 0\n"
-                            "continue-for-qemu-user\n"
-                            "else\n"
-                            "if $argc == 1\n"
-                            "continue-for-qemu-user $arg0\n"
-                            "else\n"
-                            "continue-for-qemu-user $arg0 $arg1\n"
-                            "end\n"
-                            "end\n"
-                            "end")
+                try:
+                    ContinueForQemuUserCommand("c")
+                except TypeError:
+                    gdb.execute("define c\n"
+                                "if $argc == 0\n"
+                                "continue-for-qemu-user\n"
+                                "else\n"
+                                "if $argc == 1\n"
+                                "continue-for-qemu-user $arg0\n"
+                                "else\n"
+                                "continue-for-qemu-user $arg0 $arg1\n"
+                                "end\n"
+                                "end\n"
+                                "end")
                 if is_or1k() or is_cris():
                     gdb.execute("define si\nif $argc == 0\n"
                                 "stepi-for-qemu-user\nelse\n"
@@ -132,14 +161,7 @@ class EventHandler:
                 gdb.execute("gef config context.disable_vmmap True")
                 gdb.execute("gef config context.disable_auxv True")
 
-        # If the silent command is specified for a breakpoint, skip `context` command.
-        context_flag = not kpti_transition
-        if isinstance(event, gdb.BreakpointEvent):
-            if event.breakpoint.is_valid() and event.breakpoint.enabled:
-                if event.breakpoint.commands:
-                    if event.breakpoint.commands.startswith("silent"):
-                        context_flag = False
-        if context_flag:
+        if EventHandler.should_show_stop_context(event):
             gdb.execute("context")
 
         # Message if file is not loaded.
@@ -158,7 +180,9 @@ class EventHandler:
         from gef.core.utils import GefUtil
         objfile = getattr(_event, "new_objfile", None)
         if objfile is not None and objfile.filename == objfile.progspace.filename:
-            PatchCommand.invalidate_history(progspace=objfile.progspace)
+            thread = gdb.selected_thread()
+            if thread is not None and thread.is_running():
+                PatchCommand.invalidate_history(progspace=objfile.progspace)
             GefUtil.clear_user_bases(progspace=objfile.progspace)
         Cache.reset_gef_caches(new_objfile=True)
         if runtime.current_arch is None:
@@ -170,13 +194,19 @@ class EventHandler:
     def exit_handler(_event):
         """GDB event handler for exit cases."""
         from gef.commands.memory.patch import PatchCommand
+        from gef.commands.debugging.context import ContextExtraCommand
+        from gef.commands.debugging.other import ContinueForQemuUserCommand
         from gef.core.exec import ExecAsm
         from gef.core.kernel import KernelVersion
         from gef.core.utils import GefUtil
+        stop_monitor = getattr(ContinueForQemuUserCommand, "stop_monitor", None)
+        if stop_monitor is not None:
+            stop_monitor()
         Cache.reset_gef_caches(all=True)
         PatchCommand.invalidate_history(getattr(_event, "inferior", None))
         KernelVersion.clear_override(inferior=getattr(_event, "inferior", None))
         GefUtil.clear_user_bases(inferior=getattr(_event, "inferior", None))
+        ContextExtraCommand.empty_extra_messages(_event)
         EventHandler.kpti_transition_active = False
         ExecAsm.queued_signals = {thread: sig for thread, sig in ExecAsm.queued_signals.items() if thread.is_valid()}
         for context in list(ExecAsm.stop_reasons):
@@ -198,6 +228,10 @@ class EventHandler:
 
     @staticmethod
     def get_handlers():
+        from gef.commands.debugging.context import ContextRegistersCommand
+        update_inferior_call = getattr(ContextRegistersCommand, "update_inferior_call", None)
+        if update_inferior_call is None:
+            update_inferior_call = _update_inferior_call
         handlers = [
             ("stop", EventHandler.hook_stop_handler),
             ("new_objfile", EventHandler.new_objfile_handler),
@@ -206,8 +240,11 @@ class EventHandler:
             ("exited", EventHandler.exit_handler),
             ("gdb_exiting", EventHandler.gdb_exiting_handler),
             ("connection_removed", EventHandler.connection_removed_handler),
+            ("new_thread", EventHandler.detect_target_handler),
             ("memory_changed", EventHandler.state_changed_handler),
             ("register_changed", EventHandler.state_changed_handler),
+            ("inferior_call", update_inferior_call),
+            ("inferior_call", EventHandler.inferior_call_handler),
         ]
         if hasattr(gdb.events, "selected_context"):
             handlers.extend([
@@ -315,11 +352,32 @@ class EventHandler:
     @staticmethod
     def selected_context_handler(_event):
         """Enable continue handlers only when the selected inferior has a thread."""
+        from gef.commands.debugging.context import ContextCommand
+        auto_switch = ContextCommand.__dict__.get("i386_auto_switch")
+        if isinstance(auto_switch, staticmethod):
+            ContextCommand.i386_auto_switch()
         return EventHandler.update_continue_hooks()
 
     @staticmethod
     def new_thread_handler(_event):
         gdb.post_event(EventHandler.update_continue_hooks)
+        return
+
+    @staticmethod
+    def detect_target_handler(_event):
+        from gef.core.qemu import QemuMonitor
+        if EventHandler.__gef_check_target_once__:
+            EventHandler.__gef_check_target_once__ = False
+            if gdb.selected_thread() is not None:
+                return
+            for name in (
+                "set_mips_architecture", "set_ppc_endian", "set_s390x_endian",
+                "set_loongarch_architecture", "set_sparc64_architecture",
+                "set_sparc32_architecture",
+            ):
+                handler = getattr(QemuMonitor, name, None)
+                if handler is not None:
+                    handler()
         return
 
     @staticmethod
@@ -336,7 +394,7 @@ class EventHandler:
         qemu_pid = pid = Pid.get_pid()
         while pid and pid != os.getpid():
             try:
-                status = open("/proc/{:d}/status".format(pid)).read()
+                status = open("/proc/{:d}/status".format(pid), errors="backslashreplace").read()
             except OSError:
                 return
             parent = re.search(r"^PPid:\s+(\d+)$", status, re.MULTILINE)
@@ -350,6 +408,27 @@ class EventHandler:
             except OSError:
                 return
             EventHandler.qemu_pipe_pids[connection.num] = (qemu_pid, started)
+        return
+
+    @staticmethod
+    def should_show_stop_context(event):
+        if EventHandler.kpti_transition_active:
+            return False
+        if isinstance(event, gdb.BreakpointEvent):
+            for bp in event.breakpoints:
+                if not bp.is_valid():
+                    return True
+                if not bp.commands:
+                    return True
+                if not bp.commands.startswith("silent"):
+                    return True
+            return False
+        return True
+
+    @staticmethod
+    def inferior_call_handler(event):
+        if isinstance(event, gdb.InferiorCallPostEvent):
+            Cache.reset_gef_caches()
         return
 
     @staticmethod
@@ -382,6 +461,7 @@ class EventHooking:
                 registry.disconnect(dispatch)
                 connected = False
             callback(event)
+            return
 
         registry.connect(dispatch)
         try:
