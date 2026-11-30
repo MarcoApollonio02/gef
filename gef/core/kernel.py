@@ -40,7 +40,7 @@ from gef.core.pagewalk import KernelAddressHeuristicFinder, KernelAddressHeurist
 from gef.core.process import (LinuxSignal, Pid, ProcessMap, get_pagesize, get_pagesize_mask_high,
                               get_pagesize_mask_low, is_32bit, is_64bit, is_alive, is_alpha, is_arm, is_arm32,
                               is_arm64, is_in_kernel, is_in_secure, is_kdb, is_kgdb, is_loongarch64,
-                              is_microblaze, is_mips, is_ppc, is_ppc32, is_ppc64, is_qemu_system, is_riscv,
+                              is_microblaze, is_mips, is_mips32, is_mips64, is_ppc, is_ppc32, is_ppc64, is_qemu_system, is_riscv,
                               is_riscv32, is_riscv64, is_s390x, is_sparc32, is_vmware, is_x86, is_x86_32,
                               is_x86_64)
 from gef.core.qemu import QemuMonitor
@@ -13720,8 +13720,10 @@ class KernelTask:
         self.offset_fdt = None
         return
 
-    def initialize(self, *, regs=False, maps=False, files=False, sighand=False,
-                   namespaces=False, threads=False, seccomp=False):
+    def initialize(
+        self, *, regs=False, maps=False, files=False, sighand=False,
+        namespaces=False, threads=False, seccomp=False
+    ):
         self.meta = []
         self.enabled = {
             "regs": regs, "maps": maps, "files": files, "sighand": sighand,
@@ -13735,8 +13737,10 @@ class KernelTask:
             del self.task_addrs_temp
         return ret
 
-    def get_tasks(self, *, include_current=False, threads=False, all_ids=False,
-                  comm_filter=None, task_filter=None, user_only=False):
+    def get_tasks(
+        self, *, include_current=False, threads=False, all_ids=False,
+        comm_filter=None, task_filter=None, user_only=False
+    ):
         tasks = self.get_task_list(self.init_task, self.offset_tasks)
         if include_current:
             current = self.get_current_task_list()
@@ -13763,7 +13767,8 @@ class KernelTask:
         return entries
 
     def get_task_info(self, task, *, all_ids=False, comm_filter=None, task_filter=None, user_only=False):
-        comm = read_cstring_from_memory(task + self.offset_comm)
+        # comm may be UTF-8 (e.g., the name of the executable) or any bytes set by prctl(PR_SET_NAME)
+        comm = read_cstring_from_memory(task + self.offset_comm, allow_non_ascii=True)
         if not GefUtil.matches_regex(comm, comm_filter):
             return None
         if task_filter and task not in task_filter:
@@ -13775,45 +13780,133 @@ class KernelTask:
             kstack = None
         else:
             kstack = read_int_from_memory(task + self.offset_stack)
-        if user_only and (mm == 0 or pid == 0):
+        is_kthread = self.is_kernel_thread(task, mm, pid)
+        if user_only and is_kthread:
             return None
         if self.offset_kcanary:
             kcanary = read_int_from_memory(task + self.offset_kcanary)
         else:
             kcanary = None
         is_thread = self.enabled.get("threads", False) and read_int_from_memory(task + self.offset_group_leader) != task
+        if all_ids:
+            ids_count = 8
+        else:
+            ids_count = 2
         return {
             "task": task, "comm": comm, "pid": pid, "cred": cred, "mm": mm, "kstack": kstack,
-            "kcanary": kcanary, "is_thread": is_thread, "ids": self.kcred.get_ids(cred, 8 if all_ids else 2),
-            "seccomp_enabled": KernelSeccomp.is_enabled(task, self.offset_stack),
+            "kcanary": kcanary, "is_thread": is_thread, "is_kthread": is_kthread,
+            "ids": self.kcred.get_ids(cred, ids_count), "seccomp_enabled": KernelSeccomp.is_enabled(task, self.offset_stack),
         }
 
+    def is_kernel_thread(self, task, mm, pid):
+        """Return whether `task` is a kernel thread. A user process also has no mm while it exits (e.g., a zombie)
+        or after its leader exits alone, and a kernel thread may borrow an mm, so PF_KTHREAD is used if found."""
+        if pid == 0:
+            return True
+        if self.offset_flags is None:
+            return mm == 0
+        flags = read_int32_from_memory(task + self.offset_flags)
+        return (flags & 0x0020_0000) != 0 # PF_KTHREAD
+
     def get_current_task_list(self):
+        current_tasks = {}
+        for label, task, _ in KernelTask.get_current_tasks():
+            if task is None:
+                continue
+            if label is None:
+                label = "cpu0"
+            current_tasks.setdefault(task, []).append(label.replace("thread ", "th"))
+        result = {}
+        for task, labels in current_tasks.items():
+            if len(labels) > 1:
+                result[task] = labels[0] + ",.."
+            else:
+                result[task] = labels[0]
+        return result
+
+    @staticmethod
+    def get_current_tasks():
         # runtime-only core -> commands dependency, allowed by layering rule 1
         from gef.commands.base import ContextManager
-        current_tasks = {}
+        """Return [(cpu_label, task, reason), ...] of each CPU. The task is None if it is unavailable,
+        and the reason is given except on x86. The cpu_label is None if `current_task` is not per-cpu."""
+        tasks = []
         if is_x86():
             current = KernelAddressHeuristicFinder.get_current_task()
             if not current:
-                return current_tasks
+                return tasks
             percpu = Kernel.per_cpu()
-            if percpu.per_cpu_offset is not None:
-                bases = percpu.offsets
-            else:
-                bases = None
-            for index, base in enumerate(bases or [None]):
-                task = KernelAddressHeuristicFinder.dereference_current_task(current, base)
-                if task is None:
+            if not percpu.offsets:
+                # pattern 2: current_task is the address that stores a pointer to the current task (not per_cpu).
+                tasks.append((None, KernelAddressHeuristicFinder.dereference_current_task(current), None))
+                return tasks
+            # pattern 1: offset from __per_cpu_offset.
+            # The per-cpu area of a possible but not present CPU (e.g., a hotplug slot) is a copy of the template,
+            # where `current_task` is &init_task. The other arches see the vCPUs only.
+            present = percpu.get_cpu_masks()["present"]
+            for index, base in enumerate(percpu.offsets):
+                if present is not None and index not in present:
                     continue
-                current_tasks.setdefault(task, []).append("cpu{:d}".format(index))
-        else:
-            with ContextManager.threads(KernelPerCpu.get_cpu_threads()) as threads:
-                for cpu in threads:
-                    task = KernelAddressHeuristicFinder.get_current_task_for_current_thread()
-                    if task is not None:
-                        label = KernelPerCpu.get_cpu_label(cpu).replace("thread ", "th")
-                        current_tasks.setdefault(task, []).append(label)
-        return {task: labels[0] + (",.." if len(labels) > 1 else "") for task, labels in current_tasks.items()}
+                task = KernelAddressHeuristicFinder.dereference_current_task(current, base)
+                tasks.append(("cpu{:d}".format(index), task, None))
+            return tasks
+        with ContextManager.threads(KernelPerCpu.get_cpu_threads()) as threads:
+            for thread in threads:
+                task = KernelAddressHeuristicFinder.get_current_task_for_current_thread()
+                if task is None:
+                    reason = KernelTask.get_unavailable_reason()
+                else:
+                    reason = None
+                tasks.append((KernelPerCpu.get_cpu_label(thread), task, reason))
+        return tasks
+
+    @staticmethod
+    def get_current_task():
+        """Return the current task of the selected CPU, or None."""
+        if is_x86():
+            current = KernelAddressHeuristicFinder.get_current_task()
+            if not current:
+                return None
+            percpu = Kernel.per_cpu()
+            if not percpu.offsets:
+                return KernelAddressHeuristicFinder.dereference_current_task(current)
+            thread = gdb.selected_thread()
+            cpu = KernelPerCpu.get_cpu_index(thread)
+            if cpu is None:
+                # the x86 CPUs are labeled by the index of `__per_cpu_offset`
+                cpu = thread.num - 1
+            base = percpu.get_offset(cpu)
+            if base is None:
+                return None
+            return KernelAddressHeuristicFinder.dereference_current_task(current, base)
+        return KernelAddressHeuristicFinder.get_current_task_for_current_thread()
+
+    @staticmethod
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def resolve_offset_comm():
+        """Return `offsetof(task_struct, comm)` resolved on the selected CPU, or None."""
+        task = KernelTask.get_instance()
+        task.initialize()
+        return task.offset_comm
+
+    @staticmethod
+    def resolve_offset_comm_on_any_cpu():
+        """Return `offsetof(task_struct, comm)` resolved on the selected CPU, or None.
+        If the selected CPU cannot resolve it (e.g., it is halted in userland), it is retried on the other CPUs
+        in the kernel, except on x86. This must not be called while another thread is temporarily selected."""
+        offset_comm = KernelTask.resolve_offset_comm()
+        if offset_comm is None and (
+            is_arm() or is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32()
+        ):
+            orig_thread = gdb.selected_thread()
+            threads = (thread for thread in KernelPerCpu.get_cpu_threads() if thread != orig_thread)
+            with ContextManager.threads(threads) as threads:
+                for _ in threads:
+                    if is_in_kernel():
+                        offset_comm = KernelTask.resolve_offset_comm()
+                        if offset_comm is not None:
+                            break
+        return offset_comm
 
     def get_kstack_size(self):
         """Return the kernel stack size that `KernelTask` verified with the saved ptregs, or None.
@@ -13884,6 +13977,107 @@ class KernelTask:
             lwp_task_addrs.extend(lwps)
         return list(dict.fromkeys(lwp_task_addrs))
 
+    def lwp_available(self):
+        """Return True if the offsets add_lwp_task() needs are resolved."""
+        if getattr(self, "offset_thread_group", None) is None:
+            return False
+        if "6.7" <= Kernel.version():
+            if getattr(self, "offset_signal", None) is None:
+                return False
+            if getattr(self, "offset_thread_head", None) is None:
+                return False
+        return True
+
+    def get_task_entries(self, *, threads=False, user_only=False, cred=False):
+        """Return [(task, pid, comm), ...] of every task, or [(task, pid, comm, cred, real_cred), ...] if `cred`.
+        `threads` adds the threads (LWP) when they can be listed, and `user_only` drops kernel threads.
+        A task whose members are unreadable, or whose cred is invalid, is skipped."""
+        task_addrs = KernelTask.get_task_list(self.init_task, self.offset_tasks)
+        if threads and self.lwp_available():
+            task_addrs = self.add_lwp_task(task_addrs)
+
+        entries = []
+        for task in task_addrs:
+            try:
+                pid = read_int32_from_memory(task + self.offset_pid)
+                comm = read_cstring_from_memory(task + self.offset_comm, allow_non_ascii=True)
+                if cred:
+                    task_cred = read_int_from_memory(task + self.offset_cred)
+                    real_cred = read_int_from_memory(task + self.offset_real_cred)
+                if user_only:
+                    mm = read_int_from_memory(task + self.offset_mm)
+                    if self.is_kernel_thread(task, mm, pid):
+                        continue
+            except gdb.MemoryError:
+                continue
+            if not cred:
+                entries.append((task, pid, comm))
+                continue
+            if not is_valid_addr(task_cred):
+                continue
+            entries.append((task, pid, comm, task_cred, real_cred))
+        return entries
+
+    @staticmethod
+    def filter_task_entries(entries, *, pid=None, task_filter=None, cred_filter=None, comm_filter=None):
+        """Return the entries of get_task_entries() that match every given filter.
+        `cred_filter` needs the entries with cred."""
+        filtered = []
+        for entry in entries:
+            task, task_pid, comm = entry[:3]
+            if pid is not None and task_pid != pid:
+                continue
+            if task_filter and task not in task_filter:
+                continue
+            if cred_filter and entry[3] not in cred_filter:
+                continue
+            if not GefUtil.matches_regex(comm, comm_filter):
+                continue
+            filtered.append(entry)
+        return filtered
+
+    def get_task_by_pid(self, pid, safe=False):
+        """Return the task_struct whose pid is `pid`, or None.
+        The threads are searched too if this resolver is initialized with `threads=True`."""
+        task_addrs = KernelTask.get_task_list(self.init_task, self.offset_tasks)
+        if self.enabled.get("threads"):
+            task_addrs = self.add_lwp_task(task_addrs)
+        for task in task_addrs:
+            if read_int32_from_memory(task + self.offset_pid, safe=safe) == pid:
+                return task
+        return None
+
+    def get_pid_comm(self, task, safe=False):
+        """Return (pid, comm) of `task`. With `safe`, an unreadable pid is None."""
+        pid = read_int32_from_memory(task + self.offset_pid, safe=safe)
+        comm = read_cstring_from_memory(task + self.offset_comm, allow_non_ascii=True)
+        return pid, comm
+
+    def get_file_by_fd(self, pid, fd):
+        """Return (struct file, None) of the file descriptor `fd` of `pid`, or (None, the reason) if it is unavailable.
+        This resolver must be initialized with `files=True` (and `threads=True` to find a thread)."""
+        if fd < 0:
+            return None, "FD must not be negative"
+        if self.offset_files is None or self.offset_fdt is None:
+            return None, "Could not find task_struct->files->fdt"
+        task = self.get_task_by_pid(pid)
+        if task is None:
+            return None, "Could not find the task of pid {:d}".format(pid)
+        try:
+            files = read_int_from_memory(task + self.offset_files)
+            fdt = read_int_from_memory(files + self.offset_fdt)
+            max_fds = read_int32_from_memory(fdt)
+            if fd >= max_fds:
+                return None, "FD {:d} is outside the fdtable (max_fds={:d})".format(fd, max_fds)
+            array = read_int_from_memory(fdt + runtime.current_arch.ptrsize)
+            file = read_int_from_memory(array + runtime.current_arch.ptrsize * fd)
+        except (gdb.MemoryError, OverflowError):
+            return None, "Could not read fd {:d} of pid {:d}".format(fd, pid)
+        # NULL is also a valid address of s390x, where the lowcore is
+        if file == 0 or not is_valid_addr(file):
+            return None, "FD {:d} of pid {:d} is not open".format(fd, pid)
+        return file, None
+
     def get_regs(self, kstack, offset_ptregs):
         if is_x86_64():
             regs_name = [
@@ -13910,7 +14104,7 @@ class KernelTask:
                 "r7", "r8", "r9", "r10", "r11", "r12",
                 "sp", "lr", "pc", "cpsr", "orig_r0",
             ]
-        elif is_riscv32() or is_riscv64():
+        elif is_riscv():
             regs_name = [
                 "epc", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
                 "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5",
@@ -13918,8 +14112,56 @@ class KernelTask:
                 "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
                 "status", "badaddr", "cause", "orig_a0",
             ]
+        elif is_mips32():
+            # acx of CONFIG_CPU_HAS_SMARTMIPS, which follows lo, is not supported
+            regs_name = [
+                "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3",
+                "t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7",
+                "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+                "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
+                "status", "hi", "lo", "badvaddr", "cause", "epc",
+            ]
+        elif is_mips64():
+            regs_name = [
+                "zero", "at", "v0", "v1", "a0", "a1", "a2", "a3",
+                "a4", "a5", "a6", "a7", "t0", "t1", "t2", "t3",
+                "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
+                "t8", "t9", "k0", "k1", "gp", "sp", "fp", "ra",
+                "status", "hi", "lo", "badvaddr", "cause", "epc",
+            ]
+        elif is_ppc():
+            if is_ppc64():
+                mq_or_softe = "softe"
+            else:
+                mq_or_softe = "mq"
+            regs_name = ["r{:d}".format(i) for i in range(32)] + [
+                "nip", "msr", "orig_gpr3", "ctr", "link", "xer", "ccr", mq_or_softe,
+                "trap", "dar", "dsisr", "result",
+            ]
+        elif is_s390x():
+            regs_name = ["args", "pswm", "pswa"] + ["r{:d}".format(i) for i in range(16)] + [
+                "orig_gpr2", "int_code", "int_parm_long", "flags",
+            ]
+        elif is_loongarch64():
+            regs_name = [
+                "zero", "ra", "tp", "sp", "a0", "a1", "a2", "a3",
+                "a4", "a5", "a6", "a7", "t0", "t1", "t2", "t3",
+                "t4", "t5", "t6", "t7", "t8", "r21", "fp", "s0",
+                "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8",
+                "orig_a0", "era", "badvaddr", "crmd", "prmd", "euen", "ecfg", "estat",
+            ]
+        elif is_sparc32():
+            # u_regs[8:16] are the ins of the trap window, i.e., the outs of the user-land
+            regs_name = [
+                "psr", "pc", "npc", "y", "g0", "g1", "g2", "g3",
+                "g4", "g5", "g6", "g7", "o0", "o1", "o2", "o3",
+                "o4", "o5", "sp", "o7",
+            ]
 
         ptregs_addr = kstack + offset_ptregs
+        if is_mips32():
+            # skip pad0[8], the argument save area of o32
+            ptregs_addr += 4 * 8
         ptregs_size = len(regs_name) * runtime.current_arch.ptrsize
         regs_data = read_memory(ptregs_addr, ptregs_size)
 
@@ -13935,17 +14177,41 @@ class KernelTask:
             kernel_thread_regs = p64(0) * (len(regs_name) - 2) + p64(0x5) + p64(0)
             if regs_data == kernel_thread_regs:
                 return None
-        elif is_riscv32() or is_riscv64():
+        elif is_riscv():
             # copy_thread() of a kernel thread clears all but status (and gp)
             epc, _ra, sp = slice_unpack(regs_data[:runtime.current_arch.ptrsize * 3], runtime.current_arch.ptrsize)
             if epc == 0 and sp == 0:
                 return None
 
         # get regs value
-        regs_data = slice_unpack(regs_data, runtime.current_arch.ptrsize)
-        regs = {}
-        for name, value in zip(regs_name, regs_data):
-            regs[name] = value
+        regs = dict(zip(regs_name, slice_unpack(regs_data, runtime.current_arch.ptrsize)))
+
+        # maybe kernel thread (copy_thread() clears the pt_regs but a few members)
+        if is_mips():
+            if regs["epc"] == 0 and regs["sp"] == 0:
+                return None
+        elif is_ppc():
+            if regs["nip"] == 0:
+                return None
+        elif is_s390x():
+            # the PSW of a kernel thread is in the supervisor state
+            if regs["r15"] == 0 and not regs["pswm"] & 0x0001_0000_0000_0000:
+                return None
+            # int_code and int_parm share a word, and int_code is the upper half (big-endian)
+            split = {}
+            for name, value in regs.items():
+                if name == "int_code":
+                    split["int_code"] = value >> 32
+                    split["int_parm"] = value & 0xffff_ffff
+                else:
+                    split[name] = value
+            regs = split
+        elif is_loongarch64():
+            if regs["era"] == 0 and regs["sp"] == 0:
+                return None
+        elif is_sparc32():
+            if regs["pc"] == 0 and regs["sp"] == 0:
+                return None
         return regs
 
     @staticmethod
@@ -13980,7 +14246,7 @@ class KernelTask:
             return not AddressUtil.is_msb_on(regs["sp"]) and not AddressUtil.is_msb_on(regs["pc"])
         elif is_arm32():
             return regs["cpsr"] & 0x1f == 0x10 # USR mode
-        elif is_riscv32() or is_riscv64():
+        elif is_riscv():
             # SPP is clear for a trap from U-mode, and SPIE is always set there
             if regs["status"] & 0x100 or not regs["status"] & 0x20:
                 return False
@@ -13989,11 +14255,62 @@ class KernelTask:
             if is_riscv64():
                 return not AddressUtil.is_msb_on(regs["sp"]) and not AddressUtil.is_msb_on(regs["epc"])
             return True
+        elif is_mips():
+            # KSU of Status is 2 (user mode) for an exception from the user-land
+            if regs["status"] & 0x18 != 0x10:
+                return False
+            if regs["sp"] == 0 or regs["epc"] == 0:
+                return False
+            # the user-land (useg, xuseg) is below the MSB
+            if AddressUtil.is_msb_on(regs["sp"]):
+                return False
+            return not AddressUtil.is_msb_on(regs["epc"])
+        elif is_ppc():
+            # MSR_PR (problem state), MSR_EE and MSR_ME are set in the user-land
+            if regs["msr"] & 0xd000 != 0xd000:
+                return False
+            # the user stack of PPC32 may be above the MSB, so the addresses are only checked for zero and the alignment
+            # (the ABI aligns the stack to 16 bytes), which tells the right place when only a few user tasks exist
+            if regs["r1"] == 0 or regs["r1"] & 0xf:
+                return False
+            if regs["nip"] == 0:
+                return False
+            return regs["nip"] & 0x3 == 0
+        elif is_s390x():
+            # PSW_MASK_PSTATE (problem state) and PSW_MASK_DAT are set in the user-land
+            if regs["pswm"] & 0x0401_0000_0000_0000 != 0x0401_0000_0000_0000:
+                return False
+            # the user-land has its own address space, so the addresses are only checked for zero
+            if regs["r15"] == 0:
+                return False
+            return regs["pswa"] != 0
+        elif is_loongarch64():
+            # PPLV of PRMD is 3 for an exception from the user-land
+            if regs["prmd"] & 0x3 != 0x3:
+                return False
+            if regs["sp"] == 0 or regs["era"] == 0:
+                return False
+            if AddressUtil.is_msb_on(regs["sp"]):
+                return False
+            return not AddressUtil.is_msb_on(regs["era"])
+        elif is_sparc32():
+            # PSR_S is set in the trap, and PSR_PS (the previous S) is clear for a trap from the user-land
+            if regs["psr"] & 0xc0 != 0x80:
+                return False
+            if regs["sp"] == 0 or regs["pc"] == 0:
+                return False
+            # the user-land is below PAGE_OFFSET
+            if regs["sp"] >= KernelConstsSparc32.TASK_SIZE:
+                return False
+            return regs["pc"] < KernelConstsSparc32.TASK_SIZE
         return False
 
     def get_open_files(self, task):
         """Return ([(fd, struct file, close-on-exec), ...], [warning, ...]) of `task`."""
         files = read_int_from_memory(task + self.offset_files)
+        # an exiting task has no files, and 0 is valid on s390x
+        if files == 0:
+            return [], []
         if not is_valid_addr(files):
             return [], []
         fdt = read_int_from_memory(files + self.offset_fdt)
@@ -14013,17 +14330,46 @@ class KernelTask:
             })
         return files, warnings
 
+    @staticmethod
+    def get_user_files():
+        """Return ([(task info, file details), ...], error) of the open files of every user process."""
+        ktask = KernelTask.get_instance()
+        if not ktask.initialize(files=True):
+            return None, next((line for level, line in reversed(ktask.meta) if level == "err"), "Could not list tasks")
+        if "files" in ktask.disabled:
+            return None, "Could not list the file descriptors: {:s}".format(ktask.disabled["files"])
+        result = []
+        for info in ktask.get_tasks(user_only=True):
+            files, _ = ktask.get_file_details(info["task"])
+            result += [(info, file) for file in files]
+        return result, None
+
     def get_sighands(self, task):
         sighand = read_int_from_memory(task + self.offset_sighand)
         actions = []
-        for index in range(64):
+        for index in range(KernelSighand.get_nsig()):
             address = sighand + self.offset_action + self.sizeof_action * index
-            flags = read_int_from_memory(address + runtime.current_arch.ptrsize)
-            restorer = None
-            if self.offset_sa_restorer is not None and flags & 0x0400_0000:
+            if is_mips():
+                # the 32-bit flags come first (__ARCH_HAS_IRIX_SIGACTION)
+                handler = read_int_from_memory(address + runtime.current_arch.ptrsize)
+                flags = read_int32_from_memory(address)
+            else:
+                handler = read_int_from_memory(address)
+                # the libc sign-extends its int sa_flags (e.g., SA_RESETHAND), which v5.11~ masks with UAPI_SA_FLAGS
+                flags = read_int_from_memory(address + runtime.current_arch.ptrsize) & 0xffff_ffff
+            if self.offset_sa_restorer is None:
+                restorer = None
+            elif is_sparc32():
+                # ka_restorer is used if it is set, without SA_RESTORER
                 restorer = read_int_from_memory(address + self.offset_sa_restorer)
+                if restorer == 0:
+                    restorer = None
+            elif flags & 0x0400_0000: # SA_RESTORER
+                restorer = read_int_from_memory(address + self.offset_sa_restorer)
+            else:
+                restorer = None
             actions.append({
-                "number": index + 1, "address": address, "handler": read_int_from_memory(address),
+                "number": index + 1, "address": address, "handler": handler,
                 "flags": flags, "restorer": restorer, "mask": KernelSighand.read_sigset(address + self.offset_sa_mask),
             })
         return {"libc": self.get_task_libc(task), "actions": actions}
@@ -14069,7 +14415,11 @@ class KernelTask:
         try:
             gdb.parse_and_eval("(struct nsproxy*)0")
             for name in names:
-                for field in ([name, "pid_ns"] if name == "pid_ns_for_children" else [name]):
+                if name == "pid_ns_for_children":
+                    field_names = [name, "pid_ns"]
+                else:
+                    field_names = [name]
+                for field in field_names:
                     offset = GefUtil.offsetof("nsproxy", field)
                     if offset is not None:
                         members.append((name, offset))
@@ -14146,9 +14496,15 @@ class KernelTask:
     def get_namespace_entries(self, task, context):
         real_cred = read_int_from_memory(task + self.offset_real_cred)
         user_ns = self.kcred.get_user_ns(real_cred)
-        entries = [{"name": "real_cred->user_ns", "value": user_ns, "type": "user",
-                    "is_init": None if user_ns is None else user_ns == context["init_user_ns"]}]
+        if user_ns is not None:
+            is_init = user_ns == context["init_user_ns"]
+        else:
+            is_init = None
+        entries = [{"name": "real_cred->user_ns", "value": user_ns, "type": "user", "is_init": is_init}]
         nsproxy = read_int_from_memory(task + self.offset_nsproxy)
+        # an exiting task has no nsproxy
+        if nsproxy == 0:
+            return entries
         for name, offset in context["members"]:
             if name == "count":
                 value = read_int32_from_memory(nsproxy + offset)
@@ -14156,8 +14512,10 @@ class KernelTask:
             else:
                 value = read_int_from_memory(nsproxy + offset)
                 is_init = value == read_int_from_memory(context["init_nsproxy"] + offset)
-            entries.append({"name": "nsproxy->" + name, "value": value,
-                            "type": self.NSPROXY_NS_TYPES.get(name), "is_init": is_init})
+            entries.append({
+                "name": "nsproxy->" + name, "value": value,
+                "type": self.NSPROXY_NS_TYPES.get(name), "is_init": is_init
+            })
         return entries
 
     def resolve_layout(self):
@@ -14208,6 +14566,21 @@ class KernelTask:
             self.meta.append(("info", "offsetof(task_struct, stack): None"))
         else:
             self.meta.append(("info", "offsetof(task_struct, stack): {:#x}".format(self.offset_stack)))
+
+        # task_struct->flags
+        self.offset_flags = GefUtil.offsetof("task_struct", "flags")
+        if self.offset_flags is None and self.offset_stack is not None:
+            # `unsigned int flags` follows `stack` and the 4-byte `usage` (atomic_t or refcount_t)
+            self.offset_flags = self.offset_stack + runtime.current_arch.ptrsize + 4
+        if self.offset_flags is not None:
+            # init_task is a kernel thread
+            flags = read_int32_from_memory(init_task + self.offset_flags, safe=True)
+            if flags is None or (flags & 0x0020_0000) == 0: # PF_KTHREAD
+                self.offset_flags = None
+        if self.offset_flags is None:
+            self.meta.append(("info", "offsetof(task_struct, flags): None"))
+        else:
+            self.meta.append(("info", "offsetof(task_struct, flags): {:#x}".format(self.offset_flags)))
 
         # task_struct->pid
         self.offset_pid = self.get_offset_pid()
@@ -14263,7 +14636,8 @@ class KernelTask:
             if not self.initialize_ptregs_offset():
                 self.disable_option(enabled, "regs")
         elif enabled["regs"]:
-            self.meta.append(("warn", "Could not find saved ptregs without task_struct->stack; skipping registers"))
+            self.meta.append(("err", "Could not find saved ptregs without task_struct->stack"))
+            self.disable_option(enabled, "regs")
 
         # vm_area_struct->vm_mm
         # vm_area_struct->vm_flags
@@ -14382,7 +14756,8 @@ class KernelTask:
             return None
         if kversion < "6.17":
             offset_mm = offset_tasks + 2 * runtime.current_arch.ptrsize
-            r = read_int_from_memory(task_addr + offset_mm)
+            # prio is an int, and mm of init_task is NULL
+            r = read_int32_from_memory(task_addr + offset_mm)
             if 0 < r <= 0xffff:
                 # maybe prio, so CONFIG_SMP is y
                 if "3.14" <= kversion:
@@ -14412,8 +14787,10 @@ class KernelTask:
                     valid = False
                     break
                 s = read_cstring_from_memory(task + offset_comm)
-                # very common name, so for speeding up, we assume that offset is found
-                if s == "swapper/0":
+                # very common name, so for speeding up, we assume that offset is found.
+                # init_task is "swapper" if init_idle() does not rename it (CONFIG_SMP=n, e.g., v6.6). Without this,
+                # a short or non-ASCII comm of another task (e.g., set by prctl(PR_SET_NAME)) rejects the offset.
+                if s in ("swapper/0", "swapper"):
                     break
                 if len(s) < 2:
                     valid = False
@@ -14492,9 +14869,17 @@ class KernelTask:
             return offset
 
         # slow path
+        # QEMU translates a mapped address of PPC32 only by the hash table, so the kstack of a sleeping task
+        # in the vmalloc area (CONFIG_VMAP_STACK=y) may be unreadable
+        vmalloc_range = None
+        if is_ppc32():
+            consts = KernelAddressHeuristicFinder.consts()
+            if consts.VMALLOC_START is not None and consts.VMALLOC_END is not None:
+                vmalloc_range = (consts.VMALLOC_START, consts.VMALLOC_END)
         for i in range(0x100):
             found = False
             zcount = 0
+            seen = set()
             for task in task_addrs:
                 v = read_int_from_memory(task + runtime.current_arch.ptrsize * i)
                 if v == 0:
@@ -14502,9 +14887,17 @@ class KernelTask:
                     continue
                 if (v & 0x1fff) != 0:
                     break
-                if not is_valid_addr(v):
+                # each task has its own kstack, so a value shared by tasks is something else (e.g. a saved register)
+                if v in seen:
                     zcount += 1
                     continue
+                if not is_valid_addr(v):
+                    if vmalloc_range and vmalloc_range[0] <= v < vmalloc_range[1]:
+                        seen.add(v)
+                        continue
+                    zcount += 1
+                    continue
+                seen.add(v)
             else:
                 found = True
 
@@ -14537,6 +14930,11 @@ class KernelTask:
             ARM32: 8KiB, 16KiB (CONFIG_KASAN=y)
             ARM64: max(16KiB (32KiB if CONFIG_KASAN=y), PAGE_SIZE)
             RISCV32: 8KiB, RISCV64: 16KiB (CONFIG_THREAD_SIZE_ORDER on the recent kernels, doubled if CONFIG_KASAN=y)
+            MIPS32: 8KiB (4KiB pages) or PAGE_SIZE, MIPS64: 16KiB (4KiB pages) or PAGE_SIZE
+            PPC32: 8KiB, PPC64: 16KiB or 32KiB (CONFIG_THREAD_SHIFT)
+            S390X: 16KiB, 32KiB (CONFIG_KASAN=y)
+            LOONGARCH64: 16KiB, or PAGE_SIZE with 64KiB pages
+            SPARC32: 8KiB
 
         The distance between the stack top and the saved ptregs:
             x86_32: sizeof(pt_regs) + 8 (or 16 if CONFIG_VM86=y)
@@ -14551,6 +14949,18 @@ class KernelTask:
                 v6.18~:      ..., orig_x0, syscallno/pmr, sdei_ttbr1, frame_record_meta stackframe
             RISCV32/64: ALIGN(sizeof(pt_regs), 16)
                 epc, ra, sp, gp, tp, t0-t2, s0-s1, a0-a7, s2-s11, t3-t6, status, badaddr, cause, orig_a0
+            MIPS32/64: sizeof(pt_regs) + 32
+                pad0[8] (MIPS32), regs[32], cp0_status, hi, lo, cp0_badvaddr, cp0_cause, cp0_epc
+            PPC32/64: sizeof(pt_regs)
+                gpr[32], nip, msr, orig_gpr3, ctr, link, xer, ccr, softe/mq, trap, dar, dsisr, result,
+                followed by 2 or 4 words (PPC64 or CONFIG_PPC_KUAP=y) and 12 words (PPC32 Book-E) on the recent kernels
+            S390X: sizeof(pt_regs)
+                args[1], psw, gprs[16], orig_gpr2, int_code, int_parm, int_parm_long, flags,
+                followed by cr1, or last_break and cpu, on the recent kernels
+            LOONGARCH64: sizeof(pt_regs)
+                regs[32], orig_a0, csr_era, csr_badvaddr, csr_crmd, csr_prmd, csr_euen, csr_ecfg, csr_estat
+            SPARC32: sizeof(pt_regs) (TRACEREG_SZ)
+                psr, pc, npc, y, u_regs[16]
         """
         task_addrs = self.task_addrs_temp
         ptrsize = runtime.current_arch.ptrsize
@@ -14602,13 +15012,37 @@ class KernelTask:
         elif is_arm32():
             ptregs_size = ptrsize * 18
             distances = [ptregs_size + ptrsize * 2]
-        elif is_riscv32() or is_riscv64():
+        elif is_riscv():
             distances = []
             sizeof_pt_regs = GefUtil.sizeof("pt_regs")
             if sizeof_pt_regs is not None:
                 distances.append(sizeof_pt_regs)
             distances.append(ptrsize * 36)
             distances = list(dict.fromkeys((x + 15) & ~15 for x in distances))
+        elif is_mips():
+            distances = []
+            sizeof_pt_regs = GefUtil.sizeof("pt_regs")
+            if sizeof_pt_regs is not None:
+                distances.append(sizeof_pt_regs + 32)
+            if is_mips32():
+                distances.append(ptrsize * (8 + 38) + 32)
+            else:
+                distances.append(ptrsize * 38 + 32)
+            distances = list(dict.fromkeys(distances))
+        elif is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+            distances = []
+            sizeof_pt_regs = GefUtil.sizeof("pt_regs")
+            if sizeof_pt_regs is not None:
+                distances.append(sizeof_pt_regs)
+            if is_ppc():
+                distances += [ptrsize * n for n in (44, 46, 48, 56, 60)]
+            elif is_s390x():
+                distances += [ptrsize * n for n in (23, 24, 25)]
+            elif is_loongarch64():
+                distances.append(ptrsize * 40)
+            elif is_sparc32():
+                distances.append(ptrsize * 20)
+            distances = list(dict.fromkeys(distances))
         else:
             return None
 
@@ -14735,7 +15169,9 @@ class KernelTask:
                 break
 
             if kversion and "4.13" <= kversion:
-                if is_64bit() and (v1 & 0xff) != 0: # 32-bit canary does not have 0xXXXXXX00
+                # the first byte of a 64-bit canary is zero (CANARY_MASK), unlike a 32-bit canary, except that
+                # boot_init_stack_canary() of some arches (e.g., MIPS, LoongArch ~v6.x) does not mask that of init_task
+                if is_64bit() and task != task_addrs[0] and read_memory(task + offset_stack_canary, 1) != b"\x00":
                     found = False
                     break
 
@@ -14847,6 +15283,7 @@ class KernelTask:
             unsigned long last_switch_time;
         #endif
             struct thread_struct thread; // ~v4.1
+            struct fs_struct *real_fs; // v7.3~
             struct fs_struct *fs;
             struct files_struct *files; <-- here
             ...
@@ -14866,7 +15303,7 @@ class KernelTask:
         if kversion is None:
             return None
         if "4.2" <= kversion:
-            repeat_times = 6
+            repeat_times = 7
         else:
             # sizeof(struct thread_struct) is very large, need more exproring
             repeat_times = 100
@@ -14918,8 +15355,8 @@ class KernelTask:
         if kversion is None:
             return None
         offset_nsproxy = offset_files + runtime.current_arch.ptrsize # or io_uring
-        v = read_int_from_memory(task_addr + offset_nsproxy + runtime.current_arch.ptrsize * 3) # blocked
-        if not is_valid_addr(v):
+        # init_task has nsproxy but no io_uring (`blocked` after them cannot tell on s390x, where 0 is a valid address)
+        if read_int_from_memory(task_addr + offset_nsproxy) != 0:
             # CONFIG_IO_URING=n
             return offset_nsproxy
         # CONFIG_IO_URING=y
@@ -14958,8 +15395,8 @@ class KernelTask:
         if kversion is None:
             return None
         offset_sighand = offset_files + runtime.current_arch.ptrsize * 3 # or nsproxy
-        v = read_int_from_memory(task_addr + offset_sighand + runtime.current_arch.ptrsize) # blocked
-        if not is_valid_addr(v):
+        # init_task has nsproxy but no io_uring (`blocked` after them cannot tell on s390x, where 0 is a valid address)
+        if read_int_from_memory(task_addr + offset_files + runtime.current_arch.ptrsize) != 0:
             # CONFIG_IO_URING=n
             return offset_sighand
         # CONFIG_IO_URING=y
@@ -15114,15 +15551,26 @@ class KernelTask:
         self.meta.append(("info", "sizeof(action[0]): {:#x}".format(self.sizeof_action)))
 
         self.offset_sa_restorer, self.offset_sa_mask = KernelSighand.get_offset_restorer_mask(self.sizeof_action)
-        if self.offset_sa_restorer is None:
-            self.meta.append(("info", "offsetof(k_sigaction, sa.sa_restorer): None"))
+        if is_sparc32():
+            restorer_name = "ka_restorer"
         else:
-            self.meta.append(("info", "offsetof(k_sigaction, sa.sa_restorer): {:#x}".format(self.offset_sa_restorer)))
+            restorer_name = "sa.sa_restorer"
+        if self.offset_sa_restorer is None:
+            self.meta.append(("info", "offsetof(k_sigaction, {:s}): None".format(restorer_name)))
+        else:
+            self.meta.append(("info", "offsetof(k_sigaction, {:s}): {:#x}".format(restorer_name, self.offset_sa_restorer)))
         self.meta.append(("info", "offsetof(k_sigaction, sa.sa_mask): {:#x}".format(self.offset_sa_mask)))
-        self.signame_list = KernelSighand.SIGNAL_NAMES
+        if runtime.current_arch.arch in LinuxSignal.ARCH_NAMES:
+            # the classic signals are numbered differently, and the RT signals are up to SIGRTMAX = _NSIG
+            self.signame_list = dict(enumerate(LinuxSignal.ARCH_NAMES[runtime.current_arch.arch], 1))
+            self.signame_list.update(LinuxSignal.get_rt_names(32, KernelSighand.get_nsig()))
+        else:
+            self.signame_list = KernelSighand.SIGNAL_NAMES
         self.sa_flags_extra = LinuxSignal.KERNEL_FLAGS
         if is_arm32():
             self.sa_flags_extra += ((0x0200_0000, "SA_THIRTYTWO"),)
+        elif is_x86():
+            self.sa_flags_extra += ((0x0100_0000, "SA_X32_ABI"), (0x0200_0000, "SA_IA32_ABI"))
 
         # the libc names of the RT signals need the mapped files
         self.libc_kmm = Kernel.mm()
@@ -15155,6 +15603,672 @@ class KernelTask:
                 self.disabled[option] = reason
                 self.meta.append(("warn", "Disabled --{:s}".format(self.OPTIONS[option].replace("_", "-"))))
         return
+
+    @staticmethod
+    def get_unavailable_reason():
+        if is_arm32():
+            cpsr = get_register(runtime.current_arch.flag_register)
+            if cpsr is not None and (cpsr & 0b11111) == 0b10000:
+                return "CPU is in USR mode; sp holds a user stack pointer"
+        elif is_arm64():
+            cpsr = get_register(runtime.current_arch.flag_register)
+            if cpsr is not None and ((cpsr >> 2) & 0b11) == 0:
+                return "CPU is in EL0; sp_el0 holds a user stack pointer"
+        elif is_riscv():
+            priv = get_register("priv")
+            if priv == 3:
+                return "hart is in M-mode; tp belongs to the SBI firmware" # codespell:ignore
+        elif is_mips():
+            if not is_in_kernel():
+                return "CPU is in user mode; gp holds a user pointer"
+            # Status.EXL is set from the exception entry, which switches gp later if it comes from the user
+            sr = get_register("$sr")
+            if sr is not None and sr & 0b10:
+                return "CPU is at the exception entry; gp may hold a user pointer"
+        elif is_sparc32():
+            if not is_in_kernel():
+                return "CPU is in user mode; %g6 holds a user value"
+        elif is_ppc32():
+            if not is_in_kernel():
+                return "CPU is in problem state; r2 holds a user value"
+        elif is_s390x():
+            if not is_in_kernel():
+                return "CPU is in problem state; the kernel address space is not readable"
+        elif is_loongarch64():
+            if not is_in_kernel():
+                return "CPU is in PLV3; tp holds a user pointer"
+        return "failed to resolve current task"
+
+
+class KernelKeyring:
+    """Resolve the layout of `struct key` and the keyrings each task references through its credentials,
+    and walk the keys linked from a keyring (`struct keyring_list` until v3.12, an assoc_array from v3.13).
+    The layout is resolved again at each invocation, from a sample key."""
+
+    KeyInfo = collections.namedtuple(
+        "KeyInfo", "address usage serial type_addr type_name description expiry uid gid perm datalen state flags payload",
+    )
+    KeyRecord = collections.namedtuple("KeyRecord", "root depth parent address info status")
+    RequestAuth = collections.namedtuple(
+        "RequestAuth", "target target_info dest dest_info cred callout callout_len pid pid_struct op",
+    )
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.kversion = None
+        self.reset_walk(6, 0x1000)
+        return
+
+    def initialize(self):
+        """Resolve the kernel version. The layouts are resolved by `initialize_tasks()` and `initialize_key_layout()`."""
+        self.meta = []
+        self.kversion = Kernel.version()
+        if self.kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        return True
+
+    def reset_walk(self, max_depth, max_keys):
+        """Start a new walk of keys that stops at `max_depth` nested keyrings and `max_keys` keys."""
+        self.max_depth = max_depth
+        self.max_keys = max_keys
+        self.collect_count = 0
+        self.key_limit_reached = False
+        self.depth_limit_reached = False
+        self.walk_errors = []
+        self.walk_error = None
+        return
+
+    def type_name(self, type_addr):
+        if not type_addr or not is_valid_addr(type_addr):
+            return None
+        offset = GefUtil.offsetof("key_type", "name")
+        name_addr = read_int_from_memory(type_addr + (offset or 0), safe=True)
+        if name_addr is None:
+            return None
+        if not is_valid_addr(name_addr):
+            return None
+        name = read_cstring_from_memory(name_addr, max_length=0x40)
+        if name and re.fullmatch(r"[A-Za-z0-9_.-]{1,63}", name):
+            return name
+        return None
+
+    def find_type_offset(self, key):
+        offset = GefUtil.offsetof("key", "type")
+        if offset is not None:
+            return offset
+        if key is None:
+            return None
+
+        keyring_type = Ksym.get_addr("key_type_keyring")
+        klayout = Kernel.layout()
+        text_base, text_end = klayout.text_base or 0, klayout.text_end or 0
+        candidates = []
+        for offset in range(0, 0x120, runtime.current_arch.ptrsize):
+            type_addr = read_int_from_memory(key + offset, safe=True)
+            if type_addr is None:
+                break
+            if keyring_type is not None and type_addr == keyring_type:
+                return offset
+            name = self.type_name(type_addr)
+            if name:
+                symbol = Ksym.get_name(type_addr) or ""
+                # key_type has callbacks after the name, unlike other pointees whose bytes may look like a name.
+                data = read_memory(type_addr, 0x10 * runtime.current_arch.ptrsize, safe=True) or b""
+                words = slice_unpack(data, runtime.current_arch.ptrsize)[1:]
+                if symbol.startswith("key_type_"):
+                    score = 2
+                elif any(text_base <= x < text_end and Ksym.get_name(x) for x in words):
+                    score = 1
+                else:
+                    score = 0
+                candidates.append((score, -offset, offset))
+        if candidates:
+            return max(candidates)[2]
+        return None
+
+    def find_description_offset(self, key):
+        offset = GefUtil.offsetof("key", "description")
+        if offset is not None:
+            return offset
+
+        kversion = self.kversion
+        if "3.13" <= kversion < "5.3":
+            return self.offset_type + runtime.current_arch.ptrsize
+        if "5.3" <= kversion:
+            return self.offset_type + 2 * runtime.current_arch.ptrsize
+        if key is None:
+            return None
+
+        # Before v3.13 type lived near the front of struct key, while description
+        # followed the accounting fields.  It is the first direct printable-string
+        # pointer after type on normal and CONFIG_DEBUG_KEYS layouts.
+        start = self.offset_type + runtime.current_arch.ptrsize
+        for offset in range(start, 0x120, runtime.current_arch.ptrsize):
+            address = read_int_from_memory(key + offset, safe=True)
+            if address is None:
+                break
+            if not is_valid_addr(address):
+                continue
+            # an empty list (e.g., sem.wait_list) points to the key itself, whose bytes may look like a string
+            if key <= address < key + 0x120:
+                continue
+            value = read_cstring_from_memory(address, max_length=0x100)
+            if value and all(c.isprintable() for c in value):
+                return offset
+        return None
+
+    def find_datalen_offset(self):
+        self.has_state = "4.14" <= self.kversion
+        offset = GefUtil.offsetof("key", "datalen")
+        if offset is not None:
+            return offset
+
+        flags = self.offset_flags
+        try:
+            magic4 = read_int32_from_memory(self.sample_key + flags - 4)
+            magic8 = read_int32_from_memory(self.sample_key + flags - 8)
+            state = read_memory(self.sample_key + flags - runtime.current_arch.ptrsize, runtime.current_arch.ptrsize)
+        except (gdb.MemoryError, OverflowError, TypeError):
+            magic4 = magic8 = 0
+            state = b""
+        # `state` was backported to v4.4.95, v4.9.59, v4.13.10 and distribution kernels (e.g. Ubuntu 4.4.0).
+        # It is 1 for a positive key such as a task keyring, and the padding after it is zero.
+        if state == p16(1) + b"\0" * (runtime.current_arch.ptrsize - 2):
+            self.has_state = True
+        if self.has_state:
+            # `state` makes the tail uid/gid/perm/quotalen/datalen/state 18
+            # bytes long.  unsigned long alignment adds six bytes of padding
+            # on 64-bit targets, but only two on 32-bit targets.  KEY_DEBUGGING
+            # consumes that padding on 64-bit and grows the 32-bit layout.
+            if runtime.current_arch.ptrsize == 8 or magic4 == 0x1827_3645:
+                return flags - 10
+            else:
+                return flags - 6
+        if magic4 == 0x1827_3645:
+            return flags - 6
+        if magic8 == 0x1827_3645:
+            return flags - 10
+        return flags - 2
+
+    def initialize_key_layout(self, sample_key=None):
+        self.sample_key = sample_key
+        self.key_type_keyring = Ksym.get_addr("key_type_keyring") # noqa: V101
+        self.offset_type = self.find_type_offset(sample_key)
+        if self.offset_type is None:
+            self.meta.append(("err", "Could not find key->type"))
+            return None
+
+        self.offset_description = self.find_description_offset(sample_key)
+        if self.offset_description is None:
+            self.meta.append(("err", "Could not find key->description"))
+            return None
+
+        self.offset_flags = GefUtil.offsetof("key", "flags")
+        if self.offset_flags is None:
+            if self.kversion < "3.13":
+                self.offset_flags = self.offset_description - runtime.current_arch.ptrsize
+            elif self.kversion < "5.3":
+                self.offset_flags = self.offset_type - runtime.current_arch.ptrsize
+            else:
+                self.offset_flags = self.offset_type - 3 * runtime.current_arch.ptrsize
+
+        self.offset_datalen = self.find_datalen_offset()
+        self.offset_perm = GefUtil.offsetof("key", "perm")
+        if self.offset_perm is None:
+            self.offset_perm = self.offset_datalen - 6
+        self.offset_uid = GefUtil.offsetof("key", "uid")
+        if self.offset_uid is None:
+            self.offset_uid = self.offset_datalen - 14
+        self.offset_gid = GefUtil.offsetof("key", "gid")
+        if self.offset_gid is None:
+            self.offset_gid = self.offset_datalen - 10
+
+        self.offset_expiry = GefUtil.offsetof("key", "expiry")
+        if self.offset_expiry is None:
+            if "4.15" <= self.kversion:
+                time_size = 8
+            else:
+                time_size = runtime.current_arch.ptrsize
+            if "3.5" <= self.kversion:
+                time_fields = 2
+            else:
+                time_fields = 1
+            self.offset_expiry = self.offset_uid - time_size * time_fields
+        if "4.15" <= self.kversion:
+            self.sizeof_expiry = 8
+        else:
+            self.sizeof_expiry = runtime.current_arch.ptrsize
+
+        self.offset_state = GefUtil.offsetof("key", "state")
+        if self.offset_state is None and self.has_state:
+            self.offset_state = self.offset_datalen + 2
+
+        self.offset_payload = GefUtil.offsetof("key", "payload")
+        if self.offset_payload is None:
+            if self.kversion < "3.13":
+                self.offset_payload = self.offset_description + 3 * runtime.current_arch.ptrsize
+            elif self.kversion < "4.4":
+                # desc_len and the two-word type_data precede payload.
+                self.offset_payload = self.offset_description + 4 * runtime.current_arch.ptrsize
+            elif self.kversion < "5.3":
+                # keyring_index_key has an extra desc_len word after description.
+                self.offset_payload = self.offset_description + 2 * runtime.current_arch.ptrsize
+            else:
+                # v6.1.191, v6.6.161 and v6.12.115 (stable) cache `u64 type_id, domain_id` after description
+                candidates = [self.offset_description + runtime.current_arch.ptrsize]
+                # u64 is 8-byte aligned but on i386
+                if is_x86_32():
+                    candidates.append(candidates[0] + 16)
+                else:
+                    candidates.append(align(candidates[0], 8) + 16)
+                if ("6.1.191" <= self.kversion < "6.2") or ("6.6.161" <= self.kversion < "6.7"):
+                    candidates.reverse()
+                elif "6.12.115" <= self.kversion < "6.13":
+                    candidates.reverse()
+                self.offset_payload = candidates[0]
+                # the payload of a keyring is name_link (a list, or zeros if the name is not published)
+                # and keys.root (NULL, or the root node, whose back_pointer is NULL).
+                # The other types (e.g., `user`, `logon` and `.request_key_auth`) use only data[0], so they cannot tell.
+                if sample_key is not None:
+                    sample_type = self.type_name(read_int_from_memory(sample_key + self.offset_type, safe=True))
+                else:
+                    sample_type = None
+                if sample_type == "keyring":
+                    for candidate in candidates:
+                        head = read_memory(sample_key + candidate, runtime.current_arch.ptrsize * 2, safe=True)
+                        root = read_int_from_memory(sample_key + candidate + runtime.current_arch.ptrsize * 2, safe=True)
+                        if head is None or root is None:
+                            continue
+                        if head.strip(b"\0") and not is_double_link_list(sample_key + candidate):
+                            continue
+                        if root and (not root & 1 or read_int_from_memory(root & ~3, safe=True) != 0):
+                            continue
+                        self.offset_payload = candidate
+                        break
+
+        self.offset_keys_root = GefUtil.offsetof("key", "keys.root")
+        if self.offset_keys_root is None and "3.13" <= self.kversion:
+            # keys follows desc_len and either type_data (~v4.3) or name_link (v4.4~).
+            if self.kversion < "5.3":
+                self.offset_keys_root = self.offset_description + 4 * runtime.current_arch.ptrsize
+            else:
+                self.offset_keys_root = self.offset_payload + 2 * runtime.current_arch.ptrsize
+
+        for name in ("type", "description", "expiry", "uid", "gid", "perm", "datalen", "flags", "payload"):
+            self.meta.append(("info", "offsetof(key, {:s}): {:#x}".format(name, getattr(self, "offset_" + name))))
+        if self.offset_keys_root is not None:
+            self.meta.append(("info", "offsetof(key, keys.root): {:#x}".format(self.offset_keys_root)))
+        return True
+
+    def initialize_tasks(self):
+        task_command = Kernel.task()
+        task_ready = task_command.initialize(threads=True)
+        self.meta.extend(task_command.meta)
+        if not task_ready:
+            task_command = None
+        if task_command is None:
+            return None
+        self.task_command = task_command
+        kcred = task_command.kcred
+        if kcred.offset_cap is None:
+            self.meta.append(("err", "Could not resolve the credential keyring layout"))
+            return None
+
+        ptrsize = runtime.current_arch.ptrsize
+        if self.kversion < "3.8":
+            key_count = 3
+        else:
+            key_count = 4
+        base = align_to_ptrsize(kcred.offset_cap + 8 * len(kcred.cap_members) + 1)
+        end = base + key_count * ptrsize
+        expected_user_ns = {end + ptrsize, end + 2 * ptrsize}
+        # Data symbols may be omitted when CONFIG_KALLSYMS_ALL=n, so use the
+        # globally visible key allocator as a second signal and retain the cred
+        # tail check where ktask could resolve user_ns.  The function-symbol
+        # path is especially important on v3.x targets with sparse namespace
+        # state, while the layout path handles heavily stripped CTF kernels.
+        has_keys = any(Ksym.get_addr(name) is not None for name in ("key_type_keyring", "key_alloc"))
+        has_keys |= kcred.offset_user_ns in expected_user_ns
+        if has_keys:
+            message = ("info", "CONFIG_KEYS seems to be y")
+        else:
+            message = ("info", "CONFIG_KEYS seems to be n")
+        # KernelCred may have told it from the cred layout already (in the meta of the task resolver).
+        # It is shown once, at that place, with the conclusion that the keyrings are read with.
+        index = next((i for i, (_, line) in enumerate(self.meta) if line.startswith("CONFIG_KEYS seems to be ")), None)
+        if index is None:
+            self.meta.append(message)
+        else:
+            self.meta[index] = message
+        if not has_keys:
+            self.cred_key_offsets = None
+            return True
+
+        if self.kversion < "3.8":
+            offsets = {
+                "thread": self.cred_member_offset("thread_keyring", base),
+                "request": self.cred_member_offset("request_key_auth", base + ptrsize),
+                "tgcred": self.cred_member_offset("tgcred", base + 2 * ptrsize),
+            }
+            self.cred_key_offsets = offsets
+            self.tgcred_session_offset = self.tgcred_member_offset("session_keyring", align(12, ptrsize))
+            self.tgcred_process_offset = self.tgcred_member_offset("process_keyring", self.tgcred_session_offset + ptrsize)
+            self.meta.append(("info", "offsetof(cred, thread_keyring): {:#x}".format(offsets["thread"])))
+            self.meta.append(("info", "offsetof(cred, request_key_auth): {:#x}".format(offsets["request"])))
+            self.meta.append(("info", "offsetof(cred, tgcred): {:#x}".format(offsets["tgcred"])))
+            self.meta.append(
+                ("info", "offsetof(thread_group_cred, session_keyring): {:#x}".format(self.tgcred_session_offset))
+            )
+            self.meta.append(
+                ("info", "offsetof(thread_group_cred, process_keyring): {:#x}".format(self.tgcred_process_offset))
+            )
+        else:
+            self.cred_key_offsets = {
+                "session": self.cred_member_offset("session_keyring", base),
+                "process": self.cred_member_offset("process_keyring", base + ptrsize),
+                "thread": self.cred_member_offset("thread_keyring", base + 2 * ptrsize),
+                "request": self.cred_member_offset("request_key_auth", base + 3 * ptrsize),
+            }
+            for name in ("session", "process", "thread"):
+                self.meta.append(
+                    ("info", "offsetof(cred, {:s}_keyring): {:#x}".format(name, self.cred_key_offsets[name]))
+                )
+            self.meta.append(
+                ("info", "offsetof(cred, request_key_auth): {:#x}".format(self.cred_key_offsets["request"]))
+            )
+        return True
+
+    @staticmethod
+    def cred_member_offset(member, fallback):
+        offset = GefUtil.offsetof("cred", member)
+        if offset is not None:
+            return offset
+        else:
+            return fallback
+
+    @staticmethod
+    def tgcred_member_offset(member, fallback):
+        offset = GefUtil.offsetof("thread_group_cred", member)
+        if offset is not None:
+            return offset
+        else:
+            return fallback
+
+    def task_roots(self, cred):
+        if self.cred_key_offsets is None:
+            return [("thread", 0), ("process", 0), ("session", 0), ("request", 0)]
+        try:
+            if self.kversion < "3.8":
+                thread = read_int_from_memory(cred + self.cred_key_offsets["thread"])
+                tgcred = read_int_from_memory(cred + self.cred_key_offsets["tgcred"])
+                if tgcred and is_valid_addr(tgcred):
+                    session = read_int_from_memory(tgcred + self.tgcred_session_offset)
+                    process = read_int_from_memory(tgcred + self.tgcred_process_offset)
+                else:
+                    session = process = 0
+            else:
+                thread = read_int_from_memory(cred + self.cred_key_offsets["thread"])
+                process = read_int_from_memory(cred + self.cred_key_offsets["process"])
+                session = read_int_from_memory(cred + self.cred_key_offsets["session"])
+            request = read_int_from_memory(cred + self.cred_key_offsets["request"])
+        except (gdb.MemoryError, OverflowError):
+            return None
+        return [("thread", thread), ("process", process), ("session", session), ("request", request)]
+
+    def collect_tasks(self, pid_filter=None, task_filter=(), comm_filter=()):
+        """Return [(task, pid, comm, cred, [(root name, struct key), ...]), ...] of the tasks (with threads)
+        that match the pid, the task_struct addresses and the comm REGEXPs."""
+        command = self.task_command
+        task_addrs = KernelTask.get_task_list(command.init_task, command.offset_tasks)
+        if getattr(command, "offset_thread_group", None) is not None:
+            if self.kversion < "6.7" or (
+                getattr(command, "offset_signal", None) is not None and
+                getattr(command, "offset_thread_head", None) is not None
+            ):
+                task_addrs = command.add_lwp_task(task_addrs)
+
+        entries = []
+        for task in task_addrs:
+            try:
+                pid = read_int32_from_memory(task + command.offset_pid)
+                comm = read_cstring_from_memory(task + command.offset_comm, allow_non_ascii=True) or "???"
+                cred = read_int_from_memory(task + command.offset_cred)
+            except (gdb.MemoryError, OverflowError):
+                continue
+            if pid_filter is not None and pid != pid_filter:
+                continue
+            if task_filter and task not in task_filter:
+                continue
+            if not GefUtil.matches_regex(comm, comm_filter):
+                continue
+            roots = self.task_roots(cred)
+            if roots is not None:
+                entries.append((task, pid, comm, cred, roots))
+        return entries
+
+    def read_key(self, address):
+        try:
+            usage = read_int32_from_memory(address)
+            serial = read_int32_from_memory(address + 4, signed=True)
+            type_addr = read_int_from_memory(address + self.offset_type)
+            type_name = self.type_name(type_addr)
+            description_addr = read_int_from_memory(address + self.offset_description)
+            if description_addr:
+                # it may be UTF-8 or have control characters (e.g., `keyctl add user café x @s`), shown by repr
+                description = read_cstring_from_memory(description_addr, max_length=0x100, allow_non_ascii=True)
+                if description is None:
+                    description = "[unreadable]"
+            else:
+                description = None
+            if self.sizeof_expiry == 8:
+                expiry = read_int64_from_memory(address + self.offset_expiry, signed=True)
+            else:
+                expiry = read_int32_from_memory(address + self.offset_expiry, signed=True)
+            uid = read_int32_from_memory(address + self.offset_uid)
+            gid = read_int32_from_memory(address + self.offset_gid)
+            perm = read_int32_from_memory(address + self.offset_perm)
+            datalen = read_int16_from_memory(address + self.offset_datalen)
+            if self.offset_state is not None:
+                state = read_int16_from_memory(address + self.offset_state, signed=True)
+            else:
+                state = None
+            flags = read_int_from_memory(address + self.offset_flags)
+            payload = read_int_from_memory(address + self.offset_payload)
+        except (gdb.MemoryError, OverflowError):
+            return None
+        if type_name is None:
+            return None
+        return self.KeyInfo(
+            address, usage, serial, type_addr, type_name, description or "[anon]",
+            expiry, uid, gid, perm, datalen, state, flags, payload
+        )
+
+    def read_request_key_auth(self, info):
+        if not info.payload or not is_valid_addr(info.payload):
+            return None
+        try:
+            target_serial = int(info.description, 16)
+        except ValueError:
+            return None
+
+        ptrsize = runtime.current_arch.ptrsize
+        fields = ("target_key", "dest_keyring", "cred", "callout_info", "callout_len", "pid", "op")
+        offsets = [GefUtil.offsetof("request_key_auth", name) for name in fields]
+        if offsets[0] is not None:
+            bases = [offsets[0]]
+        else:
+            # rcu_head was added in front of target_key in v5.3, and refcount_t usage in v7.2 (also in the stable
+            # kernels, e.g., 6.1.177, 6.1.192 and 6.6.162).
+            bases = [0, 2 * ptrsize, 3 * ptrsize]
+        for base in bases:
+            positions = []
+            for offset, delta in zip(
+                offsets, (0, ptrsize, 2 * ptrsize, 3 * ptrsize, 4 * ptrsize, 5 * ptrsize, 5 * ptrsize + 4),
+            ):
+                if offset is not None:
+                    positions.append(offset)
+                else:
+                    positions.append(base + delta)
+            address = info.payload
+            try:
+                target = read_int_from_memory(address + positions[0])
+                dest = read_int_from_memory(address + positions[1])
+                cred = read_int_from_memory(address + positions[2])
+                callout_info = read_int_from_memory(address + positions[3])
+                callout_len = read_int_from_memory(address + positions[4])
+                # pid_t, or `struct pid *` in the stable kernels (e.g., 6.1.192 and 6.6.162), which moves op
+                pid_struct = read_int_from_memory(address + positions[5])
+                if KernelAddressHeuristicFinderUtil.is_kernel_space(pid_struct) and is_valid_addr(pid_struct):
+                    pid = None
+                    if offsets[6] is None:
+                        positions[6] = positions[5] + ptrsize
+                else:
+                    pid = read_int32_from_memory(address + positions[5])
+                    pid_struct = None
+                op = read_memory(address + positions[6], 8)
+            except (gdb.MemoryError, OverflowError):
+                continue
+            # The auth key is described by the target key serial in hex.
+            if is_valid_addr(target):
+                target_info = self.read_key(target)
+            else:
+                target_info = None
+            if target_info is None or target_info.serial != target_serial:
+                continue
+            if dest and is_valid_addr(dest):
+                dest_info = self.read_key(dest)
+            else:
+                dest_info = None
+            if callout_info and is_valid_addr(callout_info):
+                callout = read_memory(callout_info, min(callout_len, 0x40), safe=True)
+            else:
+                callout = None
+            # op[] was added in v5.0.
+            if b"\0" in op:
+                op = op.split(b"\0")[0]
+            else:
+                op = b""
+            if re.fullmatch(rb"[a-z]{1,7}", op):
+                op = op.decode()
+            else:
+                op = None
+            return self.RequestAuth(target, target_info, dest, dest_info, cred, callout, callout_len, pid, pid_struct, op)
+        return None
+
+    def walk_assoc_array(self, root):
+        leaves = []
+        if root and not root & 1:
+            self.walk_error = "invalid assoc_array root {:#x}".format(root)
+            return leaves
+        stack = [(root, 0)]
+        seen = set()
+        ptrsize = runtime.current_arch.ptrsize
+        while stack and len(leaves) < self.max_keys:
+            pointer, parent = stack.pop()
+            if not pointer:
+                continue
+            if not pointer & 1:
+                # Keyring leaves are tagged with KEYRING_PTR_SUBTYPE (bit 1).
+                leaf = pointer & ~2
+                if leaf not in leaves:
+                    leaves.append(leaf)
+                continue
+            base = pointer & ~3
+            if base in seen:
+                self.walk_error = "assoc_array node at {:#x} is linked twice".format(base)
+                continue
+            if len(seen) >= self.max_keys:
+                self.walk_error = "too many assoc_array nodes"
+                break
+            seen.add(base)
+            try:
+                back_pointer = read_int_from_memory(base)
+                if back_pointer != parent:
+                    self.walk_error = "assoc_array node at {:#x} has back_pointer {:#x} (expected {:#x})".format(
+                        base, back_pointer, parent,
+                    )
+                    continue
+                if pointer & 2:
+                    if ptrsize == 8:
+                        offset_next = 2 * ptrsize
+                    else:
+                        offset_next = 3 * ptrsize
+                    stack.append((read_int_from_memory(base + offset_next), pointer))
+                else:
+                    offset_slots = 2 * ptrsize
+                    for slot in range(15, -1, -1):
+                        stack.append((read_int_from_memory(base + offset_slots + slot * ptrsize), pointer))
+            except (gdb.MemoryError, OverflowError):
+                self.walk_error = "unreadable assoc_array node at {:#x}".format(base)
+        return leaves
+
+    def keyring_children(self, info):
+        if info.type_name != "keyring":
+            return []
+        try:
+            if self.kversion < "3.13":
+                keylist = info.payload
+                if not keylist:
+                    return []
+                nkeys = read_int16_from_memory(keylist + 2 * runtime.current_arch.ptrsize + 2)
+                if nkeys > self.max_keys:
+                    self.walk_error = "keyring_list has implausible nkeys={:d}".format(nkeys)
+                    nkeys = self.max_keys
+                keys_offset = align_to_ptrsize(2 * runtime.current_arch.ptrsize + 6)
+                return [read_int_from_memory(keylist + keys_offset + i * runtime.current_arch.ptrsize) for i in range(nkeys)]
+            root = read_int_from_memory(info.address + self.offset_keys_root)
+            return self.walk_assoc_array(root)
+        except (gdb.MemoryError, OverflowError):
+            self.walk_error = "unreadable keyring payload at {:#x}".format(info.address + self.offset_payload)
+            return []
+
+    def collect_key(self, records, root, address, depth, parent, ancestors, seen):
+        if self.collect_count >= self.max_keys:
+            self.key_limit_reached = True
+            return
+        self.collect_count += 1
+
+        info = self.read_key(address)
+        if info is None:
+            records.append(self.KeyRecord(root, depth, parent, address, None, "unreadable"))
+            return
+        if address in ancestors:
+            records.append(self.KeyRecord(root, depth, parent, address, info, "cycle"))
+            return
+        if address in seen:
+            records.append(self.KeyRecord(root, depth, parent, address, info, "seen"))
+            return
+
+        seen.add(address)
+        records.append(self.KeyRecord(root, depth, parent, address, info, None))
+        children = self.keyring_children(info)
+        # the error of this keyring is moved before the depth limit and before the children overwrite it
+        if self.walk_error:
+            self.walk_errors.append("{:s}: {:s}".format(root, self.walk_error))
+            self.walk_error = None
+        if depth >= self.max_depth:
+            if children:
+                self.depth_limit_reached = True
+            return
+
+        next_ancestors = ancestors | {address}
+        for child in children:
+            self.collect_key(records, root, child, depth + 1, address, next_ancestors, seen)
+        return
+
+    def collect_roots(self, roots):
+        records = []
+        seen = set()
+        for name, address in roots:
+            if address:
+                self.collect_key(records, name, address, 0, 0, set(), seen)
+        return records
 
 
 class KernelSlub:
@@ -23251,6 +24365,10 @@ class KernelModule:
     MOD_MEM_TYPES = ["text", "data", "rodata", "ro_after_init", "init_text", "init_data", "init_rodata"]
     # not a limit of the kernel, only to reject garbage
     MAX_MODULE_SIZE = 0x4000_0000
+    # enum module_state; the module is linked to the list, but kallsyms is not set yet (e.g., during the relocation)
+    MODULE_STATE_UNFORMED = 3
+    # KSYM_NAME_LEN (128 until v6.0)
+    KSYM_NAME_LEN = 512
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -23268,6 +24386,7 @@ class KernelModule:
         self.offset_base = None
         self.offset_size = None
         self.sizeof_module_memory = None
+        self.offset_data_layout = None
         self.kallsyms_meta = []
         self.kallsyms_initialized = False
         self.offset_kallsyms = None
@@ -23312,7 +24431,7 @@ class KernelModule:
         # module->{mem,core_layout,module_core}
         # (member name, size member name, getter)
         mem = ("mem", "mem.size", self.get_offset_mem) # v6.4~
-        core_layout = ("core_layout", "core_layout.size", self.get_offset_core_layout) # v4.5~v6.4
+        core_layout = ("core_layout", "core_layout.size", self.get_offset_core_layout) # v4.5~v6.3
         module_core = ("module_core", "core_size", self.get_offset_module_core) # ~v4.4
         # the kernel version only decides which layout is tried first, because distributions
         # backport the layout change (e.g. Ubuntu 4.4 already has core_layout)
@@ -23332,6 +24451,9 @@ class KernelModule:
             if base_name == "mem":
                 self.sizeof_module_memory = ret[2]
                 self.memory_meta.append(("info", "sizeof(module_memory): {:#x}".format(self.sizeof_module_memory)))
+            elif base_name == "core_layout" and ret[2] is not None:
+                self.offset_data_layout = ret[2]
+                self.memory_meta.append(("info", "offsetof(module, data_layout): {:#x}".format(self.offset_data_layout)))
             self.memory_kind = base_name
             break
         else:
@@ -23345,6 +24467,10 @@ class KernelModule:
             return True
 
         self.kallsyms_meta = []
+        # an unformed module has no kallsyms yet, so it is not a sample (parse_kallsyms() skips it)
+        module_addrs = [x for x in module_addrs if read_int32_from_memory(x) != self.MODULE_STATE_UNFORMED]
+        if not module_addrs:
+            return True
         # the kernel version only decides which layout is tried first, because distributions
         # backport the change of v4.5 (struct mod_kallsyms)
         if Kernel.version() < "4.5":
@@ -23407,13 +24533,18 @@ class KernelModule:
             break
         else:
             # the error of the preferred module is the most relevant
-            self.sect_attrs_meta.append(("err", errors[0] if errors else "Could not find any modules"))
+            if errors:
+                self.sect_attrs_meta.append(("err", errors[0]))
+            else:
+                self.sect_attrs_meta.append(("err", "Could not find any modules"))
             return None
 
         self.offset_sect_attrs, self.offset_attrs, self.offset_address = offset_sect_attrs, offset_attrs, offset_address
         self.sect_attrs_meta.append(("info", "sample module: {:#x}".format(module)))
         self.sect_attrs_meta.append(("info", "offsetof(module, sect_attrs): {:#x}".format(offset_sect_attrs)))
-        self.sect_attrs_meta.append(("info", "offsetof(module_sect_attrs, grp.{{attrs,bin_attrs}}): {:#x}".format(offset_attrs)))
+        self.sect_attrs_meta.append(
+            ("info", "offsetof(module_sect_attrs, grp.{{attrs,bin_attrs}}): {:#x}".format(offset_attrs))
+        )
         if kversion < "6.14":
             self.sect_attrs_meta.append(("info", "offsetof(module_sect_attr, address): {:#x}".format(offset_address)))
         else:
@@ -23446,7 +24577,8 @@ class KernelModule:
         return entries, meta
 
     def get_name(self, module):
-        return read_cstring_from_memory(module + self.offset_name)
+        # MODULE_NAME_LEN
+        return read_cstring_from_memory(module + self.offset_name, max_length=64 - runtime.current_arch.ptrsize)
 
     def find(self, module_addrs, name):
         for module in module_addrs:
@@ -23489,7 +24621,13 @@ class KernelModule:
         if self.memory_kind != "mem":
             base = read_int_from_memory(module + self.offset_base)
             size = read_int32_from_memory(module + self.offset_size)
-            return [("core", base, size)]
+            regions = [("core", base, size)]
+            # CONFIG_ARCH_WANTS_MODULES_DATA_IN_VMALLOC (PPC32) allocates the data separately
+            if self.offset_data_layout is not None:
+                base = read_int_from_memory(module + self.offset_data_layout)
+                size = read_int32_from_memory(module + self.offset_data_layout + runtime.current_arch.ptrsize)
+                regions.append(("data", base, size))
+            return regions
 
         # v6.4~: each type is allocated separately; an empty type (and init ones after the initialization) is NULL
         regions = []
@@ -23502,6 +24640,10 @@ class KernelModule:
 
     def parse_kallsyms(self, module, progress=False):
         kversion = Kernel.version()
+
+        # kallsyms is set after the module is linked to the list, like module_get_kallsym()
+        if read_int32_from_memory(module) == self.MODULE_STATE_UNFORMED:
+            return []
 
         if is_64bit():
             sizeof_symtab_entry = 24
@@ -23531,22 +24673,36 @@ class KernelModule:
         for i in ProgressBar(range(num_symtab), disable=not progress):
             sym_addr = read_int_from_memory(symtab + sizeof_symtab_entry * i + runtime.current_arch.ptrsize)
             strtab_pos = read_int32_from_memory(symtab + sizeof_symtab_entry * i)
-            sym_name = read_cstring_from_memory(strtab + strtab_pos)
+            sym_name = read_cstring_from_memory(strtab + strtab_pos, max_length=self.KSYM_NAME_LEN)
+            # the local labels of the assembler (e.g., `L0^A` and `.L10001^B1` of LoongArch) are not printable
+            if sym_name is None:
+                continue
 
             if typetab is not None:
                 sym_type = chr(read_int8_from_memory(typetab + i))
             elif "5.0" <= kversion:
-                # st_size
+                # st_size; the low byte is the last one on big-endian
                 if is_64bit():
-                    sym_type = chr(read_int8_from_memory(symtab + sizeof_symtab_entry * i + 16))
+                    sym_type = chr(read_int64_from_memory(symtab + sizeof_symtab_entry * i + 16) & 0xff)
                 else:
-                    sym_type = chr(read_int8_from_memory(symtab + sizeof_symtab_entry * i + 8))
+                    sym_type = chr(read_int32_from_memory(symtab + sizeof_symtab_entry * i + 8) & 0xff)
             else:
                 # st_info
                 if is_64bit():
                     sym_type = chr(read_int8_from_memory(symtab + sizeof_symtab_entry * i + 4))
                 else:
                     sym_type = chr(read_int8_from_memory(symtab + sizeof_symtab_entry * i + 12))
+
+            # the functions of CONFIG_THUMB2_KERNEL have the bit 0 set, which kallsyms_symbol_value() clears (v5.0~)
+            if is_arm32() and sym_addr & 1:
+                if "5.0" <= kversion:
+                    st_info = read_int8_from_memory(symtab + sizeof_symtab_entry * i + 12)
+                    is_function = (st_info & 0xf) == 2 # STT_FUNC
+                else:
+                    # st_info is replaced by the type letter
+                    is_function = sym_type in ("t", "T")
+                if is_function:
+                    sym_addr &= ~1
             entries.append([sym_addr, sym_type, sym_name])
         return entries
 
@@ -23706,7 +24862,7 @@ class KernelModule:
                     return offset_mem, offset_mem + offset_size, sizeof_module_memory
         return None
 
-    def get_offset_core_layout(self, module_addrs): # v4.5 ~ v6.4
+    def get_offset_core_layout(self, module_addrs): # v4.5 ~ v6.3
         """
         struct module { // kernel v4.5~
             enum module_state state;
@@ -23803,7 +24959,7 @@ class KernelModule:
         offset_core_layout = GefUtil.offsetof("module", "core_layout")
         offset_size = GefUtil.offsetof("module_layout", "size")
         if None not in (offset_core_layout, offset_size):
-            return offset_core_layout, offset_core_layout + offset_size
+            return offset_core_layout, offset_core_layout + offset_size, GefUtil.offsetof("module", "data_layout")
 
         # slow_path
         for i in range(300):
@@ -23832,14 +24988,40 @@ class KernelModule:
                     valid = False
                     break
                 # ro_after_init_size check; it does not exist under v4.8, then the read hits
-                # the tail padding (or init_layout.base of an already initialized module)
+                # the tail padding (or init_layout.base of an already initialized module),
+                # or mtn.mod (the module itself) of CONFIG_MODULES_TREE_LOOKUP on 32-bit
                 cand_ro_after_init_size = read_int32_from_memory(core_layout_ptr + runtime.current_arch.ptrsize + 4 * 3)
-                if cand_ro_after_init_size != 0:
+                if cand_ro_after_init_size not in (0, module & 0xffff_ffff):
                     if cand_ro_after_init_size < cand_ro_size or cand_ro_after_init_size > cand_size:
                         valid = False
                         break
-            if valid:
-                return offset_core_layout, offset_core_layout + runtime.current_arch.ptrsize
+            if not valid:
+                continue
+
+            # CONFIG_ARCH_WANTS_MODULES_DATA_IN_VMALLOC (PPC32) puts the struct module in data_layout, which has no text.
+            # It follows core_layout, which has only the text (e.g., below the kernel), and init_layout.
+            text_sizes = []
+            for module in module_addrs:
+                text_sizes.append(read_int32_from_memory(module + offset_core_layout + runtime.current_arch.ptrsize + 4))
+            if any(text_sizes):
+                return offset_core_layout, offset_core_layout + runtime.current_arch.ptrsize, None
+            # sizeof(module_layout) without and with `mtn` (CONFIG_MODULES_TREE_LOOKUP)
+            for sizeof_module_layout in (runtime.current_arch.ptrsize + 4 * 4, runtime.current_arch.ptrsize * 8 + 4 * 4):
+                offset_text_layout = offset_core_layout - sizeof_module_layout * 2
+                if offset_text_layout < 0:
+                    continue
+                valid = True
+                for module in module_addrs:
+                    text_layout_ptr = module + offset_text_layout
+                    cand_base = read_int_from_memory(text_layout_ptr)
+                    cand_size = read_int32_from_memory(text_layout_ptr + runtime.current_arch.ptrsize)
+                    cand_text_size = read_int32_from_memory(text_layout_ptr + runtime.current_arch.ptrsize + 4)
+                    if not self.is_valid_region(cand_base, cand_size) or cand_text_size != cand_size:
+                        valid = False
+                        break
+                if valid:
+                    return offset_text_layout, offset_text_layout + runtime.current_arch.ptrsize, offset_core_layout
+            return offset_core_layout, offset_core_layout + runtime.current_arch.ptrsize, None
         return None
 
     def get_offset_module_core(self, module_addrs): # ~v4.4
@@ -24056,7 +25238,11 @@ class KernelModule:
                     break
                 # num_symtab == core_num_syms
                 cand_num_symtab = read_int32_from_memory(num_symtab_ptr)
-                if cand_num_symtab != read_int32_from_memory(num_symtab_ptr + 4) or cand_num_symtab == 0 or cand_num_symtab > 0x10_0000:
+                if (
+                    cand_num_symtab != read_int32_from_memory(num_symtab_ptr + 4)
+                    or cand_num_symtab == 0
+                    or cand_num_symtab > 0x10_0000
+                ):
                     valid = False
                     break
                 # strtab == core_strtab
@@ -24324,8 +25510,7 @@ class KernelModule:
                 #   Maybe we could skip the initial fields by using bin_attribute.size?
                 if not KernelAddressHeuristicFinderUtil.is_kernel_space(word):
                     continue
-                if offset not in offset_map:
-                    offset_map[offset] = {}
+                offset_map.setdefault(offset, {})
                 if word not in offset_map[offset]:
                     offset_map[offset][word] = 1
                 else:
@@ -24341,7 +25526,7 @@ class KernelModule:
         max_len = 0
         offset_address = None
         for offset, words in offset_map.items():
-            for _val, count in words.items():
+            for count in words.values():
                 # If multiple identical pointers are found, they are not `address` and `private`.
                 if count > 1:
                     break
@@ -24353,6 +25538,50 @@ class KernelModule:
             return offset_address
 
         return None
+
+
+class KernelText:
+    """Tell whether an address is in the kernel text or the text of a loaded module, e.g., to verify a callback.
+    It is shared by the resolvers that check function pointers (`KernelClockSource`, `KernelTimer`, `KernelWorkqueue`).
+    The text ranges of the loaded modules are read at the first lookup that needs them and kept by this object,
+    so a resolver creates a new one at each invocation, since modules may have been loaded or unloaded."""
+
+    def __init__(self, klayout):
+        self.klayout = klayout
+        self.module_text_ranges = None
+        return
+
+    def get_module_text_ranges(self):
+        """Return [(start, end, module, name), ...] of the loaded modules. See `KernelModule.get_text_ranges()`."""
+        if self.module_text_ranges is None:
+            self.module_text_ranges = Kernel.modules().get_text_ranges()
+        return self.module_text_ranges
+
+    def in_kernel_text(self, address):
+        """Return True if `address` is in the kernel text, or False if the kernel text is unknown."""
+        if self.klayout.text_base is None or self.klayout.text_end is None:
+            return False
+        return self.klayout.text_base <= address < self.klayout.text_end
+
+    def in_module_text(self, address):
+        """Return True if `address` is in the text of a loaded module."""
+        return any(start <= address < end for start, end, _module, _name in self.get_module_text_ranges())
+
+    def find_module(self, address=None, module=None):
+        """Return the name of the loaded module whose text contains `address`, or which is `module`.
+        The first module that matches decides it, even if its name is unreadable (None)."""
+        for start, end, addr, name in self.get_module_text_ranges():
+            if start <= (address or 0) < end or addr == module:
+                return name
+        return None
+
+    def contains(self, address):
+        """Return True if `address` is a valid address in the kernel text or the text of a loaded module."""
+        if not address or not is_valid_addr(address):
+            return False
+        if self.in_kernel_text(address):
+            return True
+        return self.in_module_text(address)
 
 
 
@@ -24506,25 +25735,38 @@ class KernelSysctl:
         self.init_net = None
         self.ctsets = {}
         self.ctset_namespaces = {}
+        self.sets_missing = False
         self.handler_types = {}
         self.known_handlers = {}
+        self.sizeof_mode = 2
         return
 
     def initialize(self, force=False):
         """Resolve all layouts and roots required for a sysctl tree walk."""
         if self.initialized and not force:
+            # a set is created during the boot (e.g., the one of init_net by net_sysctl_init()), so it is searched again
+            if self.sets_missing:
+                self.resolve_namespace_sets()
             return True
 
         self.meta = []
         self.initialized = False
         self.sysctl_table_root = KernelAddressHeuristicFinder.get_sysctl_table_root()
         if self.sysctl_table_root is None:
+            if Ksym.get_kallsyms() is not None and not Ksym.get_addrs("unregister_sysctl_table", match="split"):
+                self.meta.append(("info", "sysctl is unavailable (CONFIG_SYSCTL=n)"))
+                return None
             self.meta.append(("err", "Could not find sysctl_table_root"))
             return None
         self.meta.append(("info", "sysctl_table_root: {:#x}".format(self.sysctl_table_root)))
 
         kversion = Kernel.version()
         self.is_legacy = kversion is not None and kversion < "3.4"
+        # mode_t (~v3.2) is unsigned int on MIPS, PowerPC and s390x, whose first 2 bytes are 0 on big-endian
+        self.sizeof_mode = 2
+        if kversion is not None and kversion < "3.3":
+            if is_mips() or is_ppc32() or is_ppc64() or is_s390x():
+                self.sizeof_mode = 4
         by_debug_info = self.resolve_layout_by_debug_info()
         if by_debug_info and self.is_valid_layout():
             self.meta.append(("info", "layout: debug info"))
@@ -24557,11 +25799,21 @@ class KernelSysctl:
     @staticmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def get(sym):
+        """Return the data address of the sysctl entry `sym`, or None."""
+        ksysctl = KernelSysctl.get_instance()
         try:
-            res = gdb.execute("ksysctl --quiet --no-pager --exact --filter {:s}".format(sym), to_string=True)
-            return int(res.split()[1], 16)
-        except (gdb.error, IndexError, ValueError):
+            if not ksysctl.initialize():
+                return None
+            for entry in ksysctl.walk():
+                if entry.path != sym:
+                    continue
+                data = ksysctl.parse_entry(entry)
+                if data.address and data.maxlen and is_valid_addr(data.address):
+                    return data.address
+                return None
+        except gdb.error:
             return None
+        return None
 
     def walk(self, skip_symlink=False, progress=None):
         """Yield every data-bearing sysctl entry from all selected roots."""
@@ -24572,7 +25824,9 @@ class KernelSysctl:
             yield from self.walk_legacy_roots(skip_symlink, progress)
             return
         self.parent_paths = {self.root_ctl_dir: ""}
-        yield from self.walk_node(self.root_rb_node, skip_symlink, progress)
+        # adding or removing a top directory (e.g., by a module) rotates the rbtree, so the root is read every time
+        root_rb_node = read_int_from_memory(self.root_ctl_dir + self.offset_rb_node)
+        yield from self.walk_node(root_rb_node, skip_symlink, progress)
         return
 
     def parse_entry(self, entry, include_namespace=False):
@@ -24586,6 +25840,112 @@ class KernelSysctl:
             ctset = read_int_from_memory(entry.header + self.offset_set)
             namespace = self.ctset_namespaces.get(ctset, "-")
         return self.Data(maxlen, address, handler, ctset, namespace)
+
+    def get_data_value(self, data, verbose=False, decimal=False):
+        """Return (data address, decoded value) strings of the parsed entry `data` as ksysctl shows them,
+        or None if it is hidden without `verbose` (an invalid data address, or a zero maxlen of the data
+        but a static key, which is read without maxlen)."""
+        if not data.address:
+            return "-", "-"
+        if not is_valid_addr(data.address):
+            if not verbose:
+                return None
+            return "{:#018x}".format(data.address), "-"
+
+        address = "{:#018x}".format(data.address)
+        handler_type = self.get_handler_type(data.handler)
+        # e.g., kernel.bpf_stats_enabled (v6.6) and vm.mem_profiling have no maxlen
+        if data.maxlen == 0 and handler_type != "static_key":
+            if not verbose:
+                return None
+            return address, "-"
+        try:
+            value = self.decode_value(data, handler_type, decimal=decimal)
+        except gdb.MemoryError:
+            value = "???"
+        return address, value
+
+    def decode_value(self, data, handler_type, decimal=False):
+        """Decode the value of `data` as `handler_type` (see get_handler_type) reads it.
+        Integers are in hex, or in decimal with `decimal`."""
+        # some handlers take the net namespace as data (e.g., proc_fib_multipath_hash_seed)
+        if data.address == self.init_net:
+            return "-"
+        maxlen = min(data.maxlen, 0x1000)
+        if handler_type == "static_key":
+            # the value is `enabled`, the first member of struct static_key
+            handler_type, maxlen = (4, True, ""), 4
+        if handler_type == "string":
+            value = read_cstring_from_memory(data.address, max_length=maxlen)
+            if value is not None:
+                return "{!r}".format(value)
+        elif handler_type == "wrapped-string":
+            # data of a wrapper is a string only if it is printable text padded with NUL
+            text = read_memory(data.address, maxlen).rstrip(b"\0")
+            if 0 < len(text) < maxlen and all(chr(x) in String.STRING_PRINTABLE for x in text):
+                return "{!r}".format(String.bytes2str(text))
+        elif handler_type == "bitmap":
+            # maxlen is the number of bits, and the data points to the bitmap since v3.16
+            bitmap = data.address
+            if "3.16" <= Kernel.version():
+                bitmap = read_int_from_memory(bitmap)
+            if not bitmap:
+                return "-"
+            nbits = data.maxlen
+            word_bits = runtime.current_arch.ptrsize * 8
+            raw = read_memory(bitmap, (nbits + word_bits - 1) // word_bits * runtime.current_arch.ptrsize)
+            words = slice_unpack(raw, runtime.current_arch.ptrsize)
+            bits = {i * word_bits + j for i, w in enumerate(words) if w for j in range(word_bits) if w >> j & 1}
+            return KernelPerCpu.format_cpus({x for x in bits if x < nbits})
+        elif handler_type is not None:
+            size, signed, unit = handler_type
+            if size is None:
+                size = maxlen
+            elif size == 0:
+                size = runtime.current_arch.ptrsize
+            if size in [1, 2, 4, 8]:
+                count = maxlen // size
+            else:
+                count = 0
+            if count:
+                max_count = 0x10
+                raw = read_memory(data.address, min(count, max_count) * size)
+                if decimal:
+                    values = []
+                    for value in slice_unpack(raw, size):
+                        if signed:
+                            values.append(str(u2i(value, size * 8)))
+                        else:
+                            values.append(str(value))
+                else:
+                    values = ["{:#x}".format(x) for x in slice_unpack(raw, size)]
+                if count > max_count:
+                    values.append("...")
+                if unit:
+                    values.append(unit)
+                return " ".join(values)
+        raw = read_memory(data.address, min(maxlen, 0x10))
+        raw_hex = raw.hex()
+        if maxlen > 0x10:
+            return "raw:{:s}...".format(raw_hex)
+        return "raw:{:s}".format(raw_hex)
+
+    def get_data_addresses(self, paths):
+        """Return {path: (data address, maxlen)} of the entries in `paths` that ksysctl lists without `--verbose`,
+        i.e., with a valid data address and a non-zero maxlen. A path seen more than once keeps the last entry.
+        A memory read error stops the walk, keeping what was found, as ksysctl does."""
+        found = {}
+        try:
+            for entry in self.walk():
+                if entry.path not in paths:
+                    continue
+                data = self.parse_entry(entry)
+                if not data.address or not is_valid_addr(data.address) or data.maxlen == 0:
+                    continue
+                found[entry.path] = (data.address, data.maxlen)
+        except gdb.MemoryError:
+            pass
+        return found
 
     def resolve_layout_by_debug_info(self):
         """Resolve the structure offsets from the loaded debug information. Return False if any is missing."""
@@ -24809,6 +26169,7 @@ class KernelSysctl:
         """Resolve the sets of the initial namespaces that the symlinks (net.*, user.*, and ipc since v5.19) lead to."""
         self.ctset_namespaces = {self.sysctl_table_root + self.offset_default_set: "global"}
         self.ctsets = {}
+        self.sets_missing = False
         if self.is_legacy:
             # a root without `lookup` (e.g., net_sysctl_ro_root) shares its default set among the namespaces
             for root in KernelListHead(self.sysctl_table_root).iter_entries():
@@ -24819,7 +26180,8 @@ class KernelSysctl:
         is_seen = Ksym.get_addr("is_seen")
         if init_net and is_seen:
             ctset = self.find_set(init_net, {is_seen}, self.offset_is_seen)
-            self.add_set(ctset, "net:{:#018x}".format(init_net))
+            if not self.add_set(ctset, "net:{:#018x}".format(init_net)):
+                self.sets_missing = True
 
         # the user, ipc and mqueue namespaces have their own `set_is_seen` and `set_lookup`
         set_is_seen = Ksym.get_addrs("set_is_seen")
@@ -24827,7 +26189,8 @@ class KernelSysctl:
             return
         init_user_ns = KernelAddressHeuristicFinder.get_init_user_ns()
         if init_user_ns:
-            self.add_set(self.find_set(init_user_ns, set_is_seen), "user:{:#018x}".format(init_user_ns))
+            if not self.add_set(self.find_set(init_user_ns, set_is_seen), "user:{:#018x}".format(init_user_ns)):
+                self.sets_missing = True
 
         init_ipc_ns = KernelAddressHeuristicFinder.get_init_ipc_ns()
         if init_ipc_ns:
@@ -24884,11 +26247,14 @@ class KernelSysctl:
         targets = set()
         for line in res.splitlines():
             targets.update(int(x, 16) for x in re.findall(r"0x[0-9a-f]+", line.partition(":")[2]))
-        if is_riscv64() or is_riscv32():
+        if is_riscv():
             # a far call is `auipc ra, hi20` and `jalr ra, lo12(ra)`
             targets.update(KernelAddressHeuristicFinderUtil.riscv_auipc_gen(
                 res, use_addi=False, use_mem=True, skip=0, skip_msb_check=False, read_valid=False,
             ))
+        elif is_ppc64():
+            # `bl` jumps to the local entry, which follows the global entry setting up the TOC (addis + addi)
+            targets.update([x - 8 for x in targets])
         found = {self.known_handlers[x] for x in targets if x in self.known_handlers}
         if found == {"string"}:
             # a wrapper of a string handler may format binary data (e.g., proc_do_uuid)
@@ -24906,7 +26272,8 @@ class KernelSysctl:
         procname = read_int_from_memory(ctl_table + self.offset_procname)
         if procname == 0:
             return None
-        procname_str = read_cstring_from_memory(procname)
+        # a name may be UTF-8 (e.g., the directory of a network device), and is not cut by the display setting
+        procname_str = read_cstring_from_memory(procname, max_length=0x100, allow_non_ascii=True)
         if not procname_str:
             return None
         parent = read_int_from_memory(ctl_dir + self.offset_parent)
@@ -24947,7 +26314,8 @@ class KernelSysctl:
             if param_path is None:
                 break
 
-            mode = read_int32_from_memory(ctl_table + self.offset_mode)
+            # umode_t is an unsigned short
+            mode = read_int16_from_memory(ctl_table + self.offset_mode)
             if (mode & 0o0120000) == 0o0120000:
                 symlink_root = self.get_symlink_root(ctl_table, skip_symlink)
                 if symlink_root is not None:
@@ -25007,14 +26375,17 @@ class KernelSysctl:
             self.seen_ctl_table.add(ctl_table)
             procname = read_int_from_memory(ctl_table + self.offset_procname)
             if procname:
-                procname_str = read_cstring_from_memory(procname)
+                procname_str = read_cstring_from_memory(procname, max_length=0x100, allow_non_ascii=True)
             else:
                 procname_str = None
             if not procname_str:
                 break
             param_path = (parent_path + "." + procname_str).lstrip(".")
 
-            mode = read_int32_from_memory(ctl_table + self.offset_mode)
+            if self.sizeof_mode == 4:
+                mode = read_int32_from_memory(ctl_table + self.offset_mode)
+            else:
+                mode = read_int16_from_memory(ctl_table + self.offset_mode)
             child = read_int_from_memory(ctl_table + self.offset_child)
             if child:
                 yield from self.walk_legacy_table(header, child, param_path)
@@ -25199,7 +26570,7 @@ class KernelNftables:
             "tables": tables,
         }
 
-    def entry_name(self, entry, kind=None, table=None):
+    def entry_name(self, entry, kind=None, table=None, net=None):
         if kind is not None:
             type_name = self.TYPE_NAMES.get(kind)
             if type_name is not None:
@@ -25225,9 +26596,11 @@ class KernelNftables:
 
         # Stripped-kernel fallback: the list_head occupies the first two pointer-sized words at the
         # entry address in the layouts handled here, so do not rescan those pointers as names.
-        # The table back-reference is not a name either, although its first bytes may be printable.
-        info = self.resolve_name(entry, min_offset=runtime.current_arch.ptrsize * 2,
-                                 max_offset=min(self.MEMBER_SCAN, 0x100), exclude=table)
+        # The table and net back-references are not names either, although their first bytes may be printable
+        # (e.g., the refcount 32 of struct net reads " ").
+        info = self.resolve_name(
+            entry, min_offset=runtime.current_arch.ptrsize * 2, max_offset=min(self.MEMBER_SCAN, 0x100), exclude=(table, net)
+        )
         if info:
             return info[1]
         return "?"
@@ -25363,10 +26736,16 @@ class KernelNftables:
         sets = table["kinds"].get("sets", {}).get("entries", [])
         if sets:
             nft_set = self.sets.parse_set(sets[0], elements)
-            lines.append(self.offset_meta("nft_set.ops", nft_set["offset_ops"],
-                                          "type" if GefUtil.offsetof("struct nft_set", "ops") is not None else "heuristic"))
-            lines.append(self.offset_meta("nft_set.data", nft_set["offset_data"],
-                                          "type" if nft_set["offset_data"] is not None else "heuristic"))
+            if GefUtil.offsetof("struct nft_set", "ops") is not None:
+                ops_source = "type"
+            else:
+                ops_source = "heuristic"
+            lines.append(self.offset_meta("nft_set.ops", nft_set["offset_ops"], ops_source))
+            if nft_set["offset_data"] is not None:
+                data_source = "type"
+            else:
+                data_source = "heuristic"
+            lines.append(self.offset_meta("nft_set.data", nft_set["offset_data"], data_source))
             lines.append("  {:<28s} {:s}".format("set backend", nft_set["backend"] or "not found"))
             for type_name, members in self.sets.SET_BACKEND_TYPES.get(nft_set["backend"], ()):
                 type_size = GefUtil.sizeof(type_name)
@@ -25450,8 +26829,10 @@ class KernelNftables:
                 continue
             if self.name_at(ops, 0, 8) != "net":
                 continue
-            if 0x4000_0000 not in (read_int32_from_memory(ops + ptrsize, safe=True),
-                                   read_int32_from_memory(ops + ptrsize * 2, safe=True)):
+            if 0x4000_0000 not in (
+                read_int32_from_memory(ops + ptrsize, safe=True),
+                read_int32_from_memory(ops + ptrsize * 2, safe=True)
+            ):
                 continue
             inum = read_int32_from_memory(net + offset + ptrsize, safe=True)
             if inum is None or inum < 0xf000_0000:
@@ -25516,9 +26897,17 @@ class KernelNftables:
 
         if not tables:
             return None
+        if len(name_offsets) == 1:
+            offset_name = next(iter(name_offsets))
+        else:
+            offset_name = None
+        if len(name_sources) == 1:
+            name_source = next(iter(name_sources))
+        else:
+            name_source = "mixed"
         return {
-            "offset_name": next(iter(name_offsets)) if len(name_offsets) == 1 else None,
-            "name_source": next(iter(name_sources)) if len(name_sources) == 1 else "mixed",
+            "offset_name": offset_name,
+            "name_source": name_source,
             "table_head": discovery["head"],
             "table_source": discovery["source"],
             "tail_layout": None,
@@ -25534,8 +26923,9 @@ class KernelNftables:
         if offset_nft is not None and offset_af_info is not None:
             heads.append((net + offset_nft + offset_af_info, "type:net.nft.af_info"))
         else:
-            heads.extend((net + offset, "heuristic:struct net af_info scan")
-                         for offset in range(0, GefUtil.sizeof("struct net") or self.NET_SCAN, runtime.current_arch.ptrsize))
+            size = GefUtil.sizeof("struct net") or self.NET_SCAN
+            for offset in range(0, size, runtime.current_arch.ptrsize):
+                heads.append((net + offset, "heuristic:struct net af_info scan"))
 
         best = None
         for head, source in heads:
@@ -25703,8 +27093,9 @@ class KernelNftables:
             # A short name candidate in the first window may be a hashtable field (e.g., "@" is size 0x40),
             # and a longer one may belong to the next object, so a candidate is taken only if the whole
             # table layout is validated with it.
-            offsets = (offset for start, stop in self.table_name_windows(offset_chain)
-                       for offset in self.table_name_offsets(entries, min_offset=start, max_offset=stop))
+            windows = self.table_name_windows(offset_chain)
+            offsets = (self.table_name_offsets(entries, min_offset=start, max_offset=stop) for start, stop in windows)
+            offsets = itertools.chain.from_iterable(offsets)
             for offset_name in offsets:
                 found = self.table_list_score(entries, offset_name)
                 if found is None:
@@ -25732,6 +27123,7 @@ class KernelNftables:
                 seen.add(head)
                 heads.append(head)
                 self.candidate_head_sources[head] = source
+            return
 
         offset_nft = GefUtil.offsetof("struct net", "nft")
         offset_tables = GefUtil.offsetof("struct netns_nftables", "tables")
@@ -25764,7 +27156,11 @@ class KernelNftables:
         structs = set()
         for gen, (length, base) in self.net_generic_candidates(net).items():
             slots = self.net_id_slots(length)
-            for index in range(length) if slots is None else slots:
+            if slots is None:
+                slot_indices = range(length)
+            else:
+                slot_indices = slots
+            for index in slot_indices:
                 pointer = read_int_from_memory(gen + base + runtime.current_arch.ptrsize * index, safe=True)
                 if self.is_heap_ptr(pointer):
                     structs.add(pointer)
@@ -25844,8 +27240,8 @@ class KernelNftables:
                     pointer = read_int_from_memory(gen + base + runtime.current_arch.ptrsize * index, safe=True)
                     if not self.is_heap_ptr(pointer):
                         continue
-                    if any(self.list_head_plausible(pointer + offset_sub)
-                           for offset_sub in range(0, 0x48, runtime.current_arch.ptrsize * 2)):
+                    offsets = range(0, 0x48, runtime.current_arch.ptrsize * 2)
+                    if any(self.list_head_plausible(pointer + offset_sub) for offset_sub in offsets):
                         return base
 
         # Fallback for stripped kernels: locate the densest pointer array near the header.
@@ -25955,8 +27351,7 @@ class KernelNftables:
     def typed_table_list_layout():
         ptrsize = runtime.current_arch.ptrsize
         stride = ptrsize * 2
-        offsets = [GefUtil.offsetof("struct nft_table", member)
-                   for member in ("chains", "sets", "objects", "flowtables")]
+        offsets = [GefUtil.offsetof("struct nft_table", member) for member in ("chains", "sets", "objects", "flowtables")]
         if any(offset is None for offset in offsets):
             return None
         if offsets != [offsets[0] + stride * i for i in range(4)]:
@@ -26060,6 +27455,10 @@ class KernelNftables:
             if base < 0:
                 continue
             offset_state = base + 0x14
+            if nlpid_rel is not None:
+                nlpid = base + nlpid_rel
+            else:
+                nlpid = None
             layout = {
                 "kind": kind,
                 "hgenerator": base,
@@ -26069,7 +27468,7 @@ class KernelNftables:
                 "family": offset_state,
                 "flags": offset_state,
                 "genmask": offset_state,
-                "nlpid": None if nlpid_rel is None else base + nlpid_rel,
+                "nlpid": nlpid,
                 "name": offset_name,
                 "padding": [],
             }
@@ -26095,9 +27494,9 @@ class KernelNftables:
         if None in (hgenerator, handle, use, state):
             return None
 
-        family = state & 0x3f
-        flags = (state >> 6) & 0xff
-        genmask = (state >> 14) & 0x3
+        family = GefUtil.extract_bitfield(state, 16, 0, 6)
+        flags = GefUtil.extract_bitfield(state, 16, 6, 8)
+        genmask = GefUtil.extract_bitfield(state, 16, 14, 2)
         if family not in self.TABLE_FAMILIES or handle == 0:
             return None
         if not (0 <= use < 0x1_0000) or hgenerator < use:
@@ -26139,10 +27538,11 @@ class KernelNftables:
 
         # Otherwise score printable char* candidates in the expected tail region.
         probe = entries[:8]
+        # the window of the caller may be beyond MEMBER_SCAN, e.g., lockdep puts the name of v7.2 at +0x360 on 64-bit
         if max_offset is None:
             stop = self.MEMBER_SCAN
         else:
-            stop = min(self.MEMBER_SCAN, max_offset)
+            stop = max_offset
         candidates = []
         for offset in range(min_offset, stop, runtime.current_arch.ptrsize):
             names = [self.name_at(entry, offset) for entry in probe]
@@ -26177,8 +27577,7 @@ class KernelNftables:
 
         idents = sum(1 for name in names if self.looks_identifier_name(name))
         distinct = len(set(names))
-        tail_scores = [self.table_tail_evidence(
-            table, layouts[0], offset_name, tail_layout=tail_layout) for table in probe]
+        tail_scores = [self.table_tail_evidence( table, layouts[0], offset_name, tail_layout=tail_layout) for table in probe]
         return (min(tail_scores), len(probe), idents, distinct), tail_layout
 
     def parse_table_sublists(self, table_base, offset_chain):
@@ -26284,7 +27683,10 @@ class KernelNftables:
             offset = stride * 2
             if "3.13" <= self.kversion < "3.14":
                 offset += stride                 # rcu_head
-            offset += ptrsize * (2 if net else 1)  # net, table
+            if net:
+                offset += ptrsize * 2  # net, table
+            else:
+                offset += ptrsize  # table
 
             if ptrsize == 8 or is_arm32():
                 u64_align = 8
@@ -26305,7 +27707,7 @@ class KernelNftables:
                 return name
         return name
 
-    def resolve_name(self, base, min_offset=0, max_offset=None, exclude=None):
+    def resolve_name(self, base, min_offset=0, max_offset=None, exclude=()):
         if max_offset is None:
             stop = self.MEMBER_SCAN
         else:
@@ -26316,8 +27718,10 @@ class KernelNftables:
         for offset in range(min_offset, stop, runtime.current_arch.ptrsize):
             pointer = read_int_from_memory(base + offset, safe=True)
             # names are kmalloc()ed; odd values are rhashtable nulls markers (e.g. nft_chain.rhlhead)
-            if (not pointer or not KernelAddressHeuristicFinderUtil.is_kernel_space(pointer)
-                    or pointer & 1 or pointer == exclude):
+            if (
+                not pointer or not KernelAddressHeuristicFinderUtil.is_kernel_space(pointer)
+                or pointer & 1 or pointer in exclude
+            ):
                 continue
             name = read_cstring_from_memory(pointer, 0x100, safe=True)
             if self.looks_name(name):
@@ -26398,12 +27802,16 @@ class KernelNftables:
             return lines
         extension = self.sets.resolve_set_ext_layout()
         ext_size = GefUtil.sizeof("struct nft_set_ext")
+        if ext_size:
+            extension_kind = "type"
+        else:
+            extension_kind = "heuristic"
         lines += [
             self.member_meta("struct nft_set_ext", "genmask", 0),
             self.offset_meta("nft_set_ext.offset", extension["offset"], extension["source"]),
             "  {:<28s} {:<12s} [{}]".format(
                 "nft_set_ext.size", "{:#x}".format(ext_size or extension["offset"] + extension["count"]),
-                "type" if ext_size else "heuristic"),
+                extension_kind),
             "  {:<28s} count={:d}, key={}, key_end={}, data={}, flags={} [{}]".format(
                 "nft_set_ext indexes", extension["count"], extension["key"], extension["key_end"],
                 extension["data"], extension["flags"], extension["source"]),
@@ -26778,8 +28186,12 @@ class KernelNftablesRule:
             return None
         if offset_list is not None and any(offset is not None for offset in blob_offsets):
             chain = entry - offset_list
-            blobs = [read_int_from_memory(chain + offset, safe=True) if offset is not None else None
-                     for offset in blob_offsets]
+            blobs = []
+            for offset in blob_offsets:
+                if offset is not None:
+                    blobs.append(read_int_from_memory(chain + offset, safe=True))
+                else:
+                    blobs.append(None)
         else:
             ptrsize = runtime.current_arch.ptrsize
             # blob_gen_0 and blob_gen_1 precede the rules and list heads
@@ -26868,9 +28280,9 @@ class KernelNftablesRule:
         if header is None:
             return None
         return {
-            "is_last": header & 1,
-            "dlen": (header >> 1) & 0xfff,
-            "handle": (header >> 13) & ((1 << 42) - 1),
+            "is_last": GefUtil.extract_bitfield(header, 64, 0, 1),
+            "dlen": GefUtil.extract_bitfield(header, 64, 1, 12),
+            "handle": GefUtil.extract_bitfield(header, 64, 13, 42),
             "offset_data": 8,
             "source": "heuristic",
         }
@@ -26940,7 +28352,11 @@ class KernelNftablesRule:
 
         # nft_expr_ops.size, or an unsigned int field that advances to the next expr on stripped kernels
         offset_size = GefUtil.offsetof("struct nft_expr_ops", "size")
-        for size_offset in [offset_size] if offset_size is not None else range(0x08, 0x2c, 4):
+        if offset_size is not None:
+            size_offsets = [offset_size]
+        else:
+            size_offsets = range(0x08, 0x2c, 4)
+        for size_offset in size_offsets:
             size = read_int32_from_memory(ops + size_offset, safe=True)
             if size is None or not (runtime.current_arch.ptrsize <= size <= 0x400) or size % runtime.current_arch.ptrsize:
                 continue
@@ -27058,18 +28474,26 @@ class KernelNftablesRule:
             header = read_int64_from_memory(rule + offset_header, safe=True)
             if header is None:
                 continue
-            handle = header & ((1 << handle_bits) - 1)
-            genmask = (header >> handle_bits) & 0x3
-            dlen = (header >> dlen_shift) & ((1 << dlen_bits) - 1)
+            handle = GefUtil.extract_bitfield(header, 64, 0, handle_bits)
+            genmask = GefUtil.extract_bitfield(header, 64, handle_bits, 2)
+            dlen = GefUtil.extract_bitfield(header, 64, dlen_shift, dlen_bits)
             if validate and not self.decode_expr_records(rule, offset_data, dlen)[1]:
                 continue
+            if ulen_bits:
+                ulen = GefUtil.extract_bitfield(header, 64, 56, 8)
+            else:
+                ulen = None
+            if udata_bit:
+                has_udata = GefUtil.extract_bitfield(header, 64, 56, 1)
+            else:
+                has_udata = None
             return {
                 "handle": handle,
                 "genmask": genmask,
                 "dlen": dlen,
                 "offset_data": offset_data,
-                "ulen": (header >> 56) & 0xff if ulen_bits else None,
-                "has_udata": (header >> 56) & 1 if udata_bit else None,
+                "ulen": ulen,
+                "has_udata": has_udata,
                 "source": "heuristic",
             }
         return None
@@ -27113,9 +28537,10 @@ class KernelNftablesRule:
         if align(size, 8) > room:
             # large matches keep only a pointer to the info (struct nft_xt_match_priv)
             info_addr = read_int_from_memory(private, safe=True)
-        info = b""
         if size:
             info = self.knft.read_bytes(info_addr, min(size, self.XT_INFO_DUMP_MAX))
+        else:
+            info = b""
         return {
             "type": type_name.split()[1],
             "name": xt_name,
@@ -27209,21 +28634,31 @@ class KernelNftablesSet:
 
     # the types and members shown by --meta for each set backend
     SET_BACKEND_TYPES = {
-        "hash": (("struct nft_hash", ("buckets", "table", "hash", "hsize")),
-                 ("struct nft_hash_elem", ("node", "hnode", "ext", "key"))),
-        "rhash": (("struct nft_rhash", ("ht.tbl",)), ("struct nft_hash", ("ht.tbl",)),
-                  ("struct bucket_table", ("size", "buckets")),
-                  ("struct nft_rhash_elem", ("node", "ext", "key")),
-                  ("struct nft_hash_elem", ("node", "hnode", "ext", "key"))),
-        "rbtree": (("struct nft_rbtree", ("root",)),
-                   ("struct nft_rbtree_elem", ("node", "ext", "key")),
-                   ("struct rb_node", ("__rb_parent_color", "rb_right", "rb_left"))),
-        "bitmap": (("struct nft_bitmap", ("list",)),
-                   ("struct nft_bitmap_elem", ("head", "ext", "key"))),
-        "pipapo": (("struct nft_pipapo", ("match",)),
-                   ("struct nft_pipapo_match", ("field_count", "f")),
-                   ("struct nft_pipapo_field", ("rules", "mt")),
-                   ("struct nft_pipapo_elem", ("ext", "key"))),
+        "hash": (
+            ("struct nft_hash", ("buckets", "table", "hash", "hsize")),
+            ("struct nft_hash_elem", ("node", "hnode", "ext", "key"))
+        ),
+        "rhash": (
+            ("struct nft_rhash", ("ht.tbl",)), ("struct nft_hash", ("ht.tbl",)),
+            ("struct bucket_table", ("size", "buckets")),
+            ("struct nft_rhash_elem", ("node", "ext", "key")),
+            ("struct nft_hash_elem", ("node", "hnode", "ext", "key"))
+        ),
+        "rbtree": (
+            ("struct nft_rbtree", ("root",)),
+            ("struct nft_rbtree_elem", ("node", "ext", "key")),
+            ("struct rb_node", ("__rb_parent_color", "rb_right", "rb_left"))
+        ),
+        "bitmap": (
+            ("struct nft_bitmap", ("list",)),
+            ("struct nft_bitmap_elem", ("head", "ext", "key"))
+        ),
+        "pipapo": (
+            ("struct nft_pipapo", ("match",)),
+            ("struct nft_pipapo_match", ("field_count", "f")),
+            ("struct nft_pipapo_field", ("rules", "mt")),
+            ("struct nft_pipapo_elem", ("ext", "key"))
+        ),
     }
     MAX_SET_SCAN = 0x1_0000  # scan safety limit, not a kernel nftables limit
 
@@ -27272,8 +28707,10 @@ class KernelNftablesSet:
                 score = (exact, bool(decoded), status == "ok", -runtime_index, len(decoded))
                 if best_score is None or score > best_score:
                     best_score = score
-                    info.update({"elements": decoded, "status": status, "private": private,
-                                 "klen": klen, "dlen": dlen, "backend": backend})
+                    info.update({
+                        "elements": decoded, "status": status, "private": private,
+                        "klen": klen, "dlen": dlen, "backend": backend
+                    })
                 if exact and status == "ok":
                     done = True
                     break
@@ -27417,8 +28854,10 @@ class KernelNftablesSet:
         nearby_callbacks = 0
         for offset in range(0, 0x60, runtime.current_arch.ptrsize):
             function = read_int_from_memory(ops + offset, safe=True)
-            if (function and KernelAddressHeuristicFinderUtil.is_kernel_space(function)
-                    and read_int_from_memory(function, safe=True) is not None):
+            if (
+                function and KernelAddressHeuristicFinderUtil.is_kernel_space(function)
+                and read_int_from_memory(function, safe=True) is not None
+            ):
                 callbacks += 1
                 if abs(function - ops) < 0x4000000:
                     nearby_callbacks += 1
@@ -27544,7 +28983,8 @@ class KernelNftablesSet:
             current = read_int_from_memory(head, safe=True)
             while current and len(elements) < self.MAX_SET_SCAN:
                 if current & 1:
-                    # the rhashtable nulls marker is (bucket index << 1) | 1 (~v4.18), 1 (v4.19~v4.20) or bucket address | 1 (v5.0~)
+                    # the rhashtable nulls marker is (bucket index << 1) | 1 (~v4.18).
+                    # It is 1 (v4.19~v4.20) or bucket address | 1 (v5.0~).
                     if nulls and current not in ((index << 1) | 1, 1, head | 1):
                         return elements, "broken"
                     break
@@ -27627,8 +29067,7 @@ class KernelNftablesSet:
                         rules = read_int32_from_memory(field + offset_rules, safe=True)
                         if rules is None or not (1 <= rules <= self.MAX_SET_SCAN * 0x100):
                             continue
-                        for offset_table in range(align_to_ptrsize(offset_rules + 4),
-                                                  field_size, runtime.current_arch.ptrsize):
+                        for offset_table in range(align_to_ptrsize(offset_rules + 4), field_size, runtime.current_arch.ptrsize):
                             mapping = read_int_from_memory(field + offset_table, safe=True)
                             elements, status = self.walk_pipapo_mapping(mapping, rules, runtime.current_arch.ptrsize)
                             if status in ("ok", "limit") and len(elements) > len(best[0]):
@@ -27640,8 +29079,10 @@ class KernelNftablesSet:
         offset_fields = GefUtil.offsetof("struct nft_pipapo_match", "f")
         field_size = GefUtil.sizeof("struct nft_pipapo_field")
         bucket_size = GefUtil.sizeof("union nft_pipapo_map_bucket") or runtime.current_arch.ptrsize
-        members = (("struct nft_pipapo_match", "field_count"), ("struct nft_pipapo_field", "rules"),
-                   ("struct nft_pipapo_field", "mt"))
+        members = (
+            ("struct nft_pipapo_match", "field_count"), ("struct nft_pipapo_field", "rules"),
+            ("struct nft_pipapo_field", "mt")
+        )
         if None in (offset_match, offset_fields, field_size) or any(GefUtil.offsetof(*member) is None for member in members):
             return None
         match = read_int_from_memory(private + offset_match, safe=True)
@@ -27694,7 +29135,10 @@ class KernelNftablesSet:
                 offset_key = offset_flags + 2
             else:
                 return None
-            offset_key = align(offset_key, 8 if ptrsize == 8 or is_arm32() else 4)
+            if ptrsize == 8 or is_arm32():
+                offset_key = align(offset_key, 8)
+            else:
+                offset_key = align(offset_key, 4)
             offset_data = offset_key + 16
         if offset_key is not None:
             key = self.knft.read_bytes(element + offset_key, klen)
@@ -27799,9 +29243,10 @@ class KernelNftablesSet:
                 ext_num = 8
             else:
                 ext_num = 7
-        source = "heuristic"
         if offset is not None and GefUtil.member_type_size("struct nft_set_ext", "offset") is not None:
             source = "type"
+        else:
+            source = "heuristic"
         indices = {
             "key": GefUtil.enum_value("enum nft_set_extensions", "NFT_SET_EXT_KEY"),
             "key_end": GefUtil.enum_value("enum nft_set_extensions", "NFT_SET_EXT_KEY_END"),
@@ -27819,8 +29264,10 @@ class KernelNftablesSet:
             indices["flags"] = indices["data"] + 1
         if indices["key_end"] is None and ext_num >= 9:
             indices["key_end"] = 1
+        if offset is None:
+            offset = 1
         indices.update({
-            "offset": offset if offset is not None else 1,
+            "offset": offset,
             "count": ext_num,
             "size": GefUtil.sizeof("struct nft_set_ext"),
             "source": source,
