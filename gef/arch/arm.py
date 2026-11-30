@@ -19,7 +19,7 @@ from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_int32_from_memory,
                              read_memory, write_memory, is_valid_addr,
                              u8, u16, u32, u64)
-from gef.core.process import (get_arch, is_alive, is_in_kernel, is_in_secure, is_rr,
+from gef.core.process import (get_arch, is_alive, is_in_kernel, is_in_secure, is_qiling, is_rr,
                               is_support_secure_world)
 from gef.core.registers import get_register
 from gef.core.utils import GefUtil
@@ -328,30 +328,19 @@ class ARM(Architecture):
         if mnemo in ["cbnz", "cbz", "tbnz", "tbz"]:
             reg = operands[0]
             op = get_register(reg)
+            # The reason is the condition itself; callers negate it when not taken.
             if mnemo == "cbnz":
-                if op != 0:
-                    taken, reason = True, "{}!=0".format(reg)
-                else:
-                    taken, reason = False, "{}==0".format(reg)
+                taken, reason = op != 0, "{}!=0".format(reg)
             elif mnemo == "cbz":
-                if op == 0:
-                    taken, reason = True, "{}==0".format(reg)
-                else:
-                    taken, reason = False, "{}!=0".format(reg)
+                taken, reason = op == 0, "{}==0".format(reg)
             elif mnemo == "tbnz":
                 # operands[1] has a #, then the number
                 i = int(operands[1].lstrip("#"), 0)
-                if (op & (1 << i)) != 0:
-                    taken, reason = True, "{}&1<<{}!=0".format(reg, i)
-                else:
-                    taken, reason = False, "{}&1<<{}==0".format(reg, i)
+                taken, reason = (op & (1 << i)) != 0, "{}&1<<{}!=0".format(reg, i)
             elif mnemo == "tbz":
                 # operands[1] has a #, then the number
                 i = int(operands[1].lstrip("#"), 0)
-                if (op & (1 << i)) == 0:
-                    taken, reason = True, "{}&1<<{}==0".format(reg, i)
-                else:
-                    taken, reason = False, "{}&1<<{}!=0".format(reg, i)
+                taken, reason = (op & (1 << i)) == 0, "{}&1<<{}==0".format(reg, i)
         elif mnemo.endswith(("eq", "eq.n", "eq.w")):
             taken, reason = zero, "Z"
         elif mnemo.endswith(("ne", "ne.n", "ne.w")):
@@ -376,10 +365,12 @@ class ARM(Architecture):
             taken, reason = carry and not zero, "C && !Z"
         elif mnemo.endswith(("ls", "ls.n", "ls.w")):
             taken, reason = not carry or zero, "!C || Z"
-        elif mnemo.endswith(("cs", "cs.n", "cs.w")) or mnemo.endswith(("hs", "hs.n", "hs.w")):
+        elif mnemo.endswith(("cs", "cs.n", "cs.w", "hs", "hs.n", "hs.w")):
             taken, reason = carry, "C"
-        elif mnemo.endswith(("cc", "cc.n", "cc.w")) or mnemo.endswith(("lo", "lo.n", "lo.w")):
+        elif mnemo.endswith(("cc", "cc.n", "cc.w", "lo", "lo.n", "lo.w")):
             taken, reason = not carry, "!C"
+        elif mnemo.endswith(("al", "al.n", "al.w", "nv")):
+            taken, reason = True, "Always True"
         return taken, reason
 
     __mode_dic = {
@@ -405,6 +396,8 @@ class ARM(Architecture):
             return Architecture.flags_to_human(val, self.flags_table)
 
         key = val & 0b11111
+        if key not in self.__mode_dic:
+            return Architecture.flags_to_human(val, self.flags_table) + " [Mode=Unknown({:#07b})]".format(key)
         CurrentMode, CurrentPL = self.__mode_dic[key]
 
         if not is_support_secure_world():
@@ -414,7 +407,7 @@ class ARM(Architecture):
             if scr is None:
                 mode = " [Mode={:s}({:#07b},PL{:d})]".format(CurrentMode, key, CurrentPL)
             else:
-                secure_state = ["Secure", "Non-Secure"][scr & 1]
+                secure_state = ["Secure", "Non-Secure"][key == 0b11010 or (scr & 1 and key != 0b10110)]
                 mode = " [Mode={:s}({:#07b},PL{:d}),{:s}]".format(CurrentMode, key, CurrentPL, secure_state)
         return Architecture.flags_to_human(val, self.flags_table) + mode
 
@@ -422,14 +415,18 @@ class ARM(Architecture):
         ra = None
         try:
             if self.is_ret(insn):
-                if insn.mnemonic == "pop":
+                if insn.mnemonic.startswith("pop"):
                     # If it's a pop, we have to peek into the stack.
-                    ra_addr = runtime.current_arch.sp + (len(insn.operands) - 1) * AddressUtil.get_memory_alignment()
+                    index = next(i for i, op in enumerate(insn.operands) if "pc}" in op)
+                    ra_addr = runtime.current_arch.sp + index * AddressUtil.get_memory_alignment()
                     ra = read_int32_from_memory(ra_addr)
                 elif insn.mnemonic.startswith("ldm"):
                     # GDB seems to disassemble ldm* instructions as pop.
                     # This branch may never be hit, but is kept just in case.
-                    ra = frame.older().pc() if frame.older() else None
+                    if frame.older():
+                        ra = frame.older().pc()
+                    else:
+                        ra = None
                 else:
                     # 'bx lr' or 'add pc, lr, #0'
                     ra = get_register("$lr")
@@ -447,7 +444,11 @@ class ARM(Architecture):
         if tls is not None:
             return tls
 
-        if is_rr(): # unsupported ExecAsm when rr
+        tls = get_register("$tpidruro") # native gdb (org.gnu.gdb.arm.tls)
+        if tls is not None:
+            return tls
+
+        if is_rr() or is_qiling(): # unsupported ExecAsm when rr; the mrc kills qiling
             return None
         if self.is_thumb():
             codes = [b"\x1d\xee", b"\x70\x2f"] # mrc p15, #0, r2, c13, c0, #3
@@ -572,8 +573,14 @@ class AARCH64(ARM):
     def get_ra(self, insn, frame):
         try:
             if insn.mnemonic == "ret":
-                reg = insn.operands[0] if insn.operands else "lr"
+                if insn.operands and insn.operands[0]:
+                    reg = insn.operands[0]
+                else:
+                    reg = "lr"
                 return get_register(reg)
+            if insn.mnemonic == "eret":
+                el = (get_register("$cpsr") >> 2) & 0b11
+                return get_register("$ELR_EL{:d}".format(el))
             if frame and frame.older():
                 return frame.older().pc()
         except gdb.error:
