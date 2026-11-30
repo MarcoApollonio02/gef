@@ -10356,6 +10356,7 @@ class KernelBlockDevice:
     """Resolve the block devices (`struct block_device`) and the disks (`struct gendisk`) they belong to."""
 
     BLOCK_EXT_MAJOR = 259
+    MAX_INODE_LIST_NODES = 0x10000
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -10434,14 +10435,24 @@ class KernelBlockDevice:
         head = sb + offset_s_inodes
         bdevs = []
         seen = set()
-        current = read_int_from_memory(head)
+        current = read_int_from_memory(head, safe=True)
         while current != head:
+            if current is None:
+                self.meta.append(("warn", "Stopped at unreadable s_inodes link: {:#x}".format(head)))
+                break
             if current in seen or not is_valid_addr(current):
                 self.meta.append(("warn", "Stopped at broken s_inodes list: {:#x}".format(current)))
                 break
+            if len(seen) >= self.MAX_INODE_LIST_NODES:
+                self.meta.append(("warn", "Stopped at s_inodes traversal limit: {:#x}".format(current)))
+                break
             seen.add(current)
             bdevs.append(current - offset_i_sb_list - offset_vfs_inode)
-            current = read_int_from_memory(current)
+            next_entry = read_int_from_memory(current, safe=True)
+            if next_entry is None:
+                self.meta.append(("warn", "Stopped at unreadable s_inodes link: {:#x}".format(current)))
+                break
+            current = next_entry
         return bdevs
 
     def get_bdev_list(self):
@@ -13544,6 +13555,7 @@ class KernelPciDevice:
         )))
 
         # pci.ids
+        downloaded = False
         pci_ids_file_name = "/usr/share/misc/pci.ids"
         if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
             self.meta.append(("info", "use {:s}".format(pci_ids_file_name)))
@@ -13560,68 +13572,82 @@ class KernelPciDevice:
                 url = "https://raw.githubusercontent.com/pciutils/pciids/master/pci.ids"
                 self.meta.append(("info", "use {:s}".format(url)))
                 content = (http_get(url) or b"").decode("utf-8", errors="replace")
-                if content:
-                    with open(pci_ids_file_name, "w", encoding="utf-8") as f:
-                        f.write(content)
-                else:
+                downloaded = True
+                if not content:
                     self.meta.append(("info", "Connection timed out: {:s}".format(url)))
         self.pci_ids = self.parse_pci_ids(content)
+        if content and not self.pci_ids:
+            self.meta.append(("warn", "Ignoring malformed pci.ids content"))
+        elif downloaded:
+            with open(pci_ids_file_name, "w", encoding="utf-8") as f:
+                f.write(content)
         return True
 
     def parse_pci_ids(self, content):
         dic = {}
         class_mode = False
+        vendor = device = base_class = sub_class = None
         for line in content.splitlines():
             if not line or line.startswith("#"):
                 continue
 
-            if class_mode is False and line.startswith("C"):
+            if class_mode is False and re.fullmatch(r"C [0-9a-fA-F]{2}  .+", line):
                 class_mode = True
 
             if class_mode is False:
                 # device mode
                 if not line.startswith("\t"):
-                    vendor, *desc = line.split("  ")
-                    vendor = int(vendor, 16)
-                    dic[vendor] = " ".join(desc)
+                    match = re.fullmatch(r"([0-9a-fA-F]{4})  (.+)", line)
+                    vendor = device = None
+                    if match is None:
+                        continue
+                    vendor = int(match.group(1), 16)
+                    dic[vendor] = match.group(2)
                     continue
 
                 if line.startswith("\t") and not line.startswith("\t\t"):
-                    device, *desc = line[1:].split("  ")
-                    device = int(device, 16)
-                    # Use the previous value for `vendor`.
-                    dic[vendor, device] = " ".join(desc)
+                    match = re.fullmatch(r"\t([0-9a-fA-F]{4})  (.+)", line)
+                    device = None
+                    if match is None or vendor is None:
+                        continue
+                    device = int(match.group(1), 16)
+                    dic[vendor, device] = match.group(2)
                     continue
 
                 if line.startswith("\t\t"):
-                    subsystem, *desc = line[2:].split("  ")
-                    subv, subd = subsystem.split()
-                    subv = int(subv, 16)
-                    subd = int(subd, 16)
-                    # Use the previous value for `vendor` and `device`.
-                    dic[vendor, device, subv, subd] = " ".join(desc)
+                    match = re.fullmatch(r"\t\t([0-9a-fA-F]{4}) ([0-9a-fA-F]{4})  (.+)", line)
+                    if match is None or vendor is None or device is None:
+                        continue
+                    subv, subd = int(match.group(1), 16), int(match.group(2), 16)
+                    dic[vendor, device, subv, subd] = match.group(3)
                     continue
 
             else:
                 # class mode
                 if not line.startswith("\t"):
-                    base_class, *desc = line.split("  ")
-                    base_class = int(base_class[2:], 16)
-                    dic["C", base_class] = " ".join(desc)
+                    match = re.fullmatch(r"C ([0-9a-fA-F]{2})  (.+)", line)
+                    base_class = sub_class = None
+                    if match is None:
+                        continue
+                    base_class = int(match.group(1), 16)
+                    dic["C", base_class] = match.group(2)
                     continue
 
                 if line.startswith("\t") and not line.startswith("\t\t"):
-                    sub_class, *desc = line[1:].split("  ")
-                    sub_class = int(sub_class, 16)
-                    # Use the previous value for `base_class`.
-                    dic["C", base_class, sub_class] = " ".join(desc)
+                    match = re.fullmatch(r"\t([0-9a-fA-F]{2})  (.+)", line)
+                    sub_class = None
+                    if match is None or base_class is None:
+                        continue
+                    sub_class = int(match.group(1), 16)
+                    dic["C", base_class, sub_class] = match.group(2)
                     continue
 
                 if line.startswith("\t\t"):
-                    prgif, *desc = line[2:].split("  ")
-                    prgif = int(prgif, 16)
-                    # Use the previous value for `base_class` and `sub_class`.
-                    dic["C", base_class, sub_class, prgif] = " ".join(desc)
+                    match = re.fullmatch(r"\t\t([0-9a-fA-F]{2})  (.+)", line)
+                    if match is None or base_class is None or sub_class is None:
+                        continue
+                    prgif = int(match.group(1), 16)
+                    dic["C", base_class, sub_class, prgif] = match.group(2)
                     continue
         return dic
 
