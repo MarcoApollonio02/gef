@@ -67,15 +67,17 @@ class GenericType:
         size_t_pointer = self.size_t.pointer()
         return AddressUtil.dereference(addr).cast(size_t_pointer)
 
+    # gdb.Type.array(n) takes the inclusive upper bound, so it has n + 1 elements.
+    # array(-1) is a zero-length array, which gdb prints as an address like a zero-length member.
     def get_size_t_array(self, addr, length):
-        size_t_array = self.size_t.array(length)
+        size_t_array = self.size_t.array(length - 1)
         return AddressUtil.dereference(addr).cast(size_t_array)
 
     def get_int_t(self, addr):
         return AddressUtil.dereference(addr).cast(self.int_t)
 
     def get_int_t_array(self, addr, length):
-        int_t_array = self.int_t.array(length)
+        int_t_array = self.int_t.array(length - 1)
         return AddressUtil.dereference(addr).cast(int_t_array)
 
     def get_char_t_pointer(self, addr):
@@ -83,7 +85,7 @@ class GenericType:
         return AddressUtil.dereference(addr).cast(char_t_pointer)
 
     def get_char_t_array(self, addr, length):
-        char_t_array = self.char_t.array(length)
+        char_t_array = self.char_t.array(length - 1)
         return AddressUtil.dereference(addr).cast(char_t_array)
 
     def get_long_t(self, addr):

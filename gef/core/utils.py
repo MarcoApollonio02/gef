@@ -97,7 +97,7 @@ def cperf(f): # noqa
 
 
 @Cache.cache_this_session(until_new_objfile=True)
-def get_libc_version(verbose=False, silent=False):
+def get_libc_version(verbose=False, silent=False, use_system=True):
     """Detect and return the glibc version as a tuple, using cache, configuration,
     process maps, or system fallback."""
 
@@ -143,7 +143,7 @@ def get_libc_version(verbose=False, silent=False):
         return None
 
     # use manual settings
-    libc_assume_version = eval(Config.get_gef_setting("libc.assume_version"))
+    libc_assume_version = eval(Config.get("libc.assume_version"))
     if libc_assume_version != ():
         if verbose:
             info("Use libc.assume_version")
@@ -157,7 +157,7 @@ def get_libc_version(verbose=False, silent=False):
         return libc_version
 
     # resolve from system libc
-    if not is_remote_debug() and not is_container_attach():
+    if use_system and not is_remote_debug() and not is_container_attach():
         libc_version = get_system_libc_version()
         if libc_version is not None:
             if verbose:
@@ -166,10 +166,6 @@ def get_libc_version(verbose=False, silent=False):
 
     if silent:
         return None
-
-    err("The libc version could not be determined.")
-    err("Please specify it with the following command: `gef config libc.assume_version (2,39)`")
-    raise RuntimeError("The libc version could not be determined")
 
 
 def slicer(data, n):

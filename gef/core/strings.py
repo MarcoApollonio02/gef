@@ -61,6 +61,12 @@ class String:
         b"-....-" : b"-",
         b"-.--."  : b"(",
         b"-.--.-" : b")",
+        b".----." : b"'",
+        b".-..-." : b'"',
+        b"---..." : b":",
+        b"-...-"  : b"=",
+        b".-.-."  : b"+",
+        b".--.-." : b"@",
     }
 
     @staticmethod
@@ -76,7 +82,7 @@ class String:
                 # e.g., `pi String.str2bytes(b"\xc5\x82".decode("utf-8"))`
                 # In that case, you should simply encode it as UTF-8.
                 return x.encode("utf-8")
-        raise
+        raise TypeError("str2bytes: expected bytes or str, but {!s}".format(type(x)))
 
     @staticmethod
     def bytes2str(x):
@@ -85,7 +91,26 @@ class String:
             return x
         if isinstance(x, bytes):
             return "".join(chr(xx) for xx in x)
-        raise
+        raise TypeError("bytes2str: expected bytes or str, but {!s}".format(type(x)))
+
+    @staticmethod
+    def repr_os_path(path):
+        if "'" in path and '"' not in path:
+            quote = '"'
+        else:
+            quote = "'"
+        chars = []
+        for char in path:
+            code = ord(char)
+            if 0xdc80 <= code <= 0xdcff:
+                chars.append("\\x{:02x}".format(code - 0xdc00))
+            elif char == quote:
+                chars.append("\\" + quote)
+            elif 0x80 <= code <= 0xff and not char.isprintable():
+                chars.append("\\u{:04x}".format(code)) # repr() shows it as \xNN, the same as a raw byte
+            else:
+                chars.append(repr(char)[1:-1])
+        return quote + "".join(chars) + quote
 
     @staticmethod # noqa
     def bits2bytes(a, endian="big"):
@@ -146,33 +171,32 @@ class String:
 
     @staticmethod
     def morse_decode(a):
-        """Decode a bytes or string sequence from Morse code to text."""
+        """Decode Morse code with one space between letters and three between words."""
         if isinstance(a, str):
             a = String.str2bytes(a)
 
-        decoded = b""
-        for elem in a.split():
-            decoded += String.MORSE_CODE_DICT.get(elem, elem)
-        return decoded
+        words = []
+        for word in a.split(b"   "):
+            # an unknown code is bracketed to keep the boundaries
+            words.append(b"".join(String.MORSE_CODE_DICT.get(elem, b"[" + elem + b"]") for elem in word.split()))
+        return b" ".join(words)
 
     @staticmethod
     def morse_encode(a):
-        """Encode a bytes or string sequence from text to Morse code."""
+        """Encode Morse code with one space between letters and three between words."""
         if isinstance(a, str):
             a = String.str2bytes(a)
 
         MORSE_CODE_REVERSE_DICT = {v: k for k, v in String.MORSE_CODE_DICT.items()}
 
-        encoded = b""
-        for elem in a:
-            elem = bytes([elem])
-            encoded += MORSE_CODE_REVERSE_DICT.get(elem.upper(), elem)
-            encoded += b" "
-        return encoded[:-1]
+        words = []
+        for word in a.split(b" "):
+            words.append(b" ".join(MORSE_CODE_REVERSE_DICT.get(bytes([elem]).upper(), bytes([elem])) for elem in word))
+        return b"   ".join(words)
 
     @staticmethod
     def is_hex(pattern):
         """Return whether provided string is a hexadecimal value."""
         if not pattern.startswith("0x") and not pattern.startswith("0X"):
             return False
-        return len(pattern) % 2 == 0 and all(c in String.STRING_HEXDIGITS for c in pattern[2:])
+        return len(pattern) > 2 and len(pattern) % 2 == 0 and all(c in String.STRING_HEXDIGITS for c in pattern[2:])
