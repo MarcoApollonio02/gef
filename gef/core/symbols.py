@@ -11,6 +11,7 @@ References to not-yet-extracted modules (gef.arch.* arch classes in
 `load_capstone`) are late-imported inside the referencing wrapper.
 """
 import functools
+import os
 import re
 import sys
 
@@ -140,6 +141,46 @@ class Symbol:
             return None
 
     @staticmethod
+    def resolve_libc_address(name, address):
+        """Return the address of `name` in libc, if gdb resolves it to `address` in another library."""
+        from gef.core.elf import Elf
+        from gef.core.process import ProcessMap
+
+        # A loader with the symbol table has its own hidden __environ and __environ_array_list, which libc never updates,
+        # and an expression can resolve to them. The __environ copy relocated to the executable is the one that libc uses.
+        libc = None
+        for objfile in gdb.objfiles():
+            # libc.so.6.1 is for Alpha
+            if re.fullmatch(r"libc\.so\.6(\.1)?|libc-2\.\d+\.so", os.path.basename(objfile.filename or "")):
+                libc = objfile
+                break
+        if libc is None: # static, or not glibc
+            return address
+        if address is not None:
+            solib = gdb.solib_name(address)
+            if solib is None or os.path.basename(solib) == os.path.basename(libc.filename):
+                return address
+
+        # Resolve it from the .symtab of the separate debug file (or libc itself), which works without DWARF.
+        path = libc.filename
+        for objfile in gdb.objfiles():
+            if objfile.owner is not None and objfile.owner.filename == libc.filename:
+                path = objfile.filename
+                break
+        if not os.path.isfile(path): # e.g., `target:/...` of gdbserver
+            return None
+        elf = Elf(path)
+        value = elf.get_symbol_values([name]).get(name)
+        # a stripped libc has only .dynsym (e.g., malloc of glibc 2.31, which its ld.so also exports)
+        if value is None:
+            value = elf.get_symbol_values([name], dynamic=True).get(name)
+        # the first PT_LOAD of libc starts at 0, so its load base is the bias
+        base = ProcessMap.get_section_base_address(libc.filename)
+        if value is None or base is None:
+            return None
+        return base + value
+
+    @staticmethod
     def resolve_kdb_address(name):
         """resolve_kdb_address("_stext") -> 0xffffffff81000000.
         resolve_kdb_address("missing") -> None.
@@ -187,9 +228,9 @@ class Symbol:
         lookup(0xffffffff81001000, ksym="prefer") -> ("schedule", 0).
         lookup(0x1) -> None.
         """
-        from gef.core.process import is_in_kernel
         # runtime-only core dependency, allowed by layering rule 1
         from gef.core.kernel import Ksym
+        from gef.core.pagewalk import KernelAddressHeuristicFinderUtil
         if ksym not in ("off", "cached", "prefer"):
             raise ValueError("Unknown kallsyms mode: {!r}".format(ksym))
         if address is None:
@@ -203,8 +244,10 @@ class Symbol:
                 ret = Symbol.lookup_gdb(address)
             except (ValueError, gdb.error):
                 ret = None
-            if ret is None and ksym != "off" and is_in_kernel():
+            if ret is None and ksym != "off":
                 ret = Ksym.get_location_from_peek(address)
+                if ret is not None and not KernelAddressHeuristicFinderUtil.is_kernel_space(address):
+                    ret = None
             return ret
         except (ValueError, gdb.error):
             return None
@@ -252,7 +295,10 @@ class Symbol:
                 address = AddressUtil.format_address(addr)
             else:
                 address = ProcessMap.lookup(addr)
-            return "{!s}{:s}".format(address, " " + symbol if symbol else "")
+            if symbol:
+                return "{!s}{:s}".format(address, " " + symbol)
+            else:
+                return "{!s}{:s}".format(address, "")
         return symbol
 
 
@@ -268,12 +314,11 @@ class ModuleLoader:
                 capstone = __import__("capstone")
                 if capstone.cs_version()[0] == 6:
                     from gef.arch.alpha import ALPHA
-                    from gef.arch.hppa import HPPA, HPPA64
+                    from gef.arch.hppa import HPPA
                     from gef.arch.loongarch64 import LOONGARCH64
                     LOONGARCH64.capstone_support = True
                     ALPHA.capstone_support = True
                     HPPA.capstone_support = True
-                    HPPA64.capstone_support = True
                 return f(*args, **kwargs)
             except ImportError as err:
                 msg = "Missing `capstone` package for Python, try installing with `pip install capstone`"
@@ -290,7 +335,7 @@ class ModuleLoader:
             try:
                 __import__("unicorn")
 
-                from gef.core.process import is_ppc32, is_riscv32, is_riscv64, is_s390x
+                from gef.core.process import is_ppc32, is_riscv, is_s390x
 
                 if is_ppc32(): # unicorn does not support ppc64
                     try:
@@ -298,7 +343,7 @@ class ModuleLoader:
                     except ImportError:
                         pass
 
-                if is_riscv32() or is_riscv64():
+                if is_riscv():
                     try:
                         __import__("unicorn.riscv_const")
                     except ImportError:
@@ -401,10 +446,16 @@ class ModuleLoader:
             try:
                 # Angr seems to import readline internally, so tab completion breaks after loading.
                 # Therefore, disable readline temporarily.
+                readline_loaded = "readline" in sys.modules
                 readline = sys.modules.get("readline", None)
                 sys.modules["readline"] = None
-                __import__("angr")
-                sys.modules["readline"] = readline
+                try:
+                    __import__("angr")
+                finally:
+                    if readline_loaded:
+                        sys.modules["readline"] = readline
+                    else:
+                        sys.modules.pop("readline", None)
                 return f(*args, **kwargs)
             except ImportError as err:
                 msg = "Missing `angr` package for Python, try installing with `pip install angr`"
