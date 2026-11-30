@@ -249,6 +249,15 @@ def test_murmurhash3_x86_32_normalizes_little_endian_digest():
     assert Hash.MurmurHash3_x86_32().digest_normalize("fa93ddb3") == "3017643002"
 
 
+def test_murmurhash3_x86_32_known_answer():
+    assert Hash.MurmurHash3_x86_32(b"abc").hexdigest() == "fa93ddb3"
+
+
+def test_murmurhash3_x86_32_rejects_non_bytes_input():
+    with pytest.raises(TypeError, match="data must be bytes-like"):
+        Hash.MurmurHash3_x86_32("abc")
+
+
 def test_floppsy_update_uses_math():
     # `Floppsy.setup`/`round_seed`/`update` use `math.e`/`math.pi`/`math.isqrt`.
     h = Hash.Floppsy().update(b"abc")
