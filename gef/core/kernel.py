@@ -45573,3 +45573,1759 @@ class KernelBinder(KernelLayoutReader):
             nodes.append(node)
             node = read_int_from_memory(node, safe=True)
         return nodes
+
+
+class KernelLocks(KernelLayoutReader):
+    """Resolve lock layouts from the kernel's locking and lockdep routines."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.layouts = {}
+        self.held = None
+        return
+
+    @functools.cached_property
+    def config(self):
+        return Kernel.config().get_configs() or {}
+
+    @functools.cached_property
+    def rt(self):
+        names = ("mutex_rt_init_generic", "mutex_rt_init_lockdep", "__mutex_rt_init")
+        return any(Ksym.get_addr(name) for name in names) or self.config.get("CONFIG_PREEMPT_RT") == "y"
+
+    @staticmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    @switch_to_intel_syntax
+    def code_accesses(names, all_sizes=False, include_addresses=False):
+        stores, loads, code = [], [], []
+        for name in names:
+            for address in Ksym.get_addrs(name, match="split"):
+                text = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(address, 256)
+                zeroes, members = KernelLsm.trace_arg_accesses(text, all_sizes, include_addresses)
+                stores.extend(zeroes)
+                loads.extend(members)
+                code.append(text)
+        return stores, loads, "\n".join(code)
+
+    def lock_layout(self, kind):
+        if kind in self.layouts:
+            return self.layouts[kind]
+        ptr = runtime.current_arch.ptrsize
+        if kind == "mutex":
+            type_name, path = "mutex", "rtmutex.owner"
+        else:
+            type_name, path = "rw_semaphore", "rwbase.rtmutex.owner"
+        rt = self.rt or GefUtil.offsetof(type_name, path) is not None
+        if rt:
+            layout = self.rt_layout(kind, type_name, path)
+        elif kind == "mutex":
+            layout = self.mutex_layout()
+        else:
+            owner = GefUtil.offsetof(type_name, "owner")
+            if owner is None:
+                stores, _, _ = self.code_accesses(("up_write", "__up_write"))
+                owner = next((offset for offset in stores if ptr <= offset < 0x100), None)
+            size = ptr
+            if self.config.get("CONFIG_RWSEM_GENERIC_SPINLOCK") == "y":
+                size = 4
+            layout = {"owner": owner, "count": 0, "count_size": size, "rt": False, "has_count": True}
+        self.layouts[kind] = layout
+        return layout
+
+    def mutex_layout(self):
+        owner = GefUtil.offsetof("mutex", "owner")
+        count = GefUtil.offsetof("mutex", "count")
+        if owner is None:
+            if count is None:
+                stores, _, _ = self.code_accesses(("mutex_init_generic", "__mutex_init"))
+                modern = 0 in stores or Kernel.version() >= "4.10"
+                if modern:
+                    owner = 0
+                else:
+                    count = 0
+                    stores, _, _ = self.code_accesses(("mutex_unlock", "debug_mutex_unlock", "__mutex_unlock_slowpath"))
+                    minimum = align(4, runtime.current_arch.ptrsize) + 2 * runtime.current_arch.ptrsize
+                    owner = next((offset for offset in stores if minimum <= offset < 0x100), None)
+                    if owner is None:
+                        owner = self.legacy_mutex_owner()
+        return {"owner": owner, "count": count, "count_size": 4, "rt": False, "has_count": count is not None}
+
+    def legacy_mutex_owner(self):
+        tracking = self.config.get("CONFIG_DEBUG_MUTEXES") == "y"
+        tracking |= self.config.get("CONFIG_MUTEX_SPIN_ON_OWNER") == "y"
+        if Kernel.version() < "3.13":
+            tracking |= self.config.get("CONFIG_SMP") == "y"
+        if not tracking:
+            if not Ksym.get_addrs("mutex_spin_on_owner", match="split"):
+                return None
+        ptr = runtime.current_arch.ptrsize
+        names = ("uevent_sock_mutex", "module_mutex", "cgroup_mutex", "rtnl_mutex", "oom_lock")
+        objects = [address for name in names if (address := Ksym.get_addr(name))]
+        if not objects:
+            return None
+        candidates = []
+        for offset in range(align(4, ptr), 0x80, ptr):
+            valid = True
+            for address in objects:
+                # An initialized empty wait_list links to itself in both directions.
+                if read_int_from_memory(address + offset, safe=True) != address + offset:
+                    valid = False
+                    break
+                if read_int_from_memory(address + offset + ptr, safe=True) != address + offset:
+                    valid = False
+                    break
+            if valid:
+                candidates.append(offset + 2 * ptr)
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+
+    def rt_layout(self, kind, type_name, path):
+        owner = GefUtil.offsetof(type_name, path)
+        if owner is None:
+            stores, _, _ = self.code_accesses(("rt_mutex_base_init", "__rt_mutex_init"))
+            offsets = [offset for offset in stores if 2 * runtime.current_arch.ptrsize <= offset < 0x100]
+            if offsets:
+                # owner follows the wait lock and the cached rb_root; the base has no trailing members.
+                owner = max(offsets)
+                if kind == "rwsem":
+                    owner += align(4, runtime.current_arch.ptrsize)
+        count = None
+        if kind == "rwsem":
+            count = 0
+        return {"owner": owner, "count": count, "count_size": 4, "rt": True, "has_count": False}
+
+    def read_lock(self, address, kind):
+        layout = self.lock_layout(kind)
+        owner, count = None, None
+        if layout["owner"] is not None:
+            owner = read_int_from_memory(address + layout["owner"], safe=True)
+        if layout["count"] is not None:
+            if layout["count_size"] == 4:
+                count = read_int32_from_memory(address + layout["count"], safe=True, signed=True)
+            else:
+                count = read_int_from_memory(address + layout["count"], safe=True, signed=True)
+        if owner is None:
+            if count is None:
+                return None
+        instance = None
+        offset = self.dep_map_offset(kind)
+        if offset is not None:
+            instance = address + offset
+        return dict(layout, owner=owner, count=count, instance=instance, address=address, kind=kind)
+
+    @staticmethod
+    def mutex_owner(info):
+        owner, count = info["owner"], info["count"]
+        state, task, flags = "unknown", 0, "-"
+        if owner is not None:
+            if info["rt"]:
+                task = owner & ~1
+                if owner & 1:
+                    flags = "HAS_WAITERS"
+            elif info["has_count"]:
+                task = owner
+            else:
+                task = owner & ~7
+                names, _ = GefUtil.flags_to_names(owner & 7, {1: "WAITERS", 2: "HANDOFF", 4: "PICKUP"})
+                flags = "|".join(names) or "-"
+            if task:
+                state = "locked"
+            elif owner:
+                state = "transition"
+            else:
+                state = "unlocked"
+        if count is not None:
+            if count == 1:
+                state, task = "unlocked", 0
+            else:
+                state = "locked"
+        return task, state, flags
+
+    @staticmethod
+    def rwsem_owner(info):
+        owner, count = info["owner"], info["count"]
+        state, task, flags = "locked (owner unknown)", 0, "-"
+        if owner is not None:
+            if info["rt"]:
+                task = owner & ~1
+                if owner & 1:
+                    flags = "HAS_WAITERS"
+            else:
+                task = owner & ~3
+                names, _ = GefUtil.flags_to_names(owner & 3, {1: "READER_OWNED", 2: "NONSPINNABLE"})
+                flags = "|".join(names) or "-"
+        if info["rt"]:
+            if count is None:
+                state = "unknown"
+            elif (count & 0xffff_ffff) == 0x8000_0000:
+                state, task = "unlocked", 0
+            elif (count & 0xffff_ffff) == 0x4000_0000:
+                state = "writer"
+            elif task:
+                # The rtmutex owner can be a writer still waiting for the readers to leave.
+                state = "writer pending"
+            else:
+                state = "readers"
+        elif count == 0:
+            # The owner can still point to the last reader after unlock.
+            state, task = "unlocked", 0
+        else:
+            if owner is not None:
+                if owner & 1:
+                    state, task = "readers", 0
+            if task:
+                state = "writer"
+        return task, state, flags
+
+    def lockdep_enabled(self):
+        if is_kgdb() and GefUtil.sizeof("task_struct") is not None:
+            return GefUtil.offsetof("struct task_struct", "held_locks") is not None
+        names = ("lockdep_init_task", "lockdep_print_held_locks", "debug_show_held_locks")
+        return any(Ksym.get_addrs(name, match="split") for name in names) or self.config.get("CONFIG_LOCKDEP") == "y"
+
+    def dep_map_offset(self, kind):
+        type_name = {"mutex": "mutex", "rwsem": "rw_semaphore"}[kind]
+        offset = GefUtil.offsetof(type_name, "dep_map")
+        if offset is not None or not self.lockdep_enabled():
+            return offset
+        names = ("__init_rwsem",)
+        if kind == "mutex":
+            names = ("mutex_init_lockdep", "debug_mutex_init", "__mutex_init", "mutex_rt_init_lockdep", "__mutex_rt_init")
+        _, addresses, _ = self.code_accesses(names, include_addresses=True)
+        # dep_map is the final member; its address is passed to lockdep_init_map*().
+        offsets = [offset for offset in addresses if 0 < offset < 0x400]
+        if offsets:
+            return max(offsets)
+        return None
+
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    @switch_to_intel_syntax
+    def acquisition_kind(self, ip):
+        try:
+            address = Disasm.gdb_get_nth_previous_instruction_address(ip, 1)
+            if address is None:
+                return None
+            insn = get_insn(address)
+            if not insn or not runtime.current_arch.is_call(insn) or address + insn.size != ip:
+                return None
+            # A historical indirect call cannot be resolved using the current CPU registers.
+            target = re.match(r"#?(0x[0-9a-fA-F]+)(?:\s|$)", insn.operands[-1])
+            if target is None:
+                return None
+            location = Ksym.get_location_from_peek(int(target[1], 16))
+        except gdb.error:
+            return None
+        if location is None:
+            return None
+        name, _ = location
+        if re.match(r"_*(?:ww_)?mutex_(?:lock|trylock)", name):
+            return "mutex"
+        if self.rt:
+            if re.match(r"_*rt_mutex_(?:lock|trylock)", name):
+                return "mutex"
+        if re.match(r"_*down_(?:read|write)|downgrade_write", name):
+            return "rwsem"
+        return "other"
+
+    def resolve_lock(self, entry, tasks):
+        hint = self.acquisition_kind(entry["ip"])
+        candidates = []
+        for kind in ("mutex", "rwsem"):
+            if hint is not None:
+                if hint != kind:
+                    continue
+            offset = self.dep_map_offset(kind)
+            if offset is None:
+                continue
+            address = entry["instance"] - offset
+            # Debug mutex/rwsem magic points back to the containing object, immediately before dep_map.
+            magic = read_int_from_memory(entry["instance"] - runtime.current_arch.ptrsize, safe=True) == address
+            if hint is None:
+                if self.rt or not magic:
+                    continue
+            info = self.read_lock(address, kind)
+            if info is None:
+                continue
+            decoder = {"mutex": self.mutex_owner, "rwsem": self.rwsem_owner}[kind]
+            owner, state, flags = decoder(info)
+            if owner:
+                if owner not in tasks:
+                    continue
+            waiters = self.lock_waiters(info, tasks)
+            if state == "writer pending" or "PICKUP" in flags:
+                waiters.add(owner)
+                owner = 0
+            candidates.append(dict(info, task=owner, state=state, flags=flags, waiters=waiters))
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+
+    def lock_waiters(self, info, tasks):
+        ptr = runtime.current_arch.ptrsize
+        if info["rt"]:
+            root = info["address"] + self.lock_layout(info["kind"])["owner"] - 2 * ptr
+            tree = KernelRBTree(root)
+            nodes = tree.parse()
+            if tree.broken:
+                return set()
+            base = info["address"]
+            if info["kind"] == "rwsem":
+                base += align(4, ptr)
+            return self.waiter_tasks(nodes, tasks, base) or set()
+        end = info["instance"]
+        # magic, and the owner on older kernels, can follow the waiter list.
+        if read_int_from_memory(end - ptr, safe=True) == info["address"]:
+            end -= ptr
+        if self.lock_layout(info["kind"])["owner"] == end - info["address"] - ptr:
+            end -= ptr
+        for embedded in (True, False):
+            head = end - 2 * ptr
+            if not embedded:
+                head = read_int_from_memory(end - ptr, safe=True)
+                if not head:
+                    continue
+            if head < info["address"]:
+                if embedded:
+                    continue
+            nodes = self.read_list(head, 0x1000)
+            if nodes is None:
+                continue
+            if not embedded:
+                nodes.insert(0, head)
+            waiters = self.waiter_tasks(nodes, tasks)
+            if waiters:
+                return waiters
+        return set()
+
+    @staticmethod
+    def waiter_tasks(nodes, tasks, lock=None):
+        ptr = runtime.current_arch.ptrsize
+        # mutex/rwsem waiters start with list_head, then task. RT waiters contain two rb nodes first.
+        offsets = (2 * ptr,)
+        if lock is not None:
+            offsets = range(6 * ptr, 0x100, ptr)
+        for offset in offsets:
+            waiters = {read_int_from_memory(node + offset, safe=True) for node in nodes}
+            if not waiters.issubset(tasks):
+                continue
+            # The following RT waiter member must point back to this exact rt_mutex_base.
+            if lock is not None:
+                if not all(read_int_from_memory(node + offset + ptr, safe=True) == lock for node in nodes):
+                    continue
+            return waiters
+        return None
+
+    def held_layout(self, tasks):
+        depth = GefUtil.offsetof("task_struct", "lockdep_depth")
+        names = ("lockdep_print_held_locks", "debug_show_held_locks")
+        _, loads, _ = self.code_accesses(names, all_sizes=True)
+        if depth is None:
+            stores, _, _ = self.code_accesses(("lockdep_init_task",), all_sizes=True)
+            offsets = []
+            for offset in loads:
+                if offset in stores:
+                    if 0 < offset < 0x1_0000:
+                        offsets.append(offset)
+            if offsets:
+                # The initializer confirms the field even when a task's live depth is corrupted.
+                depth = offsets[0]
+            else:
+                offsets = [offset for offset in loads if 0 < offset < 0x1_0000]
+                depth = next((offset for offset in offsets if self.valid_depth(offset, tasks)), None)
+        if depth is None:
+            return None
+        base = GefUtil.offsetof("task_struct", "held_locks")
+        if base is None:
+            # These members form the lockdep block: depth, recursion, then the embedded array.
+            base = depth + 8
+        flags = self.held_flags_offset()
+        sizes = self.held_sizes(base, flags)
+        for size in sizes:
+            if self.valid_held_layout(tasks, depth, base, size):
+                self.held = {"depth": depth, "base": base, "size": size, "flags": flags}
+                return self.held
+        return None
+
+    @staticmethod
+    def valid_depth(offset, tasks):
+        values = [read_int32_from_memory(task + offset, safe=True) for task, _, _ in tasks]
+        return bool(values) and all(value is not None and value <= 48 for value in values)
+
+    def held_flags_offset(self):
+        bitfield = GefUtil.member_bitfield("struct held_lock", "class_idx")
+        if bitfield is not None:
+            position, _ = bitfield
+            return position // 8
+        minimum = 8 + 3 * runtime.current_arch.ptrsize
+        _, loads, _ = self.code_accesses(("print_lock",), all_sizes=True)
+        return next((offset for offset in loads if minimum <= offset <= minimum + 24), minimum)
+
+    def held_sizes(self, base, flags):
+        size = GefUtil.sizeof("struct held_lock")
+        if size is not None:
+            return [size]
+        names = ("lockdep_print_held_locks", "debug_show_held_locks")
+        _, addresses, code = self.code_accesses(names, include_addresses=True)
+        sizes = []
+        for offset in addresses:
+            if flags + 4 <= offset - base <= flags + 16:
+                sizes.append(offset - base)
+        if sizes:
+            return list(dict.fromkeys(sizes))
+        regex = r"\badd(?:i|s)?(?:\.w)?\s+(\w+),\s*(?:\1,\s*)?#?(0x[0-9a-f]+|\d+)"
+        for match in re.finditer(regex, code):
+            increment = int(match[2], 0)
+            if flags + 4 <= increment <= flags + 16:
+                sizes.append(increment)
+        # u64 gives at least pointer alignment; pin_count fits in the old 64-bit tail padding.
+        sizes += [align(flags + 4, runtime.current_arch.ptrsize), align(flags + 8, runtime.current_arch.ptrsize)]
+        return list(dict.fromkeys(sizes))
+
+    def valid_held_layout(self, tasks, depth_offset, base, size):
+        for task, _, _ in tasks:
+            depth = read_int32_from_memory(task + depth_offset, safe=True)
+            if depth is None or depth > 48:
+                continue
+            for index in range(depth):
+                held = task + base + index * size
+                ip = read_int_from_memory(held + 8, safe=True)
+                instance = read_int_from_memory(held + 8 + runtime.current_arch.ptrsize, safe=True)
+                if not ip or not instance:
+                    return False
+                # A module's acquisition site need not have a name in the kernel's kallsyms table.
+                if not KernelAddressHeuristicFinderUtil.is_kernel_space(ip) or read_memory(ip, 1, safe=True) is None:
+                    return False
+                if not KernelAddressHeuristicFinderUtil.is_kernel_space(instance):
+                    return False
+        return True
+
+    def read_held_lock(self, address):
+        flags = read_int32_from_memory(address + self.held["flags"], safe=True)
+        instance = read_int_from_memory(address + 8 + runtime.current_arch.ptrsize, safe=True)
+        ip = read_int_from_memory(address + 8, safe=True)
+        if flags is None or instance is None or ip is None:
+            return None
+        state = "recorded"
+        if self.held["flags"] >= 8 + 3 * runtime.current_arch.ptrsize + 16:
+            stat = Ksym.get_addr("lock_stat")
+            debug = Ksym.get_addr("debug_locks")
+            if stat:
+                if debug:
+                    if read_int32_from_memory(stat, safe=True) == 1:
+                        if read_int32_from_memory(debug, safe=True) == 1:
+                            # lock_contended sets waittime; lock_acquired advances holdtime after ownership is obtained.
+                            wait = read_int64_from_memory(address + self.held["flags"] - 16, safe=True)
+                            hold = read_int64_from_memory(address + self.held["flags"] - 8, safe=True)
+                            if wait:
+                                if hold is not None:
+                                    state = "acquired"
+                                    if wait > hold:
+                                        state = "waiting"
+        return {
+            "instance": instance, "ip": ip, "state": state,
+            "read": GefUtil.extract_bitfield(flags, 32, 16, 2), "trylock": GefUtil.extract_bitfield(flags, 32, 15, 1),
+            "irq_context": GefUtil.extract_bitfield(flags, 32, 13, 2),
+        }
+
+class KernelPacket(KernelLayoutReader):
+    """Resolve the rings (pg_vec) of packet_sock and the members of netlink_sock from the socket fds (with the debug
+    information or the invariants of the objects)."""
+
+    AF_NETLINK = 16
+    AF_PACKET = 17
+    MAX_ITEMS = 0x1000
+    TPACKET_VERSIONS = {0: "TPACKET_V1", 1: "TPACKET_V2", 2: "TPACKET_V3"}
+    # tp_hdrlen that packet_set_ring() sets for each tp_version
+    TPACKET_HDRLENS = {0: 0x34, 1: 0x34, 2: 0x44}
+    # prot_hook.func, where tpacket_rcv is used only while rx_ring is set up
+    RECEIVERS = ["packet_rcv", "tpacket_rcv", "packet_rcv_spkt"]
+    NETLINK_PROTOCOLS = {
+        0: "NETLINK_ROUTE", 2: "NETLINK_USERSOCK", 3: "NETLINK_FIREWALL", 4: "NETLINK_SOCK_DIAG", 5: "NETLINK_NFLOG",
+        6: "NETLINK_XFRM", 7: "NETLINK_SELINUX", 8: "NETLINK_ISCSI", 9: "NETLINK_AUDIT", 10: "NETLINK_FIB_LOOKUP",
+        11: "NETLINK_CONNECTOR", 12: "NETLINK_NETFILTER", 13: "NETLINK_IP6_FW", 14: "NETLINK_DNRTMSG",
+        15: "NETLINK_KOBJECT_UEVENT", 16: "NETLINK_GENERIC", 18: "NETLINK_SCSITRANSPORT", 19: "NETLINK_ECRYPTFS",
+        20: "NETLINK_RDMA", 21: "NETLINK_CRYPTO", 22: "NETLINK_SMC",
+    }
+    # the u32 members that follow pg_vec in packet_ring_buffer, which are the same in all versions
+    RING_MEMBERS = ["head", "frames_per_block", "frame_size", "frame_max", "pg_vec_order", "pg_vec_pages", "pg_vec_len"]
+    # the members of netlink_sock before wait, where 0 means the pointer size
+    NETLINK_LAYOUTS = {
+        "v3.0": [
+            ("portid", 4), ("dst_portid", 4), ("dst_group", 4), ("flags", 4), ("subscriptions", 4), ("ngroups", 4),
+            ("groups", 0), ("state", 0),
+        ],
+        # max_recvmsg_len is added
+        "v3.15": [
+            ("portid", 4), ("dst_portid", 4), ("dst_group", 4), ("flags", 4), ("subscriptions", 4), ("ngroups", 4),
+            ("groups", 0), ("state", 0), ("max_recvmsg_len", 0),
+        ],
+        # flags becomes the first unsigned long (also v6.1.55~)
+        "v6.6": [
+            ("flags", 0), ("portid", 4), ("dst_portid", 4), ("dst_group", 4), ("subscriptions", 4), ("ngroups", 4),
+            ("groups", 0), ("state", 0), ("max_recvmsg_len", 0),
+        ],
+    }
+    # the keys of the layout: (key, struct, members), where the first member found in the debug information is used
+    PACKET_MEMBERS = [
+        ("rx_ring", "packet_sock", ["rx_ring"]),
+        ("tx_ring", "packet_sock", ["tx_ring"]),
+        ("tp_version", "packet_sock", ["tp_version"]),
+        ("af_packet_priv", "packet_sock", ["prot_hook.af_packet_priv"]),
+    ]
+    NETLINK_MEMBERS = [
+        ("portid", "netlink_sock", ["portid", "pid"]),
+        ("dst_portid", "netlink_sock", ["dst_portid", "dst_pid"]),
+        ("dst_group", "netlink_sock", ["dst_group"]),
+        ("ngroups", "netlink_sock", ["ngroups"]),
+        ("groups", "netlink_sock", ["groups"]),
+        ("wait", "netlink_sock", ["wait.head", "wait.task_list"]),
+    ]
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def resolve_layout_by_debug_info(self, members):
+        """Return the layout from the debug information, or None."""
+        layout = {}
+        for key, type_name, names in members:
+            for name in names:
+                layout[key] = GefUtil.offsetof(type_name, name)
+                if layout[key] is not None:
+                    break
+            if layout[key] is None:
+                return None
+        return layout
+
+    def read_ring(self, address):
+        """Return the members of packet_ring_buffer at `address`, or None if it is not readable."""
+        pg_vec = read_int_from_memory(address, safe=True)
+        data = read_memory(address + runtime.current_arch.ptrsize, 4 * len(self.RING_MEMBERS), safe=True)
+        if pg_vec is None or data is None:
+            return None
+        ring = dict(zip(self.RING_MEMBERS, slice_unpack(data, 4)))
+        ring["pg_vec"] = pg_vec
+        return ring
+
+    def read_blocks(self, ring):
+        """Return pg_vec[].buffer of the first MAX_ITEMS blocks, or None if it is not readable."""
+        ptrsize = runtime.current_arch.ptrsize
+        count = min(ring["pg_vec_len"], self.MAX_ITEMS)
+        data = read_memory(ring["pg_vec"], count * ptrsize, safe=True)
+        if data is None:
+            return None
+        return slice_unpack(data, ptrsize)
+
+    def is_ring(self, ring):
+        """Return True if `ring` is set up by packet_set_ring(). The blocks of tp_block_size (a multiple of PAGE_SIZE)
+        are allocated with get_order(tp_block_size), and filled with the frames of tp_frame_size (a multiple of
+        TPACKET_ALIGNMENT). tp_frame_nr is frames_per_block * tp_block_nr."""
+        PAGE_SIZE = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        if ring is None:
+            return False
+        if ring["pg_vec"] % runtime.current_arch.ptrsize:
+            return False
+        if not KernelAddressHeuristicFinderUtil.is_kernel_space(ring["pg_vec"]):
+            return False
+        order, pages = ring["pg_vec_order"], ring["pg_vec_pages"]
+        if order >= 0x20 or not pages:
+            return False
+        if pages > 1 << order:
+            return False
+        if order and pages <= 1 << (order - 1):
+            return False
+        if not ring["frame_size"] or ring["frame_size"] % 16:
+            return False
+        if ring["frames_per_block"] != pages * PAGE_SIZE // ring["frame_size"]:
+            return False
+        if ring["frame_max"] + 1 != ring["frames_per_block"] * ring["pg_vec_len"]:
+            return False
+        if ring["head"] > ring["frame_max"]:
+            return False
+        # each block is a page-aligned buffer of __get_free_pages() or vzalloc()
+        blocks = self.read_blocks(ring)
+        if blocks is None:
+            return False
+        for block in blocks:
+            if not block or block % PAGE_SIZE:
+                return False
+        return True
+
+    def find_packet_rings(self, sk, receivers):
+        """Return the offsets of (prot_hook.af_packet_priv, rx_ring, tx_ring, tp_version) of packet_sock `sk`, or None.
+        af_packet_priv points back to the sock, and follows prot_hook.func in a few slots. The rings are before
+        prot_hook, and only the ones set up are found. tp_version and tp_hdrlen follow them."""
+        ptrsize = runtime.current_arch.ptrsize
+        words = self.read_words(sk, 0x1000)
+        if words is None:
+            return None
+        func = None
+        for index in range(8, len(words) - 6):
+            if words[index] not in receivers:
+                continue
+            if sk in words[index + 1:index + 6]:
+                func = index
+                break
+        if func is None:
+            return None
+        priv = words.index(sk, func) * ptrsize
+
+        # a ring is found only when it is set up, i.e. pg_vec is not NULL
+        rings = []
+        for index in range(8, func):
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(words[index]):
+                continue
+            if self.is_ring(self.read_ring(sk + index * ptrsize)):
+                rings.append(index * ptrsize)
+        if not rings:
+            return priv, None, None, None
+        # rx_ring is followed by tx_ring
+        rx_ring, tx_ring = None, rings[-1]
+        if receivers[words[func]] == "tpacket_rcv":
+            rx_ring = rings[0]
+            if len(rings) == 1:
+                tx_ring = None
+
+        # tp_hdrlen is set by packet_set_ring(), so it is found only from the sockets with a ring
+        start = rings[-1] + ptrsize + 4 * len(self.RING_MEMBERS)
+        data = read_memory(sk + start, func * ptrsize - start, safe=True)
+        if data is None:
+            return priv, rx_ring, tx_ring, None
+        values = slice_unpack(data, 4)
+        for index in range(len(values) - 1):
+            if self.TPACKET_HDRLENS.get(values[index]) == values[index + 1]:
+                return priv, rx_ring, tx_ring, start + index * 4
+        return priv, rx_ring, tx_ring, None
+
+    def resolve_packet_layout(self, socks):
+        """Return the layout of packet_sock from the debug information, or from the rings of the sockets."""
+        layout = self.resolve_layout_by_debug_info(self.PACKET_MEMBERS)
+        if layout is not None:
+            # e.g., the debug information of another build
+            if all(read_int_from_memory(sk + layout["af_packet_priv"], safe=True) == sk for sk in socks):
+                layout["source"] = "DWARF"
+                return layout
+            self.meta.append(("warn", "The debug information does not match packet_sock"))
+
+        # kallsyms has no symbol of af_packet with CONFIG_PACKET=m, unless the symbols of the module are loaded
+        receivers = {}
+        for name in self.RECEIVERS:
+            address = Ksym.get_addr(name)
+            if address is not None:
+                receivers[address] = name
+        if not receivers:
+            self.meta.append(("err", "Could not find packet_rcv (CONFIG_PACKET=m needs the symbols of af_packet)"))
+            return None
+        votes = {key: collections.Counter() for key, _, _ in self.PACKET_MEMBERS}
+        for sk in socks:
+            ret = self.find_packet_rings(sk, receivers)
+            if ret is None:
+                continue
+            priv, rx_ring, tx_ring, version = ret
+            for key, offset in [("af_packet_priv", priv), ("rx_ring", rx_ring), ("tx_ring", tx_ring), ("tp_version", version)]:
+                if offset is not None:
+                    votes[key][offset] += 1
+        if not votes["af_packet_priv"]:
+            self.meta.append(("err", "Could not find packet_sock (CONFIG_RANDSTRUCT=y needs the debug information)"))
+            return None
+        layout = {"source": "heuristic"}
+        for key, counter in votes.items():
+            layout[key] = None
+            if counter:
+                layout[key], _ = counter.most_common(1)[0]
+        return layout
+
+    def find_netlink_wait(self, socks):
+        """Return the offsets of (sk_destruct, wait, wait.head) of netlink_sock, or None. wait.head is the first empty
+        list_head after sk_destruct, since struct sock has none after it. The spinlock_t of wait has SPINLOCK_MAGIC
+        after the raw lock (CONFIG_DEBUG_SPINLOCK=y), or is 4 bytes (0 bytes with CONFIG_SMP=n)."""
+        ptrsize = runtime.current_arch.ptrsize
+        votes = collections.Counter()
+        for sk, info, _ in socks:
+            destruct = None
+            for label, _, _, offset, _ in info["callbacks"]:
+                if label == "sk_destruct":
+                    destruct = offset
+            if destruct is None:
+                continue
+            words = self.read_words(sk + destruct, 0x200) or []
+            for index in range(1, len(words) - 1):
+                address = sk + destruct + index * ptrsize
+                # only netlink_attachskb() waits on it, so it is empty in most sockets
+                if words[index] == address and words[index + 1] == address:
+                    votes[(destruct, destruct + index * ptrsize)] += 1
+                    break
+        if not votes:
+            return None
+        (destruct, head), _ = votes.most_common(1)[0]
+        sk, _, _ = socks[0]
+        for offset in range(head - 4, destruct, -4):
+            if read_int32_from_memory(sk + offset, safe=True) == 0xdead4ead:
+                return destruct, offset - 4, head
+        if Kernel.per_cpu().is_up:
+            return destruct, head, head
+        return destruct, head - ptrsize, head
+
+    def is_netlink(self, sk, layout):
+        """Return True if the members of netlink_sock `sk` fit the invariants."""
+        groups = read_int_from_memory(sk + layout["groups"], safe=True)
+        ngroups = read_int32_from_memory(sk + layout["ngroups"], safe=True)
+        state = read_int_from_memory(sk + layout["state"], safe=True)
+        dst_group = read_int32_from_memory(sk + layout["dst_group"], safe=True)
+        if None in [groups, ngroups, state, dst_group]:
+            return False
+        # groups is allocated for the groups of nl_table, which are 32 at least
+        if bool(groups) != bool(ngroups):
+            return False
+        if groups:
+            if ngroups < 32 or groups % runtime.current_arch.ptrsize:
+                return False
+        # state has only NETLINK_S_CONGESTED, and dst_group is ffs(nl_groups) of connect()
+        if state > 1 or dst_group > 32:
+            return False
+        if "max_recvmsg_len" in layout:
+            # it is SKB_WITH_OVERHEAD(32768) at most
+            if (read_int_from_memory(sk + layout["max_recvmsg_len"], safe=True) or 0) > 32768:
+                return False
+        return True
+
+    def resolve_netlink_layout(self, socks):
+        """Return the layout of netlink_sock from the debug information, or the layout of the members before wait that
+        fits the invariants of the most sockets (portid is often the tgid of the owner)."""
+        ptrsize = runtime.current_arch.ptrsize
+        layout = self.resolve_layout_by_debug_info(self.NETLINK_MEMBERS)
+        if layout is not None:
+            # wait is initialized as an empty list
+            if any(read_int_from_memory(sk + layout["wait"], safe=True) == sk + layout["wait"] for sk, _, _ in socks):
+                layout["source"] = "DWARF"
+                return layout
+            self.meta.append(("warn", "The debug information does not match netlink_sock"))
+        if Kernel.locks().rt:
+            self.meta.append(("err", "Could not resolve netlink_sock (PREEMPT_RT needs the debug information)"))
+            return None
+        ret = self.find_netlink_wait(socks)
+        if ret is None:
+            self.meta.append(("err", "Could not find netlink_sock->wait"))
+            return None
+        destruct, wait, head = ret
+
+        kversion = Kernel.version()
+        names = ["v3.15", "v6.6", "v3.0"]
+        if kversion < "3.15":
+            names = ["v3.0", "v3.15", "v6.6"]
+        elif kversion >= "6.6":
+            names = ["v6.6", "v3.15", "v3.0"]
+        best, best_score = None, None
+        for name in names:
+            candidate = {"source": "heuristic"}
+            offset = 0
+            for member, size in self.NETLINK_LAYOUTS[name]:
+                size = size or ptrsize
+                offset = align(offset, size)
+                candidate[member] = offset
+                offset += size
+            start = wait - align_to_ptrsize(offset)
+            # netlink_sock follows struct sock
+            if start <= destruct:
+                continue
+            for member, _ in self.NETLINK_LAYOUTS[name]:
+                candidate[member] += start
+            candidate["wait"] = head
+
+            valid, owned = 0, 0
+            for sk, _, tgids in socks:
+                if not self.is_netlink(sk, candidate):
+                    continue
+                valid += 1
+                # autobind and bind(getpid()) use the tgid, which tells the layout apart from the zeros around it
+                if read_int32_from_memory(sk + candidate["portid"], safe=True) in tgids:
+                    owned += 1
+            if best_score is None or (valid, owned) > best_score:
+                best, best_score = candidate, (valid, owned)
+        if best is None:
+            self.meta.append(("err", "Could not resolve netlink_sock"))
+            return None
+        valid, _ = best_score
+        if valid < len(socks):
+            self.meta.append(("warn", "The layout of netlink_sock does not fit {:d} sockets".format(len(socks) - valid)))
+        return best
+
+    def resolve_protocol(self, socks):
+        """Return (offset, size, source) of sock->sk_protocol, or None. It is the 8 bits before u16 sk_type (~v5.5),
+        the u16 after sk_type (v5.6~v6.17) or the u16 before it (v6.18~). sk_type is socket->type of each socket."""
+        bitfield = GefUtil.member_bitfield("struct sock", "sk_protocol")
+        if bitfield is not None:
+            position, bits = bitfield
+            if bits == 8:
+                return position // 8, 1, "DWARF"
+            return position // 8, 2, "DWARF"
+        kversion = Kernel.version()
+        # (sizeof(sk_protocol), the offset from sk_type)
+        patterns = [(1, -1), (2, 2), (2, -2)]
+        if kversion >= "6.18":
+            patterns = [(2, -2), (2, 2), (1, -1)]
+        elif kversion >= "5.6":
+            patterns = [(2, 2), (2, -2), (1, -1)]
+        images = []
+        for sk, info, _ in socks:
+            data = read_memory(sk, 0x400, safe=True)
+            if data is not None:
+                images.append((data, info))
+        if not images:
+            return None
+        for size, delta in patterns:
+            for offset in range(2, 0x3fc, 2):
+                # the bit-field of sk_protocol and sk_type is a 4-byte aligned word
+                if size == 1 and offset % 4 != 2:
+                    continue
+                matched = True
+                for data, info in images:
+                    if u16(data[offset:offset + 2]) != info["type"]:
+                        matched = False
+                        break
+                    protocol = data[offset + delta]
+                    if size == 2:
+                        protocol = u16(data[offset + delta:offset + delta + 2])
+                    # sk_pacing_shift (set to 10 by sock_init_data(), ~v6.8) or sk_shutdown (v6.9~) is before sk_type
+                    if delta == 2 and data[offset - 1] not in [0, 1, 2, 3, 10]:
+                        matched = False
+                        break
+                    # MAX_LINKS of netlink is 32, and AF_PACKET does not set sk_protocol
+                    if protocol >= 32:
+                        matched = False
+                        break
+                    if info["family"] == self.AF_PACKET and protocol:
+                        matched = False
+                        break
+                if matched:
+                    return offset + delta, size, "heuristic"
+        return None
+
+    def initialize(self):
+        self.meta = []
+        if Kernel.version() is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        ksocket = Kernel.socket()
+        ksocket.initialize()
+        # the socket fds of the user processes, so the kernel netlink sockets are not included
+        files = ksocket.collect_socket_files()
+        if files is None:
+            self.meta.extend(ksocket.meta)
+            return None
+
+        # the fds of the packet and netlink sockets, where a sock can be shared by the fds
+        self.packets, self.netlinks = [], []
+        socks = {}
+        for entry in files:
+            info = ksocket.get_socket(file=entry["file"])
+            if info["socket"] is None:
+                continue
+            if info["family"] == self.AF_PACKET:
+                self.packets.append(dict(entry, sock=info["sock"]))
+            elif info["family"] == self.AF_NETLINK:
+                self.netlinks.append(dict(entry, sock=info["sock"]))
+            else:
+                continue
+            _, tgids = socks.setdefault(info["sock"], (info, set()))
+            tgids.add(entry["pid"])
+        self.meta.extend(ksocket.meta)
+        self.meta.append(("info", "Number of AF_PACKET fds: {:d}".format(len(self.packets))))
+        self.meta.append(("info", "Number of AF_NETLINK fds: {:d}".format(len(self.netlinks))))
+
+        packet_socks, netlink_socks = [], []
+        for sk, (info, tgids) in socks.items():
+            if info["family"] == self.AF_PACKET:
+                packet_socks.append(sk)
+            else:
+                netlink_socks.append((sk, info, tgids))
+        self.packet_layout = None
+        if packet_socks:
+            self.packet_layout = self.resolve_packet_layout(packet_socks)
+        self.netlink_layout = None
+        if netlink_socks:
+            self.netlink_layout = self.resolve_netlink_layout(netlink_socks)
+        if self.netlink_layout is not None:
+            # the sockets of all families have sk_type, and the packet sockets have no sk_protocol
+            all_socks = [(sk, info, tgids) for sk, (info, tgids) in socks.items()]
+            self.netlink_layout["protocol"] = self.resolve_protocol(all_socks)
+
+        layouts = [
+            ("packet_sock", self.packet_layout, self.PACKET_MEMBERS),
+            ("netlink_sock", self.netlink_layout, self.NETLINK_MEMBERS),
+        ]
+        for name, layout, members in layouts:
+            if layout is None:
+                continue
+            self.meta.append(("info", "layout of {:s}: {:s}".format(name, layout["source"])))
+            for key, type_name, names in members:
+                if layout[key] is None:
+                    value_text = "unknown (no socket has it)"
+                else:
+                    value_text = "{:#x}".format(layout[key])
+                self.meta.append(("info", "offsetof({:s}, {:s}): {:s}".format(type_name, names[0], value_text)))
+        if self.netlink_layout is not None:
+            if self.netlink_layout["protocol"] is None:
+                self.meta.append(("warn", "Could not find sock->sk_protocol"))
+            else:
+                offset, size, source = self.netlink_layout["protocol"]
+                self.meta.append(("info", "offsetof(sock, sk_protocol): {:#x} ({:d} bytes, {:s})".format(offset, size, source)))
+        return True
+
+    def read_packet(self, sk):
+        """Return the tp_version and the rings of packet_sock `sk`."""
+        layout = self.packet_layout
+        info = {"version": None, "rings": []}
+        if layout["tp_version"] is not None:
+            info["version"] = read_int32_from_memory(sk + layout["tp_version"], safe=True)
+        for name in ["rx_ring", "tx_ring"]:
+            ring = None
+            if layout[name] is not None:
+                ring = self.read_ring(sk + layout[name])
+            if ring is not None:
+                ring["blocks"] = None
+                if ring["pg_vec"]:
+                    ring["blocks"] = self.read_blocks(ring)
+            info["rings"].append((name, ring))
+        return info
+
+    def read_netlink(self, sk):
+        """Return the protocol, portid, dst_portid, dst_group, ngroups and groups of netlink_sock `sk`."""
+        ptrsize = runtime.current_arch.ptrsize
+        layout = self.netlink_layout
+        info = {"protocol": None, "groups": None}
+        for key in ["portid", "dst_portid", "dst_group", "ngroups"]:
+            info[key] = read_int32_from_memory(sk + layout[key], safe=True)
+        if layout["protocol"] is not None:
+            offset, size, _ = layout["protocol"]
+            if size == 1:
+                info["protocol"] = read_int8_from_memory(sk + offset, safe=True)
+            else:
+                info["protocol"] = read_int16_from_memory(sk + offset, safe=True)
+        groups = read_int_from_memory(sk + layout["groups"], safe=True)
+        if groups and info["ngroups"]:
+            count = min((info["ngroups"] + ptrsize * 8 - 1) // (ptrsize * 8), 0x40)
+            info["groups"] = self.read_words(groups, count * ptrsize)
+        return info
+
+class KernelRcu(KernelLayoutReader):
+    """Find the queues of the RCU callbacks (Tree/Tiny RCU, SRCU and Tasks RCU) and the batches of kvfree_rcu() (krc and
+    the rcu_free sheaves of SLUB), and collect what waits there for a grace period to be freed.
+
+    Most callback lists are static or dynamic per-cpu variables, so they are found by the invariant of their tails.
+    A tail is the address of the `next` member that ends a segment (rcu_head.next is at +0). It is the address of the
+    head itself while the segment and all before it are empty, otherwise the last callback of the segment.
+    So an empty rcu_segcblist is the NULL head followed by 4 pointers to itself."""
+
+    # the segments of rcu_segcblist (rcu_data.nxtlist and nxttail[] before v4.12)
+    SEGMENTS = ["done", "wait", "next-ready", "next"]
+    # a work, timer or irq_work behind a callback list tells the owner of the list
+    ANCHORS = {
+        "srcu_invoke_callbacks": "srcu", # srcu_data.work
+        "srcu_delay_timer": "srcu", # srcu_data.delay_work
+        "rcu_tasks_invoke_cbs_wq": "tasks", # rcu_tasks_percpu.rtp_work
+        "call_rcu_tasks_iw_wakeup": "tasks", # rcu_tasks_percpu.rtp_irq_work
+        "call_rcu_tasks_generic_timer": "tasks", # rcu_tasks_percpu.lazy_timer
+        "rcu_iw_handler": "rcu", # rcu_data.rcu_iw
+        "do_nocb_deferred_wakeup_timer": "rcu", # rcu_data.nocb_timer
+        "do_nocb_bypass_wakeup_timer": "rcu", # rcu_data.nocb_bypass_timer
+    }
+    # the type that names a per-cpu list whose variable has no symbol
+    KIND_TYPES = {"rcu": "rcu_data", "srcu": "srcu_data", "tasks": "rcu_tasks_percpu"}
+    # the callbacks of a sheaf full of the objects of kfree_rcu() (v6.18~), whose rcu_head is at the top
+    SHEAF_CALLBACKS = ["rcu_free_sheaf", "rcu_free_sheaf_nobarn"]
+    # kfree_rcu() before v5.7 and on Tiny RCU queues the offset of rcu_head in the object as the callback
+    KFREE_OFFSET_MAX = 0x1000
+    MAX_ENTRIES = 0x10_0000
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.incomplete = []
+        self.queues = []
+        return
+
+    def initialize(self):
+        """Find the queues and collect their entries. Return True if any queue is found.
+        `queues` is [{"kind", "name", "cpu", "address", "entries"}, ...]. Each entry is {"rcu_head", "func", "state",
+        "object"}, where `rcu_head` and `func` are None for a pointer batched by kvfree_rcu(), and `object` is the
+        pointer to be freed if it is known. A callback of a full sheaf also has "sheaf_cache" (the name) and "sheaf_objects"."""
+        self.meta = []
+        self.incomplete = []
+        self.queues = []
+        self.kversion = Kernel.version()
+        self.text = KernelText(Kernel.layout())
+        self.percpu = Kernel.per_cpu()
+        self.kslub = None
+
+        region = self.read_scan_region()
+        if region is not None:
+            start, words = region
+            self.find_callback_lists(start, words)
+            self.find_krc(start, words)
+            # Tiny SRCU is used only with Tiny RCU, which needs CONFIG_SMP=n
+            if self.percpu.is_up:
+                self.find_tiny_srcu(start, words)
+        self.find_rcu_tasks()
+        self.find_classic_srcu(region)
+        self.find_rcu_free_sheaves()
+        self.expand_sheaves()
+        return bool(self.queues)
+
+    def read_scan_region(self, data_bss=False):
+        """Return (start, words) of the per-cpu unit of cpu0, which also has the per-cpu variables of the modules and
+        the first dynamic ones, or of .data/.bss with CONFIG_SMP=n or `data_bss`. Return None if it is unknown."""
+        if self.percpu.is_up or data_bss:
+            # CONFIG_SMP=n defines the per-cpu variables in .data
+            klayout = Kernel.layout()
+            name = ".data/.bss"
+            start, size = klayout.rw_base, klayout.rw_size
+        else:
+            name = "per-cpu unit of cpu0"
+            start, size = self.percpu.get_base(0), self.percpu.unit_size
+            # only the static part is known without pcpu_unit_size
+            if size is None and self.percpu.end is not None:
+                size = self.percpu.end - self.percpu.start
+        if start is None or not size:
+            self.meta.append(("err", "{:s}: Not found".format(name)))
+            return None
+        size &= ~(runtime.current_arch.ptrsize - 1)
+        self.meta.append(("info", "{:s}: {:#x}-{:#x}".format(name, start, start + size)))
+        data = GefUtil.read_memory_padded(start, size, 0x10000)
+        return start, slice_unpack(data, runtime.current_arch.ptrsize)
+
+    def find_list_heads(self, start, words, width):
+        """Return the indexes of `words` (read from `start`) that look like the head of a callback list followed by
+        `width` tails. The order of the tails is verified later by walking the list."""
+        ptrsize = runtime.current_arch.ptrsize
+        indexes = []
+        address = start - ptrsize
+        for i in range(len(words) - width):
+            address += ptrsize
+            last = words[i + width]
+            if last == address:
+                # an empty list
+                if words[i] == 0 and words[i + 1:i + width] == (address,) * (width - 1):
+                    indexes.append(i)
+                continue
+            if not last:
+                # rcu_segcblist of an offloaded cpu is disabled by the NULL last tail (CONFIG_RCU_NOCB_CPU before v5.4)
+                if width == 4 and words[i + 1] == address:
+                    if words[i] == 0 and words[i + 2:i + 4] == (address, address):
+                        indexes.append(i)
+                continue
+            head = words[i]
+            if not head:
+                continue
+            # an empty list_head points to itself
+            if head == address:
+                continue
+            # the callbacks are aligned to the pointer size
+            if (head | last) & (ptrsize - 1):
+                continue
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(head):
+                continue
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(last):
+                continue
+            # an array of the same pointer is not a list, even if the pointer leads to NULL at +0 like a list of one
+            # callback (e.g. con_driver_map[], whose consw has the NULL owner at the top)
+            if i > 0 and words[i - 1] == head:
+                continue
+            if i + width + 1 < len(words) and words[i + width + 1] == head:
+                continue
+            if self.text.in_kernel_text(head):
+                continue
+            # a list of one callback that ends every segment looks the same as some pointers to an object whose top is
+            # NULL (e.g. uncore_*_uncores to empty_uncore[]), but such a callback is not a static variable
+            if words[i + 1:i + width + 1] == (head,) * width:
+                if KernelAddressHeuristicFinderUtil.is_in_kernel_image(head):
+                    continue
+            # the 9th word is a count: rcu_segcblist.len (v4.12~), or rcu_data.qlen_lazy, n_cbs_orphaned or n_cbs_adopted
+            if width == 4 and i + 9 < len(words):
+                if words[i + 9] >= self.MAX_ENTRIES:
+                    continue
+            # a middle tail ends its segment at the head or at a callback
+            for tail in words[i + 1:i + width]:
+                if tail == address:
+                    continue
+                if not tail or tail & (ptrsize - 1):
+                    break
+            else:
+                # the last callback ends the list
+                if read_int_from_memory(last, safe=True) == 0:
+                    indexes.append(i)
+        return indexes
+
+    def walk_callbacks(self, list_head, head, tails, states):
+        """Return the entries of the callbacks from `head`, or None if `tails` do not end the segments of the list in
+        order, where `list_head` is the address of the head. The state of each entry is the name of its segment."""
+        ptrsize = runtime.current_arch.ptrsize
+        entries = []
+        index = 0
+        # the empty segments at the front end at the head itself
+        while index < len(tails) and tails[index] == list_head:
+            index += 1
+        seen = set()
+        prev = list_head
+        node = head
+        while node:
+            if index >= len(tails):
+                return None
+            if node in seen:
+                return None
+            if len(entries) >= self.MAX_ENTRIES:
+                return None
+            if node & (ptrsize - 1):
+                return None
+            data = read_memory(node, ptrsize * 2, safe=True)
+            if data is None:
+                return None
+            next_node, func = slice_unpack(data, ptrsize)
+            # rcu_head.func is a function, but list_head.prev of a circular list points back like this
+            if func == prev:
+                return None
+            # the callbacks (2 words) overlap neither the head and the tails nor each other,
+            # but a free list of 8-byte objects (each word points to the next one) looks like a list
+            if list_head <= node < list_head + ptrsize * (len(tails) + 1):
+                return None
+            if next_node and abs(next_node - node) < ptrsize * 2:
+                return None
+            seen.add(node)
+            prev = node
+            entry = {"rcu_head": node, "func": func, "state": states[index], "object": None}
+            if func < self.KFREE_OFFSET_MAX:
+                entry["object"] = node - func
+            entries.append(entry)
+            while index < len(tails) and tails[index] == node:
+                index += 1
+            node = next_node
+        if index != len(tails):
+            return None
+        return entries
+
+    def read_callback_list(self, list_head, width, states):
+        """Return the entries of the callback list at `list_head`, whose head is followed by `width` tails, or None if
+        it is not a callback list. A list that is never initialized or disabled has no entry."""
+        ptrsize = runtime.current_arch.ptrsize
+        data = read_memory(list_head, ptrsize * (width + 1), safe=True)
+        if data is None:
+            return None
+        values = slice_unpack(data, ptrsize)
+        head = values[0]
+        tails = values[1:]
+        if head == 0 and tails[-1] == 0:
+            # e.g. rcu_data of a cpu that has never been online
+            if not any(tails):
+                return []
+            # rcu_segcblist of an offloaded cpu (CONFIG_RCU_NOCB_CPU before v5.4)
+            if all(tail == list_head for tail in tails[:-1]):
+                return []
+            return None
+        return self.walk_callbacks(list_head, head, tails, states)
+
+    def read_percpu_lists(self, address, width, states):
+        """Return [(cpu, list_head, entries), ...] of the per-cpu callback lists at the same place as `address` of cpu0,
+        or None if it is not a per-cpu callback list."""
+        static = address - self.percpu.get_offset(0)
+        lists = []
+        failed = []
+        for cpu, list_head in self.percpu.possible_addrs_of(static):
+            entries = self.read_callback_list(list_head, width, states)
+            if entries is None:
+                failed.append(cpu)
+                continue
+            lists.append((cpu, list_head, entries))
+        # a false one breaks on cpu0, where only the first words are checked, or on all the other cpus.
+        # A real one may break on a cpu that is changing it, e.g. between the 2 steps of rcu_segcblist_enqueue().
+        if not lists or lists[0][0] != 0:
+            return None
+        if len(failed) >= 2 and len(lists) == 1:
+            return None
+        for cpu in failed:
+            self.incomplete.append("the callback list of cpu{:d} at {:#x} is broken".format(cpu, address))
+        return lists
+
+    def find_callback_lists(self, start, words):
+        """Add the queues of rcu_segcblist (rcu_data, srcu_data and rcu_tasks_percpu) found in `words`, and those of
+        rcu_ctrlblk (Tiny RCU) with CONFIG_SMP=n."""
+        ptrsize = runtime.current_arch.ptrsize
+        anchors = {}
+        for name, kind in self.ANCHORS.items():
+            for address in Ksym.get_addrs(name):
+                anchors[address] = kind
+        indexes = self.find_list_heads(start, words, 4)
+        found = [(i, 4) for i in indexes]
+        if self.percpu.is_up:
+            # an empty rcu_segcblist starts with the same words as an empty rcu_ctrlblk
+            covered = set()
+            for i in indexes:
+                covered.update(range(i, i + 5))
+            for i in self.find_list_heads(start, words, 2):
+                if i not in covered:
+                    found.append((i, 2))
+            found.sort()
+
+        tree_rcu = False
+        tiny = []
+        for n, (i, width) in enumerate(found):
+            address = start + i * ptrsize
+            if width == 2:
+                tiny.append(address)
+                continue
+            # the first anchor before the next list tells the owner, since every owner has it behind the list
+            if n + 1 < len(found):
+                end = min(found[n + 1][0], i + 0x800 // ptrsize)
+            else:
+                end = min(len(words), i + 0x800 // ptrsize)
+            kind = "rcu"
+            for word in words[i + 5:end]:
+                if word in anchors:
+                    kind = anchors[word]
+                    break
+            lists = self.read_percpu_lists(address, 4, self.SEGMENTS)
+            if lists is None:
+                continue
+            if kind == "rcu":
+                tree_rcu = True
+            name = self.get_list_name(address, self.KIND_TYPES[kind], lists, (end - i) * ptrsize)
+            self.meta.append(("info", "{:s}: {:#x} (cpu0)".format(name, address)))
+            for cpu, list_head, entries in lists:
+                self.queues.append({"kind": kind, "name": name, "cpu": cpu, "address": list_head, "entries": entries})
+            if kind == "rcu":
+                self.find_nocb_lists(address, ptrsize * 5, (end - i) * ptrsize, name)
+
+        # Tiny RCU and Tree RCU are exclusive
+        if not tree_rcu:
+            for address in tiny:
+                entries = self.read_callback_list(address, 2, ["done", "wait"])
+                if entries is None:
+                    continue
+                name = self.get_list_name(address, "rcu_ctrlblk")
+                self.meta.append(("info", "{:s}: {:#x}".format(name, address)))
+                self.queues.append({"kind": "tiny", "name": name, "cpu": 0, "address": address, "entries": entries})
+        return
+
+    def get_list_name(self, address, type_name, lists=None, size=0):
+        """Return the name of the variable that has the list at `address` (of cpu0). Without the symbol, return the name of
+        its type and the owner that `find_owner()` finds in `size` bytes behind the per-cpu `lists`."""
+        if lists is None or self.percpu.is_up:
+            location = Symbol.lookup(address, ksym="prefer")
+        else:
+            static = address - self.percpu.get_offset(0)
+            # a dynamic one is after the static per-cpu variables
+            if self.percpu.is_static(static):
+                location = self.percpu.lookup_symbol(static)
+            else:
+                location = None
+        # the list is near the top of its owner (the nearest symbol is something else without CONFIG_KALLSYMS_ALL)
+        if location is not None and location[1] < 0x400:
+            return location[0]
+        if not lists:
+            return type_name
+        # rcu_data has the owner before v4.20, when it has the flavors
+        if type_name == "rcu_data" and self.kversion >= "4.20":
+            return type_name
+        owner = self.find_owner(lists, size)
+        if owner is None:
+            return type_name
+
+        # a static one may be a member of another variable (e.g. srcu_notifier_head.srcu)
+        location = Symbol.lookup(owner, ksym="prefer")
+        if location is None:
+            name = "{:#x}".format(owner)
+        elif location[1] >= 0x1000:
+            name = "{:#x}".format(owner)
+        elif location[1]:
+            return "{:s} of {:s}+{:#x}".format(type_name, *location)
+        else:
+            return "{:s} of {:s}".format(type_name, location[0])
+
+        # rcu_state of each flavor has `call` behind node[], which is call_rcu_sched, call_rcu_bh or call_rcu (preempt)
+        if type_name == "rcu_data":
+            calls = {}
+            for func in ["call_rcu_sched", "call_rcu_bh", "call_rcu"]:
+                for addr in Ksym.get_addrs(func):
+                    calls[addr] = func
+            # node[] is large with a large NR_CPUS
+            for offset in range(0, 0x10_0000, 0x1000):
+                words = self.read_words(owner + offset, 0x1000)
+                if words is None:
+                    break
+                for word in words:
+                    if word in calls:
+                        return "{:s} of {:s} ({:s})".format(type_name, name, calls[word][len("call_"):])
+                if len(words) < 0x1000 // runtime.current_arch.ptrsize:
+                    break
+        return "{:s} of {:s}".format(type_name, name)
+
+    def find_owner(self, lists, size):
+        """Return the owner that the per-cpu callback lists point back to, or None. The owner is at the end of each
+        (srcu_data.ssp, rcu_tasks_percpu.rtpp, and rcu_data.rsp before v4.20), just after `int cpu`, which has the
+        number of the cpu. `int index` is between them in rcu_tasks_percpu of v6.6~ (in the same word on 64-bit)."""
+        ptrsize = runtime.current_arch.ptrsize
+        windows = []
+        for cpu, list_head, _entries in lists:
+            words = self.read_words(list_head, size)
+            if words is None:
+                return None
+            windows.append((cpu, words))
+        count = min(len(words) for _cpu, words in windows)
+        for k in range(5, count - 1):
+            if is_32bit():
+                candidates = [k + 1, k + 2]
+            else:
+                candidates = [k + 1]
+            for index in candidates:
+                if index >= count:
+                    continue
+                owner = windows[0][1][index]
+                if not owner or owner & (ptrsize - 1):
+                    continue
+                if not KernelAddressHeuristicFinderUtil.is_kernel_space(owner):
+                    continue
+                # a callback in the text is not the owner
+                if self.text.contains(owner):
+                    continue
+                # each cpu has its own number and the same owner, which tells it with more than one cpu
+                for cpu, words in windows:
+                    if words[k] & 0xffff_ffff != cpu:
+                        break
+                    if words[index] != owner:
+                        break
+                else:
+                    return owner
+        return None
+
+    def find_nocb_lists(self, address, begin, end, name):
+        """Add the queues of rcu_data of the offloaded cpus (CONFIG_RCU_NOCB_CPU) found in [begin, end) bytes behind
+        `address`, which is rcu_data.cblist of cpu0. Each queue is a pair of the head and the tail, which are nocb_bypass
+        (v5.4~), nocb_head, nocb_follower_head and nocb_gp_head (v3.17~v5.3), or nocb_head (v3.8~v3.16) in this order."""
+        ptrsize = runtime.current_arch.ptrsize
+        if not Ksym.get_addrs("rcu_nocb_cb_kthread") and not Ksym.get_addrs("rcu_nocb_kthread"):
+            return
+        if self.kversion >= "5.4":
+            state, members = "bypass", ["nocb_bypass"]
+        elif self.kversion >= "3.17":
+            state, members = "nocb", ["nocb_head", "nocb_follower_head", "nocb_gp_head"]
+        else:
+            state, members = "nocb", ["nocb_head"]
+        offset_cblist = GefUtil.offsetof("rcu_data", "cblist")
+        if offset_cblist is None:
+            offset_cblist = GefUtil.offsetof("rcu_data", "nxtlist")
+        offsets = [GefUtil.offsetof("rcu_data", member) for member in members]
+        if offset_cblist is not None and None not in offsets:
+            positions = []
+            for offset in offsets:
+                positions.append(offset - offset_cblist)
+        else:
+            # nocb_gp_tail is set only on the offloaded cpus before v5.4, so the pairs of all cpus are collected
+            positions = set()
+            static = address - self.percpu.get_offset(0)
+            for _cpu, list_head in self.percpu.possible_addrs_of(static):
+                words = self.read_words(list_head + begin, end - begin)
+                if words is None:
+                    continue
+                for i in self.find_list_heads(list_head + begin, words, 1):
+                    positions.add(begin + i * ptrsize)
+            # the window may reach the next per-cpu variable, which has such a pair too (e.g. softnet_data.output_queue)
+            positions = sorted(positions)[:len(members)]
+        for position in positions:
+            lists = self.read_percpu_lists(address + position, 1, [state])
+            if lists is None:
+                continue
+            for cpu, list_head, entries in lists:
+                queue = {"kind": "rcu", "name": name + " (offloaded)", "cpu": cpu, "address": list_head, "entries": entries}
+                self.queues.append(queue)
+        return
+
+    def find_krc(self, start, words):
+        """Add the queues of the per-cpu kfree_rcu_cpu (krc, v5.7~), which batch the objects of kvfree_rcu().
+        krc is found by monitor_work.work.func, which is kfree_rcu_monitor, and krw_arr[].krcp, which points back to
+        the top of krc (KFREE_N_BATCHES is 2).
+
+        struct kfree_rcu_cpu {
+            struct rcu_head *head;
+            struct kfree_rcu_bulk_data *bhead; // v5.7~v5.8, `bkvhead[FREE_N_CHANNELS]` v5.9~v6.2
+            struct kfree_rcu_bulk_data *bcached; // v5.7~v5.8
+            unsigned long head_gp_snap; // v6.3~
+            atomic_t head_count; // v6.3~
+            struct list_head bulk_head[FREE_N_CHANNELS]; // v6.3~
+            atomic_t bulk_count[FREE_N_CHANNELS]; // v6.3~
+            struct kfree_rcu_cpu_work {
+                struct rcu_work rcu_work;
+                struct rcu_head *head_free;
+                struct rcu_gp_oldstate head_free_gp_snap; // v6.5~ (2 words with Tree RCU)
+                struct kfree_rcu_bulk_data *bhead_free; // v5.7~v5.8, `bkvhead_free[FREE_N_CHANNELS]` v5.9~v6.2
+                struct list_head bulk_head_free[FREE_N_CHANNELS]; // v6.3~
+                struct kfree_rcu_cpu *krcp;
+            } krw_arr[KFREE_N_BATCHES];
+            raw_spinlock_t lock;
+            struct delayed_work monitor_work;
+            ...
+        };
+        """
+        ptrsize = runtime.current_arch.ptrsize
+        monitors = set(Ksym.get_addrs("kfree_rcu_monitor"))
+        if not monitors:
+            return
+        monitor = None
+        for i, word in enumerate(words):
+            if word in monitors:
+                monitor = i
+                break
+        if monitor is None:
+            self.meta.append(("warn", "krc: Not found"))
+            return
+
+        # krcp is the only pointer to the words before itself, except a list_head that points to itself
+        window = max(0, monitor - 0x400 // ptrsize)
+        counts = {}
+        for i in range(window, monitor):
+            word = words[i]
+            if word & (ptrsize - 1):
+                continue
+            if start + window * ptrsize <= word < start + i * ptrsize:
+                counts.setdefault(word, []).append(i)
+        backlinks = []
+        for top, indexes in counts.items():
+            if len(indexes) == 2:
+                backlinks.append((top, indexes))
+        if len(backlinks) != 1:
+            self.meta.append(("warn", "krc: Not found (no unique krw_arr[].krcp)"))
+            return
+        top, krcp_indexes = backlinks[0]
+        krcp_offsets = [i * ptrsize - (top - start) for i in krcp_indexes]
+        self.meta.append(("info", "krc: {:#x} (krw_arr[].krcp: {:s})".format(
+            top, ", ".join("+{:#x}".format(offset) for offset in krcp_offsets),
+        )))
+
+        static = top - self.percpu.get_offset(0)
+        for cpu, krc in self.percpu.possible_addrs_of(static):
+            if any(read_int_from_memory(krc + offset, safe=True) != krc for offset in krcp_offsets):
+                self.incomplete.append("krc of cpu{:d} at {:#x} does not have krw_arr[].krcp".format(cpu, krc))
+                continue
+            entries = self.read_krc(cpu, krc, krcp_offsets)
+            self.queues.append({"kind": "krc", "name": "krc", "cpu": cpu, "address": krc, "entries": entries})
+        return
+
+    def read_krc(self, cpu, krc, krcp_offsets):
+        """Return the entries of krc of `cpu`. krc itself batches the new objects, and each krw_arr[] holds a batch
+        waiting for the grace period, which `krcp_offsets` (the offsets of krw_arr[].krcp) tell."""
+        ptrsize = runtime.current_arch.ptrsize
+        # the version tells the layout first, but a merge-window build keeps the previous version
+        # (e.g. 6.2.0-13219 with bulk_head[] of v6.3), so bulk_head[0], which is a list_head of v6.3~, is checked
+        if self.kversion < "6.3":
+            bulk_head = krc + ptrsize * 3
+            try:
+                is_list = is_double_link_list(bulk_head)
+            except (gdb.MemoryError, OverflowError):
+                is_list = False
+            if not is_list:
+                layout = "v5.9"
+                if self.kversion < "5.9":
+                    layout = "v5.7"
+            else:
+                layout = "v6.3"
+        elif self.kversion < "6.5":
+            layout = "v6.3"
+        else:
+            layout = "v6.5"
+
+        # the members around krw_arr[].krcp, and kvfree_rcu_bulk_data (nr_records and records[])
+        if layout == "v5.7":
+            # a channel of kfree_rcu_bulk_data linked by next
+            channels = "pointer"
+            offsets_bulk = [ptrsize]
+            head_free = -ptrsize * 2
+            offsets_bulk_free = [-ptrsize]
+            # records[KFREE_BULK_MAX_ENTR] is followed by next, and they fill up the page
+            offset_nr, offset_records, offset_next = 0, ptrsize, get_pagesize() - ptrsize * 2
+        elif layout == "v5.9":
+            # 2 channels (kmalloc and vmalloc) of kvfree_rcu_bulk_data linked by next
+            channels = "pointer"
+            offsets_bulk = [ptrsize, ptrsize * 2]
+            head_free = -ptrsize * 3
+            offsets_bulk_free = [-ptrsize * 2, -ptrsize]
+            offset_nr, offset_records, offset_next = 0, ptrsize * 2, ptrsize
+        elif layout == "v6.3":
+            # 2 channels of list_head, and kvfree_rcu_bulk_data has gp_snap before nr_records
+            channels = "list"
+            offsets_bulk = [ptrsize * 3, ptrsize * 5]
+            head_free = -ptrsize * 5
+            offsets_bulk_free = [-ptrsize * 4, -ptrsize * 2]
+            offset_nr, offset_records, offset_next = ptrsize * 3, ptrsize * 4, None
+        else:
+            # head_free_gp_snap is added, and both gp_snap are rcu_gp_oldstate (rcu_gp_seq in v7.3~)
+            channels = "list"
+            offsets_bulk = [ptrsize * 3, ptrsize * 5]
+            head_free = -ptrsize * 7
+            offsets_bulk_free = [-ptrsize * 4, -ptrsize * 2]
+            offset_nr, offset_records, offset_next = ptrsize * 4, ptrsize * 5, None
+
+        sources = [(krc, 0, offsets_bulk, "batch")]
+        for offset in krcp_offsets:
+            sources.append((krc + offset, head_free, offsets_bulk_free, "wait"))
+        entries = []
+        for base, offset_head, offsets_channel, state in sources:
+            entries.extend(self.read_kvfree_head(read_int_from_memory(base + offset_head, safe=True), state))
+            for offset in offsets_channel:
+                if channels == "list":
+                    bnodes = self.read_list(base + offset)
+                else:
+                    bnodes = []
+                    bnode = read_int_from_memory(base + offset, safe=True)
+                    while bnode:
+                        if not is_valid_addr(bnode) or len(bnodes) >= 0x1000:
+                            bnodes = None
+                            break
+                        bnodes.append(bnode)
+                        bnode = read_int_from_memory(bnode + offset_next, safe=True)
+                if bnodes is None:
+                    self.incomplete.append("the bulk list of krc of cpu{:d} is broken".format(cpu))
+                    continue
+                for bnode in bnodes:
+                    nr_records = read_int_from_memory(bnode + offset_nr, safe=True)
+                    # the records fill up to the page
+                    if nr_records is None or nr_records > get_pagesize() // ptrsize:
+                        self.incomplete.append("kvfree_rcu_bulk_data at {:#x} is broken".format(bnode))
+                        continue
+                    data = read_memory(bnode + offset_records, nr_records * ptrsize, safe=True)
+                    if data is None:
+                        self.incomplete.append("kvfree_rcu_bulk_data at {:#x} is broken".format(bnode))
+                        continue
+                    for pointer in slice_unpack(data, ptrsize):
+                        entries.append({"rcu_head": None, "func": None, "state": state, "object": pointer})
+        return entries
+
+    def read_kvfree_head(self, head, state):
+        """Return the entries of the objects linked by rcu_head from `head`, which kvfree_rcu() could not batch into
+        kvfree_rcu_bulk_data."""
+        ptrsize = runtime.current_arch.ptrsize
+        entries = []
+        seen = set()
+        node = head
+        while node and node not in seen:
+            if len(entries) >= self.MAX_ENTRIES:
+                break
+            data = read_memory(node, ptrsize * 2, safe=True)
+            if data is None:
+                self.incomplete.append("the rcu_head list of krc is broken at {:#x}".format(node))
+                break
+            next_node, func = slice_unpack(data, ptrsize)
+            seen.add(node)
+            # rcu_head.func has the offset of rcu_head before v6.3, then the object itself.
+            # v7.3~ has only `next` (kvfree_rcu_head), so the object is the slab object that contains it.
+            if self.kversion >= "7.3":
+                pointer = None
+            elif func < self.KFREE_OFFSET_MAX:
+                pointer = node - func
+            else:
+                pointer = func
+            entries.append({"rcu_head": node, "func": None, "state": state, "object": pointer})
+            node = next_node
+        return entries
+
+    def find_tiny_srcu(self, start, words):
+        """Add the queues of the static srcu_struct of Tiny SRCU found in `words` of .data/.bss.
+        srcu_work.func is srcu_drive_gp, and the list is just before srcu_work.
+
+        struct srcu_struct {
+            ...
+            struct rcu_head *srcu_cb_head;
+            struct rcu_head **srcu_cb_tail;
+            struct work_struct srcu_work; // data, entry, func
+            ...
+        };
+        """
+        ptrsize = runtime.current_arch.ptrsize
+        drives = set(Ksym.get_addrs("srcu_drive_gp"))
+        if not drives:
+            return
+        for i, word in enumerate(words):
+            if word not in drives:
+                continue
+            if i < 5:
+                continue
+            address = start + (i - 5) * ptrsize
+            entries = self.read_callback_list(address, 1, ["wait"])
+            if entries is None:
+                continue
+            name = self.get_list_name(address, "srcu_struct")
+            self.meta.append(("info", "{:s}: {:#x} (Tiny SRCU)".format(name, address)))
+            self.queues.append({"kind": "srcu", "name": name, "cpu": None, "address": address, "entries": entries})
+        return
+
+    def find_classic_srcu(self, region):
+        """Add the queues of the static srcu_struct before Tree SRCU (v3.11~v4.11) found in .data/.bss.
+        work.work.func is process_srcu, and the 4 batches are just before work.
+
+        struct srcu_struct {
+            unsigned long completed;
+            struct srcu_struct_array __percpu *per_cpu_ref;
+            spinlock_t queue_lock;
+            bool running;
+            struct rcu_batch batch_queue; // head, tail
+            struct rcu_batch batch_check0;
+            struct rcu_batch batch_check1;
+            struct rcu_batch batch_done;
+            struct delayed_work work; // work.data, work.entry, work.func, ...
+            ...
+        };
+        """
+        ptrsize = runtime.current_arch.ptrsize
+        # Tree SRCU and Tiny SRCU replaced it in v4.12
+        if self.kversion >= "4.12":
+            return
+        processes = set(Ksym.get_addrs("process_srcu"))
+        if not processes:
+            return
+        # the per-cpu unit is already .data/.bss with CONFIG_SMP=n
+        if not self.percpu.is_up:
+            region = self.read_scan_region(data_bss=True)
+        if region is None:
+            return
+        start, words = region
+        for i, word in enumerate(words):
+            if word not in processes:
+                continue
+            if i < 11:
+                continue
+            entries = []
+            for n, state in enumerate(["queue", "check0", "check1", "done"]):
+                batch = self.read_callback_list(start + (i - 11 + n * 2) * ptrsize, 1, [state])
+                if batch is None:
+                    break
+                entries.extend(batch)
+            else:
+                address = start + (i - 11) * ptrsize
+                name = self.get_list_name(address, "srcu_struct")
+                self.meta.append(("info", "{:s}: {:#x} (batch_queue)".format(name, address)))
+                self.queues.append({"kind": "srcu", "name": name, "cpu": None, "address": address, "entries": entries})
+        return
+
+    def find_rcu_tasks(self):
+        """Add the queues of Tasks RCU before it became per-cpu (v3.18~v5.16)."""
+        # v5.17~ has the per-cpu rcu_tasks_percpu
+        if self.kversion >= "5.17":
+            return
+        for call_func in ["call_rcu_tasks", "call_rcu_tasks_rude", "call_rcu_tasks_trace"]:
+            if not Ksym.get_addrs(call_func):
+                continue
+            found = KernelAddressHeuristicFinder.find_rcu_tasks_cbs(call_func)
+            if found is None:
+                self.meta.append(("warn", "the callback list of {:s}: Not found".format(call_func)))
+                continue
+            cbs_head, cbs_tail = found
+            self.meta.append(("info", "{:s}: cbs_head {:#x}, cbs_tail {:#x}".format(call_func, cbs_head, cbs_tail)))
+            head = read_int_from_memory(cbs_head)
+            tail = read_int_from_memory(cbs_tail)
+            entries = self.walk_callbacks(cbs_head, head, [tail], ["wait"])
+            if entries is None:
+                self.incomplete.append("the callback list of {:s} is broken".format(call_func))
+                continue
+            name = call_func[len("call_"):]
+            self.queues.append({"kind": "tasks", "name": name, "cpu": None, "address": cbs_head, "entries": entries})
+        return
+
+    def get_slub(self):
+        """Return the SLUB resolver for the sheaves, or None."""
+        if self.kslub is None:
+            self.kslub = False
+            if Kernel.get_slab_type() == "SLUB":
+                kslub = Kernel.slub()
+                if kslub.initialize() and kslub.sheaves_enabled:
+                    self.kslub = kslub
+                else:
+                    self.meta.append(("warn", "SLUB sheaves: Not resolved"))
+        if self.kslub is False:
+            return None
+        return self.kslub
+
+    def read_sheaf(self, sheaf):
+        """Return (kmem_cache, objects) of slab_sheaf at `sheaf`, or None if it is broken."""
+        ptrsize = runtime.current_arch.ptrsize
+        kslub = self.get_slub()
+        cache = read_int_from_memory(sheaf + kslub.slab_sheaf_offset_kmem_cache, safe=True)
+        size = read_int32_from_memory(sheaf + kslub.slab_sheaf_offset_size, safe=True)
+        if cache is None or size is None:
+            return None
+        # a sheaf has at most sheaf_capacity objects, which is far less than this
+        if size > 0x1000:
+            return None
+        data = read_memory(sheaf + kslub.slab_sheaf_offset_objects, size * ptrsize, safe=True)
+        if data is None:
+            return None
+        return cache, slice_unpack(data, ptrsize)
+
+    def find_rcu_free_sheaves(self):
+        """Add the queues of slub_percpu_sheaves.rcu_free (v6.18~), which batches the objects of kfree_rcu() until it is
+        full, then it is queued as a callback."""
+        ptrsize = runtime.current_arch.ptrsize
+        if self.kversion < "6.18":
+            return
+        kslub = self.get_slub()
+        if kslub is None:
+            return
+        offset_rcu_free = GefUtil.offsetof("slub_percpu_sheaves", "rcu_free")
+        if offset_rcu_free is None:
+            if kslub.slub_percpu_sheaves_offset_main is None:
+                self.meta.append(("warn", "offsetof(slub_percpu_sheaves, rcu_free): Not found"))
+                return
+            # main, spare, rcu_free
+            offset_rcu_free = kslub.slub_percpu_sheaves_offset_main + ptrsize * 2
+        self.meta.append(("info", "offsetof(slub_percpu_sheaves, rcu_free): {:#x}".format(offset_rcu_free)))
+        for cache in kslub.walk_caches([], [], names_only=True)[1:]:
+            for cpu in range(kslub.ncpus):
+                pcs = kslub.get_slub_percpu_sheaves(cache["address"], cpu)
+                if pcs is None:
+                    continue
+                sheaf = read_int_from_memory(pcs + offset_rcu_free, safe=True)
+                if not sheaf:
+                    continue
+                parsed = self.read_sheaf(sheaf)
+                if parsed is None:
+                    self.incomplete.append("the rcu_free sheaf of {:s} at {:#x} is broken".format(cache["name"], sheaf))
+                    continue
+                _, objects = parsed
+                entries = []
+                for pointer in objects:
+                    entries.append({"rcu_head": None, "func": None, "state": "batch", "object": pointer})
+                name = "rcu_free sheaf of {:s}".format(cache["name"])
+                self.queues.append({"kind": "sheaf", "name": name, "cpu": cpu, "address": sheaf, "entries": entries})
+        return
+
+    def expand_sheaves(self):
+        """Add "sheaf_cache" and "sheaf_objects" to each callback of a full sheaf of the objects of kfree_rcu()."""
+        callbacks = set()
+        for name in self.SHEAF_CALLBACKS:
+            callbacks.update(Ksym.get_addrs(name))
+        if not callbacks:
+            return
+        for queue in self.queues:
+            for entry in queue["entries"]:
+                if entry["func"] not in callbacks:
+                    continue
+                if self.get_slub() is None:
+                    return
+                parsed = self.read_sheaf(entry["rcu_head"])
+                if parsed is None:
+                    self.incomplete.append("the sheaf at {:#x} is broken".format(entry["rcu_head"]))
+                    continue
+                cache, objects = parsed
+                entry["sheaf_cache"] = self.kslub.get_name(cache)
+                entry["sheaf_objects"] = objects
+        return
