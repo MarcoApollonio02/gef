@@ -67,7 +67,6 @@ from gef.core.process import (
     is_arm32,
     is_arm64,
     is_hppa32,
-    is_hppa64,
     is_kgdb,
     is_m68k,
     is_qemu_system,
@@ -1571,7 +1570,7 @@ class KernelCharacterDevicesCommand(GenericCommand, BufferingOutput):
         elif major == 11: # 11 are duplicates
             if is_sparc32() or is_sparc32plus() or is_sparc64():
                 return "/dev/kbd"
-            elif is_hppa32() or is_hppa64():
+            elif is_hppa32():
                 return "/dev/ttyB{:d}".format(minor)
         elif major == 13:
             if 0 <= minor < 32:

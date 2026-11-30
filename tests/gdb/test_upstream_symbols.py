@@ -18,7 +18,8 @@ gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
 from gef.arch.alpha import ALPHA  # noqa: E402
-from gef.arch.hppa import HPPA, HPPA64  # noqa: E402
+from gef.arch import hppa
+from gef.arch.hppa import HPPA  # noqa: E402
 from gef.arch.loongarch64 import LOONGARCH64  # noqa: E402
 from gef.core import elf as elf_module  # noqa: E402
 from gef.core import kernel, pagewalk, process  # noqa: E402
@@ -101,13 +102,12 @@ def test_lookup_filters_kallsyms_by_address_space_not_current_mode():
 
 def test_capstone_v6_does_not_enable_removed_hppa64_backend():
     original_capstone = sys.modules.get("capstone")
-    values = (LOONGARCH64.capstone_support, ALPHA.capstone_support, HPPA.capstone_support, HPPA64.capstone_support)
+    values = (LOONGARCH64.capstone_support, ALPHA.capstone_support, HPPA.capstone_support)
     try:
         sys.modules["capstone"] = types.SimpleNamespace(cs_version=lambda: (6, 0, 0))
         LOONGARCH64.capstone_support = False
         ALPHA.capstone_support = False
         HPPA.capstone_support = False
-        HPPA64.capstone_support = False
 
         @ModuleLoader.load_capstone
         def loaded():
@@ -117,9 +117,9 @@ def test_capstone_v6_does_not_enable_removed_hppa64_backend():
         assert LOONGARCH64.capstone_support
         assert ALPHA.capstone_support
         assert HPPA.capstone_support
-        assert not HPPA64.capstone_support
+        assert not hasattr(hppa, "HPPA64")
     finally:
-        LOONGARCH64.capstone_support, ALPHA.capstone_support, HPPA.capstone_support, HPPA64.capstone_support = values
+        LOONGARCH64.capstone_support, ALPHA.capstone_support, HPPA.capstone_support = values
         if original_capstone is None:
             sys.modules.pop("capstone", None)
         else:

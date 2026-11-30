@@ -48,7 +48,6 @@ from gef.core.process import (
     is_arm32_cortex_m,
     is_arm64,
     is_hppa32,
-    is_hppa64,
     is_kdb,
     is_kgdb,
     is_loongarch64,
@@ -3022,7 +3021,7 @@ class SyscallArgsCommand(GenericCommand):
         syscall_register = runtime.current_arch.syscall_register
 
         # hppa specific. hppa syscall instruction has a delay slot and _NR may be set there.
-        if is_hppa32() or is_hppa64():
+        if is_hppa32():
             next_insn = Disasm.gef_instruction_n(runtime.current_arch.pc, 1)
             if next_insn.mnemonic == "ldi" and next_insn.operands[1] == "r20":
                 nr = int(next_insn.operands[0], 16)

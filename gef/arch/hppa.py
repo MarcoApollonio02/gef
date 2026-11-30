@@ -103,7 +103,8 @@ class HPPA(Architecture):
         return False
 
     def is_ret(self, insn):
-        return insn.mnemonic == "bv,n" and insn.operands[-1] == "r0(rp)"
+        # gcc usually returns by `bv r0(rp)` with the delay slot
+        return insn.mnemonic in ["bv", "bv,n"] and insn.operands[-1] == "r0(rp)"
 
     def is_conditional_branch(self, insn):
         if insn.mnemonic.startswith(("movb", "movib")): # alias for MOVB,cond,n / MOVIB,cond,n
@@ -117,21 +118,16 @@ class HPPA(Architecture):
         return False
 
     def is_branch_taken(self, insn):
+        if is_64bit():
+            bits = 64
+        else:
+            bits = 32
 
         def get_masked(x):
-            bits = 64 if is_64bit() else 32
             return x & ((1 << bits) - 1)
 
         def get_sign(x):
-            bits = 64 if is_64bit() else 32
             return (x >> (bits - 1)) & 1
-
-        def to_signed(x):
-            bits = 64 if is_64bit() else 32
-            x &= ((1 << bits) - 1)
-            sign = 1 << (bits - 1)
-            # if sign bit set, subtract 2^bits
-            return x - (1 << bits) if (x & sign) else x
 
         def check_cond_mov(c, name, val):
             v = get_masked(val)
@@ -148,17 +144,17 @@ class HPPA(Architecture):
                 taken, reason = True, "Always True"
             elif c == 5: # <>
                 taken, reason = v != 0, "{:s}!=0".format(name)
-            elif c == 6: # EV
+            elif c == 6: # >=
+                taken, reason = get_sign(v) == 0, "MSB({:s})==0".format(name)
+            else: # EV
                 taken, reason = (v & 1) == 0, "LSB({:s})==0".format(name)
-            else:
-                taken, reason = False, ""
             return taken, reason
 
         def check_cond_cmp(c, neg, name1, val1, name2, val2):
             v1 = get_masked(val1)
             v2 = get_masked(val2)
-            s1 = to_signed(v1)
-            s2 = to_signed(v2)
+            s1 = u2i(v1, bits)
+            s2 = u2i(v2, bits)
             res = get_masked(v1 - v2)
 
             if c == 0: # never
@@ -208,6 +204,8 @@ class HPPA(Architecture):
             v1 = get_masked(val1)
             v2 = get_masked(val2)
             res = get_masked(v1 + v2)
+            # the signed conditions see the sum without overflow (i.e., N xor V)
+            ssum = u2i(v1, bits) + u2i(v2, bits)
 
             if c == 0: # never
                 if not neg:
@@ -220,27 +218,31 @@ class HPPA(Architecture):
                 else:
                     taken, reason = res != 0, "{:s}!=-{:s}".format(name1, name2)
             elif c == 2: # < (signed)
-                sres = to_signed(res)
                 if not neg:
-                    taken, reason = sres < 0, "{:s}<-{:s} (signed)".format(name1, name2)
+                    taken, reason = ssum < 0, "{:s}<-{:s} (signed)".format(name1, name2)
                 else:
-                    taken, reason = sres >= 0, "{:s}>=-{:s} (signed)".format(name1, name2)
+                    taken, reason = ssum >= 0, "{:s}>=-{:s} (signed)".format(name1, name2)
             elif c == 3: # <= (signed)
-                sres = to_signed(res)
                 if not neg:
-                    taken, reason = sres <= 0, "{:s}<=-{:s} (signed)".format(name1, name2)
+                    taken, reason = ssum <= 0, "{:s}<=-{:s} (signed)".format(name1, name2)
                 else:
-                    taken, reason = sres > 0, "{:s}>-{:s} (signed)".format(name1, name2)
+                    taken, reason = ssum > 0, "{:s}>-{:s} (signed)".format(name1, name2)
             elif c == 4: # NUV (unsigned)
                 full = v1 + v2 # addition overflow
-                carry = (full >> (64 if is_64bit() else 32)) & 1
+                if is_64bit():
+                    carry = (full >> 64) & 1
+                else:
+                    carry = (full >> 32) & 1
                 if not neg:
                     taken, reason = not carry, "{:s}+{:s} does not overflow (unsigned)".format(name1, name2)
                 else:
                     taken, reason = carry, "{:s}+{:s} overflows (unsigned)".format(name1, name2)
             elif c == 5: # ZNV (unsigned)
                 full = v1 + v2 # addition overflow
-                carry = (full >> (64 if is_64bit() else 32)) & 1
+                if is_64bit():
+                    carry = (full >> 64) & 1
+                else:
+                    carry = (full >> 32) & 1
                 zero = (res == 0)
                 if not neg:
                     taken, reason = zero or not carry, "{:s}+{:s} is zero or no overflow (unsigned)".format(name1, name2)
@@ -260,7 +262,10 @@ class HPPA(Architecture):
             return taken, reason
 
         def check_cond_bit(c, name1, val1, name2, val2):
-            bits = (64 if is_64bit() else 32) - 1
+            if is_64bit():
+                bits = 63
+            else:
+                bits = 31
             if val2 < 0 or val2 > bits:
                 return False, ""
             v1 = get_masked(val1)
@@ -321,7 +326,7 @@ class HPPA(Architecture):
             reason = ""
         return taken, reason
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
@@ -329,10 +334,12 @@ class HPPA(Architecture):
             return key, val
         else:
             i -= len(self.function_parameters)
-            ret0 = get_register("$ret0")
-            sp = runtime.current_arch.sp
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
-            loc = ret0 - (i * sz)
+            # PA-RISC keeps the argument home locations below sp;
+            # arg0..arg3 at sp-0x24..sp-0x30, then arg4 at sp-0x34 and downward.
+            loc = sp - 0x34 - (i * sz)
             val = read_int_from_memory(loc)
             key = "[sp - {:#x}]".format(sp - loc)
             return key, val
@@ -372,19 +379,4 @@ class HPPA(Architecture):
 
     def encode_cookie_legacy(self, value, cookie):
         return value
-
-
-class HPPA64(HPPA):
-    """GEF representation of HP-PA-64 architecture."""
-
-    arch = "HPPA"
-    mode = "64"
-
-    # qemu does not support hppa64, so this could not be tested.
-
-    load_condition = [
-    ]
-
-    bit_length = 64
-
 

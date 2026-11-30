@@ -39,7 +39,6 @@ from gef.core.process import (
     is_alive,
     is_alpha,
     is_hppa32,
-    is_hppa64,
     is_mips32,
     is_mips64,
     is_mipsn32,
@@ -263,7 +262,7 @@ class HijackFdCommand(GenericCommand):
             # /usr/alpha-linux-gnu/include/bits/fcntl.h
             self.O_APPEND = 0o0010
             self.O_CREAT = 0o1000
-        elif is_hppa32() or is_hppa64():
+        elif is_hppa32():
             # /usr/hppa-linux-gnu/include/bits/fcntl.h
             self.O_APPEND = 0o0010
             self.O_CREAT = 0o0400
@@ -911,7 +910,7 @@ class MmapMemoryCommand(GenericCommand):
         if is_alpha():
             flags = 0x12
             map_fixed = 0x100
-        elif is_hppa32() or is_hppa64():
+        elif is_hppa32():
             flags = 0x12
             map_fixed = 0x04
         if args.location is not None:

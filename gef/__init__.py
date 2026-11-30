@@ -41,7 +41,7 @@ _REEXPORTS = {
         "get_arch", "get_pagesize", "get_pagesize_mask_high", "get_pagesize_mask_low",
         "is_alive", "is_alpha", "is_arc32", "is_arc64", "is_arm32", "is_arm32_cortex_m",
         "is_arm64", "is_attach", "is_container_attach", "is_cris", "is_csky",
-        "is_emulated32", "is_hppa32", "is_hppa64", "is_in_kernel", "is_in_secure",
+        "is_emulated32", "is_hppa32", "is_in_kernel", "is_in_secure",
         "is_in_smm", "is_kdb", "is_kgdb", "is_kvm_enabled", "is_loongarch64",
         "is_m68k", "is_microblaze", "is_mips32", "is_mips64", "is_mipsn32",
         "is_nios2", "is_normal_run", "is_or1k", "is_over_serial", "is_pin",

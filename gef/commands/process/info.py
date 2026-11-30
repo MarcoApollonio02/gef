@@ -38,7 +38,6 @@ from gef.core.process import (
     is_alive,
     is_alpha,
     is_hppa32,
-    is_hppa64,
     is_mips32,
     is_mips64,
     is_mipsn32,
@@ -1060,7 +1059,7 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                 #
                 1133: ["EDQUOT",          "Quota exceeded"],
             }
-        elif is_hppa32() or is_hppa64():
+        elif is_hppa32():
             ERRNO_DICT = {
                 35 :  ["ENOMSG",          "No message of desired type"],
                 36 :  ["EIDRM",           "Identifier removed"],

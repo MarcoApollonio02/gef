@@ -543,10 +543,6 @@ def is_hppa32():
     return runtime.current_arch and runtime.current_arch.arch == "HPPA" and runtime.current_arch.mode == "32"
 
 
-def is_hppa64():
-    """Architecture determination function for HP-PA 64 bit."""
-    return runtime.current_arch and runtime.current_arch.arch == "HPPA" and runtime.current_arch.mode == "64"
-
 
 def is_or1k():
     """Architecture determination function for OpenRISC 1000."""
@@ -629,7 +625,6 @@ ARCH_CHECKERS = {
     "M68K": is_m68k,
     "ALPHA": is_alpha,
     "HPPA32": is_hppa32,
-    "HPPA64": is_hppa64,
     "OR1K": is_or1k,
     "NIOS2": is_nios2,
     "MICROBLAZE": is_microblaze,

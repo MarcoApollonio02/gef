@@ -106,7 +106,7 @@ def test_parse_syscall_table_defs_parses_rows():
 
 def test_syscall_subclasses_count():
     subs = Syscall.__subclasses__()
-    assert len(subs) >= 29, "expected >=29 arch syscall tables, got %d" % len(subs)
+    assert len(subs) >= 28, "expected >=28 arch syscall tables, got %d" % len(subs)
 
 
 def _install_fake_arch_modules(monkeypatch, fake_x86_64):
@@ -115,7 +115,7 @@ def _install_fake_arch_modules(monkeypatch, fake_x86_64):
     stub = {
         "gef.arch.alpha": ["ALPHA"], "gef.arch.arc": ["ARC", "ARC64", "ARCv3"],
         "gef.arch.arm": ["AARCH64", "ARM"], "gef.arch.cris": ["CRIS"],
-        "gef.arch.csky": ["CSKY"], "gef.arch.hppa": ["HPPA", "HPPA64"],
+        "gef.arch.csky": ["CSKY"], "gef.arch.hppa": ["HPPA"],
         "gef.arch.loongarch64": ["LOONGARCH64"], "gef.arch.m68k": ["M68K"],
         "gef.arch.microblaze": ["MICROBLAZE"],
         "gef.arch.mips": ["MIPS", "MIPS64", "MIPSN32"],
