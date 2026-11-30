@@ -4130,8 +4130,12 @@ class KernelRBTree:
             self.offset_left = self.offset_right + runtime.current_arch.ptrsize
         return
 
-    def parse(self):
-        """Return the list of all rb_nodes in the tree."""
+    def parse(self, limit=None):
+        """Return rb_nodes in root-right-left order.
+
+        With `limit`, use an iterative walk and return at most that many nodes.
+        The default keeps the historical recursive traversal for existing callers.
+        """
         self.seen = set()
         self.broken = {}
         if self.address == 0:
@@ -4141,7 +4145,42 @@ class KernelRBTree:
         if root is None:
             self.broken[self.address] = "unreadable"
             return []
+        if limit is not None:
+            return self.parse_bounded(root, limit)
         return self.parse_node(root)
+
+    def parse_bounded(self, root, limit):
+        """Iteratively return at most `limit` nodes, recording malformed or truncated walks."""
+        nodes = []
+        pending = [root]
+        while pending:
+            rb_node = pending.pop()
+            if len(nodes) >= max(0, limit):
+                self.broken[rb_node] = "limit"
+                break
+            if not rb_node:
+                continue
+            if rb_node & (runtime.current_arch.ptrsize - 1):
+                self.broken[rb_node] = "unaligned"
+                continue
+            if not is_valid_addr(rb_node):
+                self.broken[rb_node] = "unreadable"
+                continue
+            if rb_node in self.seen:
+                self.broken[rb_node] = "cyclic"
+                continue
+            self.seen.add(rb_node)
+            nodes.append(rb_node)
+
+            right = read_int_from_memory(rb_node + self.offset_right, safe=True)
+            left = read_int_from_memory(rb_node + self.offset_left, safe=True)
+            if right is None or left is None:
+                self.broken[rb_node] = "unreadable"
+            if left:
+                pending.append(left)
+            if right:
+                pending.append(right)
+        return nodes
 
     def parse_node(self, rb_node):
         """Return the list of the rb_nodes under `rb_node` recursively."""
@@ -42401,6 +42440,7 @@ class KernelUserfaultfd(KernelTaskFileScanner):
     UFFD_MSG_SIZE = 0x20
     # threads wait on faults, and the registered ranges are VMAs
     TASK_OPTIONS = {"files": True, "maps": True, "threads": True}
+    MAX_WAITERS = 0x10000
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -42515,6 +42555,7 @@ class KernelUserfaultfd(KernelTaskFileScanner):
         waiters = []
         for offset in (offset_head, offset_fault):
             nodes = KernelListHead(ctx + offset).iter_entries()
+            nodes = itertools.islice(nodes, self.MAX_WAITERS)
             waiters.append([self.read_waiter(node) for node in nodes if self.waiter_ctx(node) == ctx])
         pending, fault = waiters
         return pending, fault
@@ -42950,7 +42991,7 @@ class KernelEpoll(KernelTaskFileScanner):
         """Return the epitems of `ep` sorted by fd. The ones that do not point back to `ep` are skipped."""
         items = []
         # rbn is the first member, so each rb_node is the epitem itself
-        for epi in KernelRBTree(ep + layout["rbr"]).parse()[:self.MAX_ITEMS]:
+        for epi in KernelRBTree(ep + layout["rbr"]).parse(limit=self.MAX_ITEMS):
             if read_int_from_memory(epi + layout["ep"], safe=True) != ep:
                 continue
             file = read_int_from_memory(epi + layout["file"], safe=True)

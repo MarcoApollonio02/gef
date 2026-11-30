@@ -66,6 +66,36 @@ def test_userfaultfd_invalid_task_state_is_controlled():
     assert reader.registered_ranges(0x1000, 0) is None
 
 
+def test_userfaultfd_waiter_lists_are_bounded():
+    reader = kernel.KernelUserfaultfd()
+    reader.MAX_WAITERS = 3
+    original_list = kernel.KernelListHead
+    original_offsetof = kernel.GefUtil.__dict__["offsetof"]
+    yielded = {}
+
+    class LongList:
+        def __init__(self, head):
+            self.head = head
+
+        def iter_entries(self):
+            for node in range(self.head + 0x100, self.head + 0x1100, 0x10):
+                yielded[self.head] = yielded.get(self.head, 0) + 1
+                yield node
+
+    kernel.KernelListHead = LongList
+    kernel.GefUtil.offsetof = staticmethod(lambda *_args: 0x40)
+    reader.waiter_ctx = lambda _node: 0x1000
+    reader.read_waiter = lambda node: {"node": node}
+    try:
+        pending, fault = reader.collect_waiters(0x1000, 0x20)
+    finally:
+        kernel.KernelListHead = original_list
+        kernel.GefUtil.offsetof = original_offsetof
+    assert len(pending) == 3
+    assert len(fault) == 3
+    assert yielded == {0x1020: 3, 0x1040: 3}
+
+
 def test_epoll_overflow_list_requires_a_valid_epitem():
     reader = kernel.KernelEpoll()
     original_space = kernel.KernelAddressHeuristicFinderUtil.is_kernel_space
@@ -78,6 +108,95 @@ def test_epoll_overflow_list_requires_a_valid_epitem():
         assert reader.is_ovflist(0x7000, 0xA000) is False
     finally:
         kernel.KernelAddressHeuristicFinderUtil.is_kernel_space = original_space
+
+
+def test_epoll_deep_tree_returns_bounded_partial_result():
+    reader = kernel.KernelEpoll()
+    reader.MAX_ITEMS = 4
+    ep = 0x8000
+    first = 0x10000
+    stride = 0x80
+    depth = 2000
+    layout = {
+        "rbr": 0,
+        "ep": 0x18,
+        "file": 0x20,
+        "fd": 0x28,
+        "rdllink": 0x30,
+        "events": None,
+        "data": None,
+        "pwqlist": None,
+        "pwq_list": None,
+        "base": None,
+        "entry": None,
+        "whead": None,
+    }
+    original_read = kernel.read_int_from_memory
+    original_read32 = kernel.read_int32_from_memory
+    original_valid = kernel.is_valid_addr
+    original_offsets = kernel.GefUtil.__dict__["offsetof"]
+
+    def read(address, safe=False):
+        if address == ep:
+            return first
+        if first <= address < first + depth * stride:
+            node = first + ((address - first) // stride) * stride
+            offset = address - node
+            if offset == 8:
+                next_node = node + stride
+                return next_node if next_node < first + depth * stride else 0
+            if offset == 16:
+                return 0
+            if offset == layout["ep"]:
+                return ep
+            if offset == layout["file"]:
+                return node + 0x100000
+            if offset == layout["rdllink"]:
+                return address
+        return None
+
+    kernel.read_int_from_memory = read
+    kernel.read_int32_from_memory = lambda address, safe=False: (address - first) // stride
+    kernel.is_valid_addr = lambda address: first <= address < first + depth * stride
+    kernel.GefUtil.offsetof = staticmethod(lambda _type, member: 8 if member == "rb_right" else 16)
+    reader.path_for_file = lambda file: "file:{:#x}".format(file)
+    try:
+        items = reader.read_epitems(ep, layout)
+        tree = kernel.KernelRBTree(ep)
+        nodes = tree.parse(limit=reader.MAX_ITEMS)
+    finally:
+        kernel.read_int_from_memory = original_read
+        kernel.read_int32_from_memory = original_read32
+        kernel.is_valid_addr = original_valid
+        kernel.GefUtil.offsetof = original_offsets
+    assert [item["epitem"] for item in items] == [first + i * stride for i in range(4)]
+    assert nodes == [first + i * stride for i in range(4)]
+    assert "limit" in tree.broken.values()
+
+
+def test_bounded_rbtree_reports_cycle_and_unreadable_nodes():
+    original_read = kernel.read_int_from_memory
+    original_valid = kernel.is_valid_addr
+    original_offsets = kernel.GefUtil.__dict__["offsetof"]
+    links = {
+        0x800: 0x1000,
+        0x1008: 0x1080,
+        0x1010: 0x2000,
+        0x1088: 0x1000,
+        0x1090: 0,
+    }
+    kernel.read_int_from_memory = lambda address, safe=False: links.get(address)
+    kernel.is_valid_addr = lambda address: address in (0x1000, 0x1080)
+    kernel.GefUtil.offsetof = staticmethod(lambda _type, member: 8 if member == "rb_right" else 16)
+    try:
+        tree = kernel.KernelRBTree(0x800)
+        assert tree.parse(limit=10) == [0x1000, 0x1080]
+    finally:
+        kernel.read_int_from_memory = original_read
+        kernel.is_valid_addr = original_valid
+        kernel.GefUtil.offsetof = original_offsets
+    assert tree.broken[0x1000] == "cyclic"
+    assert tree.broken[0x2000] == "unreadable"
 
 
 def test_kvm_control_pages_reject_malformed_headers():
@@ -106,7 +225,10 @@ def test_kvm_control_pages_reject_malformed_headers():
 try:
     test_io_uring_combined_ring_layout_and_invalid_queue_state()
     test_userfaultfd_invalid_task_state_is_controlled()
+    test_userfaultfd_waiter_lists_are_bounded()
     test_epoll_overflow_list_requires_a_valid_epitem()
+    test_epoll_deep_tree_returns_bounded_partial_result()
+    test_bounded_rbtree_reports_cycle_and_unreadable_nodes()
     test_kvm_control_pages_reject_malformed_headers()
 except Exception as exc:
     traceback.print_exc()
