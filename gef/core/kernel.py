@@ -39519,3 +39519,2259 @@ class KernelSlabVirtual:
             return None, messages
         slab, sub_messages = self.virt_to_slab(max(r))
         return slab, messages + sub_messages
+
+
+class KernelLsm:
+    """Resolve the registered Linux Security Module hooks and the LSM security blobs of the tasks.
+
+    The layout of the LSM framework changed twice, and all three are supported:
+
+      ~v4.1  : a single `struct security_operations` pointed to by `security_ops`
+      v4.2~  : `security_hook_heads`, an array of the lists of `struct security_hook_list`
+      v6.12~ : one static call slot per (hook point, LSM), `__SCK__lsm_static_call_*`
+
+    The blobs are owned as a whole by the active major LSM until v5.0. From v5.1 the LSMs share one blob per
+    object, and the offset of each part is read from `<lsm>_blob_sizes` or guessed from the samples.
+    """
+
+    SCK_PREFIX = "__SCK__lsm_static_call_"
+    SCT_PREFIX = "__SCT__lsm_static_call_"
+
+    # the prefixes the hook callbacks of each LSM use, tried from the longest one
+    LSM_PREFIXES = (
+        ("apparmor", "apparmor_"), ("apparmor", "aa_"),
+        ("bpf", "bpf_lsm_"),
+        ("capability", "cap_"),
+        ("evm", "evm_"),
+        ("ima", "ima_"),
+        ("integrity", "integrity_"),
+        ("ipe", "ipe_"),
+        ("landlock", "landlock_"), ("landlock", "hook_"),
+        ("loadpin", "loadpin_"),
+        ("lockdown", "lockdown_"),
+        ("safesetid", "safesetid_"),
+        ("selinux", "selinux_"),
+        ("smack", "smack_"), ("smack", "smk_"),
+        ("tomoyo", "tomoyo_"),
+        ("yama", "yama_"),
+    )
+
+    StaticCalls = collections.namedtuple("StaticCalls", "source hooks lsms")
+    HookHeads = collections.namedtuple(
+        "HookHeads", "start end nr_names off_head stride is_list_head node_size has_lsm rows lsms",
+    )
+    SecurityOps = collections.namedtuple("SecurityOps", "addr ops lsm rows")
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.klayout = None
+        self.task_command = None
+        self.task_addrs = []
+        self.security_offsets = {}
+        self.blob_layout = {}
+        return
+
+    def initialize(self):
+        """Reset the state of the previous invocation and resolve the kernel memory layout `is_kernel_text()` uses."""
+        self.meta = []
+        self.klayout = Kernel.layout()
+        self.task_command = None
+        self.task_addrs = []
+        self.security_offsets = {}
+        self.blob_layout = {}
+        return True
+
+    def initialize_tasks(self, files=False):
+        """Resolve the task_struct layout, with the open files if `files`. Its meta lines are kept in `self.meta`."""
+        self.meta = []
+        task_command = Kernel.task()
+        task_ready = task_command.initialize(files=files)
+        self.meta.extend(task_command.meta)
+        if not task_ready:
+            return None
+        self.task_command = task_command
+        return True
+
+    def read_cstring(self, addr, size=32):
+        """Read a NUL-terminated ASCII string, or return '' if it is not one."""
+        if not addr or not is_valid_addr(addr):
+            return ""
+        data = read_memory(addr, size, safe=True)
+        if data is None:
+            return ""
+        data = data.split(b"\0")[0]
+        if not data or not all(0x20 <= c < 0x7f for c in bytearray(data)):
+            return ""
+        return String.bytes2str(data)
+
+    def read_lsm_name(self, addr):
+        """Decode either an old `char *lsm` or a new `struct lsm_id *lsmid`."""
+        if not addr or not is_valid_addr(addr):
+            return ""
+
+        # struct lsm_id { const char *name; u64 id; }.  Resolve `name` from
+        # DWARF when present, while retaining offset zero as the ABI fallback.
+        offsets = [0]
+        dwarf_offset = GefUtil.offsetof("lsm_id", "name")
+        if dwarf_offset is not None:
+            if dwarf_offset not in offsets:
+                offsets.insert(0, dwarf_offset)
+        for offset in offsets:
+            name_ptr = read_int_from_memory(addr + offset, safe=True)
+            if name_ptr is None:
+                continue
+            name = self.read_cstring(name_ptr, 32)
+            if re.fullmatch(r"[a-z][a-z0-9_]{1,31}", name):
+                return name
+
+        # v4.12-era security_hook_list stored the string pointer directly.
+        name = self.read_cstring(addr, 32)
+        if re.fullmatch(r"[a-z][a-z0-9_]{1,31}", name):
+            return name
+        return ""
+
+    def is_kernel_text(self, addr):
+        if not addr:
+            return False
+        layout = self.klayout
+        if layout is None or not layout.text_base or not layout.text_end:
+            return False
+        if layout.text_base <= addr < layout.text_end:
+            return True
+        # a module may register hooks too
+        consts = KernelAddressHeuristicFinder.consts()
+        if consts is None or not consts.MODULES_VADDR:
+            return False
+        return consts.MODULES_VADDR <= addr < consts.MODULES_END
+
+    def extract_data_refs(self, res):
+        """Return the addresses of the globals the disassembled code refers to."""
+        lea_rip = r"lea\s+\w+,\s*\[rip[+-]0x\w+\].*#\s*(0x\w+)"
+        if is_x86_64():
+            g = itertools.chain(
+                KernelAddressHeuristicFinderUtil.x64_qword_ptr_rip_base(res),
+                KernelAddressHeuristicFinderUtil.common_addr_gen(res, lea_rip, 0, False, False),
+                # a kCFI build materializes the head with `mov reg, imm64` instead
+                KernelAddressHeuristicFinderUtil.x64_x86_mov_reg_const(res),
+            )
+        elif is_x86_32():
+            g = itertools.chain(
+                KernelAddressHeuristicFinderUtil.x86_ds_absolute(res),
+                KernelAddressHeuristicFinderUtil.x64_x86_mov_reg_const(res),
+            )
+        elif is_arm64():
+            g = itertools.chain(
+                KernelAddressHeuristicFinderUtil.aarch64_adrp_ldr(res, allow_add=True),
+                KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res),
+            )
+        elif is_arm32():
+            g = itertools.chain(
+                KernelAddressHeuristicFinderUtil.arm32_movw_movt_ldr(res),
+                KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
+                KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative_ldr(res),
+                KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
+            )
+        elif is_riscv():
+            # gcc may materialize the address of the whole array and load a head at an offset from it,
+            # so take the loaded heads before the addresses themselves
+            g = itertools.chain(
+                KernelAddressHeuristicFinderUtil.riscv_auipc_gen(
+                    res, False, True, 0, False, False, word_only=True, follow_addi=True, include_lui=is_riscv32(),
+                ),
+                KernelAddressHeuristicFinderUtil.riscv_auipc_addi(res, include_lui=is_riscv32()),
+            )
+        elif is_mips():
+            g = KernelAddressHeuristicFinderUtil.mips_lui_use(res)
+        elif is_ppc():
+            g = KernelAddressHeuristicFinderUtil.ppc_addis_use(res, follow_addi=True)
+        elif is_s390x():
+            g = KernelAddressHeuristicFinderUtil.s390x_larl_use(res)
+        elif is_loongarch64():
+            g = KernelAddressHeuristicFinderUtil.loongarch_pcalau12i_use(res, follow_addi=True)
+        elif is_sparc32():
+            g = KernelAddressHeuristicFinderUtil.sparc32_sethi_use(res)
+        else:
+            return []
+        # `get_kernel_image_range()` stops at the RW range gef could detect, and the array
+        # sits past it on many builds, so only reject what cannot be a head at all.
+        refs = []
+        for x in g:
+            if x is None or x % runtime.current_arch.ptrsize:
+                continue
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(x) or self.is_kernel_text(x):
+                continue
+            if x not in refs:
+                refs.append(x)
+        return refs
+
+    def extract_call_displacement(self, res):
+        """Return the member offset of the indirect call the dispatcher makes, or None."""
+        if is_x86():
+            m = re.search(r"call\s+(?:[QD]WORD PTR\s+)?\[\w+(?:\+(0x\w+))?\]", res)
+            if m:
+                if m.group(1):
+                    return int(m.group(1), 16)
+                return 0
+            return None
+        if is_arm():
+            loaded = {}
+            for line in res.splitlines():
+                m = re.search(r"ldr\s+(\w+),\s*\[\w+(?:,\s*#(\d+))?\]", line)
+                if m:
+                    if m.group(2):
+                        loaded[m.group(1)] = int(m.group(2), 0)
+                    else:
+                        loaded[m.group(1)] = 0
+                    continue
+                m = re.search(r"bl[rx]\s+(\w+)", line)
+                if m:
+                    if m.group(1) in loaded:
+                        return loaded[m.group(1)]
+            return None
+        return None
+
+    def iter_dispatchers(self, count=None):
+        """Yield (hook name, disassembly) of each `security_*` function."""
+        ret = Ksym.get_kallsyms()
+        if ret is None:
+            return
+        kallsyms, _kallsyms_map = ret
+        if count is None:
+            # RVC halves most instructions, and the head is often loaded after a call that allocates something
+            if is_riscv():
+                count = 64
+            else:
+                count = 40
+        seen = set()
+        for addr, name, typ in sorted(kallsyms):
+            if typ.lower() not in ("t", "w"):
+                continue
+            if not name.startswith("security_") or "." in name:
+                continue
+            hook = name[len("security_"):]
+            if not hook or hook in seen:
+                continue
+            seen.add(hook)
+            try:
+                res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, count)
+            except gdb.error:
+                continue
+            yield hook, res
+        return
+
+    @staticmethod
+    def hook_name_from_callback(func_name, lsm):
+        """Guess the hook point name from the name of one of its callbacks."""
+        if not func_name:
+            return None
+        prefixes = []
+        if lsm:
+            prefixes.append("{:s}_".format(lsm))
+            prefixes += [p for name, p in KernelLsm.LSM_PREFIXES if name == lsm]
+        prefixes += [p for _name, p in KernelLsm.LSM_PREFIXES]
+        for prefix in sorted(set(prefixes), key=len, reverse=True):
+            if func_name.startswith(prefix):
+                if len(func_name) > len(prefix):
+                    return func_name[len(prefix):]
+        return None
+
+    #
+    # v6.12 or later: one static call slot per (hook point, LSM)
+    #
+
+    def collect_static_calls(self):
+        """Return {hook name: [(slot, key address, callback), ...]} built from the static call keys."""
+        ret = Ksym.get_kallsyms()
+        if ret is None:
+            return {}
+        kallsyms, _kallsyms_map = ret
+        hooks = {}
+        for addr, name, _typ in kallsyms:
+            if not name.startswith(self.SCK_PREFIX):
+                continue
+            hook, _sep, slot = name[len(self.SCK_PREFIX):].rpartition("_")
+            if not hook or not slot.isdigit():
+                continue
+            func = read_int_from_memory(addr, safe=True)
+            if func is None:
+                continue
+            hooks.setdefault(hook, []).append((int(slot), addr, func))
+        for entries in hooks.values():
+            entries.sort()
+        return hooks
+
+    def collect_static_call_trampolines(self):
+        """Return {hook name: [(slot, trampoline address, callback), ...]} decoded from the trampolines.
+        CONFIG_HAVE_STATIC_CALL (x86 and PPC32) generates a text symbol `__SCT__lsm_static_call_<hook>_<N>` for each
+        slot, which remains even if CONFIG_KALLSYMS_ALL=n. static_call_update() rewrites it into `jmp callback`,
+        or `ret` (or a jump to the return thunk) for an empty slot. PPC32 has `b callback`, `blr`, or `nop` that
+        lets the trampoline load the callback from the data at +28 (PPC_SCT_DATA). `b .+20` returns 0."""
+        if is_x86() or is_ppc32():
+            pass
+        else:
+            return {}
+        ret = Ksym.get_kallsyms()
+        if ret is None:
+            return {}
+        kallsyms, _kallsyms_map = ret
+        hooks = {}
+        for addr, name, _typ in kallsyms:
+            if not name.startswith(self.SCT_PREFIX):
+                continue
+            hook, _sep, slot = name[len(self.SCT_PREFIX):].rpartition("_")
+            if not hook or not slot.isdigit():
+                continue
+            code = read_memory(addr, 5, safe=True)
+            if code is None:
+                continue
+            func = 0
+            if is_x86():
+                if code[0] == 0xe9: # jmp rel32
+                    target = AddressUtil.normalize_address(addr + 5 + struct.unpack("<i", code[1:5])[0])
+                    if self.is_kernel_text(target):
+                        if "return_thunk" not in Symbol.format(target, ksym="prefer", bracket=""):
+                            func = target
+            elif is_ppc32():
+                insn = u32(code[:4])
+                if insn & 0xfc00_0003 == 0x4800_0000: # b target
+                    # the 26-bit displacement is sign-extended through the top of 32 bits
+                    target = AddressUtil.normalize_address(addr + (u2i((insn & 0x03ff_fffc) << 6, 32) >> 6))
+                    if target != addr + 20 and self.is_kernel_text(target):
+                        func = target
+                elif insn == 0x6000_0000: # nop
+                    func = read_int32_from_memory(addr + 28, safe=True) or 0
+            hooks.setdefault(hook, []).append((int(slot), addr, func))
+        for entries in hooks.values():
+            entries.sort()
+        return hooks
+
+    def trace_dispatcher_refs(self, res):
+        """Return (the addresses of the globals whose value is called in the slot order, every global address
+        materialized) in the disassembled dispatcher of ARM32, ARM64 or RISC-V, e.g. `adrp x21;
+        add x21, x21, #lo; ldr x1, [x21, #off]; blr x1`. The base registers are tracked through the listing
+        in address order.
+        The call of each slot sits in an out-of-line block, and neither the block order nor the key address
+        order is the slot order. The main flow checks the slots in order and branches to the blocks
+        (a patched jump label, or `ldr; cmp; bgt` without CONFIG_JUMP_LABEL), so the calls are sorted by
+        the first branch into their block. The calls that no branch reaches follow in the code order."""
+        if is_arm64():
+            patterns = {
+                "base": r"adrp\s+(x\d+),\s*(0x[0-9a-f]+)",
+                "add": r"add\s+(x\d+),\s*(x\d+),\s*#(0x[0-9a-f]+|\d+)$",
+                "load": r"ldr\s+(x\d+),\s*\[(x\d+)(?:,\s*#(-?(?:0x[0-9a-f]+|\d+)))?\](?:\s*//.*)?$",
+                "icall": r"blr\s+(x\d+)",
+                "call": r"bl\s",
+                "branch": r"(?:b|b\.\w+|cbn?z\s+\w+,|tbn?z\s+\w+,\s*#\d+,)\s*(0x[0-9a-f]+)",
+                "jump": r"b\s",
+                "return": r"ret\b|br\s",
+            }
+            no_write = r"st\w*|cmp|cmn|tst|cbn?z|tbn?z|b|b\.\w+|br|blr|bl|ret|nop|ccmp|prfm|hint|bti|pac\w*|aut\w*"
+        elif is_arm32():
+            patterns = {
+                "movw": r"movw\s+(\w+),.*@\s*(0x[0-9a-f]+)",
+                "movt": r"movt\s+(\w+),.*@\s*(0x[0-9a-f]+)",
+                "literal": r"ldr\s+(\w+),\s*\[pc,\s*#-?\d+\]\s*@\s*(0x[0-9a-f]+)",
+                "add": r"add\s+(\w+),\s*(\w+),\s*#(\d+)",
+                "load": r"ldr\s+(\w+),\s*\[(\w+)(?:,\s*#(-?\d+))?\](?:\s*@.*)?$",
+                "icall": r"blx\s+(\w+)",
+                "call": r"bl\s",
+                "branch": r"b(?:[a-z]{2})?\s+(0x[0-9a-f]+)",
+                "jump": r"b\s",
+                "return": r"bx\s+lr|(?:ldm\w*|pop)\s+.*\bpc\}",
+            }
+            no_write = r"str\w*|stm\w*|push|cmp|cmn|tst|teq|b|b[a-z]{2}|bx|blx|bl|nop"
+        elif is_riscv():
+            # RV32 MEDLOW builds an absolute address with lui instead
+            if is_riscv32():
+                auipc_pattern = r"(?:auipc|lui)"
+            else:
+                auipc_pattern = r"auipc"
+            patterns = {
+                "auipc": auipc_pattern + r"\s+(\w+),\s*(0x[0-9a-f]+|\d+)",
+                "add": r"addi\s+(\w+),\s*(\w+),\s*(-?\d+)",
+                "load": r"(?:ld|lw)\s+(\w+),\s*(-?\d+)\((\w+)\)",
+                "icall": r"jalr\s+(?:\w+,\s*(?:0)?\()?(\w+)\)?$",
+                "call": r"(?:jal|call|tail)\s|jalr\s+-?\d+\(",
+                "branch": r"(?:j|b\w+\s+\w+,(?:\s*\w+,)?)\s*(0x[0-9a-f]+)",
+                "jump": r"j\s",
+                "return": r"ret\b|jr\s",
+            }
+            no_write = r"s[bhwd]|b\w*|j|jr|jalr|ret|fence\S*|nop|wfi"
+        elif is_mips():
+            patterns = {
+                "hi16": r"lui\s+(\w+),\s*(0x[0-9a-f]+|\d+)",
+                "add": r"d?addiu\s+(\w+),\s*(\w+),\s*(-?\d+)",
+                "load": r"(?:lw|ld)\s+(\w+),\s*(-?\d+)\((\w+)\)",
+                "icall": r"jalr\s+(?:ra,\s*)?(\w+)$",
+                "call": r"(?:jal|bal)\s",
+                "branch": r"(?:b(?!al\s)\w*|j)\s+(?:\w+,\s*){0,2}(0x[0-9a-f]+)",
+                "jump": r"(?:b|j)\s+0x",
+                "return": r"jr\s+ra\b",
+            }
+            no_write = r"s[bhwdc]\w*|b\w*|j|jr|jal|jalr|nop|ssnop|ehb|sync\w*|cache|pref|t\w+"
+        elif is_ppc():
+            # `mtctr r9` and `bctrl` call the key
+            patterns = {
+                "hi16": r"lis\s+(\w+),\s*(-?(?:0x[0-9a-f]+|\d+))",
+                "add16": r"addis\s+(\w+),\s*(\w+),\s*(-?(?:0x[0-9a-f]+|\d+))",
+                "add": r"addi\s+(\w+),\s*(\w+),\s*(-?(?:0x[0-9a-f]+|\d+))",
+                "load": r"(?:lwz|ld)\s+(\w+),\s*(-?\d+)\((\w+)\)",
+                "icall": r"mtctr\s+(\w+)",
+                "call": r"(?:bl|bctrl|blrl)\b",
+                "branch": r"b(?:eq|ne|lt|gt|le|ge|so|ns|dnz|dz)?[+-]?\s+(?:cr\d,\s*)?(0x[0-9a-f]+)",
+                "jump": r"b\s+0x",
+                "return": r"(?:blr|bctr)\b",
+            }
+            no_write = r"st\w*|b\w*|cmp\w*|mt\w+|nop|\w*sync|eieio|t[wd]\w*"
+        elif is_s390x():
+            # `lgrl %r1,key` loads the key, and an expoline calls it (`brasl %r14,__s390_indirect_jump_r1`)
+            patterns = {
+                "base": r"larl\s+(%r\d+),(0x[0-9a-f]+)",
+                "pcload": r"lgrl\s+(%r\d+),(0x[0-9a-f]+)",
+                "add": r"aghik\s+(%r\d+),(%r\d+),(-?\d+)",
+                "load": r"lg\s+(%r\d+),(-?\d+)\((?:%r\d+,)?(%r\d+)\)",
+                "icall": r"basr\s+%r14,(%r\d+)",
+                "call": r"(?:bras\w*|basr)\s",
+                "branch": r"(?:j\w*\s+|c\w*j\w*\s+.*,)(0x[0-9a-f]+)",
+                "jump": r"jg?\s+0x",
+                "return": r"br\s+%r14",
+            }
+            no_write = r"st\w*|mv\w*|j\w*|c\w*|tm\w*|br\w*|nop\w*|bras\w*|basr"
+        elif is_loongarch64():
+            patterns = {
+                "pcrel": r"pcalau12i\s+(\$\w+),\s*(-?\d+)",
+                "add": r"addi\.d\s+(\$\w+),\s*(\$\w+),\s*(-?\d+)",
+                "load": r"ld(?:ptr)?\.d\s+(\$\w+),\s*(\$\w+),\s*(-?\d+)",
+                "icall": r"jirl\s+\$ra,\s*(\$\w+),\s*0",
+                "call": r"bl\s",
+                "branch": r"(?:b|beqz?|bnez?|bltu?|bgeu?|bc(?:eq|ne)z)\s+.*#\s*(0x[0-9a-f]+)",
+                "jump": r"b\s",
+                "return": r"(?:ret|jr\s+\$ra)\b",
+            }
+            no_write = r"f?st\w*|b\w*|bl|jirl|ret|nop|[di]bar|break"
+        elif is_sparc32():
+            # the destination is moved to the first operand (`ld [ %g1 + 0x18 ], %g1` into `ld %g1, [ %g1 + 0x18 ]`)
+            patterns = {
+                "base": r"sethi\s+(%\w+),\s*%hi\((0x[0-9a-f]+)\)",
+                "add": r"(?:or|add)\s+(%\w+),\s*(%\w+),\s*(-?(?:0x[0-9a-f]+|\d+))",
+                "load": r"ld\s+(%\w+),\s*\[\s*(%\w+)\s*(?:\+\s*(-?(?:0x[0-9a-f]+|\d+))\s*)?\]",
+                "icall": r"(?:call\s+|jmpl\s+%o7,\s*)(%\w+)",
+                "call": r"call\s",
+                "branch": r"b\w*(?:,a)?\s+(0x[0-9a-f]+)",
+                "jump": r"ba?(?:,a)?\s+0x",
+                "return": r"(?:ret|retl)\b",
+            }
+            no_write = r"st\w*|b\w*|call|jmpl|cmp|tst|ret|retl|nop|save|restore|unimp"
+        else:
+            return [], []
+
+        bases = {}
+        loaded = {}
+        called = []
+        branches = []
+        materialized = []
+        # the registers at each branch are taken to its target, which is reached after an epilogue in the listing
+        pending = {}
+        dead = False
+        # MIPS and SPARC run the instruction in the delay slot before reaching the target of a branch
+        delayed = None
+        if is_ppc64():
+            # the global entry builds the TOC from r12, which holds the address of the function
+            m = re.match(r"\s*(?:=>\s*)?(0x[0-9a-f]+)", res)
+            if m:
+                bases["r12"] = int(m.group(1), 16)
+        for line in res.splitlines():
+            m = re.match(r"\s*(?:=>\s*)?(0x[0-9a-f]+)(?:\s+<[^>]*>)?:\s*(\S+)\s*(.*)", line)
+            if not m:
+                continue
+            pc, mnemonic = int(m.group(1), 16), m.group(2)
+            operands = m.group(3).strip()
+            if is_sparc32():
+                operands = re.sub(r"\s*!.*", "", operands)
+                ops = [x.strip() for x in operands.split(",")]
+                if len(ops) >= 2:
+                    operands = ", ".join(ops[-1:] + ops[:-1])
+            if is_s390x():
+                # gdb names the thunk only if vmlinux is loaded
+                m = re.fullmatch(r"%r14,(0x[0-9a-f]+)(?:\s+<([^>]*)>)?", operands)
+                if mnemonic == "brasl" and m:
+                    name = m.group(2) or Ksym.get_name(int(m.group(1), 16)) or ""
+                    thunk = re.fullmatch(r"__s390_indirect_jump_(r\d+)", name)
+                    if thunk:
+                        mnemonic, operands = "basr", "%r14,%" + thunk.group(1)
+            insn = "{:s} {:s}".format(mnemonic, operands)
+            if delayed is not None:
+                if pc != delayed[2]:
+                    pending.setdefault(delayed[0], (dict(bases), dict(loaded)))
+                    if delayed[1]:
+                        dead = True
+                    delayed = None
+            if pc in pending:
+                if dead:
+                    bases, loaded = dict(pending[pc][0]), dict(pending[pc][1])
+                else:
+                    bases, loaded = dict(pending[pc][0], **bases), dict(pending[pc][1], **loaded)
+            dead = False
+            written = None
+            m = re.match(patterns["branch"], insn)
+            if m:
+                target = int(m.group(1), 16)
+                branches.append((pc, target))
+                # `b,a` of SPARC annuls the delay slot
+                if is_mips() or is_sparc32():
+                    if not re.match(r"ba?,a\s", insn):
+                        delayed = (target, bool(re.match(patterns["jump"], insn)), pc + 4)
+                        continue
+                pending.setdefault(target, (dict(bases), dict(loaded)))
+                dead = bool(re.match(patterns["jump"], insn))
+                continue
+            if re.match(patterns["return"], insn):
+                dead = True
+                continue
+            # A call does not forget the caller-saved registers, since the blocks after it are often
+            # reached by branches with those registers restored (e.g. `ldrd r2, [r11, #-28]` on ARM32).
+            m = re.match(patterns["icall"], insn)
+            if m:
+                if m.group(1) in loaded:
+                    called.append((pc, loaded[m.group(1)]))
+                continue
+            if re.match(patterns["call"], insn):
+                continue
+            if "base" in patterns:
+                if re.match(patterns["base"], insn):
+                    m = re.match(patterns["base"], insn)
+                    bases[m.group(1)] = int(m.group(2), 16)
+                    loaded.pop(m.group(1), None)
+                    materialized.append(bases[m.group(1)])
+                    continue
+            if "auipc" in patterns:
+                if re.match(patterns["auipc"], insn):
+                    m = re.match(patterns["auipc"], insn)
+                    hi20 = int(m.group(2), 0) & 0xf_ffff
+                    if hi20 & 0x8_0000:
+                        hi20 -= 0x10_0000
+                    if mnemonic == "auipc":
+                        bases[m.group(1)] = AddressUtil.normalize_address(pc + (hi20 << 12))
+                    else:
+                        bases[m.group(1)] = AddressUtil.normalize_address(hi20 << 12)
+                    loaded.pop(m.group(1), None)
+                    continue
+            if "hi16" in patterns:
+                m = re.match(patterns["hi16"], insn)
+                if m:
+                    bases[m.group(1)] = AddressUtil.normalize_address(u2i((int(m.group(2), 0) & 0xffff) << 16, 32))
+                    loaded.pop(m.group(1), None)
+                    continue
+            if "add16" in patterns:
+                m = re.match(patterns["add16"], insn)
+                if m:
+                    if m.group(2) in bases:
+                        value = u2i(int(m.group(3), 0) & 0xffff, 16) << 16
+                        bases[m.group(1)] = AddressUtil.normalize_address(bases[m.group(2)] + value)
+                        loaded.pop(m.group(1), None)
+                        continue
+            if "pcrel" in patterns:
+                m = re.match(patterns["pcrel"], insn)
+                if m:
+                    hi20 = int(m.group(2), 0) & 0xf_ffff
+                    if hi20 & 0x8_0000:
+                        hi20 -= 0x10_0000
+                    bases[m.group(1)] = AddressUtil.normalize_address((pc & ~0xfff) + (hi20 << 12))
+                    loaded.pop(m.group(1), None)
+                    continue
+            if "pcload" in patterns:
+                m = re.match(patterns["pcload"], insn)
+                if m:
+                    addr = int(m.group(2), 16)
+                    materialized.append(addr)
+                    bases.pop(m.group(1), None)
+                    loaded[m.group(1)] = addr
+                    continue
+            if "movw" in patterns:
+                m = re.match(patterns["movw"], insn)
+                if m:
+                    bases[m.group(1)] = int(m.group(2), 16)
+                    loaded.pop(m.group(1), None)
+                    continue
+                m = re.match(patterns["movt"], insn)
+                if m:
+                    if m.group(1) in bases:
+                        bases[m.group(1)] = (bases[m.group(1)] & 0xffff) | (int(m.group(2), 16) << 16)
+                        materialized.append(bases[m.group(1)])
+                        continue
+                m = re.match(patterns["literal"], insn)
+                if m:
+                    value = read_int_from_memory(int(m.group(2), 16), safe=True)
+                    if value is not None:
+                        bases[m.group(1)] = value
+                        loaded.pop(m.group(1), None)
+                        materialized.append(value)
+                        continue
+            m = re.match(patterns["add"], insn)
+            if m:
+                if m.group(2) in bases:
+                    bases[m.group(1)] = AddressUtil.normalize_address(bases[m.group(2)] + int(m.group(3), 0))
+                    loaded.pop(m.group(1), None)
+                    materialized.append(bases[m.group(1)])
+                    continue
+            m = re.match(patterns["load"], insn)
+            if m:
+                if is_riscv() or is_mips() or is_ppc() or is_s390x():
+                    dst, offset, base = m.group(1), m.group(2), m.group(3)
+                else:
+                    dst, base, offset = m.group(1), m.group(2), m.group(3)
+                if base in bases:
+                    addr = AddressUtil.normalize_address(bases[base] + int(offset or "0", 0))
+                    materialized.append(addr)
+                    bases.pop(dst, None)
+                    loaded[dst] = addr
+                    continue
+            # any other instruction overwrites its first operand
+            if not re.fullmatch(no_write, mnemonic):
+                m = re.match(r"\S+\s+([$%]?\w+)", insn)
+                if m:
+                    # r2 is the TOC of PPC64 all the time (`ori r2,r2,0` and `ld r2,24(r1)` after a call)
+                    if is_ppc64() and m.group(1) == "r2":
+                        continue
+                    written = re.sub(r"^w(\d+)$", r"x\1", m.group(1))
+                    bases.pop(written, None)
+                    loaded.pop(written, None)
+
+        # the block of a call is the few instructions before it
+        first_branch = {}
+        for pc, target in sorted(branches):
+            for call_pc, key in called:
+                if 0 <= call_pc - target <= 0x40:
+                    first_branch.setdefault(key, pc)
+                    break
+        keys = list(dict.fromkeys(key for _pc, key in called))
+        keys.sort(key=lambda x: (x not in first_branch, first_branch.get(x, 0)))
+        return keys, list(dict.fromkeys(materialized))
+
+    # the hook points whose dispatcher has another name, which the static call keys are named after
+    DISPATCHER_HOOK_NAMES = {
+        "bprm_check": "bprm_check_security",
+        "file_alloc": "file_alloc_security", "file_free": "file_free_security",
+        "inode_alloc": "inode_alloc_security", "inode_free": "inode_free_security",
+        "sb_alloc": "sb_alloc_security", "sb_free": "sb_free_security",
+        "msg_msg_alloc": "msg_msg_alloc_security", "msg_msg_free": "msg_msg_free_security",
+        "msg_queue_alloc": "msg_queue_alloc_security", "msg_queue_free": "msg_queue_free_security",
+        "shm_alloc": "shm_alloc_security", "shm_free": "shm_free_security",
+        "sem_alloc": "sem_alloc_security", "sem_free": "sem_free_security",
+        "sk_alloc": "sk_alloc_security", "sk_free": "sk_free_security", "sk_clone": "sk_clone_security",
+        "sock_rcv_skb": "socket_sock_rcv_skb",
+        "prepare_creds": "cred_prepare", "transfer_creds": "cred_transfer",
+        "settime64": "settime", "free_mnt_opts": "sb_free_mnt_opts", "create_user_ns": "userns_create",
+        "vm_enough_memory_mm": "vm_enough_memory",
+        "xfrm_policy_alloc": "xfrm_policy_alloc_security", "xfrm_policy_free": "xfrm_policy_free_security",
+        "xfrm_policy_delete": "xfrm_policy_delete_security", "xfrm_state_free": "xfrm_state_free_security",
+        "xfrm_state_delete": "xfrm_state_delete_security",
+    }
+
+    def collect_static_call_dispatchers(self):
+        """Return {hook name: [(slot, key address, callback), ...]} built from the keys the dispatchers load.
+        Without CONFIG_HAVE_STATIC_CALL, a static call loads `key.func` and calls it, so a dispatcher calls
+        through every key of its hook point, and the keys of a hook point are adjacent. A few dispatchers iterate
+        `static_calls_table.<hook>[]` (struct lsm_static_call {key, trampoline, hl, active}) instead, which
+        holds the keys in the slot order.
+        Some dispatchers call another hook point too (e.g. inode_xattr_skipcap from security_inode_setxattr()),
+        so a key belongs to the dispatcher that refers to the fewest keys, and a dispatcher that owns several
+        hook points is split by the number of slots."""
+        ptrsize = runtime.current_arch.ptrsize
+        refs = {}
+        table_refs = {}
+        for hook, res in self.iter_dispatchers(count=400):
+            hook = self.DISPATCHER_HOOK_NAMES.get(hook, hook)
+            called, materialized = self.trace_dispatcher_refs(res)
+            keys = []
+            for addr in called:
+                value = read_int_from_memory(addr, safe=True)
+                if value is not None:
+                    if value == 0 or self.is_kernel_text(value):
+                        keys.append(addr)
+            for addr in materialized:
+                value = read_int_from_memory(addr, safe=True)
+                if value:
+                    if not self.is_kernel_text(value):
+                        if is_valid_addr(value):
+                            table_refs.setdefault(hook, []).append(addr)
+            refs[hook] = keys
+
+        counts = collections.Counter(len(keys) for keys in refs.values() if keys)
+        if not counts:
+            return {}
+        nr_slots = counts.most_common(1)[0][0]
+
+        stride = ptrsize * 4
+        for hook, candidates in table_refs.items():
+            for addr in candidates:
+                try:
+                    entries = []
+                    for i in range(nr_slots):
+                        entries.append(slice_unpack(read_memory(addr + stride * i, stride), ptrsize))
+                    keys = [key for key, _trampoline, _hl, _active in entries]
+                    funcs = [read_int_from_memory(key) for key in keys]
+                except (gdb.MemoryError, OverflowError):
+                    continue
+                # the trampoline is NULL without CONFIG_HAVE_STATIC_CALL, and every slot has its static key
+                valid = True
+                for _, trampoline, _, active in entries:
+                    if trampoline or not is_valid_addr(active):
+                        valid = False
+                        break
+                if not valid:
+                    continue
+                # the keys of a hook point are adjacent, while other variables may be between them
+                if len(set(keys)) != nr_slots or max(keys) - min(keys) >= stride * nr_slots:
+                    continue
+                valid = True
+                for func in funcs:
+                    if func:
+                        if not self.is_kernel_text(func):
+                            valid = False
+                            break
+                if not valid:
+                    continue
+                refs[hook] = list(dict.fromkeys(refs[hook] + keys))
+
+        owners = {}
+        for hook, keys in sorted(refs.items(), key=lambda x: (len(x[1]), len(x[0]), x[0])):
+            for key in keys:
+                owners.setdefault(key, hook)
+
+        hooks = {}
+        for hook, keys in sorted(refs.items()):
+            keys = [key for key in keys if owners[key] == hook]
+            if not keys:
+                continue
+            # the keys of each hook point are adjacent, while the slot order is the order in `refs`
+            groups = [keys]
+            if len(keys) > nr_slots:
+                if len(keys) % nr_slots == 0:
+                    by_address = sorted(keys)
+                    groups = []
+                    for i in range(0, len(keys), nr_slots):
+                        groups.append(sorted(by_address[i:i + nr_slots], key=keys.index))
+            unnamed = []
+            for group in groups:
+                # the slots are filled from the first one, so the empty keys follow
+                funcs = {key: read_int_from_memory(key) for key in group}
+                group = sorted(group, key=lambda x: not funcs[x])
+                entries = [(slot, key, funcs[key]) for slot, key in enumerate(group)]
+                guessed = None
+                if len(groups) > 1:
+                    if funcs[group[0]]:
+                        name = Symbol.format(funcs[group[0]], ksym="prefer", bracket="")
+                        guessed = self.hook_name_from_callback(name, None)
+                if guessed:
+                    if guessed != hook:
+                        hooks.setdefault(guessed + " (guessed)", entries)
+                        continue
+                unnamed.append(entries)
+            # the one that has callbacks is its own hook point among the ones that cannot be named
+            unnamed.sort(key=lambda x: -sum(1 for _slot, _key, func in x if func))
+            for i, entries in enumerate(unnamed):
+                if i == 0:
+                    hooks.setdefault(hook, entries)
+                else:
+                    hooks.setdefault("{:s} (another hook point {:d})".format(hook, i), entries)
+        return hooks
+
+    def get_static_calls(self):
+        """Return StaticCalls(the source the slots were resolved from, {hook name: [(slot, key or trampoline address,
+        callback, callback name), ...]}, the LSMs inferred from the callbacks). An empty slot has no entry.
+        The source is None if no static call is found."""
+        sources = [
+            ("the static call keys", self.collect_static_calls),
+            ("the static call trampolines", self.collect_static_call_trampolines),
+            ("the keys the dispatchers load", self.collect_static_call_dispatchers),
+        ]
+        hooks = source = None
+        for name, collect in sources:
+            hooks = collect()
+            if hooks:
+                source = name
+                break
+        if not hooks:
+            return self.StaticCalls(None, {}, set())
+
+        resolved = {}
+        lsms = set()
+        for hook, entries in hooks.items():
+            callbacks = []
+            for slot, addr, func in entries:
+                if not func:
+                    continue
+                name = Symbol.format(func, ksym="prefer", bracket="")
+                callbacks.append((slot, addr, func, name))
+                lsm = self.lsm_of_callback(name)
+                if lsm:
+                    lsms.add(lsm)
+            resolved[hook] = callbacks
+        return self.StaticCalls(source, resolved, lsms)
+
+    def lsm_of_callback(self, name):
+        """Guess which LSM a callback belongs to from its name, or None if it is unknown."""
+        if not name:
+            return None
+        for lsm, prefix in sorted(self.LSM_PREFIXES, key=lambda x: len(x[1]), reverse=True):
+            if name.startswith(prefix):
+                return lsm
+        return None
+
+    #
+    # v4.2 - v6.11: security_hook_heads, an array of the lists of struct security_hook_list
+    #
+
+    def walk_head(self, head, is_list_head, off_head):
+        """Return the `struct security_hook_list`s linked from the head, or None if it is not a valid list.
+        Every node must link back to the previous link and to the head, and hold a kernel text callback,
+        so that a neighboring variable or a kmem_cache is never taken as a hook list."""
+        ptrsize = runtime.current_arch.ptrsize
+        first = read_int_from_memory(head, safe=True)
+        if first is None:
+            return None
+        if is_list_head:
+            last = read_int_from_memory(head + ptrsize, safe=True)
+        if is_list_head:
+            end = head
+        else:
+            end = 0
+        nodes = []
+        prev = head
+        current = first
+        while current != end:
+            if current in nodes or len(nodes) >= 64 or not is_valid_addr(current):
+                return None
+            # `list.prev` of list_head, or `list.pprev` of hlist_node that is the address of the previous `next`
+            back = read_int_from_memory(current + ptrsize, safe=True)
+            owner = read_int_from_memory(current + off_head * ptrsize, safe=True)
+            func = read_int_from_memory(current + (off_head + 1) * ptrsize, safe=True)
+            if back != prev or owner != head or not self.is_kernel_text(func):
+                return None
+            nodes.append(current)
+            prev = current
+            current = read_int_from_memory(current, safe=True)
+            if current is None:
+                return None
+        if is_list_head:
+            if last != prev:
+                return None
+        return nodes
+
+    def find_node_offsets(self, anchors):
+        """Return offsetof(security_hook_list, head) in pointers, or None."""
+        for off in range(1, 7):
+            ok = 0
+            for head, node in anchors:
+                try:
+                    if read_int_from_memory(node + off * runtime.current_arch.ptrsize) != head:
+                        break
+                    if not self.is_kernel_text(read_int_from_memory(node + (off + 1) * runtime.current_arch.ptrsize)):
+                        break
+                except gdb.MemoryError:
+                    break
+                ok += 1
+            if ok:
+                if ok == len(anchors):
+                    return off
+        return None
+
+    def collect_hook_head_refs(self):
+        """Return {hook name: [candidate address, ...]} from the dispatchers' disassembly."""
+        refs = {}
+        for hook, res in self.iter_dispatchers():
+            candidates = self.extract_data_refs(res)
+            if candidates:
+                refs[hook] = candidates
+        return refs
+
+    def find_head_anchors(self, refs):
+        """Return [(head, node), ...] of the candidates that really hold a security_hook_list."""
+        ptrsize = runtime.current_arch.ptrsize
+        anchors = []
+        for candidates in refs.values():
+            for head in candidates:
+                if head % ptrsize:
+                    continue
+                node = read_int_from_memory(head, safe=True)
+                if node is None:
+                    continue
+                if not node or node == head or not is_valid_addr(node):
+                    continue
+                for off in range(1, 7):
+                    try:
+                        if read_int_from_memory(node + off * ptrsize) != head:
+                            continue
+                        if not self.is_kernel_text(read_int_from_memory(node + (off + 1) * ptrsize)):
+                            continue
+                    except gdb.MemoryError:
+                        break
+                    anchors.append((head, node))
+                    break
+        return anchors
+
+    def get_hook_heads_type(self):
+        """Return (sizeof(struct security_hook_heads), {member offset: name}) from the debug type, or (None, {})."""
+        struct_type = GefUtil.cached_lookup_type("struct security_hook_heads")
+        if struct_type is None or not struct_type.sizeof:
+            return None, {}
+        return struct_type.sizeof, {f.bitpos // 8: f.name for f in struct_type.fields()}
+
+    def get_head_array_base(self, refs, anchors, member_names):
+        """Return the address of the security_hook_heads array, or None if it is unknown."""
+        base = Ksym.get_addr("security_hook_heads")
+        if base is not None or not member_names:
+            return base
+        # The debug type tells the offset of each member, so the confirmed heads referred to by the dispatcher
+        # of the same name locate the array.
+        offset_by_name = {name: offset for offset, name in member_names.items()}
+        heads = {h for h, _n in anchors}
+        votes = {}
+        for hook, candidates in refs.items():
+            offset = offset_by_name.get(hook)
+            if offset is None:
+                continue
+            for head in candidates:
+                if head in heads:
+                    votes[head - offset] = votes.get(head - offset, 0) + 1
+        if not votes:
+            return None
+        return max(votes.items(), key=lambda kv: kv[1])[0]
+
+    def get_head_array_range(self, refs, anchors, stride, is_valid_head, is_empty_head, base, sizeof):
+        """Return [start, end) of the security_hook_heads array."""
+        if base is not None:
+            if sizeof:
+                return base, base + sizeof
+        heads = sorted({h for h, _n in anchors})
+        if not heads:
+            return None, None
+        lo, hi = heads[0], heads[-1] + stride
+        if base is not None:
+            if base <= lo:
+                # The next symbol bounds the array, but a variable that follows it can lack a symbol.
+                ret = Ksym.get_kallsyms()
+                if ret:
+                    kallsyms, _kallsyms_map = ret
+                else:
+                    kallsyms, _kallsyms_map = ([], {})
+                end = min([a for a, _n, _t in kallsyms if a > base], default=None)
+                if end is not None:
+                    if hi <= end:
+                        lo = base
+                        while hi < end and is_valid_head(hi):
+                            hi += stride
+                        # the alignment padding before the next variable looks like empty heads
+                        referred = set()
+                        for candidates in refs.values():
+                            referred.update(candidates)
+                        while hi - stride > heads[-1] and hi - stride not in referred and is_empty_head(hi - stride):
+                            hi -= stride
+                        return lo, hi
+
+        # Without the symbol the range comes from the heads that were confirmed to hold a hook list, which misses the empty ones
+        # at both ends. Widen it to the heads the dispatchers referred to, as long as every head up to there is a valid list.
+        # A dispatcher that already refers to a head in the range may also refer to a neighbor of the array
+        # (e.g. `lsm_inode_cache` of security_inode_alloc()), so only the dispatchers that have none are used.
+        margin = stride * 0x80
+        changed = True
+        while changed:
+            changed = False
+            for candidates in refs.values():
+                if any(lo <= x < hi for x in candidates):
+                    continue
+                for x in sorted(candidates, key=lambda x: min(abs(x - lo), abs(x - hi))):
+                    if (x - lo) % stride:
+                        continue
+                    if lo - margin <= x < lo:
+                        slots = range(x, lo, stride)
+                    elif hi <= x < hi + margin:
+                        slots = range(hi, x + stride, stride)
+                    else:
+                        continue
+                    if all(is_valid_head(s) for s in slots):
+                        lo, hi = min(lo, x), max(hi, x + stride)
+                        changed = True
+                        break
+        return lo, hi
+
+    def get_hook_heads(self):
+        """Return HookHeads of the security_hook_heads array, or None if it is not found.
+        `rows` is [(index, head, hook name or None, broken list, [(node, callback, callback name, lsm), ...]), ...]."""
+        ptrsize = runtime.current_arch.ptrsize
+        refs = self.collect_hook_head_refs()
+        anchors = self.find_head_anchors(refs)
+        # both `struct list_head list` and `struct hlist_node list` take two pointers
+        off_head = self.find_node_offsets(anchors) or 2
+
+        # v4.11 turned each head from a `struct list_head` into a `struct hlist_head`, which halves the stride.
+        # The distance between the confirmed heads shows it directly, so trust that when there are enough of them.
+        kversion = Kernel.version()
+        stride = ptrsize
+        if kversion:
+            if kversion < "4.11":
+                stride = ptrsize * 2
+        heads = sorted({h for h, _n in anchors})
+        gaps = [b - a for a, b in zip(heads, heads[1:]) if b > a]
+        if len(gaps) >= 8:
+            if min(gaps) >= ptrsize * 2:
+                stride = ptrsize * 2
+            else:
+                stride = ptrsize
+        is_list_head = stride == ptrsize * 2
+
+        walked = {}
+
+        def walk(head):
+            if head not in walked:
+                walked[head] = self.walk_head(head, is_list_head, off_head)
+            return walked[head]
+
+        sizeof, member_names = self.get_hook_heads_type()
+        base = self.get_head_array_base(refs, anchors, member_names)
+        start, end = self.get_head_array_range(
+            refs, anchors, stride, lambda x: walk(x) is not None, lambda x: walk(x) == [], base, sizeof,
+        )
+        if start is None:
+            return None
+
+        # A dispatcher may call another hook point first (e.g. inode_xattr_skipcap from security_inode_setxattr() and
+        # security_inode_removexattr() on v6.10~), so a head that only one dispatcher refers to is taken first.
+        # A wrapper such as security_capable_noaudit() refers to the head of another hook point, and the shortest name
+        # is the canonical one among the dispatchers that refer to the head first.
+        heads_by_hook = {}
+        for hook, candidates in refs.items():
+            heads_by_hook[hook] = []
+            for head in candidates:
+                if start <= head < end:
+                    if (head - start) % stride == 0:
+                        if walk(head) is not None:
+                            heads_by_hook[hook].append(head)
+        users = collections.Counter()
+        for heads in heads_by_hook.values():
+            users.update(set(heads))
+        name_by_head = {}
+        hooks = sorted(heads_by_hook, key=lambda x: (len(x), x))
+        for hook in hooks:
+            head = next((x for x in heads_by_hook[hook] if users[x] == 1), None)
+            if head is not None:
+                name_by_head[head] = hook
+        # the head a dispatcher refers to first is its own one rather than the ones it refers to later
+        named = set(name_by_head.values())
+        for rank in range(max((len(x) for x in heads_by_hook.values()), default=0)):
+            for hook in hooks:
+                if hook in named or rank >= len(heads_by_hook[hook]):
+                    continue
+                head = heads_by_hook[hook][rank]
+                if head not in name_by_head:
+                    name_by_head[head] = hook
+                    named.add(hook)
+        if base == start:
+            if sizeof:
+                for offset, name in member_names.items():
+                    name_by_head[start + offset] = name
+
+        chains = []
+        nodes_seen = set()
+        for i in range((end - start) // stride):
+            head = start + i * stride
+            nodes = walk(head)
+            nodes_seen.update(nodes or [])
+            chains.append((i, head, nodes))
+
+        # the `lsm` member was added at v4.12, which widens `struct security_hook_list`.
+        # Each LSM registers its hooks from one static array.
+        # The distance between the neighboring nodes is the size of the struct.
+        sorted_nodes = sorted(nodes_seen)
+        gaps = []
+        for a, b in zip(sorted_nodes, sorted_nodes[1:]):
+            if b > a:
+                gaps.append(b - a)
+        node_size = min(gaps, default=None)
+        has_lsm = node_size is not None and node_size >= (off_head + 3) * ptrsize
+
+        rows = []
+        lsms = set()
+        for i, head, nodes in chains:
+            callbacks = []
+            for node in nodes or []:
+                try:
+                    func = read_int_from_memory(node + (off_head + 1) * ptrsize)
+                    # Probe the owner slot even when neighboring-node distances could not prove that the member exists
+                    # (for example, a list with only one callback).
+                    # Old layouts simply fail the strict string/lsm_id validation in read_lsm_name().
+                    lsm = self.read_lsm_name(read_int_from_memory(node + (off_head + 2) * ptrsize))
+                except gdb.MemoryError:
+                    continue
+                if not re.fullmatch(r"[a-z][a-z0-9_]{1,15}", lsm):
+                    lsm = ""
+                name = Symbol.format(func, ksym="prefer", bracket="")
+                if not lsm:
+                    lsm = self.lsm_of_callback(name) or ""
+                if lsm:
+                    lsms.add(lsm)
+                callbacks.append((node, func, name, lsm))
+            name = name_by_head.get(head)
+            if name is None:
+                if callbacks:
+                    name = self.hook_name_from_callback(callbacks[0][2], callbacks[0][3])
+                    if name:
+                        name += " (guessed)"
+            rows.append((i, head, name, nodes is None, callbacks))
+        return self.HookHeads(
+            start, end, len(name_by_head), off_head, stride, is_list_head, node_size, has_lsm, rows, lsms,
+        )
+
+    #
+    # v4.1 or earlier: a single struct security_operations
+    #
+
+    def find_security_ops(self):
+        """Return (the address of `security_ops`, its value, {hook name: member offset})."""
+        members = {}
+        candidates = []
+        for hook, res in self.iter_dispatchers():
+            disp = self.extract_call_displacement(res)
+            for addr in self.extract_data_refs(res):
+                candidates.append(addr)
+                if disp is not None:
+                    members.setdefault(hook, (addr, disp))
+                break
+
+        addr = Ksym.get_addr("security_ops")
+        if addr is None:
+            for x, _ in collections.Counter(candidates).most_common():
+                if self.validate_security_ops(x):
+                    addr = x
+                    break
+        if addr is None:
+            return None, None, {}
+        ops = read_int_from_memory(addr, safe=True)
+        if ops is None:
+            return addr, None, {}
+        offsets = {hook: disp for hook, (base, disp) in members.items() if base == addr}
+        return addr, ops, offsets
+
+    def validate_security_ops(self, addr):
+        """Return True if `addr` holds a pointer to a plausible `struct security_operations`."""
+        ptrsize = runtime.current_arch.ptrsize
+        ops = read_int_from_memory(addr, safe=True)
+        if ops is None:
+            return False
+        if not ops or not is_valid_addr(ops):
+            return False
+        if not self.read_cstring(ops, 16):
+            return False
+        text = 0
+        for i in range(2, 16):
+            func = read_int_from_memory(ops + i * ptrsize, safe=True)
+            if func is None:
+                return False
+            if self.is_kernel_text(func):
+                text += 1
+        return text >= 4
+
+    def get_security_ops(self):
+        """Return SecurityOps(the address of `security_ops`, its value, the name of the LSM it holds,
+        [(member offset, callback, callback name, hook name, lsm), ...]), or None if it is not found."""
+        ptrsize = runtime.current_arch.ptrsize
+        addr, ops, offsets = self.find_security_ops()
+        if addr is None or not ops:
+            return None
+
+        lsm = self.read_cstring(ops, 16)
+
+        # the largest member the dispatchers touch is the tightest bound on the struct;
+        # the next symbol only bounds it when the struct itself has a symbol
+        limit = None
+        if offsets:
+            limit = max(offsets.values()) // ptrsize + 1
+        elif Ksym.get_name(ops) is not None:
+            ret = Ksym.get_kallsyms()
+            if ret is not None:
+                kallsyms, _kallsyms_map = ret
+                end = min([a for a, _n, _t in kallsyms if a > ops], default=None)
+                if end is not None:
+                    if ops < end:
+                        limit = (end - ops) // ptrsize
+
+        # several dispatchers can share one member (security_capable / _capable_noaudit),
+        # and the shorter name is the canonical one
+        name_by_offset = {}
+        for hook, disp in sorted(offsets.items(), key=lambda kv: (len(kv[0]), kv[0]), reverse=True):
+            name_by_offset[disp] = hook
+        rows = []
+        miss = 0
+        i = 0
+        while limit is None or i < limit:
+            if limit is None:
+                if rows:
+                    if miss >= 16:
+                        break
+                if i >= 0x200:
+                    break
+            func = read_int_from_memory(ops + i * ptrsize, safe=True)
+            if func is None:
+                break
+            if self.is_kernel_text(func):
+                miss = 0
+                func_name = Symbol.format(func, ksym="prefer", bracket="")
+                name = name_by_offset.get(i * ptrsize)
+                if name is None:
+                    name = self.hook_name_from_callback(func_name, lsm)
+                    if name:
+                        name += " (guessed)"
+                # the capability hooks are chained into the struct of the active LSM
+                rows.append((i * ptrsize, func, func_name, name, self.lsm_of_callback(func_name) or lsm))
+            else:
+                miss += 1
+            i += 1
+        return self.SecurityOps(addr, ops, lsm, rows)
+
+    #
+    # --task: the security blobs of task_struct, cred, file and inode
+    #
+
+    # the index of each member of `struct lsm_blob_sizes` (v5.1 or later), which holds ints
+    BLOB_SIZES_INDEX = (
+        ("7.1", {"cred": 0, "file": 1, "inode": 4, "task": 11}),
+        ("6.12", {"cred": 0, "file": 1, "inode": 3, "task": 10}),
+        ("5.13", {"cred": 0, "file": 1, "inode": 2, "task": 6}),
+        ("5.1", {"cred": 0, "file": 1, "inode": 2, "task": 5}),
+    )
+
+    # the kinds of blobs each LSM keeps, as [since, until) of the kernel version
+    BLOB_USERS = {
+        "selinux": {"cred": (None, None), "file": (None, None), "inode": (None, None), "task": ("6.18", None)},
+        "smack": {"cred": (None, None), "file": (None, None), "inode": (None, None)},
+        "apparmor": {"cred": (None, None), "file": (None, None), "task": ("5.1", None)},
+        "tomoyo": {"cred": (None, "5.1"), "task": ("5.1", None)},
+        "landlock": {"cred": ("5.13", None), "file": ("6.2", None), "inode": ("5.13", None)},
+        "bpf": {"inode": ("5.10", None), "task": ("5.11", None)},
+        "integrity": {"inode": ("6.9", None)},
+        "ima": {"inode": ("6.9", None)},
+        "evm": {"inode": ("6.9", None)},
+        "ipe": {"inode": ("6.12", None)},
+    }
+
+    # the parts of the blobs that decode_blob() understands
+    DECODABLE_BLOBS = {
+        "selinux": ("cred", "task", "file", "inode"),
+        "smack": ("cred", "file", "inode"),
+        "apparmor": ("cred", "task", "file"),
+        "tomoyo": ("cred", "task"),
+        "landlock": ("cred",),
+    }
+    # the parts that are valid with NULL pointers, which cannot be located by decoding
+    WEAK_BLOBS = (("landlock", "cred"), ("apparmor", "task"))
+
+    def is_blob_user(self, lsm, kind):
+        version_range = self.BLOB_USERS.get(lsm, {}).get(kind)
+        if version_range is None:
+            return False
+        since, until = version_range
+        kversion = Kernel.version()
+        if since is not None:
+            if kversion < since:
+                return False
+        if until is not None:
+            if kversion >= until:
+                return False
+        return True
+
+    @staticmethod
+    def trace_arg_accesses(res, all_sizes=False, include_addresses=False):
+        """Return ([offsets stored zero], [offsets loaded]) of the pointer-sized members accessed through the first argument.
+        A register that holds the argument plus a constant is followed too, because a member far from the head is
+        reached by adding the upper part of the offset first (e.g. `lui a0, 0x1; add s1, s1, a0; sd zero, -1384(s1)`).
+        `all_sizes` includes scalar fields; `include_addresses` includes member addresses passed to callees."""
+        branch = r"b(?:\.\w+|eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?"
+        if is_x86():
+            if is_x86_64():
+                width = "QWORD"
+            else:
+                width = "DWORD"
+            if all_sizes:
+                width = r"(?:BYTE|WORD|DWORD|QWORD)"
+            mem = width + r" PTR \[(?P<base>\w+)(?P<disp>[+-]0x\w+)?\]"
+            # -mregparm=3 on x86_32
+            if is_x86_64():
+                arg, clobbered = ("rdi", "rax rcx rdx rsi rdi r8 r9 r10 r11")
+            else:
+                arg, clobbered = ("eax", "eax ecx edx")
+            rules = [
+                ("store", r"(?:mov|and)\s+" + mem + r",(?P<src>\w+)"),
+                ("call", r"call.*"),
+                ("probe", r"(?:cmp|test)\s+\w+," + mem),
+                ("skip", r"(?:j\w+|cmp|test|push|nop\w*|ret\w*|bt)(?:\s.*)?|\S+\s+\w+ PTR .*"),
+                ("load", r"(?:mov|movzx|movsx|add)\s+(?P<dst>\w+)," + mem),
+                ("move", r"mov\s+(?P<dst>\w+),(?P<src>\w+)"),
+                # `lea esi,[esi+eiz*1+0x0]` is a multi-byte nop
+                ("add", r"lea\s+(?P<dst>\w+),(?:ds:)?\[(?P<src>\w+)(?:\+eiz\*1)?(?P<imm>[+-]0x\w+)?\]"),
+                ("add", r"add\s+(?P<dst>(?P<src>\w+)),(?P<imm>0x\w+)"),
+                ("zero", r"xor\s+(?P<dst>\w+),(?P=dst)"),
+            ]
+        elif is_arm():
+            mem = r"\s+(?P<{:s}>\w+),\s*\[(?P<base>\w+)(?:,\s*#(?P<disp>-?\w+))?\]"
+            if is_arm64():
+                arg, clobbered = ("x0", " ".join("x{:d}".format(i) for i in range(19)) + " x30")
+            else:
+                arg, clobbered = ("r0", "r0 r1 r2 r3 ip lr")
+            rules = [
+                ("store", r"(?:str|stur)(?:\.w)?" + mem.format("src")),
+                ("call", r"(?:bl|blx|blr)\s.*"),
+                (
+                    "skip",
+                    r"(?:st\w*|push|cmp|cmn|tst|teq|"
+                    + branch
+                    + r"|cbn?z|tbn?z|ret|nop|bx\w*|dmb|dsb|isb|pld\w*)(?:\.[wn])?(?:\s.*)?",
+                ),
+                ("load", r"(?:ldr|ldur)(?:\.w)?" + mem.format("dst")),
+                ("move", r"movs?(?:\.w)?\s+(?P<dst>\w+),\s*(?P<src>[a-z]\w*)"),
+                ("const", r"movs?(?:\.w)?\s+(?P<dst>\w+),\s*#(?P<imm>\w+)"),
+                ("add", r"adds?(?:\.w)?\s+(?P<dst>\w+),\s*(?P<src>\w+),\s*#(?P<imm>\w+)(?:,\s*lsl\s*#(?P<shift>\d+))?"),
+            ]
+        elif is_riscv():
+            if is_64bit():
+                size = "d"
+            else:
+                size = "w"
+            if all_sizes:
+                size = r"(?:b|bu|h|hu|w|wu|d)"
+            mem = r",(?P<disp>-?\d+)\((?P<base>\w+)\)"
+            arg = "a0"
+            clobbered = (
+                "ra " + " ".join("a{:d}".format(i) for i in range(8)) + " " + " ".join("t{:d}".format(i) for i in range(7))
+            )
+            rules = [
+                ("store", r"s" + size + r"\s+(?P<src>\w+)" + mem),
+                ("call", r"(?:jal|jalr|call|tail)(?:\s.*)?"),
+                ("skip", r"(?:c\.)?(?:f?s[bhwdq]|b\w+|j|jr|ret|fence\S*|nop|wfi)(?:\s.*)?"),
+                ("load", r"l" + size + r"\s+(?P<dst>\w+)" + mem),
+                ("move", r"mv\s+(?P<dst>\w+),(?P<src>\w+)"),
+                ("const", r"li\s+(?P<dst>\w+),(?P<imm>-?\w+)"),
+                ("const", r"lui\s+(?P<dst>\w+),(?P<imm>\w+)(?P<shift>)"),
+                ("add", r"addi\s+(?P<dst>\w+),(?P<src>\w+),(?P<imm>-?\w+)"),
+                ("add", r"add\s+(?P<dst>\w+),(?P<src>\w+),(?P<reg>\w+)"),
+            ]
+        elif is_mips():
+            if is_64bit():
+                size = "d"
+            else:
+                size = "w"
+            if all_sizes:
+                size = r"(?:b|bu|h|hu|w|wu|d)"
+            mem = r",(?P<disp>-?\d+)\((?P<base>\w+)\)"
+            arg = "a0"
+            clobbered = "at v0 v1 a0 a1 a2 a3 a4 a5 a6 a7 t0 t1 t2 t3 t4 t5 t6 t7 t8 t9 ra"
+            rules = [
+                ("store", r"s" + size + r"\s+(?P<src>\w+)" + mem),
+                ("call", r"(?:jal|jalr|bal)(?:\s.*)?"),
+                ("skip", r"(?:s[bhwdc]\w*|b\w*|j|jr|nop|ssnop|ehb|sync\w*|pref|cache)(?:\s.*)?"),
+                ("load", r"l" + size + r"\s+(?P<dst>\w+)" + mem),
+                ("move", r"move\s+(?P<dst>\w+),(?P<src>\w+)"),
+                ("const", r"li\s+(?P<dst>\w+),(?P<imm>-?\w+)"),
+                ("add", r"d?addiu\s+(?P<dst>\w+),(?P<src>\w+),(?P<imm>-?\w+)"),
+                ("add", r"d?addu\s+(?P<dst>\w+),(?P<src>\w+),(?P<reg>\w+)"),
+            ]
+        elif is_ppc():
+            if is_64bit():
+                size, load_size = "d", "d"
+            else:
+                size, load_size = "w", "wz"
+            if all_sizes:
+                size, load_size = r"(?:b|h|w|d)", r"(?:bz|hz|ha|wz|wa|d)"
+            mem = r",(?P<disp>-?\d+)\((?P<base>\w+)\)"
+            arg = "r3"
+            clobbered = "r0 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12"
+            # a zero is stored from a register (`li r9,0` and `std r9,8(r3)`)
+            rules = [
+                ("store", r"st" + size + r"\s+(?P<src>\w+)" + mem),
+                ("call", r"(?:bl|bctrl|blrl)(?:\s.*)?"),
+                ("skip", r"(?:st\w*|b\w*|cmp\w*|mt\w+|nop|\w*sync|eieio|t[wd]\w*)(?:\s.*)?"),
+                ("load", r"l" + load_size + r"\s+(?P<dst>\w+)" + mem),
+                ("move", r"mr\s+(?P<dst>\w+),(?P<src>\w+)"),
+                ("const", r"li\s+(?P<dst>\w+),(?P<imm>-?\w+)"),
+                ("add", r"addi\s+(?P<dst>\w+),(?P<src>\w+),(?P<imm>-?\w+)"),
+                ("add", r"add\s+(?P<dst>\w+),(?P<src>\w+),(?P<reg>\w+)"),
+            ]
+        elif is_s390x():
+            size = "g"
+            if all_sizes:
+                size = r"(?:g|y|h|c)?"
+            mem = r"(?P<disp>-?\d+)\((?:%r\d+,)?(?P<base>%r\d+)\)"
+            arg = "%r2"
+            clobbered = "%r0 %r1 %r2 %r3 %r4 %r5 %r14"
+            # `mvghi 8(%r2),0` stores a zero
+            rules = [
+                ("store", r"st" + size + r"\s+(?P<src>%r\d+)," + mem),
+                ("store", r"mvg?hi\s+" + mem + r",(?P<src>-?\d+)"),
+                ("call", r"(?:brasl|basr|bras)(?:\s.*)?"),
+                ("skip", r"(?:st\w*|mv\w*|j\w*|b\w*|c\w*|tm\w*|nop\w*|asi|alsi|agsi)(?:\s.*)?"),
+                ("load", r"l" + size + r"\s+(?P<dst>%r\d+)," + mem),
+                ("move", r"lgr\s+(?P<dst>%r\d+),(?P<src>%r\d+)"),
+                ("const", r"lghi\s+(?P<dst>%r\d+),(?P<imm>-?\w+)"),
+                ("add", r"la\s+(?P<dst>%r\d+),(?P<imm>-?\d+)\((?P<src>%r\d+)\)"),
+                ("add", r"aghi\s+(?P<dst>(?P<src>%r\d+)),(?P<imm>-?\d+)"),
+            ]
+        elif is_loongarch64():
+            size = "d"
+            if all_sizes:
+                size = r"(?:b|bu|h|hu|w|wu|d)"
+            mem = r",\s*(?P<base>\$\w+),\s*(?P<disp>-?\w+)"
+            arg = "$a0"
+            clobbered = "$ra $a0 $a1 $a2 $a3 $a4 $a5 $a6 $a7 $t0 $t1 $t2 $t3 $t4 $t5 $t6 $t7 $t8"
+            rules = [
+                ("store", r"st(?:ptr)?\." + size + r"\s+(?P<src>\$\w+)" + mem),
+                ("call", r"(?:bl|jirl\s+\$ra,)(?:\s.*)?"),
+                ("skip", r"(?:f?st\w*|b\w*|nop|[di]bar|ret|break)(?:\s.*)?"),
+                ("load", r"ld(?:ptr)?\." + size + r"\s+(?P<dst>\$\w+)" + mem),
+                ("move", r"move\s+(?P<dst>\$\w+),\s*(?P<src>\$\w+)"),
+                ("const", r"li\.[wd]\s+(?P<dst>\$\w+),\s*(?P<imm>-?\w+)"),
+                ("add", r"addi\.d\s+(?P<dst>\$\w+),\s*(?P<src>\$\w+),\s*(?P<imm>-?\w+)"),
+                ("add", r"add\.d\s+(?P<dst>\$\w+),\s*(?P<src>\$\w+),\s*(?P<reg>\$\w+)"),
+            ]
+        else:
+            # SPARC32 switches the register window by `save` and sets the atomics by calls
+            return [], []
+
+        def norm(reg):
+            # x86_64: the 32-bit name of a register refers to the same one
+            if reg:
+                if is_x86_64():
+                    reg = re.sub(r"^e([abcd]x|[sd]i|[sb]p)$", r"r\1", reg)
+                    reg = re.sub(r"^(r\d+)d$", r"\1", reg)
+            if all_sizes:
+                if is_arm64():
+                    if reg:
+                        if re.fullmatch(r"w\d+", reg):
+                            reg = "x" + reg[1:]
+            return reg
+
+        def imm(x):
+            try:
+                return int(x, 0)
+            except (TypeError, ValueError):
+                return None
+
+        clobbered = clobbered.split()
+        aliases = {arg: 0} # register -> the argument plus this delta
+        consts = {} # register -> value (zero, or the upper part of an offset)
+        stores, loads = [], []
+        for line in res.splitlines():
+            m = re.match(r"\s*(?:=>\s*)?0x[0-9a-f]+(?:\s+<[^>]*>)?:\s*(.*)", line)
+            if not m:
+                continue
+            insn = re.split(r"\s+(?:#|;|//|@)\s", m.group(1))[0].strip()
+            kind, g = None, {}
+            for rule_kind, regex in rules:
+                m = re.fullmatch(regex, insn)
+                if m:
+                    kind = rule_kind
+                    g = {k: norm(v) for k, v in m.groupdict().items()}
+                    break
+            else:
+                kind = None
+            if kind == "store":
+                src = g["src"]
+                if g["base"] in aliases:
+                    # Only pointer-sized stores by default; ARM64 uses `w` registers for 32-bit.
+                    if all_sizes or not src.startswith("w"):
+                        if src in ("xzr", "zero", "$zero") or imm(src) == 0 or consts.get(src) == 0:
+                            stores.append(aliases[g["base"]] + (imm(g["disp"]) or 0))
+                continue
+            if kind == "call":
+                if include_addresses:
+                    if aliases.get(arg, 0) > 0:
+                        loads.append(aliases[arg])
+                for reg in clobbered:
+                    aliases.pop(reg, None)
+                    consts.pop(reg, None)
+                continue
+            if kind in ("load", "probe"):
+                if g["base"] in aliases:
+                    if all_sizes or not g.get("dst", "").startswith("w"):
+                        loads.append(aliases[g["base"]] + (imm(g["disp"]) or 0))
+            if kind in ("skip", "probe"):
+                continue
+            if kind is None:
+                # the first operand, such as `$a0` of LoongArch and `%r2` of s390x
+                m = re.match(r"\S+\s+([$%]?\w+)", insn)
+                if m:
+                    dst = norm(m.group(1))
+                else:
+                    dst = None
+                g = {"dst": dst}
+            dst = g["dst"]
+            alias = aliases.get(g.get("src"))
+            if kind == "add":
+                if alias is None:
+                    if g.get("reg") in aliases:
+                        # `add rd, rs1, rs2` is commutative
+                        g["src"], g["reg"] = g["reg"], g["src"]
+                        alias = aliases[g["src"]]
+            aliases.pop(dst, None)
+            consts.pop(dst, None)
+            if kind == "move":
+                if alias is not None:
+                    aliases[dst] = alias
+            elif kind == "add":
+                if alias is not None:
+                    if imm(g.get("imm")) is not None:
+                        aliases[dst] = alias + (imm(g["imm"]) << int(g.get("shift") or 0))
+                    elif g.get("reg") in consts:
+                        aliases[dst] = alias + consts[g["reg"]]
+            elif kind == "zero":
+                consts[dst] = 0
+            elif kind == "const":
+                value = imm(g["imm"])
+                if value is not None:
+                    if g.get("shift") == "":
+                        consts[dst] = value << 12
+                    else:
+                        consts[dst] = value
+            if include_addresses:
+                if kind == "add":
+                    if dst in aliases:
+                        loads.append(aliases[dst])
+        return stores, loads
+
+    def find_arg_member_offset(self, func_names):
+        """Return the offset of the member a function clears through its first argument (e.g. `task->security = NULL`
+        in security_task_free()), or the one it reads if it clears nothing."""
+        for name in func_names:
+            addr = Ksym.get_addr(name)
+            if addr is None:
+                continue
+            try:
+                res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 80)
+            except gdb.error:
+                continue
+            stores, loads = self.trace_arg_accesses(res)
+            for offset in stores + loads:
+                if 0 < offset < 0x4000:
+                    if offset % runtime.current_arch.ptrsize == 0:
+                        return offset
+        return None
+
+    def is_blob_value(self, value):
+        return value == 0 or (value % runtime.current_arch.ptrsize == 0 and is_valid_addr(value))
+
+    def resolve_member_offset(self, type_name, member, objects, funcs=(), fallback=None):
+        """Return offsetof(type, member) from the debug type, from what `funcs` access through the first argument, or
+        `fallback`, if the member of every object is NULL or a valid address."""
+        offset = GefUtil.offsetof(type_name, member)
+        if offset is None:
+            offset = self.find_arg_member_offset(funcs)
+        if offset is None:
+            offset = fallback
+        if offset is None or not objects:
+            return None
+        # an object freed while listing is unreadable, so it is not an evidence either way
+        values = [read_int_from_memory(x + offset, safe=True) for x in objects]
+        values = [x for x in values if x is not None]
+        if not values or not all(self.is_blob_value(x) for x in values):
+            return None
+        return offset
+
+    def resolve_security_offsets(self, lsms, creds, files):
+        """Return {kind: offsetof(object, security)}; a kind that could not be found is omitted."""
+        kversion = Kernel.version()
+        offsets = {}
+        # KernelCred finds it from `user_ns`, which cred has had since v3.5
+        offsets["cred"] = self.task_command.kcred.offset_security
+        if offsets["cred"] is None:
+            funcs = ["{:s}_cred_free".format(lsm) for lsm in sorted(lsms)] + ["security_cred_free"]
+            offsets["cred"] = self.resolve_member_offset("struct cred", "security", creds, funcs)
+        # it has existed since v4.12, but nothing used it before v5.1
+        if kversion >= "5.1":
+            funcs = ["security_task_free"]
+        else:
+            funcs = []
+        offsets["task"] = self.resolve_member_offset("struct task_struct", "security", self.task_addrs, funcs)
+        if files:
+            # the LSM freed its own blob until v5.0, while some distro kernels backported the v5.1 way
+            if kversion < "5.1":
+                funcs = ["{:s}_file_free_security".format(lsm) for lsm in sorted(lsms)]
+            else:
+                funcs = []
+            offsets["file"] = self.resolve_member_offset("struct file", "f_security", files, funcs + ["security_file_free"])
+            # `i_security` follows `i_sb` and `i_mapping`
+            offset_i_sb = getattr(self.task_command.kpath, "offset_i_sb", None)
+            if offset_i_sb is None:
+                fallback = None
+            else:
+                fallback = offset_i_sb + runtime.current_arch.ptrsize * 2
+            inodes = [x for x in (self.get_file_inode(file) for file in files) if x]
+            offsets["inode"] = self.resolve_member_offset("struct inode", "i_security", inodes, fallback=fallback)
+        return {kind: offset for kind, offset in offsets.items() if offset is not None}
+
+    def get_blob_sizes_offset(self, lsm, kind):
+        """Return the offset of the part `lsm` owns in the blob of `kind`, read from `<lsm>_blob_sizes`, or None."""
+        sym = {"bpf": "bpf_lsm_blob_sizes", "ipe": "ipe_blobs"}.get(lsm, "{:s}_blob_sizes".format(lsm))
+        addr = Ksym.get_addr(sym)
+        if addr is None:
+            return None
+        offset = GefUtil.offsetof("struct lsm_blob_sizes", "lbs_{:s}".format(kind))
+        if offset is None:
+            kversion = Kernel.version()
+            for version, index in self.BLOB_SIZES_INDEX:
+                if kversion >= version:
+                    offset = index[kind] * 4
+                    break
+        if offset is None:
+            return None
+        value = read_int32_from_memory(addr + offset, safe=True)
+        # lsm_set_blob_size() aligns each part to a pointer
+        if value is None or value >= 0x1000 or value % runtime.current_arch.ptrsize:
+            return None
+        return value
+
+    def resolve_blob_layout(self, lsms, samples):
+        """Return {kind: [(lsm, offset, how), ...]}, the part each active LSM owns in the blob of each kind.
+        Until v5.0 the major LSM owns the whole blob (offset 0). From v5.1 one blob is shared by the LSMs, and
+        the offset of each part is read from `<lsm>_blob_sizes`. Without the symbol, the only user owns the head
+        of the blob, and otherwise the offset where the part decodes on most samples is taken (guessed)."""
+        kversion = Kernel.version()
+        layout = {}
+        for kind, values in samples.items():
+            users = [lsm for lsm in sorted(lsms) if self.is_blob_user(lsm, kind)]
+            nr_values = 0
+            for blob, _ in values:
+                if blob:
+                    nr_values += 1
+            entries = []
+            for lsm in users:
+                if lsm not in self.DECODABLE_BLOBS:
+                    continue
+                if kversion < "5.1":
+                    entries.append((lsm, 0, "whole"))
+                    continue
+                # a new member of `struct lsm_blob_sizes` shifts the index, so check the offset with the samples
+                decodable = kind in self.DECODABLE_BLOBS[lsm]
+                offset = self.get_blob_sizes_offset(lsm, kind)
+                if offset is not None:
+                    if not decodable or self.count_decodable(lsm, kind, offset, values) * 2 >= nr_values:
+                        entries.append((lsm, offset, "{:s}_blob_sizes".format(lsm)))
+                        continue
+                if len(users) == 1:
+                    # the inode blob starts with a `struct rcu_head` to free it
+                    if kind == "inode":
+                        offset = runtime.current_arch.ptrsize * 2
+                    else:
+                        offset = 0
+                    if not decodable or self.count_decodable(lsm, kind, offset, values) * 2 >= nr_values:
+                        entries.append((lsm, offset, "only user"))
+                        continue
+                    # a distro kernel may put its own data at the head (e.g. the display LSM slot of Ubuntu)
+                    offset = self.guess_blob_offset(lsm, kind, values, allow_weak=True)
+                else:
+                    if decodable:
+                        offset = self.guess_blob_offset(lsm, kind, values)
+                    else:
+                        offset = None
+                entries.append((lsm, offset, "guessed"))
+            # the part of the LSM initialized first starts at the head of the blob
+            base = 0
+            if kind == "inode":
+                if kversion >= "5.1":
+                    base = runtime.current_arch.ptrsize * 2
+            unknown = [i for i, (_lsm, offset, _how) in enumerate(entries) if offset is None]
+            if len(unknown) == 1:
+                if len(entries) == len(users):
+                    if all(offset != base for _lsm, offset, _how in entries):
+                        entries[unknown[0]] = (entries[unknown[0]][0], base, "guessed")
+            layout[kind] = entries
+        return layout
+
+    def count_decodable(self, lsm, kind, offset, samples):
+        count = 0
+        for blob, obj in samples:
+            if blob:
+                if self.decode_blob(lsm, kind, blob + offset, obj) is not None:
+                    count += 1
+        return count
+
+    def guess_blob_offset(self, lsm, kind, samples, allow_weak=False):
+        """Return the lowest offset where the part decodes on the majority of the samples. The same part of the next object
+        in the slab also decodes beyond the end of the blob, and so does a later member that looks like the first one."""
+        if (lsm, kind) in self.WEAK_BLOBS:
+            if not allow_weak:
+                return None
+        blobs = [(blob, obj) for blob, obj in samples if blob]
+        if not blobs:
+            return None
+        for offset in range(0, 0x80, runtime.current_arch.ptrsize):
+            if self.count_decodable(lsm, kind, offset, blobs) * 2 > len(blobs):
+                return offset
+        return None
+
+    def read_label(self, addr, pattern=r"[\x21-\x7e][\x20-\x7e]*"):
+        """Read the string at `addr` if it looks like a label."""
+        # do not cross the page, which may be unmapped
+        name = self.read_cstring(addr, min(0x100, get_pagesize() - addr % get_pagesize()))
+        if name:
+            if re.fullmatch(pattern, name):
+                return name
+        return ""
+
+    def apparmor_label_name(self, label):
+        """Return the name of an `aa_label` (v4.13~) or an `aa_profile` (~v4.12)."""
+        if not label or not is_valid_addr(label):
+            return ""
+        # the refcount, rb_node, rcu_head and proxy come before `hname` of aa_label.
+        # The `name` is the first member of aa_profile
+        for i in range(12):
+            ptr = read_int_from_memory(label + i * runtime.current_arch.ptrsize, safe=True)
+            if ptr is None:
+                break
+            if ptr:
+                if is_valid_addr(ptr):
+                    name = self.read_label(ptr)
+                    if len(name) >= 2:
+                        return name
+        return ""
+
+    def smack_label_name(self, skp):
+        """Return the label of a `struct smack_known`, or of a label string of old kernels."""
+        if not skp or not is_valid_addr(skp):
+            return ""
+        # smk_known follows `struct list_head list` and `struct hlist_node smk_hashed`
+        ptr = read_int_from_memory(skp + runtime.current_arch.ptrsize * 4, safe=True)
+        if ptr:
+            if is_valid_addr(ptr):
+                name = self.read_label(ptr, r"[\x21-\x7e]{1,255}")
+                if name:
+                    return name
+        return self.read_label(skp, r"[\x21-\x7e]{1,255}")
+
+    def tomoyo_domain_name(self, domain):
+        """Return the name of a `struct tomoyo_domain_info`, found through `domainname`."""
+        if not domain or not is_valid_addr(domain):
+            return ""
+        # domainname follows `list` and `acl_info_list[]`
+        for i in range(2, 10):
+            path_info = read_int_from_memory(domain + i * runtime.current_arch.ptrsize, safe=True)
+            if not path_info or not is_valid_addr(path_info):
+                continue
+            ptr = read_int_from_memory(path_info, safe=True)
+            if ptr:
+                if is_valid_addr(ptr):
+                    name = self.read_label(ptr, r"<[\x20-\x7e]+")
+                    if name:
+                        return name
+        return ""
+
+    def format_label_ptr(self, ptr, name):
+        if not ptr:
+            return "0x0"
+        address_text = AddressUtil.format_address(ptr)
+        if name:
+            return "{:s} ({:s})".format(address_text, name)
+        else:
+            return address_text
+
+    def decode_blob(self, lsm, kind, part, obj):
+        """Return (summary, detail) of the part of the blob `lsm` owns, or None if it does not look like one.
+        `part` is the address of the part, and `obj` is the object that owns the blob."""
+        kversion = Kernel.version()
+        ptrsize = runtime.current_arch.ptrsize
+        stacked = kversion >= "5.1"
+        if not part or not is_valid_addr(part):
+            return None
+
+        def sids(names, offset=0):
+            """Return the u32 SIDs at `part + offset` and their detail, or (None, "") if one is not a SID."""
+            type_name = "struct {:s}_security_struct".format(kind)
+            offsets = [GefUtil.offsetof(type_name, name) for name in names]
+            if None in offsets:
+                if GefUtil.type_size(type_name):
+                    return None, ""
+                configs = Kernel.config().get_configs()
+                if not configs:
+                    return None, ""
+                for key in ("CONFIG_RANDSTRUCT", "CONFIG_GCC_PLUGIN_RANDSTRUCT"):
+                    if configs.get(key) == "y":
+                        return None, ""
+                offsets = [offset + i * 4 for i in range(len(names))]
+            values = [read_int32_from_memory(part + offset, safe=True) for offset in offsets]
+            for value in values:
+                if value is None:
+                    return None, ""
+                if value >= 0x10_0000:
+                    return None, ""
+            return values, " ".join("{:s}={:d}".format(n, x) for n, x in zip(names, values))
+
+        def labels(names, resolve, ptrs=None, optional=False):
+            """Return the label of the first pointer and the detail of all, or None if the first is not labeled
+            (if `optional`, if a non-NULL one is not labeled). `ptrs` defaults to the pointers at `part`."""
+            if ptrs is None:
+                ptrs = [read_int_from_memory(part + i * ptrsize, safe=True) for i in range(len(names))]
+            for ptr in ptrs:
+                if ptr is None:
+                    return None
+                if not self.is_blob_value(ptr):
+                    return None
+            resolved = []
+            for ptr in ptrs:
+                if ptr:
+                    resolved.append(resolve(ptr))
+                else:
+                    resolved.append("")
+            if optional:
+                unlabeled = any(x and not y for x, y in zip(ptrs, resolved))
+            else:
+                unlabeled = not resolved[0]
+            if unlabeled:
+                return None
+            parts = []
+            for name, ptr, label in zip(names, ptrs, resolved):
+                parts.append("{:s}={:s}".format(name, self.format_label_ptr(ptr, label)))
+            return resolved[0], " ".join(parts)
+
+        if lsm == "selinux":
+            if kind == "cred":
+                values, detail = sids(["osid", "sid", "exec_sid", "create_sid", "keycreate_sid", "sockcreate_sid"])
+                if values:
+                    if values[0]:
+                        if values[1]:
+                            return "sid={:d}".format(values[1]), detail
+            elif kind == "task":
+                values, detail = sids(["avdcache.sid", "avdcache.seqno"])
+                if values:
+                    return "", detail
+            elif kind == "file":
+                # isid is 0 for a file that was not opened through a path (e.g. a pipe)
+                values, detail = sids(["sid", "fown_sid", "isid", "pseqno"])
+                if values:
+                    if values[0]:
+                        if values[1]:
+                            return "sid={:d}".format(values[0]), detail
+            elif kind == "inode":
+                if read_int_from_memory(part, safe=True) == obj:
+                    # inode, list, task_sid, sid, sclass, initialized
+                    values, detail = sids(["task_sid", "sid"], ptrsize * 3)
+                    sclass = read_int16_from_memory(part + ptrsize * 3 + 8, safe=True)
+                    initialized = read_int8_from_memory(part + ptrsize * 3 + 10, safe=True)
+                    if values:
+                        if sclass is not None:
+                            if initialized is not None:
+                                detail = "inode={:s} {:s} sclass={:d} initialized={:d}".format(
+                                    AddressUtil.format_address(obj), detail, sclass, initialized,
+                                )
+                                return "sid={:d}".format(values[1]), detail
+
+        elif lsm == "apparmor":
+            if kind == "cred":
+                # a pointer to the label (v5.1~), the label itself (v4.17~), or the first member of struct aa_task_ctx (~v4.16)
+                ptrs = None
+                if not stacked:
+                    if kversion >= "4.17":
+                        ptrs = [part]
+                return labels(["label"], self.apparmor_label_name, ptrs)
+            if kind == "task":
+                ret = labels(["nnp", "onexec", "previous"], self.apparmor_label_name, optional=True)
+                return ret and ("", ret[1])
+            if kind == "file":
+                if kversion < "4.13":
+                    allow = read_int16_from_memory(part, safe=True)
+                    if allow is not None:
+                        return "", "allow={:#x}".format(allow)
+                else:
+                    # the label follows a spinlock, which grows after SPINLOCK_MAGIC with CONFIG_DEBUG_SPINLOCK
+                    if read_int32_from_memory(part + 4, safe=True) == 0xdead_4ead:
+                        scan_indices = range(2, 12)
+                    else:
+                        scan_indices = [1]
+                    for i in scan_indices:
+                        ptr = read_int_from_memory(part + i * ptrsize, safe=True)
+                        ret = labels(["label"], self.apparmor_label_name, [ptr])
+                        if ret is not None:
+                            return ret
+
+        elif lsm == "smack":
+            if kind == "cred":
+                return labels(["smk_task", "smk_forked"], self.smack_label_name)
+            if kind == "inode":
+                return labels(["smk_inode", "smk_task", "smk_mmap"], self.smack_label_name)
+            if kind == "file":
+                if stacked:
+                    return labels(["smk_file"], self.smack_label_name, None)
+                else:
+                    return labels(["smk_file"], self.smack_label_name, [part])
+
+        elif lsm == "tomoyo":
+            if kind == "cred":
+                if not stacked:
+                    return labels(["domain"], self.tomoyo_domain_name, [part])
+            if kind == "task":
+                if stacked:
+                    return labels(["domain_info", "old_domain_info"], self.tomoyo_domain_name)
+
+        elif lsm == "landlock":
+            if kind == "cred":
+                domain = read_int_from_memory(part, safe=True)
+                if domain is not None:
+                    if self.is_blob_value(domain):
+                        if domain:
+                            return "domain={:#x}".format(domain), "domain={:s}".format(self.format_label_ptr(domain, ""))
+                        else:
+                            return "", "domain={:s}".format(self.format_label_ptr(domain, ""))
+        return None
+
+    def get_task_files(self, task, limit=0x400):
+        """Return [(fd, file), ...] of the task."""
+        task_command = self.task_command
+        ptrsize = runtime.current_arch.ptrsize
+        files = read_int_from_memory(task + task_command.offset_files, safe=True)
+        if not files or not is_valid_addr(files):
+            return []
+        fdt = read_int_from_memory(files + task_command.offset_fdt, safe=True)
+        if not fdt or not is_valid_addr(fdt):
+            return []
+        max_fds = read_int32_from_memory(fdt, safe=True)
+        array = read_int_from_memory(fdt + ptrsize, safe=True)
+        if not max_fds or not array or not is_valid_addr(array):
+            return []
+        ret = []
+        for fd in range(min(max_fds, 0x1_0000)):
+            file = read_int_from_memory(array + fd * ptrsize, safe=True)
+            if file is None:
+                break
+            if file:
+                if is_valid_addr(file):
+                    ret.append((fd, file))
+                    if len(ret) >= limit:
+                        break
+        return ret
+
+    def get_file_inode(self, file):
+        task_command = self.task_command
+        dentry = read_int_from_memory(file + task_command.offset_dentry, safe=True)
+        if not dentry or not is_valid_addr(dentry):
+            return None
+        inode = read_int_from_memory(dentry + task_command.offset_d_inode, safe=True)
+        if not inode or not is_valid_addr(inode):
+            return None
+        return inode
+
+    def get_hook_kind(self, kversion):
+        """Return the layout of the hook points: "static_calls" (v6.12~), "hook_heads" (v4.2 - v6.11) or
+        "security_ops" (~v4.1), or None if no LSM dispatcher was found."""
+        if Ksym.get_addrs(self.SCK_PREFIX, match="prefix"):
+            return "static_calls"
+        if not self.has_lsm_framework():
+            return None
+        if kversion >= "6.12":
+            return "static_calls"
+        if kversion >= "4.2":
+            return "hook_heads"
+        return "security_ops"
+
+    def has_lsm_framework(self):
+        """Return True if this kernel looks like CONFIG_SECURITY=y.
+        A kernel built without it keeps only a handful of `security_*` stubs, while the
+        framework brings one dispatcher per hook point."""
+        ret = Ksym.get_kallsyms()
+        if ret is None:
+            return True
+        kallsyms, _kallsyms_map = ret
+        count = 0
+        for _, name, typ in kallsyms:
+            if name.startswith("security_"):
+                if typ.lower() in ("t", "w"):
+                    count += 1
+        return count >= 16
+
+    def detect_lsms(self, kversion):
+        """Return the set of the active LSMs, recovered from the registered hooks."""
+        kind = self.get_hook_kind(kversion)
+        if kind == "static_calls":
+            return set(self.get_static_calls().lsms)
+        if kind == "hook_heads":
+            heads = self.get_hook_heads()
+            if heads is None:
+                return set()
+            return set(heads.lsms)
+        if kind == "security_ops":
+            security_ops = self.get_security_ops()
+            if security_ops is None or not security_ops.lsm:
+                return set()
+            return {security_ops.lsm}
+        return set()
+
+    def collect_task_blobs(self, kversion, detail=False):
+        """Return (the active LSMs, [(task, pid, comm, cred, cred->security, task->security), ...]) of every task.
+        The offsets of the security members are resolved into `self.security_offsets`, and the part each LSM owns in
+        each blob into `self.blob_layout`. With `detail`, the open files and their inodes are sampled too, which
+        needs `initialize_tasks(files=True)`. The list is None if cred->security is not found."""
+        task_command = self.task_command
+        self.task_addrs = KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks)
+        lsms = self.detect_lsms(kversion)
+
+        tasks = []
+        for task in self.task_addrs:
+            pid = read_int32_from_memory(task + task_command.offset_pid, safe=True)
+            comm = read_cstring_from_memory(task + task_command.offset_comm, safe=True, allow_non_ascii=True)
+            cred = read_int_from_memory(task + task_command.offset_cred, safe=True)
+            if pid is not None:
+                if comm is not None:
+                    if cred:
+                        if is_valid_addr(cred):
+                            tasks.append((task, pid, comm, cred))
+        files = []
+        if detail:
+            if getattr(task_command, "kpath", None) is not None:
+                for task in tasks:
+                    for _, file in self.get_task_files(task[0]):
+                        files.append(file)
+                files = files[:0x400]
+        self.security_offsets = offsets = self.resolve_security_offsets(lsms, [x[3] for x in tasks], files)
+        if "cred" not in offsets:
+            return lsms, None
+
+        def read_blob(kind, obj):
+            if kind in offsets:
+                return read_int_from_memory(obj + offsets[kind], safe=True)
+            return None
+
+        entries = []
+        for task, pid, comm, cred in tasks:
+            entries.append((task, pid, comm, cred, read_blob("cred", cred), read_blob("task", task)))
+        inodes = [x for x in dict.fromkeys(self.get_file_inode(file) for file in files) if x]
+        samples = {"cred": [(e[4], e[3]) for e in entries], "task": [(e[5], e[0]) for e in entries]}
+        for kind, objects in (("file", files), ("inode", inodes)):
+            samples[kind] = []
+            for obj in objects:
+                samples[kind].append((read_blob(kind, obj), obj))
+        samples = {kind: values for kind, values in samples.items() if kind in offsets}
+        self.blob_layout = self.resolve_blob_layout(lsms, samples)
+        return lsms, entries
+
+
+class KernelCfi:
+    """Read the kCFI (CONFIG_CFI_CLANG) type hash placed in the `__cfi_<func>` preamble before every address-taken
+    function, in either the plain kCFI form (`movl $hash, %eax`) or the FineIBT form installed by boot-time patching
+    (`endbr64; sub $hash, reg`), and find the functions that share a hash. x86-64 only."""
+
+    MAX_PREAMBLE_BULK = 0x10_0000
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    @staticmethod
+    def decode_bytes(b):
+        """Return (hash, mode) from the preamble bytes, or (None, reason)."""
+        if b is None or len(b) < 11:
+            return None, "unreadable"
+        if b[0] == 0xb8: # movl $hash, %eax
+            return struct.unpack("<I", b[1:5])[0], "kcfi"
+        if b[:4] == b"\xf3\x0f\x1e\xfa": # endbr64, FineIBT
+            if b[4] == 0x2d: # subl $hash, %eax
+                return struct.unpack("<I", b[5:9])[0], "fineibt"
+            if b[4] == 0x41: # sub/xor $hash, %r10d
+                return struct.unpack("<I", b[7:11])[0], "fineibt"
+        return None, "no-preamble"
+
+    @staticmethod
+    def cfi_offset():
+        """Return cfi_get_offset(): the distance from a function to its `__cfi_` preamble, or None."""
+        ret = Ksym.get_kallsyms()
+        if ret is None:
+            return None
+        _kallsyms, kmap = ret
+        votes = {}
+        for name, addrs in kmap.items():
+            if not name.startswith("__cfi_"):
+                continue
+            func = kmap.get(name[len("__cfi_"):])
+            if not func:
+                continue
+            off = func[0] - addrs[0]
+            if 0 < off <= 64:
+                votes[off] = votes.get(off, 0) + 1
+        if not votes:
+            return None
+        return max(votes, key=votes.get)
+
+    def read_preambles(self, addrs, size=12, gap=0x1000):
+        """Read `size` bytes at each address with few bulk reads; return {addr: bytes}."""
+        result = {}
+        addrs = sorted(set(addrs))
+        i = 0
+        while i < len(addrs):
+            j = i
+            while (j + 1 < len(addrs)
+                   and addrs[j + 1] - addrs[j] <= gap
+                   and addrs[j + 1] + size - addrs[i] <= self.MAX_PREAMBLE_BULK):
+                j += 1
+            start = addrs[i]
+            buf = read_memory(start, addrs[j] + size - start, safe=True)
+            for k in range(i, j + 1):
+                if buf is not None:
+                    off = addrs[k] - start
+                    result[addrs[k]] = buf[off:off + size]
+                else:
+                    result[addrs[k]] = read_memory(addrs[k], size, safe=True)
+            i = j + 1
+        return result
+
+    def collect_hashes(self):
+        """Return {hash: [func name, ...]} over every `__cfi_` preamble (names sorted)."""
+        ret = Ksym.get_kallsyms()
+        if ret is None:
+            return {}
+        kallsyms, _kmap = ret
+        cfi = [(addr, name[len("__cfi_"):]) for addr, name, _typ in kallsyms if name.startswith("__cfi_")]
+        bufs = self.read_preambles([addr for addr, _name in cfi])
+        hashes = {}
+        for addr, name in cfi:
+            h, _mode = self.decode_bytes(bufs.get(addr))
+            if h is None:
+                continue
+            hashes.setdefault(h, []).append(name)
+        for names in hashes.values():
+            names.sort()
+        return hashes
+
+    def hash_of_func(self, func_addr, offset):
+        """Return (hash, mode) for the function entry `func_addr`, or (None, reason)."""
+        return self.decode_bytes(read_memory(func_addr - offset, 12, safe=True))
+
+    def resolve_location(self, text):
+        """Return the function entry address for an address expression or a kallsyms name."""
+        try:
+            return AddressUtil.normalize_address(AddressUtil.parse_address(text))
+        except (ValueError, gdb.error):
+            return Ksym.get_addr(text)
+
+
+class KernelLayoutReader:
+    """The memory readers shared by the resolvers that find a layout from the invariants of the objects in memory,
+    e.g. KernelCgroup and KernelBinder."""
+
+    @staticmethod
+    def read_words(address, size):
+        """Return the words at `address`, where the readable part is used if the end is not readable."""
+        while size >= runtime.current_arch.ptrsize:
+            data = read_memory(address, size, safe=True)
+            if data is not None:
+                return slice_unpack(data, runtime.current_arch.ptrsize)
+            # keep a multiple of the word, e.g. 0x140 -> 0xa0 -> 0x50 -> 0x28 -> 0x10
+            size = (size // 2) & ~(runtime.current_arch.ptrsize - 1)
+        return None
+
+    @staticmethod
+    def read_list(head, limit=0x1000):
+        """Return the nodes linked from the list_head at `head`, or None if it is broken or too long."""
+        nodes = []
+        lh = KernelListHead(head)
+        for node in lh.iter_entries():
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(node) or len(nodes) >= limit:
+                return None
+            nodes.append(node)
+        if lh.broken:
+            return None
+        return nodes
+
+
+class KernelTaskFileScanner(KernelLayoutReader):
+    """The common part of the resolvers that find a kernel object (the "context") from file->private_data of the
+    open files of the tasks, e.g. io_uring and userfaultfd.
+
+    A subclass defines:
+        TASK_OPTIONS                  # the options of KernelTask.initialize() for the fd scan
+        validate_context(ctx)         # -> the score of an aligned, valid address as the context (0 if it is not)
+        get_kpath()                   # -> the VFS resolver, or None (optional)
+        file_private_data(file)       # -> file->private_data from the debug information, or None (optional)
+        check_task_command(command)   # -> False if the task resolver lacks what the fd scan needs (optional)
+    and sets `self.meta = []` and `self.task_command = False` in initialize().
+    """
+
+    # the options of KernelTask.initialize() for the fd scan
+    TASK_OPTIONS = {"files": True}
+
+    def get_task_command(self):
+        """Return the task resolver initialized with TASK_OPTIONS, or None. It is resolved on first use,
+        so a context given by ADDRESS does not depend on the task layout."""
+        if self.task_command is False:
+            self.task_command = Kernel.task()
+            task_ready = self.task_command.initialize(**self.TASK_OPTIONS)
+            self.meta.extend(self.task_command.meta)
+            if not task_ready:
+                self.task_command = None
+            if self.task_command is not None and not self.check_task_command(self.task_command):
+                self.task_command = None
+        return self.task_command
+
+    def check_task_command(self, command):
+        """Return False (and record the reason in the meta) if `command` lacks what the fd scan needs."""
+        return True
+
+    def get_kpath(self):
+        """Return the VFS resolver of the task resolver, or None."""
+        command = self.get_task_command()
+        if command is None or not command.enabled["files"]:
+            return None
+        return command.kpath
+
+    @staticmethod
+    def is_anon_inode_path(path, name):
+        """Return True if `path` is the anon_inode file of `name`, e.g. "anon_inode:[eventpoll]" for "eventpoll"."""
+        return path == "[{:s}]".format(name) or path.endswith(":[{:s}]".format(name))
+
+    def path_for_file(self, file):
+        """Return the path of `file`, or "" if it is unavailable."""
+        if not is_valid_addr(file):
+            return ""
+        kpath = self.get_kpath()
+        if kpath is None:
+            return ""
+        try:
+            return kpath.get_file_path(file)
+        except (gdb.MemoryError, OverflowError, RuntimeError):
+            return ""
+
+    def context_score(self, ctx):
+        """Return how well `ctx` is validated as the context (0 if it is not)."""
+        if not is_valid_addr(ctx) or ctx & (runtime.current_arch.ptrsize - 1):
+            return 0
+        return self.validate_context(ctx)
+
+    def validate_context(self, ctx):
+        """Return the score of `ctx`, which is an aligned and valid address, as the context (0 if it is not)."""
+        raise NotImplementedError
+
+    def file_private_data(self, file):
+        """Return file->private_data from the debug information, or None."""
+        return GefUtil.field_int(GefUtil.typed_struct(file, "struct file"), "private_data")
+
+    def context_from_file(self, file):
+        """Return (the context of `file`, how it was found), or (None, None)."""
+        ctx = self.file_private_data(file)
+        if ctx is not None and self.context_score(ctx):
+            return ctx, "debug information"
+
+        # struct file is randomized in old kernels and was reordered in v6.5/v7.0.
+        # Restrict the fallback to a known fd of the subsystem, then validate the target as its context.
+        # The window can reach the next file object, so the smallest offset of the best score is file's own member
+        best = None
+        for index, pointer in enumerate(self.read_words(file, 0x200) or []):
+            # the context is another object; an empty list in the file (e.g., f_pos_lock.wait_list) points into itself
+            if file <= pointer < file + 0x200:
+                continue
+            score = self.context_score(pointer)
+            if score and (best is None or score > best[0]):
+                best = (score, index, pointer)
+        if best is None:
+            return None, None
+        _, index, ctx = best
+        return ctx, "validated file member +{:#x}".format(index * runtime.current_arch.ptrsize)
