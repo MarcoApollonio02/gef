@@ -32,6 +32,7 @@ from gef.core.color import Color, err, gef_print, info, warn
 from gef.core.config import Config
 from gef.core.display import ProgressBar
 from gef.core.elf import Elf
+from gef.core.http import http_get
 from gef.core.memory import (is_ascii_string, is_double_link_list, is_valid_addr, is_valid_addr_addr, p16, p32,
                               p64, read_cstring_from_memory, read_int8_from_memory, read_int16_from_memory,
                               read_int32_from_memory, read_int64_from_memory, read_int_from_memory, read_memory,
@@ -39,9 +40,9 @@ from gef.core.memory import (is_ascii_string, is_double_link_list, is_valid_addr
 from gef.core.pagewalk import KernelAddressHeuristicFinder, KernelAddressHeuristicFinderUtil, PageMap
 from gef.core.process import (LinuxSignal, Pid, ProcessMap, get_pagesize, get_pagesize_mask_high,
                               get_pagesize_mask_low, is_32bit, is_64bit, is_alive, is_alpha, is_arm, is_arm32,
-                              is_arm64, is_in_kernel, is_in_secure, is_kdb, is_kgdb, is_loongarch64,
-                              is_microblaze, is_mips, is_mips32, is_mips64, is_ppc, is_ppc32, is_ppc64, is_qemu_system, is_riscv,
-                              is_riscv32, is_riscv64, is_s390x, is_sparc32, is_vmware, is_x86, is_x86_32,
+                              is_arm64, is_hppa32, is_in_kernel, is_in_secure, is_kdb, is_kgdb, is_loongarch64,
+                              is_m68k, is_microblaze, is_mips, is_mips32, is_mips64, is_ppc, is_ppc32, is_ppc64, is_qemu_system, is_riscv,
+                              is_riscv32, is_riscv64, is_s390x, is_sparc, is_sparc32, is_vmware, is_x86, is_x86_32,
                               is_x86_64)
 from gef.core.qemu import QemuMonitor
 from gef.core.unicorn import UnicornEmulator
@@ -10351,6 +10352,3423 @@ class KernelBuddy:
         return {"index": i, "order": order, "size": size, "mtype": mtype, "mtype_name": mtype_str, "entries": entries}
 
 
+class KernelBlockDevice:
+    """Resolve the block devices (`struct block_device`) and the disks (`struct gendisk`) they belong to."""
+
+    BLOCK_EXT_MAJOR = 259
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        # the lines shown even without --meta
+        self.errors = []
+        return
+
+    def initialize(self):
+        self.meta = []
+        self.errors = []
+        if Kernel.version() is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        return True
+
+    def initialize_dwarf(self):
+        """Resolve the layout from the debug information. Return True if struct block_device is available."""
+        offsetof = GefUtil.offsetof
+        self.offset_bd_dev = offsetof("block_device", "bd_dev")
+        self.offset_bd_disk = offsetof("block_device", "bd_disk")
+        gendisk = [offsetof("gendisk", m) for m in ("major", "first_minor", "minors", "disk_name")]
+        if self.offset_bd_dev is None or self.offset_bd_disk is None or None in gendisk:
+            return False
+        self.offset_gendisk = gendisk
+
+        self.partno_kind = None
+        self.offset_bd_partno = offsetof("block_device", "bd_partno")
+        if self.offset_bd_partno is not None:
+            self.partno_kind = "u8"
+        else:
+            self.offset_bd_partno = offsetof("block_device", "__bd_flags")
+            if self.offset_bd_partno is not None:
+                self.partno_kind = "flags"
+            else:
+                self.offset_bd_part = offsetof("block_device", "bd_part")
+                self.offset_hd_partno = offsetof("hd_struct", "partno")
+                if self.offset_bd_part is not None and self.offset_hd_partno is not None:
+                    self.partno_kind = "part"
+
+        self.meta.append(("info", "layout source: debug information"))
+        self.meta.append(("info", "offsetof(block_device, bd_dev): {:#x}".format(self.offset_bd_dev)))
+        self.meta.append(("info", "offsetof(block_device, bd_disk): {:#x}".format(self.offset_bd_disk)))
+        self.meta.append(("info", "offsetof(gendisk, disk_name): {:#x}".format(self.offset_gendisk[3])))
+        return True
+
+    def get_bdev_list_from_inodes(self):
+        """Walk blockdev_superblock->s_inodes. Each inode is embedded in struct bdev_inode with its block_device."""
+        offsetof = GefUtil.offsetof
+        offset_vfs_inode = offsetof("bdev_inode", "vfs_inode")
+        offset_s_inodes = offsetof("super_block", "s_inodes")
+        offset_s_type = offsetof("super_block", "s_type")
+        offset_i_sb_list = offsetof("inode", "i_sb_list")
+        if None in (offset_vfs_inode, offset_s_inodes, offset_s_type, offset_i_sb_list):
+            return None
+
+        blockdev_superblock = Ksym.get_addr("blockdev_superblock")
+        if blockdev_superblock is None:
+            blockdev_superblock = Symbol.resolve_address("blockdev_superblock")
+        if blockdev_superblock is None:
+            return None
+        sb = read_int_from_memory(blockdev_superblock, safe=True)
+        if not is_valid_addr(sb):
+            return None
+        # the address from the debug information is not relocated by KASLR, so check what it points to
+        fst = read_int_from_memory(sb + offset_s_type, safe=True)
+        if not is_valid_addr(fst) or read_cstring_from_memory(read_int_from_memory(fst), safe=True) != "bdev":
+            return None
+        self.meta.append(("info", "blockdev_superblock: {:#x}".format(blockdev_superblock)))
+        self.meta.append(("info", "offsetof(bdev_inode, vfs_inode): {:#x}".format(offset_vfs_inode)))
+
+        head = sb + offset_s_inodes
+        bdevs = []
+        seen = set()
+        current = read_int_from_memory(head)
+        while current != head:
+            if current in seen or not is_valid_addr(current):
+                self.meta.append(("warn", "Stopped at broken s_inodes list: {:#x}".format(current)))
+                break
+            seen.add(current)
+            bdevs.append(current - offset_i_sb_list - offset_vfs_inode)
+            current = read_int_from_memory(current)
+        return bdevs
+
+    def get_bdev_list(self):
+        allocator, caches = Kernel.get_slab_caches(["bdev_cache"])
+        if allocator not in ["SLUB", "SLUB_TINY", "SLAB"]:
+            self.errors.append(("err", "Unsupported: SLOB, Unknown allocator"))
+            return None
+
+        # the in-use objects of the slab pages, in the order that `slub-dump -vv` and the others show
+        layouts = []
+        for cache in caches or []:
+            if allocator == "SLUB":
+                for page, freelist_fastpath in KernelSlub.get_cache_pages(cache):
+                    # a NULL page of a cpu (readable on s390x) is not parsed and has no virt_addr
+                    if page.get("virt_addr") is not None:
+                        freelist_sheaf = Kernel.slub().get_page_sheaf_objects(cache, page)
+                        layouts.append(KernelSlub.get_page_layout(cache, page, freelist_fastpath, freelist_sheaf))
+            elif allocator == "SLUB_TINY":
+                for page in KernelSlubTiny.get_cache_pages(cache):
+                    if is_valid_addr(page["address"]) and page["virt_addr"] is not None:
+                        layouts.append(KernelSlubTiny.get_page_layout(cache, page))
+            elif allocator == "SLAB":
+                for page in KernelSlab.get_cache_pages(cache):
+                    if is_valid_addr(page["address"]):
+                        layouts.append(KernelSlab.get_page_layout(cache, page))
+        return [chunk for layout in layouts for _, chunk, state, _ in layout if state == "in-use"]
+
+    def get_mounted_bdev_candidates(self):
+        """Get bdevs which the slab allocator lists cannot reach, as [(bdev, s_dev), ...] not yet verified.
+
+        struct super_block {
+            ...
+            struct block_device *s_bdev;
+            struct bdev_handle *s_bdev_handle; // v6.6.47~v6.8
+            struct file *s_bdev_file; // v6.9~
+            struct backing_dev_info *s_bdi;
+            struct mtd_info *s_mtd;
+            struct hlist_node s_instances;
+            ...
+        };
+        """
+        kversion = Kernel.version()
+        if kversion < "3.3":
+            return []
+        kfs = Kernel.file_system()
+        try:
+            ret = kfs.initialize()
+        except gdb.MemoryError:
+            ret = None
+        if not ret:
+            self.meta.append(("warn", "Could not resolve super_block; mounted block devices are not supplemented"))
+            return []
+
+        ptrsize = runtime.current_arch.ptrsize
+        if kversion < "6.6.47":
+            distances = (3, 4)
+        else:
+            distances = (4, 3)
+        candidates = []
+        seen = set()
+        fst = read_int_from_memory(kfs.file_systems)
+        if fst:
+            fst -= kfs.offset_hlist_node
+        while fst and fst not in seen and is_valid_addr(fst):
+            seen.add(fst)
+            s_instances = read_int_from_memory(fst + kfs.offset_fs_supers)
+            while s_instances and s_instances not in seen and is_valid_addr(s_instances):
+                seen.add(s_instances)
+                s_dev = read_int32_from_memory(s_instances - kfs.offset_s_instances + kfs.offset_s_dev)
+                if KernelDevice.split_devt(s_dev)[0]:
+                    for distance in distances:
+                        bdev = read_int_from_memory(s_instances - ptrsize * distance)
+                        if is_valid_addr(bdev):
+                            candidates.append((bdev, s_dev))
+                s_instances = read_int_from_memory(s_instances)
+            fst = read_int_from_memory(fst + kfs.offset_link)
+            if fst:
+                fst -= kfs.offset_hlist_node
+        return candidates
+
+    def read_gendisk(self, gendisk):
+        """Return (major, first_minor, minors, disk_name) if `gendisk` looks like struct gendisk."""
+        if gendisk in self.gendisk_cache:
+            return self.gendisk_cache[gendisk]
+        self.gendisk_cache[gendisk] = None
+        if not gendisk or not is_valid_addr(gendisk):
+            return None
+        offset_major, offset_first_minor, offset_minors, offset_disk_name = self.offset_gendisk
+        try:
+            major = read_int32_from_memory(gendisk + offset_major)
+            first_minor = read_int32_from_memory(gendisk + offset_first_minor)
+            minors = read_int32_from_memory(gendisk + offset_minors)
+            name = read_memory(gendisk + offset_disk_name, 32).split(b"\0")[0]
+        except gdb.MemoryError:
+            return None
+        if not (0 < major < 4096 and first_minor < (1 << 20) and minors <= (1 << 20)):
+            return None
+        if not (0 < len(name) < 32 and all(0x21 <= c < 0x7f for c in name)):
+            return None
+        self.gendisk_cache[gendisk] = (major, first_minor, minors, name.decode())
+        return self.gendisk_cache[gendisk]
+
+    def is_disk_of(self, gd, dev):
+        major, minor = KernelDevice.split_devt(dev)
+        if major == 0:
+            return False
+        if gd[0] == major and gd[1] <= minor < gd[1] + max(gd[2], 1):
+            return True
+        # partitions over the minors of the disk are numbered from BLOCK_EXT_MAJOR
+        return major == self.BLOCK_EXT_MAJOR
+
+    def resolve_layout(self, samples, devices=()):
+        """Resolve the offsets of bd_dev and bd_disk without the debug information.
+
+        [~v5.10]
+        struct block_device {
+            dev_t bd_dev;
+            ...
+            struct gendisk *bd_disk;     // set while opened
+            ...
+        };
+
+        [v5.11~]
+        struct block_device {
+            sector_t bd_start_sect;      // sector_t: u64
+            sector_t bd_nr_sectors;      // sector_t: u64, v5.16~
+            struct gendisk *bd_disk;     // v6.4~
+            struct request_queue *bd_queue;  // v6.4~
+            struct disk_stats __percpu *bd_stats;
+            unsigned long bd_stamp;
+            bool bd_read_only;           // ~v6.9
+            u8 bd_partno;                // v6.4~v6.9
+            bool bd_write_holder;        // v6.4~v6.9
+            bool bd_has_submit_bio;      // v6.4~v6.9
+            atomic_t __bd_flags;         // v6.10~, the lower 8 bits are the partition number
+            dev_t bd_dev;
+            ...
+            struct gendisk *bd_disk;     // ~v6.3
+            ...
+        };
+        """
+        kversion = Kernel.version()
+        ptrsize = runtime.current_arch.ptrsize
+        self.offset_gendisk = [0, 4, 8, 12]
+
+        # candidates of bd_dev in the order the version suggests. They are checked against bd_disk,
+        # so a layout backported to another version is also found.
+        offset_v64 = 8 * 2 + ptrsize * 4 + 4
+        layouts = [0, 8 * 1 + ptrsize * 2 + 4, 8 * 2 + ptrsize * 2 + 4, offset_v64]
+        if kversion < "5.11":
+            index = 0
+        elif kversion < "5.16":
+            index = 1
+        elif kversion < "6.4":
+            index = 2
+        else:
+            index = 3
+        layouts.insert(0, layouts.pop(index))
+
+        # bd_disk is searched as the pointer to a gendisk which covers bd_dev
+        scan_size = 0x800
+        unpack = GefUtil.get_unpack(ptrsize)
+        votes = {}
+        for bdev in samples[:32]:
+            data = read_memory(bdev, scan_size, safe=True)
+            if data is None:
+                continue
+            for offset_disk in range(0, scan_size, ptrsize):
+                gd = self.read_gendisk(unpack(data[offset_disk:offset_disk + ptrsize]))
+                if gd is None:
+                    continue
+                for offset_dev in layouts:
+                    if self.is_disk_of(gd, u32(data[offset_dev:offset_dev + 4])):
+                        votes[offset_dev, offset_disk] = votes.get((offset_dev, offset_disk), 0) + 1
+
+        if not votes and devices:
+            bdevs = self.get_bdev_samples_from_devices(devices)
+            if bdevs:
+                self.resolve_layout(bdevs + samples)
+                return [bdev for bdev in bdevs if self.get_disk_name(bdev, self.get_dev_num(bdev)[0])[0]]
+
+        if votes:
+            self.offset_bd_dev, self.offset_bd_disk = max(votes, key=lambda k: (votes[k], -layouts.index(k[0]), -k[1]))
+        else:
+            self.offset_bd_dev = layouts[0]
+            self.offset_bd_disk = None
+            if layouts[0] == offset_v64:
+                self.offset_bd_disk = 16
+
+        # the partition number is also needed for partitions over the minors of the disk
+        self.partno_kind = None
+        if self.offset_bd_dev == offset_v64:
+            if kversion < "6.10":
+                self.partno_kind, self.offset_bd_partno = "u8", self.offset_bd_dev - 3
+            else:
+                self.partno_kind, self.offset_bd_partno = "flags", self.offset_bd_dev - 4
+
+        self.meta.append(("info", "layout source: heuristic"))
+        self.meta.append(("info", "offsetof(block_device, bd_dev): {:#x}".format(self.offset_bd_dev)))
+        if self.offset_bd_disk is None:
+            self.meta.append(("warn", "Could not find offsetof(block_device, bd_disk)"))
+        else:
+            self.meta.append(("info", "offsetof(block_device, bd_disk): {:#x}".format(self.offset_bd_disk)))
+        return []
+
+    def get_partno(self, bdev, dev, gd):
+        major, minor = KernelDevice.split_devt(dev)
+        if gd[0] == major and gd[1] <= minor < gd[1] + max(gd[2], 1):
+            return minor - gd[1]
+        if self.partno_kind == "u8":
+            return read_int8_from_memory(bdev + self.offset_bd_partno, safe=True)
+        if self.partno_kind == "flags":
+            flags = read_int32_from_memory(bdev + self.offset_bd_partno, safe=True)
+            if flags is None:
+                return None
+            return flags & 0xff
+        if self.partno_kind == "part":
+            part = read_int_from_memory(bdev + self.offset_bd_part, safe=True)
+            if part and is_valid_addr(part):
+                return read_int32_from_memory(part + self.offset_hd_partno, safe=True)
+        return None
+
+    def get_disk_name(self, bdev, dev, gendisk=None):
+        """Return (gendisk, name) from bd_disk as the kernel names the block device, or (0, None)."""
+        if gendisk is None:
+            if self.offset_bd_disk is None:
+                return 0, None
+            gendisk = read_int_from_memory(bdev + self.offset_bd_disk, safe=True)
+        gd = self.read_gendisk(gendisk)
+        if gd is None or not self.is_disk_of(gd, dev):
+            return 0, None
+        partno = self.get_partno(bdev, dev, gd)
+        if partno is None:
+            return gendisk, None
+        name = gd[3]
+        if partno:
+            if name[-1].isdigit():
+                separator = "p"
+            else:
+                separator = ""
+            name = "{:s}{:s}{:d}".format(name, separator, partno)
+        return gendisk, "/dev/" + name
+
+    @staticmethod
+    def get_bdev_name(major, minor):
+        # https://www.kernel.org/doc/Documentation/admin-guide/devices.txt
+        # https://github.com/lrs-lang/lib/blob/master/src/dev/lib.rs
+        dev_name_list = {
+            0: "???",
+            4: "/dev/root",
+            7: "/dev/loop{:d}",
+            9: "/dev/md{:d}",
+            11: "/dev/scd{0:d} (sr{0:d})",
+            12: "/dev/dos_cd{:d}",
+            15: "/dev/sonycd",
+            16: "/dev/gscd",
+            17: "/dev/optcd",
+            18: "/dev/sjcd",
+            20: "/dev/hitcd",
+            23: "/dev/mcd",
+            24: "/dev/cdu535",
+            29: "/dev/aztcd",
+            30: "/dev/cm205cd",
+            32: "/dev/cm206cd",
+            35: "/dev/slram",
+            37: "/dev/z2ram",
+            41: "/dev/bpcd",
+            43: "/dev/nb{:d}",
+            46: "/dev/pcd{:d}",
+            47: "/dev/pf{:d}",
+            59: "/dev/pda{:d}",
+            92: "/dev/ppdd{:d}",
+            97: "/dev/pktcdvd",
+            99: "/dev/jsfd",
+            103: "/dev/audit",
+            115: "/dev/nwfs/v{:d}",
+            147: "/dev/drbd{:d}",
+            152: "/dev/etherd/{:d}",
+            199: "/dev/vx/dsk/*/*",
+            201: "/dev/vx/dmp/*/*",
+            258: "/dev/blockrom{:d}",
+        }
+
+        if major in dev_name_list:
+            return dev_name_list[major].format(minor)
+
+        def common_pattern(kind_sep, kind_max, devstr, sym_start="a"):
+            kind = minor // kind_sep
+            num = minor % kind_sep
+            if kind < kind_max:
+                dev = "/dev/{:s}{:s}".format(devstr, chr(ord(sym_start) + kind))
+                if num:
+                    dev = "{:s}{:d}".format(dev, num)
+                return dev
+            return "???"
+
+        def common_pattern_num_p(kind_sep, kind_max, devstr, kind_offset=0):
+            kind = minor // kind_sep
+            num = minor % kind_sep
+            if kind_max is None or kind < kind_max:
+                dev = "/dev/{:s}{:d}".format(devstr, kind + kind_offset)
+                if num:
+                    dev = "{:s}p{:d}".format(dev, num)
+                return dev
+            return "???"
+
+        def iterate_pattern(kind_sep, kind_max, dev_str, sym_start):
+
+            def gen():
+                cs = "abcdefghijklmnopqrstuvwxyz"
+                yield from cs
+                for c1 in cs:
+                    for c2 in cs:
+                        yield c1 + c2
+                return
+
+            name_list = list(gen())
+            kind = minor // kind_sep
+            num = minor % kind_sep
+            if kind < (kind_max or len(name_list)):
+                offset = name_list.index(sym_start)
+                dev = "/dev/{:s}{:s}".format(dev_str, name_list[offset + kind])
+                if num:
+                    dev = "{:s}{:d}".format(dev, num)
+                return dev
+            return "???"
+
+        if major == 1:
+            if 0 <= minor < 250:
+                return "/dev/ram{:d}".format(minor)
+            elif minor == 250:
+                return "/dev/initrd"
+        elif major == 2:
+            if 0 <= minor < 128:
+                num = minor % 4
+            elif 128 <= minor < 256:
+                num = 4 + minor % 4
+            else:
+                return "???"
+            fd_type = (minor % 128) & ~0b11
+            type_dic = {
+                0: "",
+                4: "d360",
+                8: "h1200",
+                12: "u360",
+                16: "u720",
+                20: "h360",
+                24: "h720",
+                28: "u1440",
+                32: "u2880",
+                36: "CompaQ",
+                40: "h1440",
+                44: "u1680",
+                48: "h410",
+                52: "u820",
+                56: "h1476",
+                60: "u1722",
+                64: "h420",
+                68: "u830",
+                72: "h1494",
+                76: "u1743",
+                80: "h880",
+                84: "u1040",
+                88: "u1120",
+                92: "h1600",
+                96: "u1760",
+                100: "u1920",
+                104: "u3200",
+                108: "u3520",
+                112: "u3840",
+                116: "u1840",
+                120: "u800",
+                124: "u1600",
+            }
+            if fd_type in type_dic:
+                return "/dev/fd{:d}{:s}".format(num, type_dic[fd_type])
+        elif major == 3:
+            return common_pattern(64, 2, "hd", sym_start="a")
+        elif major == 8:
+            return iterate_pattern(16, 16, "sd", sym_start="a")
+        elif major == 13:
+            return common_pattern(64, 4, "xd")
+        elif major == 14:
+            return common_pattern(64, 4, "dos_hd")
+        elif major == 19:
+            if 0 <= minor < 8:
+                return "/dev/double{:d}".format(minor)
+            elif 128 <= minor < 136:
+                return "/dev/cdouble{:d}".format(minor - 128)
+        elif major == 21:
+            return common_pattern(64, 2, "mfm")
+        elif major == 22:
+            return common_pattern(64, 2, "hd", sym_start="c")
+        elif 25 <= major < 28:
+            if 0 <= minor < 4:
+                return "/dev/sbpcd{:d}".format(minor + (major - 25) * 4)
+        elif major == 28: # 28 are duplicates
+            if is_m68k():
+                return common_pattern(16, 16, "ad")
+            else:
+                if 0 <= minor < 4:
+                    return "/dev/sbpcd{:d}".format(minor + (major - 25) * 4)
+        elif major == 31:
+            if 0 <= minor < 8:
+                return "/dev/rom{:d}".format(minor)
+            elif 8 <= minor < 16:
+                return "/dev/rrom{:d}".format(minor - 8)
+            elif 16 <= minor < 24:
+                return "/dev/flash{:d}".format(minor - 16)
+            elif 24 <= minor < 32:
+                return "/dev/rflash{:d}".format(minor - 24)
+        elif 33 <= major < 35:
+            return common_pattern(64, 2, "hd", sym_start=["e", "g"][major - 33])
+        elif major == 36:
+            return common_pattern(64, 4, "ed")
+        elif major == 40:
+            if minor == 0:
+                return "/dev/eza"
+            elif 1 <= minor < 64:
+                return "/dev/eza{:d}".format(minor)
+        elif major == 44:
+            return common_pattern(16, 16, "ftl")
+        elif major == 45:
+            return common_pattern(16, 4, "pd")
+        elif 48 <= major < 56:
+            return common_pattern_num_p(8, 32, "rd/c{:d}d".format(major - 48))
+        elif 56 <= major < 58:
+            return common_pattern(64, 2, "hd", sym_start=["i", "k"][major - 56])
+        elif major == 64:
+            if minor == 0:
+                return "/dev/scramdisk/master"
+            elif 1 <= minor:
+                return "/dev/scramdisk/{:d}".format(minor)
+        elif 65 <= major < 72:
+            return iterate_pattern(16, 16, "sd", sym_start=["q", "ag", "aw", "bm", "cc", "cs", "di"][major - 65])
+        elif 72 <= major < 80:
+            return common_pattern_num_p(16, 16, "ida/c{:d}d".format(major - 72))
+        elif 80 <= major < 88:
+            return iterate_pattern(16, 16, "i2o/hd", sym_start=["a", "q", "ag", "aw", "bm", "cc", "cs", "di"][major - 80])
+        elif 88 <= major < 92:
+            return common_pattern(64, 2, "hd", sym_start=["m", "o", "q", "s"][major - 88])
+        elif major == 93:
+            return common_pattern(16, 16, "nftl")
+        elif major == 94:
+            return common_pattern(4, 26, "dasd")
+        elif major == 96:
+            return common_pattern(16, 16, "inftl")
+        elif major == 98:
+            return common_pattern(16, 26, "ubd")
+        elif major == 101:
+            return common_pattern_num_p(16, 16, "amiraid/ar")
+        elif major == 102:
+            return common_pattern(16, 16, "cbd/")
+        elif 104 <= major < 112:
+            return common_pattern_num_p(16, 16, "cciss/c{:d}d".format(major - 104))
+        elif major == 112:
+            return iterate_pattern(8, 64, "iseries/vd", sym_start="a")
+        elif major == 113:
+            return iterate_pattern(1, None, "iseries/vcd", sym_start="a")
+        elif major == 114:
+            return common_pattern_num_p(16, 16, "ataraid/d")
+        elif major == 116:
+            return common_pattern_num_p(16, 16, "umem/d")
+        elif major == 117:
+            if minor == 0:
+                return "/dev/evms/block_device"
+            elif 1 <= minor < 128:
+                return "/dev/evms/legacyname{:d}".format(minor)
+            elif 128 <= minor < 256:
+                return "/dev/evms/EVMSname{:d}".format(256 - minor)
+        elif 128 <= major < 136:
+            return iterate_pattern(16, 16, "sd", sym_start=["dy", "eo", "fe", "fu", "gk", "ha", "hq", "ig"][major - 128])
+        elif 136 <= major < 144:
+            return common_pattern_num_p(16, 16, "rd/c{:d}d".format(major - 136 + 8))
+        elif major == 153:
+            return common_pattern_num_p(16, 16, "emd/")
+        elif 160 <= major < 162:
+            return common_pattern_num_p(32, 8, "carmel/", kind_offset=(major - 160) * 8) # codespell:ignore
+        elif major == 179:
+            return common_pattern_num_p(8, None, "mmcblk")
+        elif major == 180:
+            return common_pattern(8, 26, "ub")
+        elif major == 202:
+            return common_pattern(16, 16, "xvd")
+        elif 240 <= major < 255: # LOCAL/EXPERIMENTAL USE, but maybe this is virtio when qemu-system
+            return common_pattern(16, 16, "vd")
+        elif major == 256:
+            return common_pattern(16, 16, "rfd")
+        elif major == 257:
+            return common_pattern(8, 8, "ssfdc")
+        return "???"
+
+    def get_dev_num(self, bdev):
+        dev = read_int32_from_memory(bdev + self.offset_bd_dev, safe=True)
+        if dev is None:
+            return 0, 0, 0
+        major, minor = KernelDevice.split_devt(dev)
+        return dev, major, minor
+
+    def get_bdevs(self):
+        """Return the list of the block devices found, which is empty if none is found (never None)."""
+        self.gendisk_cache = {}
+        self.device_names = {}
+
+        dwarf = self.initialize_dwarf()
+        if dwarf:
+            bdevs = self.get_bdev_list_from_inodes()
+            if bdevs is not None:
+                self.meta.append(("info", "bdev source: blockdev_superblock->s_inodes"))
+                return bdevs
+
+        self.meta.append(("info", "bdev source: bdev_cache and mounted filesystems"))
+        bdevs = self.get_bdev_list() or []
+        candidates = self.get_mounted_bdev_candidates()
+        devices = []
+        if Kernel.version() >= "5.11":
+            kdev = KernelDevice()
+            if kdev.initialize():
+                devices = kdev.devices
+            else:
+                # the devices only supplement the others, so their errors are demoted to warnings
+                self.meta.extend(("warn" if level == "err" else level, line) for level, line in kdev.meta)
+        samples = bdevs + [bdev for bdev, _ in candidates]
+        if not dwarf:
+            bdevs.extend(self.resolve_layout(samples, devices))
+
+        # the candidates next to s_bdev are verified with s_dev and bd_disk
+        for bdev, s_dev in candidates:
+            if self.get_dev_num(bdev)[0] != s_dev:
+                continue
+            if self.offset_bd_disk is not None and self.get_disk_name(bdev, s_dev)[0] == 0:
+                continue
+            bdevs.append(bdev)
+
+        bdevs.extend(self.get_bdev_list_from_devices(bdevs, devices))
+        bdevs.extend(self.get_bdev_list_from_bd_inode(bdevs))
+        return bdevs
+
+    def get_bdev_samples_from_devices(self, devices):
+        """Find whole-disk bdevs through the reciprocal bd_disk and gendisk->part0 pointers."""
+        ptrsize = runtime.current_arch.ptrsize
+        samples = set()
+        for device, name, devt, class_name in devices:
+            if class_name != "block":
+                continue
+            for offset in range(-0x800, 0x800, ptrsize):
+                disk = read_int_from_memory(device + offset, safe=True)
+                gd = self.read_gendisk(disk)
+                if gd is None or gd[3] != name or not self.is_disk_of(gd, devt):
+                    continue
+                for part_offset in range(0x30, 0x100, ptrsize):
+                    bdev = read_int_from_memory(disk + part_offset, safe=True)
+                    if bdev and 0 < device - bdev < 0x800 and read_int64_from_memory(bdev, safe=True) == 0:
+                        samples.add(bdev)
+                if samples:
+                    break
+        if samples:
+            self.meta.append(("info", "bdev samples: devices_kset and gendisk->part0"))
+        return list(samples)
+
+    def get_bdev_list_from_bd_inode(self, samples):
+        """Get the bdevs in full slabs before v5.11, which the slab dump cannot reach.
+        Every inode of bdev_inode is on blockdev_superblock->s_inodes, and bdev->bd_inode points to the inode
+        of itself. So the offset of inode->i_sb_list is measured with a known bdev, then the list is walked.
+
+        [~v5.10]
+        struct block_device {
+            dev_t bd_dev;
+            int bd_openers;
+            struct inode *bd_inode;
+            ...
+        };
+
+        struct bdev_inode {
+            struct block_device bdev;
+            struct inode vfs_inode;
+        };
+        """
+        if Kernel.version() >= "5.11" or self.offset_bd_dev != 0:
+            return []
+        ptrsize = runtime.current_arch.ptrsize
+        offset_bd_inode = 8
+
+        def walk(start, offset_i_sb_list, offset_vfs_inode):
+            # the list is circular through the list head in the super_block. The root inode of the bdev
+            # pseudo filesystem is also on it, and they are the only non-bdev nodes.
+            bdevs = []
+            others = 0
+            seen = {start}
+            current = read_int_from_memory(start, safe=True)
+            while current != start:
+                if current in seen or not current or not is_valid_addr(current):
+                    return None
+                seen.add(current)
+                inode = current - offset_i_sb_list
+                bdev = inode - offset_vfs_inode
+                if read_int_from_memory(bdev + offset_bd_inode, safe=True) == inode:
+                    bdevs.append(bdev)
+                else:
+                    others += 1
+                current = read_int_from_memory(current, safe=True)
+            if others > 2 or not bdevs:
+                return None
+            return bdevs
+
+        for sample in set(samples):
+            inode = read_int_from_memory(sample + offset_bd_inode, safe=True)
+            if not inode or not (0 < inode - sample < 0x1000) or not is_valid_addr(inode):
+                continue
+            offset_vfs_inode = inode - sample
+            # other lists such as i_io_list may link a part of them, so the longest one is taken
+            best = None
+            for offset in range(0, 0x200, ptrsize):
+                bdevs = walk(inode + offset, offset, offset_vfs_inode)
+                if bdevs is not None and (best is None or len(bdevs) > len(best[1])):
+                    best = (offset, bdevs)
+            if best:
+                self.meta.append(("info", "offsetof(inode, i_sb_list): {:#x}".format(best[0])))
+                return best[1]
+        return []
+
+    def get_bdev_list_from_devices(self, samples, devices):
+        """Get the bdevs in full slabs, which the slab dump cannot reach.
+        Since v5.11, struct block_device embeds bd_device, which is in devices_kset as a device of the "block" class.
+        Its offset is measured with the bdevs already found."""
+        if Kernel.version() < "5.11" or not samples:
+            return []
+        block_devices = {}
+        for device, _, devt, class_name in devices:
+            if class_name == "block":
+                block_devices.setdefault(devt, []).append(device)
+
+        deltas = {}
+        for bdev in set(samples):
+            for device in block_devices.get(self.get_dev_num(bdev)[0], []):
+                deltas[device - bdev] = deltas.get(device - bdev, 0) + 1
+        if not deltas:
+            self.meta.append(("warn", "Could not find offsetof(block_device, bd_device)"))
+            return []
+        delta = max(deltas, key=deltas.get)
+        self.meta.append(("info", "offsetof(block_device, bd_device): {:#x}".format(delta)))
+
+        bdevs = []
+        for devt, nodes in block_devices.items():
+            for device in nodes:
+                if self.get_dev_num(device - delta)[0] == devt:
+                    bdevs.append(device - delta)
+        # the kobject of bd_device is named as the kernel names the block device
+        self.device_names = {device - delta: name for device, name, devt, class_name in devices if class_name == "block"}
+        return bdevs
+
+    def get_bdev_infos(self, bdevs):
+        """Return [[major, minor, bdev, gendisk, name], ...] of `bdevs`, ignoring the bdevs whose major is 0."""
+        bdevs_with_info = []
+        for bdev in set(bdevs):
+            dev, major, minor = self.get_dev_num(bdev)
+            if major == 0:
+                continue
+            gendisk, name = self.get_disk_name(bdev, dev)
+            bdevs_with_info.append([major, minor, bdev, gendisk, name])
+
+        # bd_disk may be unset (e.g., a partition not opened before v5.11), but a disk that another
+        # block device refers to also covers it
+        gendisks = {gendisk: self.read_gendisk(gendisk) for _, _, _, gendisk, _ in bdevs_with_info if gendisk}
+        for entry in bdevs_with_info:
+            major, minor, bdev, gendisk, name = entry
+            if name is None:
+                for gendisk, gd in gendisks.items():
+                    if gd[0] == major and gd[1] <= minor < gd[1] + max(gd[2], 1):
+                        entry[3:] = self.get_disk_name(bdev, major << 20 | minor, gendisk)
+                        break
+            if entry[4] is None and bdev in self.device_names:
+                entry[4] = "/dev/" + self.device_names[bdev]
+            if entry[4] is None:
+                entry[4] = KernelBlockDevice.get_bdev_name(major, minor) + " (guessed)"
+        return bdevs_with_info
+
+class KernelCharDevice:
+    """Resolve the character devices registered in chrdevs[] and cdev_map, and the cdev serving each device node."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def initialize(self):
+        self.meta = []
+        return True
+
+    def pop_meta(self):
+        """Return the meta lines recorded since the last call and forget them, so that each step shows its own."""
+        meta, self.meta = self.meta, []
+        return meta
+
+    @staticmethod
+    def guess_cdev_path(major, minor):
+        """Guess a device path from the static major/minor allocation table."""
+        # https://www.kernel.org/doc/Documentation/admin-guide/devices.txt
+        # https://github.com/lrs-lang/lib/blob/master/src/dev/lib.rs
+        dev_name_list = {
+            (1, 0): "/dev/mem", # Undocumented, but it seems to be used
+            (1, 1): "/dev/mem",
+            (1, 2): "/dev/kmem",
+            (1, 3): "/dev/null",
+            (1, 4): "/dev/port",
+            (1, 5): "/dev/zero",
+            (1, 6): "/dev/core",
+            (1, 7): "/dev/full",
+            (1, 8): "/dev/random",
+            (1, 9): "/dev/urandom",
+            (1, 10): "/dev/aio",
+            (1, 11): "/dev/kmsg",
+            (1, 12): "/dev/oldmem",
+            (5, 0): "/dev/tty",
+            (5, 1): "/dev/console",
+            (5, 2): "/dev/ptmx",
+            (5, 3): "/dev/ttyprintk",
+            (10, 0): "/dev/logibm",
+            (10, 1): "/dev/psaux",
+            (10, 2): "/dev/inportbm",
+            (10, 3): "/dev/atibm",
+            #(10, 4): "/dev/jbm", # duplicates
+            (10, 4): "/dev/amigamouse",
+            (10, 5): "/dev/atarimouse",
+            (10, 6): "/dev/sunmouse",
+            (10, 7): "/dev/amigamouse1",
+            (10, 8): "/dev/smouse",
+            (10, 9): "/dev/pc110pad",
+            (10, 10): "/dev/adbmouse",
+            (10, 11): "/dev/vrtpanel",
+            (10, 13): "/dev/vpcmouse",
+            (10, 14): "/dev/touchscreen/ucb1x00",
+            (10, 15): "/dev/touchscreen/mk712",
+            (10, 128): "/dev/beep",
+            (10, 130): "/dev/watchdog",
+            (10, 131): "/dev/temperature",
+            (10, 132): "/dev/hwtrap",
+            (10, 133): "/dev/exttrp",
+            (10, 134): "/dev/apm_bios",
+            (10, 135): "/dev/rtc",
+            (10, 137): "/dev/vhci",
+            (10, 139): "/dev/openprom",
+            (10, 140): "/dev/relay8",
+            (10, 141): "/dev/relay16",
+            (10, 143): "/dev/pciconf",
+            (10, 144): "/dev/nvram",
+            (10, 145): "/dev/hfmodem",
+            (10, 146): "/dev/graphics",
+            (10, 147): "/dev/opengl",
+            (10, 148): "/dev/gfx",
+            (10, 149): "/dev/input/mouse",
+            (10, 150): "/dev/input/keyboard",
+            (10, 151): "/dev/led",
+            (10, 152): "/dev/kpoll",
+            (10, 153): "/dev/mergemem",
+            (10, 154): "/dev/pmu",
+            (10, 156): "/dev/lcd",
+            (10, 157): "/dev/ac",
+            (10, 158): "/dev/nwbutton",
+            (10, 159): "/dev/nwdebug",
+            (10, 160): "/dev/nwflash",
+            (10, 161): "/dev/userdma",
+            (10, 162): "/dev/smbus",
+            (10, 163): "/dev/lik", # codespell:ignore
+            (10, 164): "/dev/ipmo",
+            (10, 165): "/dev/vmmon",
+            (10, 166): "/dev/i2o/ctl",
+            (10, 167): "/dev/specialix_sxctl",
+            (10, 168): "/dev/tcldrv",
+            (10, 169): "/dev/specialix_rioctl",
+            (10, 170): "/dev/thinkpad/thinkpad",
+            (10, 171): "/dev/srripc",
+            (10, 172): "/dev/usemaclone",
+            (10, 173): "/dev/ipmikcs",
+            (10, 174): "/dev/uctrl",
+            (10, 175): "/dev/agpgart",
+            (10, 176): "/dev/gtrsc",
+            (10, 177): "/dev/cbm",
+            (10, 178): "/dev/jsflash",
+            (10, 179): "/dev/xsvc",
+            (10, 180): "/dev/vrbuttons",
+            (10, 181): "/dev/toshiba",
+            (10, 182): "/dev/perfctr",
+            (10, 183): "/dev/hwrng",
+            (10, 184): "/dev/cpu/microcode",
+            (10, 186): "/dev/atomicps",
+            (10, 187): "/dev/irnet",
+            (10, 188): "/dev/smbusbios",
+            (10, 189): "/dev/ussp_ctl",
+            (10, 190): "/dev/crash",
+            (10, 191): "/dev/pcl181",
+            (10, 192): "/dev/nas_xbus",
+            (10, 193): "/dev/d7s",
+            (10, 194): "/dev/zkshim",
+            (10, 195): "/dev/elographics/e2201",
+            (10, 196): "/dev/vfio/vfio",
+            (10, 197): "/dev/pxa3xx-gcu",
+            (10, 198): "/dev/sexec",
+            (10, 199): "/dev/scanners/cuecat",
+            (10, 200): "/dev/net/tun",
+            (10, 201): "/dev/button/gulpb",
+            (10, 202): "/dev/emd/ctl",
+            (10, 203): "/dev/cuse",
+            (10, 204): "/dev/video/em8300",
+            (10, 205): "/dev/video/em8300_mv",
+            (10, 206): "/dev/video/em8300_ma",
+            (10, 207): "/dev/video/em8300_sp",
+            (10, 208): "/dev/compaq/cpqphpc",
+            (10, 209): "/dev/compaq/cpqrid",
+            (10, 210): "/dev/impi/bt",
+            (10, 211): "/dev/impi/smic",
+            (10, 212): "/dev/watchdogs/0",
+            (10, 213): "/dev/watchdogs/1",
+            (10, 214): "/dev/watchdogs/2",
+            (10, 215): "/dev/watchdogs/3",
+            (10, 216): "/dev/fujitsu/apanel",
+            (10, 217): "/dev/ni/natmotn",
+            (10, 218): "/dev/kchuid",
+            (10, 219): "/dev/modems/mwave",
+            (10, 220): "/dev/mptctl",
+            (10, 221): "/dev/mvista/hssdsi",
+            (10, 222): "/dev/mvista/hasi",
+            (10, 223): "/dev/input/uinput",
+            (10, 224): "/dev/tpm",
+            (10, 225): "/dev/pps",
+            (10, 226): "/dev/systrace",
+            (10, 227): "/dev/mcelog",
+            (10, 228): "/dev/hpet",
+            (10, 229): "/dev/fuse",
+            (10, 230): "/dev/midishare",
+            (10, 231): "/dev/snapshot",
+            (10, 232): "/dev/kvm",
+            (10, 233): "/dev/kmview",
+            (10, 234): "/dev/btrfs-control",
+            (10, 235): "/dev/autofs",
+            (10, 236): "/dev/mapper/control",
+            (10, 237): "/dev/loop-control",
+            (10, 238): "/dev/vhost-net",
+            (10, 239): "/dev/uhid",
+            (10, 240): "/dev/userio",
+            (10, 241): "/dev/vhost-vsock",
+            (10, 242): "/dev/rfkill",
+            (12, 2): "/dev/ntpqic11",
+            (12, 3): "/dev/tpqic11",
+            (12, 4): "/dev/ntpqic24",
+            (12, 5): "/dev/tpqic24",
+            (12, 6): "/dev/ntpqic120",
+            (12, 7): "/dev/tpqic120",
+            (12, 8): "/dev/ntpqic150",
+            (12, 9): "/dev/tpqic150",
+            (14, 0): "/dev/mixer",
+            (14, 1): "/dev/sequencer",
+            (14, 2): "/dev/midi00",
+            (14, 3): "/dev/dsp",
+            (14, 4): "/dev/audio",
+            (14, 7): "/dev/audioctl",
+            (14, 8): "/dev/sequencer2",
+            (14, 16): "/dev/mixer1",
+            (14, 17): "/dev/patmgr0",
+            (14, 18): "/dev/midi01",
+            (14, 19): "/dev/dsp1",
+            (14, 20): "/dev/audio1",
+            (14, 33): "/dev/patmgr1",
+            (14, 34): "/dev/midi02",
+            (14, 50): "/dev/midi03",
+            (30, 0): "/dev/socksys",
+            (30, 1): "/dev/spx",
+            (30, 32): "/dev/inet/ip",
+            (30, 33): "/dev/inet/icmp",
+            (30, 34): "/dev/inet/ggp",
+            (30, 35): "/dev/inet/ipip",
+            (30, 36): "/dev/inet/tcp",
+            (30, 37): "/dev/inet/egp",
+            (30, 38): "/dev/inet/pup",
+            (30, 39): "/dev/inet/udp",
+            (30, 40): "/dev/inet/idp",
+            (30, 41): "/dev/inet/rawip",
+            (31, 0): "/dev/mpu401data",
+            (31, 1): "/dev/mpu401stat",
+            (36, 0): "/dev/route",
+            (36, 1): "/dev/skip",
+            (36, 3): "/dev/fwmonitor",
+            (70, 0): "/dev/apscfg",
+            (70, 1): "/dev/apsauth",
+            (70, 2): "/dev/apslog",
+            (70, 3): "/dev/apsdbg",
+            (70, 64): "/dev/apsisdn",
+            (70, 65): "/dev/apsasync",
+            (70, 128): "/dev/apsmon",
+            (73, 0): "/dev/ip2ipl0",
+            (73, 1): "/dev/ip2stat0",
+            (73, 4): "/dev/ip2ipl1",
+            (73, 5): "/dev/ip2stat1",
+            (73, 8): "/dev/ip2ipl2",
+            (73, 9): "/dev/ip2stat2",
+            (73, 12): "/dev/ip2ipl3",
+            (73, 13): "/dev/ip2stat3",
+            (95, 0): "/dev/ipl",
+            (95, 1): "/dev/ipnat",
+            (95, 2): "/dev/ipstate",
+            (95, 3): "/dev/ipauth",
+            (152, 0): "/dev/etherd/ctl",
+            (152, 1): "/dev/etherd/err",
+            (152, 2): "/dev/etherd/raw",
+            (200, 0): "/dev/vx/config",
+            (200, 1): "/dev/vx/trace",
+            (200, 2): "/dev/vx/iod",
+            (200, 3): "/dev/vx/info",
+            (200, 4): "/dev/vx/task",
+            (200, 5): "/dev/vx/taskmon",
+            (207, 0): "/dev/cpqhealth/cpqw",
+            (207, 1): "/dev/cpqhealth/crom",
+            (207, 2): "/dev/cpqhealth/cdt",
+            (207, 3): "/dev/cpqhealth/cevt",
+            (207, 4): "/dev/cpqhealth/casr",
+            (207, 5): "/dev/cpqhealth/cecc",
+            (207, 6): "/dev/cpqhealth/cmca",
+            (207, 7): "/dev/cpqhealth/ccsm",
+            (207, 8): "/dev/cpqhealth/cnmi",
+            (207, 9): "/dev/cpqhealth/css",
+            (207, 10): "/dev/cpqhealth/cram",
+            (207, 11): "/dev/cpqhealth/cpci",
+        }
+        if (major, minor) in dev_name_list:
+            return dev_name_list[major, minor]
+
+        dev_name_list2 = {
+            0: "???",
+            6: "/dev/lp{:d}",
+            16: "/dev/gs4500",
+            17: "/dev/ttyH{:d}",
+            18: "/dev/cuh{:d}",
+            19: "/dev/ttyC{:d}",
+            20: "/dev/cub{:d}",
+            21: "/dev/sg{:d}",
+            22: "/dev/ttyD{:d}",
+            23: "/dev/cud{:d}",
+            24: "/dev/ttyE{:d}",
+            25: "/dev/cue{:d}",
+            26: "/dev/wvisfgrab",
+            29: "/dev/fb{:d}",
+            32: "/dev/ttyX{:d}",
+            33: "/dev/cux{:d}",
+            34: "/dev/scc{:d}",
+            38: "/dev/mlanai{:d}",
+            40: "/dev/mmetfgrab",
+            41: "/dev/yamm",
+            43: "/dev/ttyI{:d}",
+            44: "/dev/cui{:d}",
+            46: "/dev/ttyR{:d}",
+            47: "/dev/cur{:d}",
+            48: "/dev/ttyL{:d}",
+            49: "/dev/cul{:d}",
+            51: "/dev/bc{:d}",
+            52: "/dev/dcbri{:d}",
+            54: "/dev/holter{:d}",
+            55: "/dev/dsp56k",
+            56: "/dev/adb",
+            57: "/dev/ttyP{:d}",
+            58: "/dev/cup{:d}",
+            59: "/dev/firewall",
+            64: "/dev/enskip",
+            66: "/dev/yppcpci{:d}",
+            67: "/dev/cfs0",
+            69: "/dev/ma16",
+            71: "/dev/ttyF{:d}",
+            72: "/dev/cuf{:d}",
+            74: "/dev/SCI/{:d}",
+            75: "/dev/ttyW{:d}",
+            76: "/dev/cuw{:d}",
+            77: "/dev/qng",
+            78: "/dev/ttyM{:d}",
+            79: "/dev/cum{:d}",
+            80: "/dev/at200",
+            82: "/dev/winradio{:d}",
+            83: "/dev/mga_vid{:d}",
+            84: "/dev/ihcp{:d}",
+            86: "/dev/sch{:d}",
+            87: "/dev/controla{:d}",
+            88: "/dev/comx{:d}",
+            89: "/dev/i2c-{:d}",
+            91: "/dev/can{:d}",
+            94: "/dev/dcxx{:d}",
+            97: "/dev/pg{:d}",
+            98: "/dev/comedi{:d}",
+            99: "/dev/parport{:d}",
+            100: "/dev/phone{:d}",
+            102: "/dev/tlk{:d}",
+            103: "/dev/nnpfs{:d}",
+            105: "/dev/ttyV{:d}",
+            106: "/dev/cuv{:d}",
+            107: "/dev/3dfx",
+            108: "/dev/ppp",
+            110: "/dev/srnd{:d}",
+            111: "/dev/av{:d}",
+            112: "/dev/ttyM{:d}", # same 78
+            113: "/dev/cum{:d}", # same 79
+            119: "/dev/vnet{:d}",
+            136: "/dev/pts/{:d}",
+            137: "/dev/pts/{:d}",
+            138: "/dev/pts/{:d}",
+            139: "/dev/pts/{:d}",
+            140: "/dev/pts/{:d}",
+            141: "/dev/pts/{:d}",
+            142: "/dev/pts/{:d}",
+            143: "/dev/pts/{:d}",
+            144: "/dev/pppox{:d}",
+            146: "/dev/scramnet{:d}",
+            147: "/dev/aureal{:d}",
+            148: "/dev/ttyT{:d}",
+            149: "/dev/cut{:d}",
+            150: "/dev/rtf{:d}",
+            151: "/dev/dpti{:d}",
+            153: "/dev/spi{:d}",
+            154: "/dev/ttySR{:d}",
+            155: "/dev/cusr{:d}",
+            158: "/dev/gfax{:d}",
+            160: "/dev/gpib{:d}",
+            166: "/dev/ttyACM{:d}",
+            167: "/dev/cuacm{:d}",
+            168: "/dev/ecsa{:d}",
+            169: "/dev/ecsa8-{:d}",
+            170: "/dev/megarac{:d}",
+            174: "/dev/ttySI{:d}",
+            175: "/dev/cusi{:d}",
+            176: "/dev/nfastpci{:d}",
+            178: "/dev/clanvi{:d}",
+            179: "/dev/dvxirq{:d}",
+            181: "/dev/pcfclock{:d}",
+            182: "/dev/pethr{:d}",
+            183: "/dev/ss5136dn{:d}",
+            184: "/dev/pevss{:d}",
+            185: "/dev/intermezzo{:d}",
+            186: "/dev/obd{:d}",
+            187: "/dev/deskey{:d}",
+            188: "/dev/ttyUSB{:d}",
+            189: "/dev/cuusb{:d}",
+            190: "/dev/kctt{:d}",
+            196: "/dev/tor/{:d}",
+            198: "/dev/tpmp2/{:d}",
+            199: "/dev/vx/rdsk/*/*",
+            201: "/dev/vx/rdmp/*",
+            202: "/dev/cpu/{:d}/msr",
+            203: "/dev/cpu/{:d}/cpuid",
+            208: "/dev/ttyU{:d}",
+            209: "/dev/cuu{:d}",
+            211: "/dev/addinum/cpci1500/{:d}",
+            216: "/dev/rfcomm{:d}",
+            217: "/dev/curf{:d}",
+            218: "/dev/logicalco/bci/{:d}",
+            219: "/dev/logicalco/dci1300/{:d}",
+            224: "/dev/ttyY{:d}",
+            225: "/dev/cuy{:d}",
+            226: "/dev/dri/card{:d}",
+            229: "/dev/hvc{:d}",
+            256: "/dev/ttyEQ{:d}",
+            257: "/dev/ptlsec",
+            259: "/dev/icap{:d}",
+            260: "/dev/osd{:d}",
+            261: "/dev/accel/accel{:d}",
+        }
+        if major in dev_name_list2:
+            return dev_name_list2[major].format(minor)
+
+        def pty_tty_pattern(devstr):
+            cs1 = "pqrstuvwxyzabcde"
+            cs2 = "0123456789abcdef"
+            return "/dev/{:s}{:s}{:s}".format(devstr, cs1[minor // 16], cs2[minor % 16])
+
+        if major == 2:
+            return pty_tty_pattern("pty")
+        elif major == 3:
+            return pty_tty_pattern("tty")
+        elif major == 4:
+            if 0 <= minor < 64:
+                return "/dev/tty{:d}".format(minor)
+            elif 64 <= minor < 256:
+                return "/dev/ttyS{:d}".format(minor - 64)
+        elif major == 5:
+            if 64 <= minor < 256:
+                return "/dev/cua{:d}".format(minor - 64)
+        elif major == 7:
+            if minor == 0:
+                return "/dev/vcs"
+            elif 1 <= minor < 64:
+                return "/dev/vcs{:d}".format(minor)
+            elif minor == 64:
+                return "/dev/vcsu"
+            elif 65 <= minor < 128:
+                return "/dev/vcsu{:d}".format(minor - 64)
+            elif minor == 128:
+                return "/dev/vcsa"
+            elif 129 <= minor < 192:
+                return "/dev/vcsa{:d}".format(minor - 128)
+        elif major == 9:
+            if 0 <= minor < 32:
+                return "/dev/st{:d}".format(minor)
+            elif 32 <= minor < 64:
+                return "/dev/st{:d}l".format(minor - 32)
+            elif 64 <= minor < 96:
+                return "/dev/st{:d}m".format(minor - 64)
+            elif 96 <= minor < 128:
+                return "/dev/st{:d}a".format(minor - 96)
+            elif 128 <= minor < 160:
+                return "/dev/nst{:d}".format(minor - 128)
+            elif 160 <= minor < 192:
+                return "/dev/nst{:d}l".format(minor - 160)
+            elif 192 <= minor < 224:
+                return "/dev/nst{:d}m".format(minor - 192)
+            elif 224 <= minor < 256:
+                return "/dev/nst{:d}a".format(minor - 224)
+        elif major == 11: # 11 are duplicates
+            if is_sparc():
+                return "/dev/kbd"
+            elif is_hppa32():
+                return "/dev/ttyB{:d}".format(minor)
+        elif major == 13:
+            if 0 <= minor < 32:
+                return "/dev/input/js{:d}".format(minor)
+            elif 32 <= minor < 63:
+                return "/dev/input/mouse{:d}".format(minor - 32)
+            elif minor == 63:
+                return "/dev/input/mice"
+            elif 64 <= minor < 96:
+                return "/dev/input/event{:d}".format(minor - 64)
+        elif major == 15:
+            if 0 <= minor < 128:
+                return "/dev/js{:d}".format(minor)
+            elif 128 <= minor < 256:
+                return "/dev/djs{:d}".format(minor - 128)
+        elif major == 27:
+            if 0 <= minor < 4:
+                return "/dev/qft{:d}".format(minor)
+            elif 4 <= minor < 8:
+                return "/dev/nqft{:d}".format(minor - 4)
+            elif 16 <= minor < 20:
+                return "/dev/zqft{:d}".format(minor - 16)
+            elif 20 <= minor < 24:
+                return "/dev/nzqft{:d}".format(minor - 20)
+            elif 32 <= minor < 36:
+                return "/dev/rawqft{:d}".format(minor - 32)
+            elif 36 <= minor < 40:
+                return "/dev/nrawqft{:d}".format(minor - 36)
+        elif major == 28: # 28 are duplicates
+            if is_m68k():
+                return "/dev/slm{:d}".format(minor)
+            else:
+                return "/dev/staliomem{:d}".format(minor)
+        elif major == 35:
+            if 0 <= minor < 4:
+                return "/dev/midi{:d}".format(minor)
+            elif 64 <= minor < 68:
+                return "/dev/rmidi{:d}".format(minor - 64)
+            elif 128 <= minor < 132:
+                return "/dev/smpte{:d}".format(minor - 128)
+        elif major == 36:
+            if 16 <= minor < 32:
+                return "/dev/tap{:d}".format(minor - 16)
+        elif major == 37:
+            if 0 <= minor < 128:
+                return "/dev/ht{:d}".format(minor)
+            elif 128 <= minor < 256:
+                return "/dev/nht{:d}".format(minor - 128)
+        elif major == 39:
+            if 0 <= minor % 32 < 16:
+                return "/dev/ml16p{:s}-a{:d}".format(chr(ord("a") + minor // 32), minor % 32)
+            elif minor % 32 == 16:
+                return "/dev/ml16p{:s}-d".format(chr(ord("a") + minor // 32))
+            elif 17 <= minor % 32 < 20:
+                return "/dev/ml16p{:s}-c{:d}".format(chr(ord("a") + minor // 32), minor % 32 - 17)
+        elif major == 45:
+            if 0 <= minor < 64:
+                return "/dev/isdn{:d}".format(minor)
+            elif 64 <= minor < 128:
+                return "/dev/isdnctrl{:d}".format(minor - 64)
+            elif 128 <= minor < 192:
+                return "/dev/ippp{:d}".format(minor - 128)
+            elif minor == 255:
+                return "/dev/isdninfo"
+        elif major == 53:
+            if 0 <= minor < 3:
+                return "/dev/pd_bdm{:d}".format(minor)
+            elif 4 <= minor < 7:
+                return "/dev/icd_bdm{:d}".format(minor - 4)
+        elif major == 65:
+            if 0 <= minor < 4:
+                return "/dev/plink{:d}".format(minor)
+            elif 64 <= minor < 68:
+                return "/dev/rplink{:d}".format(minor - 64)
+            elif 128 <= minor < 132:
+                return "/dev/plink{:d}d".format(minor - 128)
+            elif 192 <= minor < 196:
+                return "/dev/rplink{:d}d".format(minor - 192)
+        elif major == 68:
+            if minor == 0:
+                return "/dev/capi20"
+            elif 1 <= minor < 21:
+                return "/dev/capi20.{:02d}".format(minor - 1)
+        elif major == 81:
+            if 0 <= minor < 64:
+                return "/dev/video{:d}".format(minor)
+            elif 64 <= minor < 128:
+                return "/dev/radio{:d}".format(minor - 64)
+            elif 128 <= minor < 192:
+                return "/dev/swradio{:d}".format(minor - 128)
+            elif 224 <= minor < 256:
+                return "/dev/vbi{:d}".format(minor - 224)
+        elif major == 85:
+            if minor == 0:
+                return "/dev/shmiq"
+            elif 1 <= minor:
+                return "/dev/qcntl{:d}".format(minor - 1)
+        elif major == 90:
+            if 0 <= minor < 32:
+                if minor % 2 == 0:
+                    return "/dev/mtd{:d}".format(minor // 2)
+                elif minor % 2 == 1:
+                    return "/dev/mtdr{:d}".format(minor // 2)
+        elif major == 93:
+            if 0 <= minor < 128:
+                return "/dev/iscc{:d}".format(minor)
+            elif 128 <= minor < 256:
+                return "/dev/isccctl{:d}".format(minor - 128)
+        elif major == 96:
+            if 0 <= minor < 128:
+                return "/dev/pt{:d}".format(minor)
+            elif 128 <= minor < 256:
+                return "/dev/npt{:d}".format(minor - 128)
+        elif major == 101:
+            if minor == 0:
+                return "/dev/mdspstat"
+            elif 1 <= minor < 17:
+                return "/dev/mdsp{:d}".format(minor)
+        elif major == 114:
+            if 0 <= minor < 128:
+                return "/dev/ise{:d}".format(minor)
+            elif 128 <= minor < 256:
+                return "/dev/isex{:d}".format(minor - 128)
+        elif major == 115:
+            if 0 <= minor < 8:
+                return "/dev/tipar{:d}".format(minor)
+            elif 8 <= minor < 16:
+                return "/dev/tiser{:d}".format(minor - 8)
+            elif 16 <= minor < 48:
+                return "/dev/tiusb{:d}".format(minor - 16)
+        elif major == 117:
+            return "/dev/cosa{:d}c{:d}".format(minor // 16, minor % 16)
+        elif major == 118:
+            if minor == 0:
+                return "/dev/ica"
+            elif 1 <= minor:
+                return "/dev/ica{:d}".format(minor - 1)
+        elif major == 145:
+            if minor % 64 == 0:
+                return "/dev/sam{:d}_mixer".format(minor // 64)
+            elif minor % 64 == 1:
+                return "/dev/sam{:d}_sequencer".format(minor // 64)
+            elif minor % 64 == 2:
+                return "/dev/sam{:d}_midi00".format(minor // 64)
+            elif minor % 64 == 3:
+                return "/dev/sam{:d}_dsp".format(minor // 64)
+            elif minor % 64 == 4:
+                return "/dev/sam{:d}_audio".format(minor // 64)
+            elif minor % 64 == 6:
+                return "/dev/sam{:d}_sndstat".format(minor // 64)
+            elif minor % 64 == 18:
+                return "/dev/sam{:d}_midi01".format(minor // 64)
+            elif minor % 64 == 34:
+                return "/dev/sam{:d}_midi02".format(minor // 64)
+            elif minor % 64 == 50:
+                return "/dev/sam{:d}_midi03".format(minor // 64)
+        elif major == 156:
+            return "/dev/ttySR{:d}".format(minor + 256)
+        elif major == 157:
+            return "/dev/cusr{:d}".format(minor + 256)
+        elif major == 161:
+            if 0 <= minor < 16:
+                return "/dev/ircomm{:d}".format(minor)
+            elif 16 <= minor < 32:
+                return "/dev/irlpt{:d}".format(minor - 16)
+        elif major == 162:
+            if minor == 0:
+                return "/dev/rawctl"
+            elif 1 <= minor:
+                return "/dev/raw/raw{:d}".format(minor)
+        elif major == 164:
+                return "/dev/ttyCH{:d}".format(minor)
+        elif major == 165:
+            if 0 <= minor < 64:
+                return "/dev/cuch{:d}".format(minor)
+        elif major == 172:
+            if 0 <= minor < 128:
+                return "/dev/ttyMX{:d}".format(minor)
+            elif minor == 128:
+                return "/dev/moxactl"
+        elif major == 173:
+            if 0 <= minor < 128:
+                return "/dev/cumx{:d}".format(minor)
+        elif major == 177:
+            if 0 <= minor < 16:
+                return "/dev/pcilynx/aux{:d}".format(minor)
+            elif 16 <= minor < 32:
+                return "/dev/pcilynx/rom{:d}".format(minor - 16)
+            elif 32 <= minor < 48:
+                return "/dev/pcilynx/ram{:d}".format(minor - 32)
+        elif major == 180:
+            if 0 <= minor < 16:
+                return "/dev/usb/lp{:d}".format(minor)
+            elif 48 <= minor < 64:
+                return "/dev/usb/scanner{:d}".format(minor - 48)
+            elif minor == 64:
+                return "/dev/usb/rio500"
+            elif minor == 65:
+                return "/dev/usb/usblcd"
+            elif minor == 66:
+                return "/dev/usb/cpad0"
+            elif 96 <= minor < 112:
+                return "/dev/usb/hiddev{:d}".format(minor - 96)
+            elif 112 <= minor < 128:
+                return "/dev/usb/auer{:d}".format(minor - 112)
+            elif 128 <= minor < 132:
+                return "/dev/usb/brlvgr{:d}".format(minor - 128)
+            elif minor == 132:
+                return "/dev/usb/idmouse"
+            elif 133 <= minor < 141:
+                return "/dev/usb/sisusbvga{:d}".format(minor - 133 + 1)
+            elif minor == 144:
+                return "/dev/usb/lcd"
+            elif 160 <= minor < 176:
+                return "/dev/usb/legousbtower{:d}".format(minor - 160)
+            elif 176 <= minor < 192:
+                return "/dev/usb/usbtmc{:d}".format(minor - 176 + 1)
+            elif 192 <= minor < 210:
+                return "/dev/usb/yurex{:d}".format(minor - 192 + 1)
+        elif major == 192:
+            if minor == 0:
+                return "/dev/profile"
+            elif 1 <= minor:
+                return "/dev/profile{:d}".format(minor - 1)
+        elif major == 193:
+            if minor == 0:
+                return "/dev/trace"
+            elif 1 <= minor:
+                return "/dev/trace{:d}".format(minor - 1)
+        elif major == 194:
+            if minor % 16 == 0:
+                return "/dev/mvideo/status{:d}".format(minor // 16)
+            elif minor % 16 == 1:
+                return "/dev/mvideo/stream{:d}".format(minor // 16)
+            elif minor % 16 == 2:
+                return "/dev/mvideo/frame{:d}".format(minor // 16)
+            elif minor % 16 == 3:
+                return "/dev/mvideo/rawframe{:d}".format(minor // 16)
+            elif minor % 16 == 4:
+                return "/dev/mvideo/codec{:d}".format(minor // 16)
+            elif minor % 16 == 5:
+                return "/dev/mvideo/video4linux{:d}".format(minor // 16)
+        elif major == 195:
+            if 0 <= minor < 255:
+                return "/dev/nvidia{:d}".format(minor)
+            elif minor == 255:
+                return "/dev/nvidiactl"
+        elif major == 197:
+            if 0 <= minor < 128:
+                return "/dev/tnf/t{:d}".format(minor)
+            elif minor == 128:
+                return "/dev/tnf/status"
+            elif minor == 130:
+                return "/dev/tnf/trace"
+        elif major == 204:
+            if 0 <= minor < 4:
+                return "/dev/ttyLU{:d}".format(minor)
+            elif minor == 4:
+                return "/dev/ttyFB0"
+            elif 5 <= minor < 8:
+                return "/dev/ttySA{:d}".format(minor - 5)
+            elif 8 <= minor < 12:
+                return "/dev/ttySC{:d}".format(minor - 8)
+            elif 12 <= minor < 16:
+                return "/dev/ttyFW{:d}".format(minor - 12)
+            elif 16 <= minor < 32:
+                return "/dev/ttyAM{:d}".format(minor - 16)
+            elif 32 <= minor < 40:
+                return "/dev/ttyDB{:d}".format(minor - 32)
+            elif minor == 40:
+                return "/dev/ttySG0"
+            elif 41 <= minor < 44:
+                return "/dev/ttySMX{:d}".format(minor - 41)
+            elif 44 <= minor < 46:
+                return "/dev/ttyMM{:d}".format(minor - 44)
+            # 6 ports of cpm_uart (UART_NR), which overlap the first ones of IOC4 removed from devices.txt
+            elif 46 <= minor < 52:
+                return "/dev/ttyCPM{:d}".format(minor - 46)
+            elif 52 <= minor < 82:
+                return "/dev/ttyIOC{:d}".format(minor - 50)
+            elif 82 <= minor < 84:
+                return "/dev/ttyVR{:d}".format(minor - 82)
+            elif 84 <= minor < 116:
+                return "/dev/ttyIOC{:d}".format(minor)
+            elif 116 <= minor < 148:
+                return "/dev/ttySIOC{:d}".format(minor - 116)
+            elif 148 <= minor < 154:
+                return "/dev/ttyPSC{:d}".format(minor - 148)
+            elif 154 <= minor < 170:
+                return "/dev/ttyAT{:d}".format(minor - 154)
+            elif 170 <= minor < 186:
+                return "/dev/ttyNX{:d}".format(minor - 170)
+            elif minor == 186:
+                return "/dev/ttyJ0"
+            elif 187 <= minor < 191:
+                return "/dev/ttyUL{:d}".format(minor - 187)
+            elif minor == 191:
+                return "/dev/xvc0"
+            elif 192 <= minor < 196:
+                return "/dev/ttyPZ{:d}".format(minor - 192)
+            elif 196 <= minor < 205:
+                return "/dev/ttyTX{:d}".format(minor - 196)
+            elif 205 <= minor < 209:
+                return "/dev/ttySC{:d}".format(minor - 205)
+            elif 209 <= minor < 213:
+                return "/dev/ttyMAX{:d}".format(minor - 209)
+        elif major == 205:
+            if 0 <= minor < 4:
+                return "/dev/culu{:d}".format(minor)
+            elif minor == 4:
+                return "/dev/cufb0"
+            elif 5 <= minor < 8:
+                return "/dev/cusa{:d}".format(minor - 5)
+            elif 8 <= minor < 12:
+                return "/dev/cusc{:d}".format(minor - 8)
+            elif 12 <= minor < 16:
+                return "/dev/cufw{:d}".format(minor - 12)
+            elif 16 <= minor < 32:
+                return "/dev/cuam{:d}".format(minor - 16)
+            elif 32 <= minor < 40:
+                return "/dev/cudb{:d}".format(minor - 32)
+            elif minor == 40:
+                return "/dev/cusg0"
+            elif 41 <= minor < 44:
+                return "/dev/ttycusmx{:d}".format(minor - 41)
+            elif 46 <= minor < 52:
+                return "/dev/cucpm{:d}".format(minor - 46)
+            elif 52 <= minor < 82:
+                return "/dev/cuioc4{:d}".format(minor - 50)
+            elif 82 <= minor < 84:
+                return "/dev/cuvr{:d}".format(minor - 82)
+        elif major == 206:
+            if 0 <= minor < 32:
+                return "/dev/osst{:d}".format(minor)
+            elif 32 <= minor < 64:
+                return "/dev/osst{:d}l".format(minor - 32)
+            elif 64 <= minor < 96:
+                return "/dev/osst{:d}m".format(minor - 64)
+            elif 96 <= minor < 128:
+                return "/dev/osst{:d}a".format(minor - 96)
+            elif 128 <= minor < 160:
+                return "/dev/nosst{:d}".format(minor - 128)
+            elif 160 <= minor < 192:
+                return "/dev/nosst{:d}l".format(minor - 160)
+            elif 192 <= minor < 224:
+                return "/dev/nosst{:d}m".format(minor - 192)
+            elif 224 <= minor < 256:
+                return "/dev/nosst{:d}a".format(minor - 224)
+        elif major == 210:
+            if minor % 10 == 0:
+                return "/dev/sbei/wxcfg{:d}".format(minor // 10)
+            elif minor % 10 == 1:
+                return "/dev/sbei/dld{:d}".format(minor // 10)
+            elif 2 <= minor % 10 < 6:
+                return "/dev/sbei/wan{:d}{:d}".format(minor // 10, minor % 10 - 2)
+            elif 6 <= minor % 10 < 10:
+                return "/dev/sbei/wanc{:d}{:d}".format(minor // 10, minor % 10 - 6)
+        elif major == 212:
+            if minor % 64 % 9 == 0:
+                return "/dev/dvb/adapter{:d}/video{:d}".format(minor // 64, minor % 64 // 9)
+            elif minor % 64 % 9 == 1:
+                return "/dev/dvb/adapter{:d}/audio{:d}".format(minor // 64, minor % 64 // 9)
+            elif minor % 64 % 9 == 2:
+                return "/dev/dvb/adapter{:d}/sec{:d}".format(minor // 64, minor % 64 // 9)
+            elif minor % 64 % 9 == 3:
+                return "/dev/dvb/adapter{:d}/frontend{:d}".format(minor // 64, minor % 64 // 9)
+            elif minor % 64 % 9 == 4:
+                return "/dev/dvb/adapter{:d}/demux{:d}".format(minor // 64, minor % 64 // 9)
+            elif minor % 64 % 9 == 5:
+                return "/dev/dvb/adapter{:d}/dvr{:d}".format(minor // 64, minor % 64 // 9)
+            elif minor % 64 % 9 == 6:
+                return "/dev/dvb/adapter{:d}/ca{:d}".format(minor // 64, minor % 64 // 9)
+            elif minor % 64 % 9 == 7:
+                return "/dev/dvb/adapter{:d}/net{:d}".format(minor // 64, minor % 64 // 9)
+            elif minor % 64 % 9 == 8:
+                return "/dev/dvb/adapter{:d}/osd{:d}".format(minor // 64, minor % 64 // 9)
+        elif major == 220:
+            if minor % 2 == 0:
+                return "/dev/myricom/gm{:d}".format(minor // 2)
+            elif minor % 2 == 1:
+                return "/dev/myricom/gmp{:d}".format(minor // 2)
+        elif major == 221:
+            if 0 <= minor < 4:
+                return "/dev/bus/vme/m{:d}".format(minor)
+            elif 4 <= minor < 8:
+                return "/dev/bus/vme/s{:d}".format(minor - 4)
+            elif minor == 8:
+                return "/dev/bus/vme/ctl"
+        elif major == 227:
+            if 1 <= minor:
+                return "/dev/3270/tty{:d}".format(minor)
+        elif major == 228:
+            if minor == 0:
+                return "/dev/3270/tub"
+            elif 1 <= minor:
+                return "/dev/3270/tub{:d}".format(minor)
+        elif major == 230:
+            if 0 <= minor < 32:
+                return "/dev/iseries/vt{:d}".format(minor)
+            elif 32 <= minor < 64:
+                return "/dev/iseries/vt{:d}l".format(minor - 32)
+            elif 64 <= minor < 96:
+                return "/dev/iseries/vt{:d}m".format(minor - 64)
+            elif 96 <= minor < 128:
+                return "/dev/iseries/vt{:d}a".format(minor - 96)
+            elif 128 <= minor < 160:
+                return "/dev/iseries/nvt{:d}".format(minor - 128)
+            elif 160 <= minor < 192:
+                return "/dev/iseries/nvt{:d}l".format(minor - 160)
+            elif 192 <= minor < 224:
+                return "/dev/iseries/nvt{:d}m".format(minor - 192)
+            elif 224 <= minor < 256:
+                return "/dev/iseries/nvt{:d}a".format(minor - 224)
+        elif major == 231:
+            if 0 <= minor < 64:
+                return "/dev/infiniband/umad{:d}".format(minor)
+            elif 64 <= minor < 128:
+                return "/dev/infiniband/issm{:d}".format(minor - 64)
+            elif 192 <= minor < 224:
+                return "/dev/infiniband/uverbs{:d}".format(minor - 192)
+        elif major == 232:
+            if minor % 10 == 0:
+                return "/dev/biometric/sensor{:d}/fingerprint".format(minor // 10)
+            elif minor % 10 == 1:
+                return "/dev/biometric/sensor{:d}/iris".format(minor // 10)
+            elif minor % 10 == 2:
+                return "/dev/biometric/sensor{:d}/retina".format(minor // 10)
+            elif minor % 10 == 3:
+                return "/dev/biometric/sensor{:d}/voiceprint".format(minor // 10)
+            elif minor % 10 == 4:
+                return "/dev/biometric/sensor{:d}/facial".format(minor // 10)
+            elif minor % 10 == 5:
+                return "/dev/biometric/sensor{:d}/hand".format(minor // 10)
+        elif major == 233:
+            if minor == 0:
+                return "/dev/ipath"
+            elif 1 <= minor < 5:
+                return "/dev/ipath{:d}".format(minor - 1)
+            elif minor == 129:
+                return "/dev/ipath_sma"
+            elif minor == 130:
+                return "/dev/ipath_diag"
+        return "???"
+
+    def get_chrdev_list(self): # [chrdev, chrdev, chrdev, ...]
+        """
+        #define CHRDEV_MAJOR_HASH_SIZE 255
+        static struct char_device_struct {
+            struct char_device_struct *next;
+            unsigned int major;
+            unsigned int baseminor;
+            int minorct;
+            char name[64];
+            struct cdev *cdev;
+        } *chrdevs[CHRDEV_MAJOR_HASH_SIZE];
+        """
+        chrdevs = KernelAddressHeuristicFinder.get_chrdevs()
+        if chrdevs is None:
+            self.meta.append(("err", "Could not find chrdevs"))
+            return None
+        self.meta.append(("info", "chrdevs: {:#x}".format(chrdevs)))
+
+        chrdev_addrs = []
+        chrdev_seen = set()
+        for i in range(255):
+            chrdevs_i = chrdevs + i * runtime.current_arch.ptrsize
+            if not is_valid_addr(chrdevs_i):
+                self.meta.append(("err", "Memory read error"))
+                return None
+            addr = read_int_from_memory(chrdevs_i)
+            while addr:
+                if addr in chrdev_seen:
+                    self.meta.append(("warn", "Incomplete chrdevs: cycle or duplicate at {:#x}".format(addr)))
+                    break
+                if len(chrdev_seen) >= 0x10000:
+                    self.meta.append(("warn", "Incomplete chrdevs: traversal limit reached at {:#x}".format(addr)))
+                    return chrdev_addrs
+                chrdev_addrs.append(addr)
+                chrdev_seen.add(addr)
+                if not is_valid_addr(addr):
+                    self.meta.append(("err", "Memory read error"))
+                    return None
+                addr = read_int_from_memory(addr)
+        return chrdev_addrs
+
+    def get_cdev_list(self): # [[cdev, major, minor, range], [...] ...]
+        """
+        struct kobj_map {
+            struct probe {
+                struct probe *next;
+                dev_t dev;
+                unsigned long range;
+                struct module *owner;
+                kobj_probe_t *get;
+                int (*lock)(dev_t, void *);
+                void *data;  // -> cdev
+            } *probes[255];
+            struct mutex *lock;
+        };
+        static struct kobj_map *cdev_map;
+
+        struct cdev {
+            struct kobject kobj;
+            struct module *owner;
+            const struct file_operations *ops;
+            struct list_head list;
+            dev_t dev;
+            unsigned int count;
+        } __randomize_layout;
+
+        struct kobject {
+            const char *name;
+            struct list_head entry;
+            struct kobject *parent;
+            struct kset *kset;
+            const struct kobj_type *ktype;
+            struct kernfs_node *sd;
+            struct kref kref;
+        #ifdef CONFIG_DEBUG_KOBJECT_RELEASE
+            struct delayed_work release;
+        #endif
+            unsigned int state_initialized:1;
+            unsigned int state_in_sysfs:1;
+            unsigned int state_add_uevent_sent:1;
+            unsigned int state_remove_uevent_sent:1;
+            unsigned int uevent_suppress:1;
+        };
+        """
+        cdev_map = KernelAddressHeuristicFinder.get_cdev_map()
+        if cdev_map is None:
+            self.meta.append(("err", "Could not find cdev_map"))
+            return None
+        self.meta.append(("info", "cdev_map: {:#x}".format(cdev_map)))
+
+        try:
+            cdev_map_ = read_int_from_memory(cdev_map)
+            self.meta.append(("info", "*cdev_map: {:#x}".format(cdev_map_)))
+        except Exception:
+            self.meta.append(("err", "cdev_map is not initialized"))
+            return None
+
+        cdev_addrs = []
+        seen = set()
+        for i in range(255):
+            bucket = cdev_map_ + i * runtime.current_arch.ptrsize
+            addr = read_int_from_memory(bucket, safe=True)
+            if addr is None:
+                self.meta.append(("err", "cdev_map->probes[{:d}] ({:#x}) is unreadable".format(i, bucket)))
+                return None
+            probe_seen = set()
+            while addr:
+                if addr in probe_seen:
+                    msg = "Incomplete cdev_map: probe cycle at {:#x} (bucket {:d})".format(addr, i)
+                    self.meta.append(("warn", msg))
+                    break
+                if len(probe_seen) >= 0x10000:
+                    msg = "Incomplete cdev_map: probe traversal limit at {:#x} (bucket {:d})".format(addr, i)
+                    self.meta.append(("warn", msg))
+                    break
+                probe_seen.add(addr)
+                cdev = read_int_from_memory(addr + 6 * runtime.current_arch.ptrsize, safe=True)
+                dev = read_int32_from_memory(addr + runtime.current_arch.ptrsize, safe=True)
+                range_ = read_int_from_memory(addr + 2 * runtime.current_arch.ptrsize, safe=True)
+                next_probe = read_int_from_memory(addr, safe=True)
+                if None in (cdev, dev, range_, next_probe):
+                    msg = "Incomplete cdev_map: unreadable probe at {:#x} (bucket {:d})".format(addr, i)
+                    self.meta.append(("warn", msg))
+                    break
+                major, minor = KernelDevice.split_devt(dev)
+                if cdev and cdev not in seen:
+                    cdev_addrs.append([cdev, major, minor, range_])
+                    seen.add(cdev)
+                addr = next_probe
+        return cdev_addrs
+
+    def merge_devices(self, chrdev_addrs, cdev_addrs):
+        """Merge the ranges of chrdevs[] and the cdevs of cdev_map by (major, minor).
+        Return ({(major, minor): {"chrdev", "name", "cdev", "count"}, ...}, [{"major", "minor", "count", "name"}, ...]).
+        """
+        # merge chrdev (from chrdevs)
+        merged = {}
+        regions = []
+        for chrdev in chrdev_addrs:
+            major = read_int32_from_memory(chrdev + runtime.current_arch.ptrsize)
+            minor = read_int32_from_memory(chrdev + runtime.current_arch.ptrsize + 4)
+            count = read_int32_from_memory(chrdev + runtime.current_arch.ptrsize + 4 * 2)
+            name_string = read_cstring_from_memory(chrdev + runtime.current_arch.ptrsize + 4 * 3) or "<None>"
+            off = chrdev + runtime.current_arch.ptrsize + 4 * 3 + 64
+            while off % runtime.current_arch.ptrsize: # align
+                off += 1
+            cdev = read_int_from_memory(off)
+            merged[major, minor] = {"chrdev": chrdev, "name": name_string, "cdev": cdev, "count": count}
+            regions.append({"major": major, "minor": minor, "count": count, "name": name_string})
+
+        # merge cdev (from cdev_map)
+        registered_ranges = sorted((m["major"] << 20 | m["minor"], m["count"]) for m in regions)
+        for cdev, major, minor, range_ in cdev_addrs:
+            kobj = read_int_from_memory(cdev)
+            name_string = read_cstring_from_memory(kobj) or "<None>"
+
+            if (major, minor) in merged:
+                if merged[major, minor]["cdev"] == 0:
+                    merged[major, minor]["cdev"] = cdev
+                if merged[major, minor]["name"] == "<None>":
+                    merged[major, minor]["name"] = name_string
+            else:
+                merged[major, minor] = {"chrdev": 0x0, "name": name_string, "cdev": cdev, "count": range_}
+
+            # a cdev must be added in a range registered by register_chrdev_region() or its variants
+            start = major << 20 | minor
+            last = start + range_ - 1
+            covered = start
+            for region_start, count in registered_ranges:
+                if region_start <= covered < region_start + count:
+                    covered = region_start + count
+                    if covered > last:
+                        break
+            if covered <= last:
+                last_major, last_minor = KernelDevice.split_devt(last)
+                self.meta.append(("warn", "cdev {:#x} ({:d}:{:d}-{:d}:{:d}) is not in any range of chrdevs".format(
+                    cdev, major, minor, last_major, last_minor)))
+        return merged, regions
+
+    def is_file_operations(self, ops):
+        """Check the owner and the function pointers of `ops`. Return None if it cannot be decided,
+        because a kernel address is unreadable (e.g., the module region of ARM32 LPAE).
+        The second member is `fop_flags` since v6.10, so a small value is also accepted there.
+        All members but the owner may be NULL (e.g., portdev_fops of virtio_console)."""
+        if not ops:
+            return False
+        if not is_valid_addr(ops):
+            if KernelAddressHeuristicFinderUtil.is_kernel_space(ops):
+                return None
+            return False
+        try:
+            members = [read_int_from_memory(ops + runtime.current_arch.ptrsize * i) for i in range(20)]
+        except gdb.MemoryError:
+            return None
+        # fop_flags (v6.10~) is 4 bytes, so it is the upper half of members[1] on big-endian 64-bit
+        if read_int32_from_memory(ops + runtime.current_arch.ptrsize) < 0x10000:
+            members[1] = 0
+        unknown = False
+        for x in members:
+            if not x or is_valid_addr(x):
+                continue
+            if not KernelAddressHeuristicFinderUtil.is_kernel_space(x):
+                return False
+            unknown = True
+        if unknown:
+            return None
+        return True
+
+    def get_offset_ops(self, cdevs):
+        offset_ops = GefUtil.offsetof("cdev", "ops")
+        if offset_ops is not None:
+            self.meta.append(("info", "offsetof(cdev, ops): {:#x}".format(offset_ops)))
+            return offset_ops
+
+        # cdev->list follows cdev->ops, but its position depends on struct kobject
+        # (e.g., CONFIG_DEBUG_KOBJECT_RELEASE adds a delayed_work), so it is searched widely.
+        # Lists in kobject such as the release work entry are rejected by checking cdev->ops.
+        for i in range(3, 0x100):
+            offset_list = i * runtime.current_arch.ptrsize
+            valid = True
+            for cdev in cdevs:
+                pos_next = cdev + offset_list
+                pos_prev = cdev + offset_list + runtime.current_arch.ptrsize
+                list_entry_next = [pos_next]
+                list_entry_prev = [pos_prev]
+                while valid:
+                    # read check
+                    try:
+                        pos_next = read_int_from_memory(pos_next)
+                        pos_prev = read_int_from_memory(pos_prev) + runtime.current_arch.ptrsize
+                    except gdb.MemoryError: # memory read error
+                        valid = False
+                        break
+                    # list validate
+                    if pos_next in list_entry_next[1:]: # incomplete infinity loop detected
+                        valid = False
+                        break
+                    if pos_prev in list_entry_prev[1:]: # incomplete infinity loop detected
+                        valid = False
+                        break
+                    if pos_next == list_entry_next[0] and pos_prev == list_entry_prev[0]:
+                        break
+                    list_entry_next.append(pos_next)
+                    list_entry_prev.append(pos_prev)
+                if not valid:
+                    break
+            else:
+                # for loop is finished until last element
+                offset_ops = offset_list - runtime.current_arch.ptrsize
+                checked = [self.is_file_operations(read_int_from_memory(cdev + offset_ops)) for cdev in cdevs]
+                if False not in checked and True in checked:
+                    self.meta.append(("info", "offsetof(cdev, ops): {:#x}".format(offset_ops)))
+                    return offset_ops
+
+        self.meta.append(("err", "Could not find offsetof(cdev, ops)"))
+        return None
+
+    def verify_cdevs(self, cdev_addrs, off_ops):
+        """Warn about the cdevs whose dev and count differ from cdev_map."""
+        # cdev->dev and cdev->count are what cdev_add() registered to cdev_map
+        offsetof = GefUtil.offsetof
+        off_dev = offsetof("cdev", "dev")
+        if off_dev is None:
+            off_dev = off_ops + runtime.current_arch.ptrsize * 3
+        off_count = offsetof("cdev", "count")
+        if off_count is None:
+            off_count = off_dev + 4
+        for cdev, major, minor, range_ in cdev_addrs:
+            dev = read_int32_from_memory(cdev + off_dev)
+            count = read_int32_from_memory(cdev + off_count)
+            if (dev, count) != (major << 20 | minor, range_):
+                dev_major, dev_minor = KernelDevice.split_devt(dev)
+                fmt = "cdev {:#x} ({:d}:{:d}, count {:d}) differs from cdev_map ({:d}:{:d}, range {:d})"
+                self.meta.append(("warn", fmt.format(cdev, dev_major, dev_minor, count, major, minor, range_)))
+        return
+
+    def resolve_ops_and_parents(self, merged, off_ops):
+        """Add "ops", "parent" and "parent_name" of the cdev to each entry of `merged`."""
+        for k in merged.keys():
+            if merged[k]["cdev"]:
+                merged[k]["ops"] = read_int_from_memory(merged[k]["cdev"] + off_ops)
+            else:
+                merged[k]["ops"] = 0x0
+
+        # add parent info
+        off_parent = GefUtil.offsetof("cdev", "kobj.parent")
+        if off_parent is None:
+            off_parent = runtime.current_arch.ptrsize * 3
+        for k in merged.keys():
+            if merged[k]["cdev"]:
+                parent = read_int_from_memory(merged[k]["cdev"] + off_parent)
+                merged[k]["parent"] = parent
+                if parent:
+                    if not is_valid_addr(parent):
+                        merged[k]["parent_name"] = "???"
+                    else:
+                        name = read_int_from_memory(parent)
+                        if name:
+                            merged[k]["parent_name"] = read_cstring_from_memory(name) or "<None>"
+                        else:
+                            merged[k]["parent_name"] = "<None>"
+                else:
+                    merged[k]["parent_name"] = "<None>"
+            else:
+                merged[k]["parent"] = 0x0
+                merged[k]["parent_name"] = "<None>"
+        return
+
+    def get_device_nodes(self, regions, cdev_addrs, off_ops):
+        """Return [(device, name, class_name, major, minor, region_name, cdev, ops), ...] of the device nodes
+        (struct device with devt) except for the block devices, or None if devices_kset is unavailable."""
+        kdev = KernelDevice()
+        ret = kdev.initialize()
+        self.meta.extend(kdev.meta)
+        if not ret:
+            return None
+
+        def find_region(major, minor):
+            devt = major << 20 | minor
+            for m in regions:
+                start = m["major"] << 20 | m["minor"]
+                if start <= devt < start + m["count"]:
+                    return m["name"]
+            return None
+
+        def find_cdev(major, minor):
+            # kobj_lookup() takes the narrowest range
+            devt = major << 20 | minor
+            found = []
+            for cdev, ma, mi, range_ in cdev_addrs:
+                if (ma << 20 | mi) <= devt < (ma << 20 | mi) + range_:
+                    found.append((range_, cdev))
+            if found:
+                return min(found, key=lambda entry: entry[0])[1]
+            return 0
+
+        nodes = []
+        for device, name, devt, class_name in sorted(kdev.devices, key=lambda x: (x[2], x[0])):
+            major, minor = KernelDevice.split_devt(devt)
+            region_name = find_region(major, minor)
+            cdev = find_cdev(major, minor)
+            if class_name == "block":
+                continue
+            if class_name == "???" and region_name is None and cdev == 0:
+                # the class is unknown, and the block devices are not in the registries of the character devices
+                continue
+            if cdev:
+                ops = read_int_from_memory(cdev + off_ops)
+            else:
+                ops = 0
+            nodes.append((device, name, class_name, major, minor, region_name, cdev, ops))
+        return nodes
+
+class KernelMount:
+    """Resolve the mount namespaces and the mount trees, and decode the state of each `struct mount`.
+    `KernelPath` resolves the struct mount layout and the pathnames, and `KernelFileSystem` the filesystem
+    type and the device of a mount; this class adds what ties the mounts and the tasks together.
+
+    - Mount namespaces are inferred from mounts reachable through tasks (task->fs->root),
+      so namespaces with no task are invisible.
+    - The tree walks `mnt_mounts/mnt_child`, so all mounts in the namespace are reached,
+      including bind mounts sharing a `super_block`.
+
+    The tasks and the mounts change while the kernel runs, so initialize() and initialize_task_roots()
+    resolve them again on every call.
+    """
+
+    # include/linux/mount.h
+    MNT_FLAGS = [
+        (0x00_0001, "nosuid"),
+        (0x00_0002, "nodev"),
+        (0x00_0004, "noexec"),
+        (0x00_0008, "noatime"),
+        (0x00_0010, "nodiratime"),
+        (0x00_0020, "relatime"),
+        (0x00_0080, "nosymfollow", "5.10"),
+        (0x00_0100, "shrinkable"),
+        (0x00_0200, "write_hold"),
+        (0x00_4000, "internal"),
+        (0x04_0000, "lock_atime", "3.17"),
+        (0x08_0000, "lock_noexec", "3.17"),
+        (0x10_0000, "lock_nosuid", "3.17"),
+        (0x20_0000, "lock_nodev", "3.17"),
+        (0x40_0000, "lock_readonly"),
+        (0x80_0000, "locked"),
+        (0x100_0000, "doomed"),
+        (0x200_0000, "sync_umount"),
+        (0x800_0000, "umount", "3.18"),
+        (0x1000_0000, "onrb"),
+    ]
+    MNT_READONLY = 0x40
+
+    MountInfo = collections.namedtuple(
+        "MountInfo", "mount vfsmnt mnt_root super_block fstype devname path_info flags mnt_id group_id master propagation",
+    )
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.task_command = None
+        self.kpath = None
+        self.kfs = None
+        self.offset_fs = None
+        self.root_mount = None
+        self.namespaces = collections.OrderedDict()
+        return
+
+    def initialize(self, threads=False):
+        """Resolve what dumping the mount trees needs, including every mount namespace.
+        `threads` lets find_task_root() find a thread by its pid too."""
+        self.meta = []
+        self.task_command = None
+        self.offset_fs = None
+        self.namespaces = collections.OrderedDict()
+
+        kversion = Kernel.version()
+        if kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        self.kversion = kversion
+
+        task_command = Kernel.task()
+        task_ready = task_command.initialize(files=kversion < "3.3", namespaces=True, threads=threads)
+        self.meta.extend(task_command.meta)
+        if not task_ready:
+            return None
+        self.task_command = task_command
+        self.offset_nsproxy = getattr(task_command, "offset_nsproxy", None)
+
+        # KernelFileSystem gives fstype and devname. It keeps the nominal super_block layout
+        # if it does not resolve the layout, e.g. before v3.3, where struct mount does not exist yet.
+        self.kfs = Kernel.file_system()
+        kfs_ret = self.kfs.initialize()
+        # fstype and devname are optional, so its errors are only warnings here
+        self.meta.extend(("warn" if level == "err" else level, line) for level, line in self.kfs.meta)
+        if not kfs_ret:
+            self.meta.append(("info", "offsetof(super_block, s_type): {:#x}".format(self.kfs.offset_s_type)))
+
+        self.kpath = Kernel.path()
+        if not self.kpath.initialized and "3.3" <= kversion:
+            # KernelFileSystem resolves the struct dentry layout with the root of a mount, but it fails without
+            # file_systems (or its s_instances), so the open files of the tasks are used like KernelPath.bootstrap().
+            # bootstrap() itself is not used, since it initializes the task resolver without namespaces.
+            task_ready = task_command.initialize(files=True, namespaces=True, threads=threads)
+            if not task_ready:
+                self.meta.extend(task_command.meta)
+                return None
+            self.offset_nsproxy = getattr(task_command, "offset_nsproxy", None)
+        if not self.kpath.initialized:
+            self.meta.append(("err", "Could not resolve the struct dentry layout"))
+            return None
+
+        if task_command.offset_files is None:
+            self.meta.append(("err", "Could not find task_struct->files"))
+            return None
+        self.offset_fs = self.kpath.get_offset_task_fs(task_command.offset_files)
+        if self.offset_fs is None:
+            self.meta.append(("err", "Could not find task_struct->fs"))
+            return None
+        self.meta.append(("info", "offsetof(task_struct, fs): {:#x}".format(self.offset_fs)))
+
+        self.namespaces = self.collect_namespaces()
+        if not self.namespaces:
+            self.meta.append(("err", "Could not find any mount namespace"))
+            return None
+        self.meta.append(("info", "Number of mount namespaces: {:d}".format(len(self.namespaces))))
+
+        root_mount = list(self.namespaces.keys())[0]
+        self.offset_mnt_flags = self.kpath.get_offset_mnt_flags(root_mount)
+        if self.offset_mnt_flags is None:
+            self.meta.append(("warn", "Could not find mount->mnt.mnt_flags"))
+            self.mnt_onrb_present = False
+        else:
+            self.meta.append(("info", "offsetof(mount, mnt.mnt_flags): {:#x}".format(self.offset_mnt_flags)))
+            # MNT_ONRB accompanied the namespace rbtree from v6.8, but it was
+            # later removed and that removal was backported to stable trees.
+            # Every namespace root collected above is attached, so its live bit
+            # is a better discriminator than the release string.
+            self.mnt_onrb_present = False
+            for mount in self.namespaces:
+                flags = read_int32_from_memory(mount + self.offset_mnt_flags, safe=True)
+                if flags is None:
+                    continue
+                if flags & 0x1000_0000:
+                    self.mnt_onrb_present = True
+                    break
+            if self.mnt_onrb_present:
+                status = "present"
+            else:
+                status = "absent"
+            self.meta.append(("info", "MNT_ONRB: {:s} (live mount flags)".format(status)))
+
+        offset_mnt_devname = self.kfs.get_offset_mnt_devname(root_mount)
+        if offset_mnt_devname is None:
+            self.meta.append(("warn", "Could not find mnt_devname; devname is not shown"))
+        elif not kfs_ret:
+            self.meta.append(("info", "offsetof(vfsmount, mnt_devname): {:#x}".format(offset_mnt_devname)))
+
+        self.offset_mnt_t_flags = GefUtil.offsetof("mount", "mnt_t_flags")
+        self.offset_mnt_master = GefUtil.offsetof("mount", "mnt_master")
+        self.offset_mnt_group_id = GefUtil.offsetof("mount", "mnt_group_id")
+        self.offset_mnt_id = GefUtil.offsetof("mount", "mnt_id")
+        self.offset_mnt_share = GefUtil.offsetof("mount", "mnt_share")
+        self.offset_mnt_slave = GefUtil.offsetof("mount", "mnt_slave")
+        for member, offset in (
+            ("mnt_t_flags", self.offset_mnt_t_flags),
+            ("mnt_master", self.offset_mnt_master),
+            ("mnt_group_id", self.offset_mnt_group_id),
+            ("mnt_id", self.offset_mnt_id),
+            ("mnt_share", self.offset_mnt_share),
+            ("mnt_slave", self.offset_mnt_slave),
+        ):
+            if offset is not None:
+                self.meta.append(("info", "offsetof(mount, {:s}): {:#x}".format(member, offset)))
+
+        if self.offset_mnt_t_flags is not None:
+            self.propagation_flag_source = "mnt_t_flags (debug information)"
+            self.mnt_slave_is_hlist = True
+        elif kversion < "6.17":
+            self.propagation_flag_source = "mnt_flags (version fallback)"
+            self.mnt_slave_is_hlist = False
+        else:
+            self.propagation_flag_source = "mnt_group_id/mnt_share/mnt_slave (version fallback)"
+            self.mnt_slave_is_hlist = True
+        self.meta.append(("info", "Mount propagation source: {:s}".format(self.propagation_flag_source)))
+        return True
+
+    def initialize_task_roots(self, task_command=None, threads=False):
+        """Resolve what walking the tasks for their root needs, i.e. task_struct->fs and the root mount
+        of init_task, without collecting every mount namespace. `task_command` is a task resolver
+        initialized already, or None to initialize one here with `threads`."""
+        self.meta = []
+        self.task_command = None
+        self.offset_fs = None
+        self.root_mount = None
+        self.kpath = Kernel.path()
+
+        if task_command is None:
+            task_command = Kernel.task()
+            task_ready = task_command.initialize(threads=threads)
+            self.meta.extend(task_command.meta)
+            if not task_ready:
+                return None
+
+        # task_struct->fs sits just before task_struct->files, which init_task is enough to find
+        try:
+            offset_files = task_command.get_offset_files(task_command.offset_comm)
+        except (gdb.MemoryError, OverflowError):
+            offset_files = None
+        if offset_files is None:
+            self.meta.append(("err", "Could not find task_struct->files"))
+            return None
+        offset_fs = self.kpath.get_offset_task_fs(offset_files)
+        if offset_fs is None:
+            self.meta.append(("err", "Could not find task_struct->fs"))
+            return None
+        self.meta.append(("info", "offsetof(task_struct, fs): {:#x}".format(offset_fs)))
+
+        init_root = self.kpath.get_task_root(task_command.init_task, offset_fs)
+        if init_root is None:
+            self.meta.append(("warn", "Could not find init_task->fs->root"))
+        else:
+            self.root_mount = self.kpath.get_root_mount(init_root[0] - self.kpath.offset_mount_mnt)
+            self.meta.append(("info", "root mount: {:#x}".format(self.root_mount)))
+        self.task_command = task_command
+        self.offset_fs = offset_fs
+        return True
+
+    def get_mnt_ns(self, task):
+        """Return task->nsproxy->mnt_ns using the current base + 3 * ptrsize layout assumption."""
+        if self.offset_nsproxy is None:
+            return None
+        try:
+            nsproxy = read_int_from_memory(task + self.offset_nsproxy)
+            if not is_valid_addr(nsproxy):
+                return None
+            mnt_ns = read_int_from_memory(nsproxy + runtime.current_arch.ptrsize * 3)
+        except (gdb.MemoryError, OverflowError):
+            return None
+        if not is_valid_addr(mnt_ns):
+            return None
+        return mnt_ns
+
+    def collect_namespaces(self):
+        """Group every task by the root mount of the mount namespace it belongs to."""
+        kpath = self.kpath
+        task_command = self.task_command
+        namespaces = collections.OrderedDict()
+        for task in KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks):
+            root = kpath.get_task_root(task, self.offset_fs)
+            if root is None:
+                continue
+            root_mount = kpath.get_root_mount(root[0] - kpath.offset_mount_mnt)
+            if root_mount not in namespaces:
+                namespaces[root_mount] = {"mnt_ns": self.get_mnt_ns(task), "tasks": []}
+            namespaces[root_mount]["tasks"].append(task)
+
+        if not namespaces and self.kfs.sample_mount is not None:
+            # no task->fs->root was readable, but a mount found via super_block still gives the tree
+            root_mount = kpath.get_root_mount(self.kfs.sample_mount)
+            namespaces[root_mount] = {"mnt_ns": None, "tasks": []}
+        return namespaces
+
+    def get_namespace(self, root_mount):
+        """Return {"mnt_ns": mnt_namespace or None, "tasks": [task, ...]} of the namespace whose root mount is `root_mount`."""
+        return self.namespaces.get(root_mount, {"mnt_ns": None, "tasks": []})
+
+    def get_sample_comm(self, tasks):
+        """Return the comm of the task that represents the mount namespace `tasks` belong to."""
+        task_command = self.task_command
+        # the idle task heads the list, but it says nothing about who owns the namespace
+        sample = tasks[0]
+        for task in tasks:
+            if read_int32_from_memory(task + task_command.offset_pid) != 0:
+                sample = task
+                break
+        return read_cstring_from_memory(sample + task_command.offset_comm, allow_non_ascii=True)
+
+    def find_task_root(self, pid=None, task=None, safe=False):
+        """Return (task->fs->root, task, None) of `task`, or of the task of `pid` if `task` is None.
+        On failure, return (None, task or None, the reason). `safe` skips a task whose pid is unreadable."""
+        if task is None:
+            task = self.task_command.get_task_by_pid(pid, safe=safe)
+            if task is None:
+                return None, None, "Could not find the task of pid {:d}".format(pid)
+
+        root = self.kpath.get_task_root(task, self.offset_fs)
+        if root is None:
+            return None, task, "Could not find task->fs->root of {:#x}".format(task)
+        return root, task, None
+
+    def resolve_targets(self, pid=None, task=None, all_namespaces=False):
+        """Return ([(namespace root mount, tree root mount), ...], root, None), or (None, None, the reason).
+        `root` is the (vfsmount, dentry) pair the pathnames stop at, or None when they are absolute.
+        With `pid` or `task` the tree starts at the mount of task->fs->root instead of the namespace
+        root. Mounts outside that root may also be returned and are marked `outside-root`."""
+        if pid is None and task is None:
+            root_mounts = list(self.namespaces.keys())
+            if not all_namespaces:
+                root_mounts = root_mounts[:1]
+            return [(root_mount, root_mount) for root_mount in root_mounts], None, None
+
+        root, _task, error = self.find_task_root(pid, task)
+        if error is not None:
+            return None, None, error
+        tree_root = root[0] - self.kpath.offset_mount_mnt
+        return [(self.kpath.get_root_mount(tree_root), tree_root)], root, None
+
+    def get_primary_root(self, task_root):
+        """Return the root mount of the mount namespace the answer is asked about."""
+        kpath = self.kpath
+        if task_root is not None:
+            return [kpath.get_root_mount(task_root[0] - kpath.offset_mount_mnt)]
+        if self.root_mount is not None:
+            return [self.root_mount]
+        return []
+
+    def get_other_roots(self, primary):
+        """Return the root mount of every other mount namespace that has a task."""
+        kpath = self.kpath
+        others = []
+        task_command = self.task_command
+        for task in KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks):
+            root = kpath.get_task_root(task, self.offset_fs)
+            if root is None:
+                continue
+            mount = kpath.get_root_mount(root[0] - kpath.offset_mount_mnt)
+            if mount not in primary and mount not in others:
+                others.append(mount)
+        return others
+
+    def find_mounts_for_dentry(self, dentry, task_root):
+        """Return every (vfsmount, dentry) the dentry can be reached through, the nearest mount first.
+        Only the target mount namespace is searched first. The other namespaces are searched
+        just when that finds nothing, so that a container private mount does not shadow the
+        answer the user is asking about. initialize_task_roots() must succeed beforehand."""
+        kpath = self.kpath
+
+        chain = []
+        seen = set()
+        current = dentry
+        while is_valid_addr(current) and current not in seen:
+            seen.add(current)
+            chain.append(current)
+            parent = read_int_from_memory(current + kpath.offset_d_parent, safe=True)
+            if parent is None:
+                break
+            if parent == current:
+                break
+            current = parent
+        index = {d: i for i, d in enumerate(chain)}
+
+        primary = self.get_primary_root(task_root)
+        visited = set()
+        found = kpath.search_mounts_for_dentry(index, primary, visited)
+        if not found:
+            found = kpath.search_mounts_for_dentry(index, self.get_other_roots(primary), visited)
+        return [(vfsmnt, dentry) for vfsmnt in found]
+
+    def get_children(self, mount):
+        kpath = self.kpath
+        head = mount + kpath.offset_mount_mnt_mounts
+        if not is_double_link_list(head):
+            return []
+        children = []
+        for child in KernelListHead(head, kpath.offset_mount_mnt_child).iter_entries():
+            if is_valid_addr(child):
+                children.append(child)
+        return children
+
+    def walk_tree(self, root_mount, max_mounts=0x20000):
+        """Walk the whole tree under `root_mount`, depth first. Return ([(mount, tree prefix), ...], error),
+        where `error` tells why the walk is truncated, or is None."""
+        kpath = self.kpath
+        if kpath.get_offset_mnt_mounts(root_mount) is None:
+            return [(root_mount, "")], None
+
+        entries = []
+        seen = set()
+        stack = [(root_mount, "", True, True)]
+        while stack:
+            mount, prefix, is_last, is_root = stack.pop()
+            if mount in seen:
+                continue
+            if len(seen) >= max_mounts:
+                return entries, "Mount tree truncated after {:d} mounts".format(max_mounts)
+            seen.add(mount)
+            if is_root:
+                mark, child_prefix = "", ""
+            else:
+                if is_last:
+                    mark = prefix + "└─ "
+                else:
+                    mark = prefix + "├─ "
+                if is_last:
+                    child_prefix = prefix + "   "
+                else:
+                    child_prefix = prefix + "│  "
+            entries.append((mount, mark))
+            children = self.get_children(mount)
+            for i, child in enumerate(reversed(children)):
+                stack.append((child, child_prefix, i == 0, False))
+        return entries, None
+
+    def get_mnt_flags(self, mount):
+        if self.offset_mnt_flags is None:
+            return None
+        return read_int32_from_memory(mount + self.offset_mnt_flags, safe=True)
+
+    def get_mount_list_node_status(self, mount, offset, hlist=False):
+        if offset is None:
+            return None
+        node = mount + offset
+        next_entry = read_int_from_memory(node, safe=True)
+        prev_entry = read_int_from_memory(node + runtime.current_arch.ptrsize, safe=True)
+        if next_entry is None or prev_entry is None:
+            return None
+        if hlist:
+            if prev_entry == 0:
+                return False
+            if not is_valid_addr(prev_entry):
+                return None
+            first = read_int_from_memory(prev_entry, safe=True)
+            if first is None:
+                return None
+            return first == node
+        if not is_valid_addr(next_entry) or not is_valid_addr(prev_entry):
+            return None
+        if read_int_from_memory(next_entry + runtime.current_arch.ptrsize, safe=True) != node:
+            return None
+        if read_int_from_memory(prev_entry, safe=True) != node:
+            return None
+        return next_entry != node
+
+    def get_mnt_propagation_str(self, mount):
+        flags = self.get_mnt_flags(mount)
+        if self.offset_mnt_t_flags is not None:
+            t_flags = read_int32_from_memory(mount + self.offset_mnt_t_flags, safe=True)
+        else:
+            t_flags = None
+
+        shared_flag = None
+        unbindable = None
+        if t_flags is not None:
+            shared_flag = bool(t_flags & 1)
+            unbindable = bool(t_flags & 2)
+        elif self.kversion < "6.17" and flags is not None:
+            shared_flag = bool(flags & 0x1000)
+            unbindable = bool(flags & 0x2000)
+
+        shared_list = self.get_mount_list_node_status(mount, self.offset_mnt_share)
+        shared = shared_flag
+        if shared is None and self.offset_mnt_group_id is not None:
+            group_id = read_int32_from_memory(mount + self.offset_mnt_group_id, safe=True)
+            if group_id is not None:
+                shared = bool(group_id)
+        if shared is None and shared_list is True:
+            shared = True
+        mismatch = shared is False and shared_list is True
+
+        master = None
+        if self.offset_mnt_master is not None:
+            master = read_int_from_memory(mount + self.offset_mnt_master, safe=True)
+            if master == 0:
+                master = False
+            elif master is not None:
+                if is_valid_addr(master):
+                    master = True
+                else:
+                    master = None
+        slave_list = self.get_mount_list_node_status(mount, self.offset_mnt_slave, self.mnt_slave_is_hlist)
+        slave = master
+        if slave is None:
+            slave = slave_list
+        if master is not None and slave_list is not None and master != slave_list:
+            mismatch = True
+
+        if shared is False and slave is False and unbindable is None:
+            state = "private,?unbindable"
+        else:
+            states = []
+            for value, name in ((shared, "shared"), (slave, "slave"), (unbindable, "unbindable")):
+                if value is True:
+                    states.append(name)
+                elif value is None:
+                    states.append("?" + name)
+            if not states:
+                state = "private"
+            else:
+                state = ",".join(states)
+        if mismatch:
+            state += " (list mismatch)"
+        return state
+
+    def get_mnt_flags_str(self, mount):
+        flags = self.get_mnt_flags(mount)
+        if flags is None:
+            return "???"
+        if flags & self.MNT_READONLY:
+            access = "ro"
+        else:
+            access = "rw"
+        names = [access]
+        for entry in self.MNT_FLAGS:
+            bit, name = entry[0], entry[1]
+            if len(entry) > 2 and self.kversion < entry[2]:
+                continue
+            if name == "onrb" and not self.mnt_onrb_present:
+                continue
+            if flags & bit:
+                names.append(name)
+        if self.offset_mnt_t_flags is not None:
+            t_flags = read_int32_from_memory(mount + self.offset_mnt_t_flags, safe=True)
+            if t_flags is not None:
+                if t_flags & 4:
+                    names.append("marked")
+                if t_flags & 8:
+                    names.append("umount_candidate")
+        elif self.kversion < "6.17" and flags & 0x0400_0000:
+            names.append("marked")
+        return ",".join(names)
+
+    def get_mount_info(self, mount, root, verbose=False):
+        """Return the MountInfo of `mount`, or None if it is unreadable.
+        `root` is the (vfsmount, dentry) pair the pathname stops at, or None.
+        fstype and devname are None if they are unknown. mnt_id, group_id, master and propagation
+        are read only if `verbose` (None otherwise); mnt_id, group_id and master are None if they
+        are unknown, and master is 0 if the mount has none."""
+        kpath = self.kpath
+        vfsmnt = mount + kpath.offset_mount_mnt
+        try:
+            mnt_root = read_int_from_memory(vfsmnt + kpath.offset_vfsmount_mnt_root)
+            super_block = read_int_from_memory(vfsmnt + kpath.offset_vfsmount_mnt_sb)
+        except (gdb.MemoryError, OverflowError):
+            return None
+
+        fstype = self.kfs.get_fstype_name(super_block)
+        devname = self.kfs.get_dev_name(mount)
+
+        path_info = kpath.get_mount_path(mount, root)
+        flags = self.get_mnt_flags_str(mount)
+        if not verbose:
+            return KernelMount.MountInfo(
+                mount, vfsmnt, mnt_root, super_block, fstype, devname, path_info, flags, None, None, None, None,
+            )
+
+        mount_id = None
+        if self.offset_mnt_id is not None:
+            mount_id = read_int32_from_memory(
+                mount + self.offset_mnt_id, safe=True, signed=True,
+            )
+        group_id = None
+        if self.offset_mnt_group_id is not None:
+            group_id = read_int32_from_memory(
+                mount + self.offset_mnt_group_id, safe=True, signed=True,
+            )
+        if self.offset_mnt_master is not None:
+            master = read_int_from_memory(mount + self.offset_mnt_master, safe=True)
+        else:
+            master = None
+        if master and not is_valid_addr(master):
+            master = None
+        propagation = self.get_mnt_propagation_str(mount)
+        return KernelMount.MountInfo(
+            mount, vfsmnt, mnt_root, super_block, fstype, devname, path_info, flags,
+            mount_id, group_id, master, propagation,
+        )
+
+class KernelClockSource:
+    """Resolve clocksource_list and the clocksource layout, and read the clocksources."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def initialize(self):
+        self.meta = []
+        self.incomplete = []
+        self.kversion = Kernel.version()
+        if self.kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return False
+        self.klayout = Kernel.layout()
+        self.text = KernelText(self.klayout)
+        self.use_type_info = False
+
+        self.clocksource_list = KernelAddressHeuristicFinder.get_clocksource_list()
+        if self.clocksource_list is None:
+            self.meta.append(("err", "Could not find clocksource_list"))
+            return False
+        self.meta.append(("info", "clocksource_list: {:#x}".format(self.clocksource_list)))
+
+        lh = KernelListHead(self.clocksource_list)
+        self.nodes = [node for node in lh.iter_entries() if is_valid_addr(node)]
+        if lh.broken:
+            self.incomplete.append("clocksource_list is broken at {:#x}".format(lh.broken_at))
+            backward = KernelListHead(self.clocksource_list)
+            tail = [node for node in backward.iter_entries(backward=True) if is_valid_addr(node)]
+            self.nodes = list(dict.fromkeys(self.nodes + tail[::-1]))
+        if not self.nodes:
+            self.meta.append(("err", "clocksource_list is empty"))
+            return False
+        try:
+            valid_list = is_double_link_list(self.clocksource_list)
+        except gdb.MemoryError:
+            valid_list = False
+        if not valid_list:
+            self.incomplete.append("clocksource_list has inconsistent links")
+
+        layout = self.resolve_layout()
+        if layout is not None:
+            valid = sum(
+                self.is_clocksource(node - layout["list"], layout, check_callback=False)
+                for node in self.nodes
+            )
+            if valid >= max(1, len(self.nodes) - 1):
+                self.offsets = dict(layout)
+                self.use_type_info = True
+                sources = dict.fromkeys(self.offsets, "debug info")
+            else:
+                self.meta.append(("warn", "The debug information of struct clocksource does not match clocksource_list"))
+                layout = None
+        if layout is None:
+            self.offsets = self.find_offsets()
+            if self.offsets is None:
+                self.meta.append(("err", "Could not determine offsetof(clocksource, list) from clocksource_list"))
+                return False
+            clocksources = [node - self.offsets["list"] for node in self.nodes]
+            clocksources = [cs for cs in clocksources if self.is_clocksource(cs, self.offsets)]
+            self.offsets["rating"] = self.find_offset_rating(clocksources)
+            self.offsets["flags"] = self.find_offset_flags(clocksources)
+            self.offsets["owner"] = None
+            sources = dict.fromkeys(self.offsets, "heuristic")
+            sources["owner"] = "the module text of read"
+
+        if self.use_type_info:
+            clocksources = [
+                node - self.offsets["list"]
+                for node in self.nodes
+                if self.is_clocksource(node - self.offsets["list"], self.offsets, check_callback=False)
+            ]
+            self.validate_type_info_offsets(clocksources, sources)
+
+        for name, offset in self.offsets.items():
+            label = "offsetof(clocksource, {:s})".format(name)
+            if offset is None:
+                self.meta.append(("info", "{:s}: - ({:s})".format(label, sources[name])))
+            else:
+                self.meta.append(("info", "{:s}: {:#x} ({:s})".format(label, offset, sources[name])))
+        self.meta.append(("info", "clocksource count: {:d}".format(len(self.nodes))))
+        return True
+
+    def read_clocksource(self, node):
+        """Return the clocksource of `node` in clocksource_list as a dict, or None if it is corrupted.
+        "rating" and "flags" are None if their offsets are unknown. "module" is falsy for a built-in one."""
+        cs = node - self.offsets["list"]
+        if not self.is_clocksource(cs, self.offsets, check_callback=not self.use_type_info):
+            return None
+
+        read = read_int_from_memory(cs + self.offsets["read"])
+        mask = read_int64_from_memory(cs + self.offsets["mask"])
+        mult = read_int32_from_memory(cs + self.offsets["mult"])
+        shift = read_int32_from_memory(cs + self.offsets["shift"])
+        rating = flags = None
+        if self.offsets["rating"] is not None:
+            rating = read_int32_from_memory(cs + self.offsets["rating"], signed=True, safe=True)
+        if self.offsets["flags"] is not None:
+            flags = read_int_from_memory(cs + self.offsets["flags"], safe=True)
+        if self.offsets["owner"] is None:
+            module = self.find_module(address=read)
+        else:
+            owner = read_int_from_memory(cs + self.offsets["owner"], safe=True)
+            module = owner and (self.find_module(module=owner) or "{:#x}".format(owner))
+        return {
+            "address": cs,
+            "name": self.read_name(read_int_from_memory(cs + self.offsets["name"])),
+            "read": read,
+            "mask": mask,
+            "mult": mult,
+            "shift": shift,
+            "rating": rating,
+            "flags": flags,
+            "module": module,
+        }
+
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def resolve_layout(self):
+        """Return {member: offset} of `struct clocksource` from the debug information, or None."""
+        layout = {}
+        for name in ("list", "read", "mask", "mult", "shift", "name", "rating", "flags", "owner"):
+            layout[name] = GefUtil.offsetof("clocksource", name)
+        if None in [layout[name] for name in ("list", "read", "mask", "mult", "shift", "name")]:
+            return None
+        return layout
+
+    def is_clocksource(self, cs, offsets, check_callback=True):
+        """Check the members of the clocksource at `cs` that every registered one has."""
+        try:
+            read = read_int_from_memory(cs + offsets["read"])
+            mask = read_int64_from_memory(cs + offsets["mask"])
+            mult = read_int32_from_memory(cs + offsets["mult"])
+            shift = read_int32_from_memory(cs + offsets["shift"])
+            name = read_int_from_memory(cs + offsets["name"])
+        except gdb.MemoryError:
+            return False
+        if not mask or mask & (mask + 1) or not mult or shift > 64:
+            return False
+        if not is_valid_addr(read) or self.read_name(name) is None:
+            return False
+        # a clocksource can be registered by a module (e.g., scx200_hrt), so its `read` is in the module
+        return not check_callback or self.is_callback(read)
+
+    def read_name(self, address):
+        if is_valid_addr(address):
+            name = read_cstring_from_memory(address, safe=True)
+        else:
+            name = None
+        if not name or len(name) > 64 or not name.isprintable():
+            return None
+        return name
+
+    def is_callback(self, address):
+        """Return True if `address` is in the kernel text or the text of a loaded module.
+        A module whose name is unreadable also counts; its name is looked up only to display it."""
+        return self.text.contains(address)
+
+    def find_module(self, address=None, module=None):
+        """Return the name of the loaded module whose text contains `address`, or which is `module`."""
+        return self.text.find_module(address, module)
+
+    def find_offsets(self):
+        """Return {member: offset} found from the nodes of clocksource_list, or None.
+
+        struct clocksource {
+            u64 (*read)(struct clocksource *cs);
+            u64 cycle_last; // ~v3.16
+            u64 mask;
+            u32 mult;
+            u32 shift;
+            u64 max_idle_ns;
+            u32 maxadj;
+            u32 uncertainty_margin; // v5.14~v7.0
+        #ifdef CONFIG_ARCH_CLOCKSOURCE_DATA
+            struct arch_clocksource_data archdata;
+        #endif
+            u64 max_cycles;
+            u64 max_raw_delta; // v6.13~
+            const char *name;
+            struct list_head list;
+            u32 freq_khz; // v6.11~
+            int rating;
+            enum clocksource_ids id; // v5.13~
+            enum vdso_clock_mode vdso_clock_mode; // v5.7~
+            unsigned long flags;
+            ...
+            struct module *owner; // v3.13~
+        };
+
+        `read` is the head and `name` is right before `list` in every version. A node that
+        does not match is tolerated only when the others agree, since it is a corruption."""
+        ptrsize = runtime.current_arch.ptrsize
+        if is_x86_32():
+            base_mask_offsets = (4, 8)
+        elif is_arm32():
+            # AAPCS aligns u64 to 8 bytes, while the legacy APCS ABI aligns it to 4.
+            base_mask_offsets = (8, 4)
+        elif is_riscv32() or is_mips32() or is_ppc32() or is_sparc32():
+            base_mask_offsets = (8,)
+        else:
+            base_mask_offsets = (ptrsize,)
+        # Some old kernels have cycle_last between read and mask. Check both
+        # layouts instead of applying the extra u64 to every v3.x kernel.
+        mask_offsets = tuple(dict.fromkeys(
+            offset for base in base_mask_offsets for offset in (base, base + 8)
+        ))
+
+        # A layout that every node matches is preferred, so a single healthy node of two can decide it
+        # only when the other one is corrupted.
+        for tolerance in range(min(len(self.nodes), 2)):
+            for i in range(5, 64):
+                offset_list = i * ptrsize
+                for offset_mask in mask_offsets:
+                    offsets = {
+                        "list": offset_list,
+                        "read": 0,
+                        "mask": offset_mask,
+                        "mult": offset_mask + 8,
+                        "shift": offset_mask + 12,
+                        "name": offset_list - ptrsize,
+                    }
+                    failed = 0
+                    for node in self.nodes:
+                        if not self.is_clocksource(node - offset_list, offsets):
+                            failed += 1
+                            if failed > tolerance:
+                                break
+                    else:
+                        return offsets
+        return None
+
+    def find_offset_rating(self, clocksources):
+        """`rating` follows `list` (and `freq_khz` at v6.11~). The list is sorted by it in descending order."""
+        after = self.offsets["list"] + runtime.current_arch.ptrsize * 2
+        if self.kversion >= "6.11":
+            candidates = [after + 4, after]
+        else:
+            candidates = [after, after + 4]
+        for offset in candidates:
+            ratings = [read_int32_from_memory(cs + offset, signed=True, safe=True) for cs in clocksources]
+            if None in ratings or not any(ratings) or any(not 0 <= r < 0x10000 for r in ratings):
+                continue
+            if ratings == sorted(ratings, reverse=True):
+                return offset
+        return None
+
+    def find_offset_flags(self, clocksources):
+        ptrsize = runtime.current_arch.ptrsize
+        after = self.offsets["list"] + ptrsize * 2
+        if self.kversion >= "6.11":
+            offset = after + 16 # freq_khz, rating, id, vdso_clock_mode
+        elif self.kversion >= "5.13":
+            offset = align(after + 12, ptrsize) # rating, id, vdso_clock_mode
+        elif self.kversion >= "5.7":
+            offset = after + 8 # rating, vdso_clock_mode
+        elif self.kversion >= "3.1":
+            offset = align(after + 4, ptrsize) + ptrsize * 2 # rating, enable, disable
+        else:
+            offset = align(after + 4, ptrsize) + ptrsize * 3 # rating, vread, enable, disable
+        candidates = [offset]
+        if self.kversion < "5.7":
+            candidates.append(after + 8) # rating, vdso_clock_mode
+        for offset in candidates:
+            values = [read_int_from_memory(cs + offset, safe=True) for cs in clocksources]
+            if None in values or not any(values) or any(v >= 0x2000 for v in values):
+                continue
+            return offset
+        return None
+
+    def validate_type_info_offsets(self, clocksources, sources):
+        rating_offset = self.offsets["rating"]
+        if rating_offset is None:
+            self.offsets["rating"] = self.find_offset_rating(clocksources)
+            sources["rating"] = "heuristic"
+        else:
+            ratings = [read_int32_from_memory(cs + rating_offset, signed=True, safe=True) for cs in clocksources]
+            if None not in ratings and (
+                not any(ratings) or any(rating < 0 or rating >= 0x10000 for rating in ratings)
+                or ratings != sorted(ratings, reverse=True)
+            ):
+                self.meta.append(("warn", "clocksource.rating has unusual values; keeping the debug information offset"))
+
+        flags_offset = self.offsets["flags"]
+        if flags_offset is None:
+            self.offsets["flags"] = self.find_offset_flags(clocksources)
+            sources["flags"] = "heuristic"
+        else:
+            flags = [read_int_from_memory(cs + flags_offset, safe=True) for cs in clocksources]
+            if None not in flags and any(value >= 0x2000 for value in flags):
+                self.meta.append(("warn", "clocksource.flags has unknown high bits; keeping the debug information offset"))
+
+        owner_offset = self.offsets["owner"]
+        if owner_offset is None:
+            sources["owner"] = "the module text of read"
+            return
+        for cs in clocksources:
+            owner = read_int_from_memory(cs + owner_offset, safe=True)
+            read = read_int_from_memory(cs + self.offsets["read"], safe=True)
+            if owner is None or read is None:
+                owner_offset = None
+                break
+            if owner:
+                owner_module = self.find_module(module=owner)
+            else:
+                owner_module = None
+            callback_module = self.find_module(address=read)
+            if (owner and owner_module is None) or (callback_module and owner_module != callback_module):
+                owner_offset = None
+                break
+        if owner_offset is None:
+            self.offsets["owner"] = None
+            sources["owner"] = "the module text of read"
+            self.meta.append(("warn", "The debug information offset of clocksource.owner does not match clocksource_list"))
+        return
+
+class KernelPciDevice:
+    """Resolve the PCI buses and devices reachable from pci_root_buses, and their descriptions in pci.ids."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.incomplete = []
+        # True if initialize() failed because no PCI devices were found
+        self.no_devices = False
+        # the output of `monitor info qtree`, read once per invocation by find_qemu_device()
+        self.qtree = None
+        return
+
+    def type_offset(self, type_name, member, fallback=None):
+        offset = GefUtil.offsetof(type_name, member)
+        if offset is None:
+            return fallback
+        return int(offset)
+
+    def list_items(self, head, container_offset=0):
+        items = []
+        first = read_int_from_memory(head, safe=True)
+        previous = head
+        node = first
+        seen = set()
+        while node and node != head:
+            if not is_valid_addr(node) or node in seen:
+                self.incomplete.append("invalid or cyclic list at {:#x}".format(node))
+                break
+            seen.add(node)
+            node_previous = read_int_from_memory(node + runtime.current_arch.ptrsize, safe=True)
+            next_node = read_int_from_memory(node, safe=True)
+            if node_previous != previous or not next_node:
+                self.incomplete.append("broken list backlink at {:#x}".format(node))
+                break
+            items.append(node - container_offset)
+            previous = node
+            node = next_node
+            if len(seen) > 100000:
+                self.incomplete.append("list limit reached at {:#x}".format(head))
+                break
+        if first is None:
+            self.incomplete.append("unreadable list head at {:#x}".format(head))
+        return items
+
+    def find_name_offset(self, objects, type_offset, pattern):
+        if type_offset is not None:
+            for obj in objects:
+                name_ptr = read_int_from_memory(obj + type_offset, safe=True)
+                if name_ptr and is_valid_addr(name_ptr):
+                    name = read_cstring_from_memory(name_ptr, safe=True)
+                else:
+                    name = None
+                if name and re.fullmatch(pattern, name):
+                    return type_offset, "DWARF"
+
+        scores = {}
+        for obj in objects:
+            for i in range(128):
+                offset = runtime.current_arch.ptrsize * i
+                name_ptr = read_int_from_memory(obj + offset, safe=True)
+                if not name_ptr or not is_valid_addr(name_ptr):
+                    continue
+                name = read_cstring_from_memory(name_ptr, safe=True)
+                if name and re.fullmatch(pattern, name):
+                    scores[offset] = scores.get(offset, 0) + 1
+        if not scores:
+            return None, None
+        return max(scores, key=scores.get), "heuristic"
+
+    def get_all_buses(self, roots):
+        buses = []
+        seen = set()
+        stack = list(reversed(roots))
+        while stack:
+            bus = stack.pop()
+            if bus in seen:
+                continue
+            seen.add(bus)
+            buses.append(bus)
+            children = self.list_items(bus + self.offset_pci_bus_children, self.offset_pci_bus_node)
+            stack.extend(reversed(children))
+        return buses
+
+    def infer_resource_array(self, dev, dev_name):
+        resource_layout = KernelResourceLayout.get_type_layout()
+        type_offset = self.type_offset("struct pci_dev", "resource")
+        if resource_layout and type_offset is not None:
+            name_ptr = read_int_from_memory(dev + type_offset + resource_layout["name"], safe=True)
+            if name_ptr and read_cstring_from_memory(name_ptr, safe=True) == dev_name:
+                return type_offset, resource_layout, "DWARF"
+
+        # the name of each entry of resource[] points to the device name
+        names = set()
+        for i in range(1, 0x200):
+            name_addr = dev + self.offset_pci_dev_dev + runtime.current_arch.ptrsize * i
+            name_ptr = read_int_from_memory(name_addr, safe=True)
+            if not name_ptr or not is_valid_addr(name_ptr):
+                continue
+            if read_cstring_from_memory(name_ptr, safe=True) == dev_name:
+                names.add(name_addr)
+
+        candidates = []
+        weak_candidates = []
+        # struct resource may have trailing members (e.g., android_kabi_reserved1-4 of Android GKI),
+        # so the size is searched and the fewest of them wins a tie
+        for extra in range(0, 0x40, runtime.current_arch.ptrsize):
+            # resource_size_t is phys_addr_t, which is u64 on a 64-bit kernel
+            for width in dict.fromkeys((runtime.current_arch.ptrsize, 8)):
+                for has_desc in (False, True):
+                    layout = KernelResourceLayout.fallback_layout(width, has_desc)
+                    layout["size"] += extra
+                    for name_addr in sorted(names):
+                        base = name_addr - layout["name"]
+                        if base <= dev + self.offset_pci_dev_dev or base % runtime.current_arch.ptrsize:
+                            continue
+                        matches = 0
+                        for index in range(16):
+                            if base + layout["size"] * index + layout["name"] in names:
+                                matches += 1
+                        if matches >= 6:
+                            candidates.append((matches, base - dev, layout))
+                        # Open Firmware of PowerPC names only the assigned BARs (of_create_pci_dev()), so two of them
+                        # (one of which is resource[0]) decide the size, and `int cfg_size` (256 or 4096) and
+                        # `unsigned int irq` are right before resource[]
+                        elif matches >= 2 and read_int32_from_memory(base - 8, safe=True) in (256, 4096):
+                            weak_candidates.append((matches, base - dev, layout))
+        if not candidates:
+            candidates = weak_candidates
+        if not candidates:
+            return None, None, None
+        matches, offset, layout = max(candidates, key=lambda item: item[0])
+        layout["source"] = "heuristic"
+        return offset, layout, "heuristic"
+
+    def initialize(self):
+        self.meta = []
+        self.incomplete = []
+        self.no_devices = False
+        self.qtree = None
+        self.pci_root_buses = KernelAddressHeuristicFinder.get_pci_root_buses()
+        if not self.pci_root_buses:
+            self.meta.append(("err", "Could not find pci_root_buses"))
+            return None
+        self.meta.append(("info", "pci_root_buses: {:#x}".format(self.pci_root_buses)))
+
+        # pci_bus->{node,children,devices,dev}
+        """
+        struct pci_bus {
+            struct list_head node;
+            struct pci_bus *parent;
+            struct list_head children;
+            struct list_head devices;
+            struct pci_dev *self;
+            struct list_head slots;
+            struct resource *resource[PCI_BRIDGE_RESOURCE_NUM];
+            struct list_head resources;
+            struct resource busn_res;
+            struct pci_ops *ops;
+            struct msi_controller *msi;
+            void *sysdata;
+            struct proc_dir_entry *procdir;
+            unsigned char number;
+            unsigned char primary;
+            unsigned char max_bus_speed;
+            unsigned char cur_bus_speed;
+        #ifdef CONFIG_PCI_DOMAINS_GENERIC
+            int domain_nr;
+        #endif
+            char name[48];
+            unsigned short bridge_ctl;
+            pci_bus_flags_t bus_flags;
+            struct device *bridge;
+            struct device {
+                struct kobject {
+                    const char *name; // e.g. "0000:00"
+                    ...
+                } kobj;
+                ...
+            } dev;
+            struct bin_attribute *legacy_io;
+            struct bin_attribute *legacy_mem;
+            unsigned int is_added:1;
+        };
+        """
+
+        ptrsize = runtime.current_arch.ptrsize
+        self.offset_pci_bus_node = self.type_offset("struct pci_bus", "node", 0)
+        self.offset_pci_bus_children = self.type_offset("struct pci_bus", "children", ptrsize * 3)
+        self.offset_pci_bus_devices = self.type_offset("struct pci_bus", "devices", ptrsize * 5)
+
+        # pci_dev->{bus_list,vendor,device,subsystem_vendor,subsystem_device,class,revision,dev,resource}
+        """
+        struct pci_dev {
+            struct list_head bus_list;
+            struct pci_bus *bus;
+            struct pci_bus *subordinate;
+            void *sysdata;
+            struct proc_dir_entry *procent;
+            struct pci_slot *slot;
+            unsigned int devfn;
+            unsigned short vendor;
+            unsigned short device;
+            unsigned short subsystem_vendor;
+            unsigned short subsystem_device;
+            unsigned int class;
+            u8 revision;
+            u8 hdr_type;
+            ...
+            struct device {
+                struct kobject {
+                    const char *name; // e.g. "0000:00:00.0"
+                    ...
+                } kobj;
+                ...
+            } dev;
+            int cfg_size;
+            unsigned int irq;
+            struct resource resource[DEVICE_COUNT_RESOURCE];
+            ...
+        };
+        """
+
+        self.offset_pci_dev_bus_list = self.type_offset("struct pci_dev", "bus_list", 0)
+        self.offset_pci_dev_bus = self.type_offset("struct pci_dev", "bus", ptrsize * 2)
+        self.offset_pci_dev_vendor = self.type_offset("struct pci_dev", "vendor", ptrsize * 7 + 4)
+        self.offset_pci_dev_device = self.type_offset("struct pci_dev", "device", self.offset_pci_dev_vendor + 2)
+        self.offset_pci_dev_subsystem_vendor = self.type_offset(
+            "struct pci_dev", "subsystem_vendor", self.offset_pci_dev_device + 2,
+        )
+        self.offset_pci_dev_subsystem_device = self.type_offset(
+            "struct pci_dev", "subsystem_device", self.offset_pci_dev_subsystem_vendor + 2,
+        )
+        self.offset_pci_dev_class = self.type_offset("struct pci_dev", "class", self.offset_pci_dev_subsystem_device + 2)
+        self.offset_pci_dev_revision = self.type_offset("struct pci_dev", "revision", self.offset_pci_dev_class + 4)
+
+        self.root_buses = self.list_items(self.pci_root_buses, self.offset_pci_bus_node)
+        # walk_buses() lists the children and the devices of each bus again and records their reasons itself,
+        # so only the reasons of the root bus list are kept for it
+        self.root_incomplete = list(self.incomplete)
+        if not self.root_buses:
+            self.no_devices = True
+            return None
+        self.buses = self.get_all_buses(self.root_buses)
+        self.offset_pci_bus_dev, bus_source = self.find_name_offset(
+            self.buses, self.type_offset("struct pci_bus", "dev.kobj.name"), r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}",
+        )
+        if self.offset_pci_bus_dev is None:
+            self.meta.append(("err", "Could not find pci_bus->dev"))
+            return None
+        bus_dev_offset = self.type_offset("struct pci_bus", "dev")
+        if bus_source == "DWARF" and bus_dev_offset is not None:
+            self.meta.append(("info", "offsetof(pci_bus, dev): {:#x} (DWARF)".format(bus_dev_offset)))
+        self.meta.append(("info", "offsetof(pci_bus, dev.kobj.name): {:#x} ({:s})".format(
+            self.offset_pci_bus_dev, bus_source,
+        )))
+
+        devices = []
+        for bus in self.buses:
+            devices.extend(self.list_items(bus + self.offset_pci_bus_devices, self.offset_pci_dev_bus_list))
+        if not devices:
+            self.no_devices = True
+            return None
+        self.offset_pci_dev_dev, dev_source = self.find_name_offset(
+            devices, self.type_offset("struct pci_dev", "dev.kobj.name"),
+            r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]",
+        )
+        if self.offset_pci_dev_dev is None:
+            self.meta.append(("err", "Could not find pci_dev->dev"))
+            return None
+        pci_dev_offset = self.type_offset("struct pci_dev", "dev")
+        if dev_source == "DWARF" and pci_dev_offset is not None:
+            self.meta.append(("info", "offsetof(pci_dev, dev): {:#x} (DWARF)".format(pci_dev_offset)))
+        self.meta.append(("info", "offsetof(pci_dev, dev.kobj.name): {:#x} ({:s})".format(
+            self.offset_pci_dev_dev, dev_source,
+        )))
+
+        resource_offset = self.resource_layout = resource_source = None
+        for dev in devices:
+            dev_name_ptr = read_int_from_memory(dev + self.offset_pci_dev_dev, safe=True)
+            if dev_name_ptr and is_valid_addr(dev_name_ptr):
+                dev_name = read_cstring_from_memory(dev_name_ptr, safe=True)
+            else:
+                dev_name = None
+            if not dev_name:
+                continue
+            resource_offset, self.resource_layout, resource_source = self.infer_resource_array(dev, dev_name)
+            if resource_offset is not None:
+                break
+        if resource_offset is None:
+            self.meta.append(("err", "Could not find pci_dev->resource"))
+            return None
+        self.offset_pci_dev_resource = resource_offset
+        self.sizeof_resource = self.resource_layout["size"]
+        self.meta.append(
+            ("info", "offsetof(pci_dev, resource): {:#x} ({:s})".format(resource_offset, resource_source))
+        )
+        self.meta.append(("info", "struct resource: source={:s}, size={:#x}, resource_size_t={:d}".format(
+            self.resource_layout["source"], self.sizeof_resource, self.resource_layout["width"],
+        )))
+
+        # pci.ids
+        pci_ids_file_name = "/usr/share/misc/pci.ids"
+        if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
+            self.meta.append(("info", "use {:s}".format(pci_ids_file_name)))
+            # pci.ids is UTF-8, but the default encoding depends on the locale (e.g., ASCII if LC_ALL=C)
+            with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        else:
+            pci_ids_file_name = os.path.join(GEF_TEMP_DIR, "pci.ids")
+            if os.path.exists(pci_ids_file_name) and os.path.getsize(pci_ids_file_name) > 0:
+                self.meta.append(("info", "use {:s}".format(pci_ids_file_name)))
+                with open(pci_ids_file_name, encoding="utf-8", errors="replace") as f:
+                    content = f.read()
+            else:
+                url = "https://raw.githubusercontent.com/pciutils/pciids/master/pci.ids"
+                self.meta.append(("info", "use {:s}".format(url)))
+                content = (http_get(url) or b"").decode("utf-8", errors="replace")
+                if content:
+                    with open(pci_ids_file_name, "w", encoding="utf-8") as f:
+                        f.write(content)
+                else:
+                    self.meta.append(("info", "Connection timed out: {:s}".format(url)))
+        self.pci_ids = self.parse_pci_ids(content)
+        return True
+
+    def parse_pci_ids(self, content):
+        dic = {}
+        class_mode = False
+        for line in content.splitlines():
+            if not line or line.startswith("#"):
+                continue
+
+            if class_mode is False and line.startswith("C"):
+                class_mode = True
+
+            if class_mode is False:
+                # device mode
+                if not line.startswith("\t"):
+                    vendor, *desc = line.split("  ")
+                    vendor = int(vendor, 16)
+                    dic[vendor] = " ".join(desc)
+                    continue
+
+                if line.startswith("\t") and not line.startswith("\t\t"):
+                    device, *desc = line[1:].split("  ")
+                    device = int(device, 16)
+                    # Use the previous value for `vendor`.
+                    dic[vendor, device] = " ".join(desc)
+                    continue
+
+                if line.startswith("\t\t"):
+                    subsystem, *desc = line[2:].split("  ")
+                    subv, subd = subsystem.split()
+                    subv = int(subv, 16)
+                    subd = int(subd, 16)
+                    # Use the previous value for `vendor` and `device`.
+                    dic[vendor, device, subv, subd] = " ".join(desc)
+                    continue
+
+            else:
+                # class mode
+                if not line.startswith("\t"):
+                    base_class, *desc = line.split("  ")
+                    base_class = int(base_class[2:], 16)
+                    dic["C", base_class] = " ".join(desc)
+                    continue
+
+                if line.startswith("\t") and not line.startswith("\t\t"):
+                    sub_class, *desc = line[1:].split("  ")
+                    sub_class = int(sub_class, 16)
+                    # Use the previous value for `base_class`.
+                    dic["C", base_class, sub_class] = " ".join(desc)
+                    continue
+
+                if line.startswith("\t\t"):
+                    prgif, *desc = line[2:].split("  ")
+                    prgif = int(prgif, 16)
+                    # Use the previous value for `base_class` and `sub_class`.
+                    dic["C", base_class, sub_class, prgif] = " ".join(desc)
+                    continue
+        return dic
+
+    def lookup_description(self, base_class, sub_class, prgif, vendor, device, subv, subd):
+        """Return (class description, device description) from pci.ids."""
+        # The information provided by the programming interface (prgif) is too detailed,
+        # so it is not used.
+        class_str = self.pci_ids.get(("C", base_class, sub_class), None)
+        if class_str is None:
+            class_str = self.pci_ids.get(("C", base_class), None)
+        if class_str is None:
+            class_str = "???"
+
+        device_str = self.pci_ids.get((vendor, device, subv, subd), None)
+        if device_str is None:
+            device_str = self.pci_ids.get((vendor, device), None)
+        if device_str is None:
+            device_str = self.pci_ids.get(vendor, None)
+        if device_str is None:
+            device_str = "???"
+        return class_str, device_str
+
+    def find_qemu_device(self, vendor, device, subv, subd):
+        """Return the qemu device name of the PCI id in `monitor info qtree`, or None if it is not found.
+        `monitor info qtree` is executed at the first call after initialize(), and its output is reused."""
+        if not is_qemu_system():
+            return None
+        if self.qtree is None:
+            self.qtree = gdb.execute("monitor info qtree", to_string=True)
+        dev = ""
+        target = "pci id {:04x}:{:04x} (sub {:04x}:{:04x})".format(vendor, device, subv, subd)
+        for line in self.qtree.splitlines():
+            m = re.search('dev: (.+), id ".*"', line)
+            if m:
+                dev = m.group(1)
+                continue
+            if target in line:
+                return dev
+        return None
+
+    @staticmethod
+    def search_labels(start, end):
+        """Return the regions [(start, end + 1, attr, name), ...] of `monitor info mtree -f` in [start, end],
+        or None if it is not qemu-system."""
+        if not is_qemu_system():
+            return None
+        regions = []
+        for s, e, attr, name in QemuMonitor.get_mtree_regions():
+            if not (start <= s and e - 1 <= end):
+                continue
+            regions.append((s, e, attr, name))
+        return regions
+
+    def walk_buses(self, resources=False):
+        """Walk the buses from the root buses in depth-first order. Return [{"bus", "name", "devices"}, ...] of the
+        valid buses (see `walk_devices()`). The reasons why the walk is incomplete are added to self.incomplete,
+        after those of the root bus list found by `initialize()`."""
+        self.seen_bus = set()
+        self.seen_dev = set()
+        self.incomplete = list(self.root_incomplete)
+        buses = []
+        stack = list(reversed(self.root_buses))
+        while stack:
+            bus = stack.pop()
+            if bus in self.seen_bus:
+                self.incomplete.append("duplicate PCI bus at {:#x}".format(bus))
+                continue
+            self.seen_bus.add(bus)
+            name_ptr = read_int_from_memory(bus + self.offset_pci_bus_dev, safe=True)
+            if name_ptr and is_valid_addr(name_ptr):
+                bus_name = read_cstring_from_memory(name_ptr, safe=True)
+            else:
+                bus_name = None
+            if not bus_name or not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}", bus_name):
+                self.incomplete.append("invalid pci_bus name at {:#x}".format(bus))
+                continue
+            buses.append({"bus": bus, "name": bus_name, "devices": self.walk_devices(bus, resources)})
+            children = self.list_items(bus + self.offset_pci_bus_children, self.offset_pci_bus_node)
+            stack.extend(reversed(children))
+        return buses
+
+    def walk_devices(self, bus, resources=False):
+        """Return [{"dev", "name", "vendor", "device", "sub_vendor", "sub_device", "revision", "class"}, ...] of the
+        valid pci_devs on `bus`, with "resources" (see `read_resources()`) if `resources` is True."""
+        devices = []
+        for dev in self.list_items(bus + self.offset_pci_bus_devices, self.offset_pci_dev_bus_list):
+            if dev in self.seen_dev:
+                self.incomplete.append("duplicate PCI device at {:#x}".format(dev))
+                continue
+            self.seen_dev.add(dev)
+            if read_int_from_memory(dev + self.offset_pci_dev_bus, safe=True) != bus:
+                self.incomplete.append("invalid pci_dev->bus at {:#x}".format(dev))
+                continue
+
+            name_ptr = read_int_from_memory(dev + self.offset_pci_dev_dev, safe=True)
+            if name_ptr and is_valid_addr(name_ptr):
+                dev_name = read_cstring_from_memory(name_ptr, safe=True)
+            else:
+                dev_name = None
+            if not dev_name or not re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", dev_name):
+                self.incomplete.append("invalid pci_dev name at {:#x}".format(dev))
+                continue
+
+            vendor = read_int16_from_memory(dev + self.offset_pci_dev_vendor, safe=True)
+            device = read_int16_from_memory(dev + self.offset_pci_dev_device, safe=True)
+            sub_vendor = read_int16_from_memory(dev + self.offset_pci_dev_subsystem_vendor, safe=True)
+            sub_device = read_int16_from_memory(dev + self.offset_pci_dev_subsystem_device, safe=True)
+            revision = read_int8_from_memory(dev + self.offset_pci_dev_revision, safe=True)
+            class_val = read_int32_from_memory(dev + self.offset_pci_dev_class, safe=True)
+            if None in (vendor, device, sub_vendor, sub_device, revision, class_val):
+                self.incomplete.append("unreadable PCI device at {:#x}".format(dev))
+                continue
+
+            entry = {
+                "dev": dev, "name": dev_name, "vendor": vendor, "device": device,
+                "sub_vendor": sub_vendor, "sub_device": sub_device, "revision": revision, "class": class_val,
+            }
+            if resources:
+                entry["resources"] = self.read_resources(dev, dev_name)
+            devices.append(entry)
+        return devices
+
+    def read_resources(self, dev, dev_name):
+        """Return [(index, start, end, flags), ...] of the assigned pci_dev->resource[] of `dev`."""
+        resources = []
+        for i in range(16):
+            resource_i = dev + self.offset_pci_dev_resource + self.sizeof_resource * i
+            resource_name_ptr = read_int_from_memory(resource_i + self.resource_layout["name"], safe=True)
+            if not resource_name_ptr or not is_valid_addr(resource_name_ptr):
+                continue
+            if read_cstring_from_memory(resource_name_ptr, safe=True) != dev_name:
+                continue
+            resource_i_start = KernelResourceLayout.read_size(
+                resource_i + self.resource_layout["start"], self.resource_layout["width"],
+            )
+            resource_i_end = KernelResourceLayout.read_size(
+                resource_i + self.resource_layout["end"], self.resource_layout["width"],
+            )
+            resource_i_flags = read_int_from_memory(resource_i + self.resource_layout["flags"], safe=True)
+            if None in (resource_i_start, resource_i_end, resource_i_flags):
+                self.incomplete.append("unreadable PCI resource at {:#x}".format(resource_i))
+                break
+            if resource_i_start == 0 and resource_i_end == 0:
+                continue
+            resources.append((i, resource_i_start, resource_i_end, resource_i_flags))
+        return resources
+
 class KernelResourceLayout:
     """Resolve the ABI-dependent layout of `struct resource`.
 
@@ -10402,13 +13820,17 @@ class KernelResourceLayout:
     def fallback_layout(width, has_desc):
         name = width * 2
         flags = name + runtime.current_arch.ptrsize
-        parent = flags + runtime.current_arch.ptrsize * (2 if has_desc else 1)
+        if has_desc:
+            desc = flags + runtime.current_arch.ptrsize
+            parent = flags + runtime.current_arch.ptrsize * 2
+        else:
+            desc = None
+            parent = flags + runtime.current_arch.ptrsize
         sibling = parent + runtime.current_arch.ptrsize
         child = sibling + runtime.current_arch.ptrsize
         return {
             "start": 0, "end": width, "name": name, "flags": flags,
-            "desc": flags + runtime.current_arch.ptrsize if has_desc else None,
-            "parent": parent, "sibling": sibling, "child": child,
+            "desc": desc, "parent": parent, "sibling": sibling, "child": child,
             "width": width, "size": child + runtime.current_arch.ptrsize, "source": "heuristic",
         }
 
@@ -10490,12 +13912,123 @@ class KernelResourceLayout:
             root = name_addr - layout["name"]
             if not KernelResourceLayout.get_layout(root, "PCI mem", 0x200, name_addr):
                 continue
-            # iomem_resource is {0, -1}, or {0, 2^phys_bits - 1} on x86, which a wrong width does not read
+            # iomem_resource is {0, -1}, or {0, 2^phys_bits - 1} on x86, which a wrong width does not read.
+            # On big-endian, the 4-byte {0, -1} after zeros reads {0, 0xffffffff} by 8 bytes (e.g., SPARC32 v7.2),
+            # which is too small for a 64-bit resource_size_t.
             start = KernelResourceLayout.read_size(root + layout["start"], layout["width"])
             end = KernelResourceLayout.read_size(root + layout["end"], layout["width"])
             if start == 0 and end and end & (end + 1) == 0:
-                return root
+                if layout["width"] == 4 or end > 0xffff_ffff:
+                    return root
         return None
+
+    @staticmethod
+    def walk(addr, layout):
+        """Return ([(resource, start, end, name, flags), ...], [reason, ...]) of the resource tree at `addr`.
+        The reasons tell why the walk is incomplete."""
+        resources = []
+        incomplete = []
+        seen = set()
+        stack = [(addr, None)]
+        root = addr
+
+        while stack:
+            addr, expected_parent = stack.pop()
+            if not addr:
+                continue
+            if not is_valid_addr(addr):
+                incomplete.append("invalid resource pointer {:#x}".format(addr))
+                continue
+            if addr in seen:
+                incomplete.append("resource cycle at {:#x}".format(addr))
+                continue
+            seen.add(addr)
+            if len(seen) > 100000:
+                incomplete.append("resource limit reached")
+                break
+
+            start = KernelResourceLayout.read_size(addr + layout["start"], layout["width"])
+            end = KernelResourceLayout.read_size(addr + layout["end"], layout["width"])
+            name_ptr = read_int_from_memory(addr + layout["name"], safe=True)
+            flags = read_int_from_memory(addr + layout["flags"], safe=True)
+            parent = read_int_from_memory(addr + layout["parent"], safe=True)
+            sibling = read_int_from_memory(addr + layout["sibling"], safe=True)
+            child = read_int_from_memory(addr + layout["child"], safe=True)
+            # the siblings of the start point (e.g., `kdevio --resource` of a PCI bus) are not in its tree
+            if addr == root:
+                sibling = 0
+            if None in (start, end, name_ptr, flags, parent, sibling, child):
+                incomplete.append("unreadable resource at {:#x}".format(addr))
+                if sibling and sibling != root and sibling != addr:
+                    stack.append((sibling, expected_parent))
+                if child:
+                    stack.append((child, addr))
+                continue
+            if expected_parent is not None and parent != expected_parent:
+                incomplete.append("invalid parent backlink at {:#x}".format(addr))
+                if sibling and sibling != addr:
+                    stack.append((sibling, expected_parent))
+                continue
+            if name_ptr == 0:
+                name = "<unnamed>"
+            else:
+                name = read_cstring_from_memory(name_ptr, safe=True)
+            if name is None:
+                name = "<unreadable>"
+                incomplete.append("unreadable resource name at {:#x}".format(addr))
+            if start > end:
+                incomplete.append("invalid resource range at {:#x}".format(addr))
+                if sibling and sibling != addr:
+                    stack.append((sibling, expected_parent))
+                if child:
+                    stack.append((child, addr))
+                continue
+
+            resources.append((addr, start, end, name, flags))
+            if sibling and sibling != root and sibling != addr:
+                stack.append((sibling, expected_parent))
+            if child:
+                stack.append((child, addr))
+        return resources, incomplete
+
+    @staticmethod
+    def get_flags_str(flags_value):
+        flags_dic = {
+            0x8000_0000: "IORESOURCE_BUSY",
+            0x4000_0000: "IORESOURCE_AUTO",
+            0x2000_0000: "IORESOURCE_UNSET",
+            0x1000_0000: "IORESOURCE_DISABLED",
+            0x0800_0000: "IORESOURCE_EXCLUSIVE",
+            0x0400_0000: "IORESOURCE_SYSRAM_MERGEABLE",
+            0x0200_0000: "IORESOURCE_SYSRAM_DRIVER_MANAGED",
+            0x0100_0000: "IORESOURCE_SYSRAM",
+            0x0040_0000: "IORESOURCE_MUXED",
+            0x0020_0000: "IORESOURCE_WINDOW",
+            0x0010_0000: "IORESOURCE_MEM_64",
+            0x0008_0000: "IORESOURCE_STARTALIGN",
+            0x0004_0000: "IORESOURCE_SIZEALIGN",
+            0x0002_0000: "IORESOURCE_SHADOWABLE",
+            0x0001_0000: "IORESOURCE_RANGELENGTH",
+            0x0000_8000: "IORESOURCE_CACHEABLE",
+            0x0000_4000: "IORESOURCE_READONLY",
+            0x0000_2000: "IORESOURCE_PREFETCH",
+            0x0000_1000: "IORESOURCE_BUS",
+            0x0000_0800: "IORESOURCE_DMA",
+            0x0000_0400: "IORESOURCE_IRQ",
+            0x0000_0200: "IORESOURCE_MEM",
+            0x0000_0100: "IORESOURCE_IO",
+        }
+        flags, _ = GefUtil.flags_to_names(flags_value, flags_dic)
+
+        if "IORESOURCE_IO" in flags and "IORESOURCE_MEM" in flags:
+            flags.remove("IORESOURCE_IO")
+            flags.remove("IORESOURCE_MEM")
+            flags.append("IORESOURCE_REG")
+
+        flags_str = "|".join(flags)
+        if flags_str == "":
+            flags_str = "none"
+        return flags_str.replace("IORESOURCE_", "")
 
 
 
