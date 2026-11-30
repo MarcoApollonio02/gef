@@ -19,7 +19,7 @@ import re
 
 from gef.core import runtime
 
-from gef.core.address import AddressUtil
+from gef.core.address import AddressUtil, Endian
 from gef.core.cache import Cache
 from gef.core.color import err, info, warn
 from gef.core.config import Config
@@ -31,18 +31,12 @@ def read_physmem(paddr, size, already_physmode=False):
 
     def transparent_read(paddr, size):
         try:
-            switched = False
-            if QemuMonitor.get_current_mmu_mode() == "virt":
-                # switch virt/phys mode
-                switched = enable_phys() is True
-                if not switched:
+            with QemuMonitor.use_mmu_mode("phys") as available:
+                if not available:
                     return None
-            return read_memory(paddr, size)
+                return MemoryCache.read_raw(paddr, size)
         except Exception:
             pass
-        finally:
-            if switched:
-                disable_phys()
         return None
 
     def qemu_system_proc_mem(paddr, size):
@@ -50,18 +44,30 @@ def read_physmem(paddr, size, already_physmode=False):
         qemu_system_pid = Pid.get_pid()
         if qemu_system_pid is None:
             return None
-        res = gdb.execute("monitor gpa2hva {:#x}".format(paddr), to_string=True)
-        r = re.search("is (0x[0-9a-f]+)", res)
-        if not r:
-            return None
-        virt_addr = int(r.group(1), 16)
+        ranges = QemuMonitor.get_physical_memory_ranges()
+        current = paddr
+        end = paddr + size
+        out = []
         try:
             with open("/proc/{:d}/mem".format(qemu_system_pid), "rb") as fd:
-                fd.seek(virt_addr)
-                return fd.read(size)
-        except Exception:
-            pass
-        return None
+                while current < end:
+                    region_end = next((stop for start, stop in ranges if start <= current < stop), None)
+                    if region_end is None:
+                        return None
+                    read_size = min(end, region_end) - current
+                    res = gdb.execute("monitor gpa2hva {:#x}".format(current), to_string=True)
+                    r = re.search("is (0x[0-9a-f]+)", res)
+                    if not r:
+                        return None
+                    fd.seek(int(r.group(1), 16))
+                    data = fd.read(read_size)
+                    if len(data) != read_size:
+                        return None
+                    out.append(data)
+                    current += read_size
+        except (gdb.error, OSError, ValueError, OverflowError):
+            return None
+        return b"".join(out)
 
     def qemu_system_use_xp(paddr, size):
         # for older than qemu 4.1.0
@@ -79,14 +85,17 @@ def read_physmem(paddr, size, already_physmode=False):
             if not line:
                 continue
             data = line.split()[1:]
-            out += bytes([int(x, 16) for x in data])
+            try:
+                out += bytes([int(x, 16) for x in data])
+            except ValueError:
+                return None
         return out
 
     def kgdb_use_physmap(paddr, size):
         from gef.core.pagewalk import KernelAddressHeuristicFinder
         from gef.core.process import is_arm64, is_x86_64
         # Use workaround value if provided. Useful if KGDB does not expose system registers.
-        physmap = Config.get_gef_setting("gef.physmap_base_for_read_physmem_kgdb_work_around")
+        physmap = Config.get("gef.physmap_base_for_read_physmem_kgdb_work_around")
         if physmap == 0:
             if is_arm64():
                 # On arm64, calculate physmap address based on PAGE_OFFSET and memstart_addr.
@@ -100,16 +109,14 @@ def read_physmem(paddr, size, already_physmode=False):
                 return None
 
         vaddr = physmap + paddr
-        try:
-            return read_memory(vaddr, size)
-        except gdb.MemoryError:
-            return None
+        return read_memory(vaddr, size, safe=True)
 
     def kdb_use_mdp(paddr, size):
         # for KDB; not supported by KGDB
         # Note: `mdp` command can only handle aligned addresses.
         paddr_aligned = paddr & ~0xf
-        read_n_line = (size + (paddr - paddr_aligned) + 15) // 16
+        from gef.core.utils import align
+        read_n_line = align(size + (paddr - paddr_aligned), 16) // 16
         try:
             res = gdb.execute("monitor mdp {:#x} {:d}".format(paddr_aligned, read_n_line), to_string=True)
             """
@@ -128,7 +135,12 @@ def read_physmem(paddr, size, already_physmode=False):
                 zlen = (end + 1) - start
                 out += b"\x00" * zlen
                 continue
-            out += b"".join([bytes.fromhex(x)[::-1] for x in line.split()[2:4]])
+            words = line.split()[2:]
+            if not words:
+                continue
+            word_size = len(words[0]) // 2
+            for word in words[:16 // word_size]:
+                out += int(word, 16).to_bytes(word_size, Endian.endian_str())
         return out[paddr & 0xf:][:size]
 
     # ----
@@ -138,22 +150,25 @@ def read_physmem(paddr, size, already_physmode=False):
     if size == 0:
         return b""
 
+    if QemuMonitor.check_gic_address(paddr, size, physical=True):
+        return None
+
     if already_physmode:
         try:
-            return read_memory(paddr, size)
+            return MemoryCache.read_raw(paddr, size)
         except gdb.MemoryError:
             pass
 
     if is_qemu_system():
         out = qemu_system_proc_mem(paddr, size)
-        if out:
+        if out is not None and len(out) == size:
             return out
         if is_supported_physmode():
             out = transparent_read(paddr, size)
-            if out:
+            if out is not None and len(out) == size:
                 return out
         out = qemu_system_use_xp(paddr, size)
-        if out:
+        if out is not None and len(out) == size:
             return out
         return None
 
@@ -175,19 +190,48 @@ def write_physmem(paddr, data, already_physmode=False):
 
     def transparent_write(paddr, data):
         try:
-            switched = False
-            if QemuMonitor.get_current_mmu_mode() == "virt":
-                # switch virt/phys mode
-                switched = enable_phys() is True
-                if not switched:
+            with QemuMonitor.use_mmu_mode("phys") as available:
+                if not available:
                     return None
-            return write_memory(paddr, data)
+                return write_memory(paddr, data)
         except Exception:
             pass
-        finally:
-            if switched:
-                disable_phys()
         return None
+
+    def qemu_system_proc_mem(paddr, data):
+        from gef.commands.kernel.trustzone import TemporaryDummyBreakpoint
+        from gef.core.process import Pid, is_kvm_enabled
+        qemu_system_pid = Pid.get_pid()
+        if qemu_system_pid is None:
+            return None
+        ranges = QemuMonitor.get_physical_memory_ranges()
+        parts = []
+        current = paddr
+        end = paddr + len(data)
+        try:
+            while current < end:
+                region_end = next((stop for start, stop in ranges if start <= current < stop), None)
+                if region_end is None:
+                    return None
+                res = gdb.execute("monitor gpa2hva {:#x}".format(current), to_string=True)
+                match = re.search("is (0x[0-9a-f]+)", res)
+                if not match:
+                    return None
+                write_size = min(end, region_end) - current
+                parts.append((int(match.group(1), 16), data[current - paddr:current - paddr + write_size]))
+                current += write_size
+            with open("/proc/{:d}/mem".format(qemu_system_pid), "r+b") as fd:
+                for hva, part in parts:
+                    fd.seek(hva)
+                    fd.write(part)
+        except (gdb.error, OSError, ValueError, OverflowError):
+            return None
+        finally:
+            Cache.flush_gdb_dcache()
+            MemoryCache.reset()
+        if not is_kvm_enabled():
+            TemporaryDummyBreakpoint()
+        return len(data)
 
     # ----
 
@@ -205,14 +249,166 @@ def write_physmem(paddr, data, already_physmode=False):
     if not is_qemu_system() and not is_vmware(): # kgdb is unsupported
         return None
 
-    if not is_supported_physmode():
-        return None
+    if is_supported_physmode():
+        ret = transparent_write(paddr, data)
+        if ret is not None:
+            return ret
 
-    return transparent_write(paddr, data)
+    if is_qemu_system():
+        return qemu_system_proc_mem(paddr, data)
+    return None
 
 
 class QemuMonitor:
     """A collection of utility functions that are related to qemu-monitor."""
+
+    @staticmethod
+    def execute_monitor(command):
+        """Execute a monitor command for the CPU selected by GDB."""
+        thread = gdb.selected_thread()
+        if thread is None:
+            return gdb.execute("monitor {:s}".format(command), to_string=True)
+        gdb.execute("monitor cpu {:d}".format(thread.num - 1), to_string=True)
+        try:
+            return gdb.execute("monitor {:s}".format(command), to_string=True)
+        finally:
+            gdb.execute("monitor cpu 0", to_string=True)
+
+    @staticmethod
+    def set_mips_architecture():
+        from gef.core.process import is_remote_debug
+        if not is_remote_debug():
+            return
+        res = gdb.execute("show architecture", to_string=True)
+        if "auto" not in res or "mips" in res:
+            return
+        try:
+            match = re.search(r'received: "(.*)"', gdb.execute("maintenance packet g", to_string=True))
+            if match is None or len(match.group(1)) not in (292 * 2, 584 * 2):
+                return
+            registers = gdb.execute("monitor info registers", to_string=True)
+            config_match = re.search(r"CP0 Status.*Config0 0x([0-9a-f]+)", registers, re.S)
+            if config_match is None:
+                return
+            config0 = int(config_match.group(1), 16)
+            endian = "big" if (config0 >> 15) & 1 else "little"
+            release = {1: "r2", 2: "r6"}.get((config0 >> 10) & 7, "")
+            arch = "mips:isa{:s}{:s}".format("64" if len(match.group(1)) == 584 * 2 else "32", release)
+            gdb.execute("set endian {:s}".format(endian), to_string=True)
+            gdb.execute("set architecture {:s}".format(arch), to_string=True)
+            if arch.startswith("mips:isa64"):
+                gdb.execute("set mips abi n64", to_string=True)
+        except gdb.error:
+            return
+        info("Detected {:s}, {:s} endian".format(arch, endian))
+
+    @staticmethod
+    def set_ppc_endian():
+        from gef.core.process import is_remote_debug
+        if not is_remote_debug() or "powerpc" not in gdb.execute("show architecture", to_string=True):
+            return
+        res = gdb.execute("show endian", to_string=True)
+        if "automatically" not in res:
+            return
+        try:
+            registers = gdb.execute("monitor info registers", to_string=True)
+        except gdb.error:
+            return
+        match = re.search(r"\bMSR ([0-9a-f]+)", registers)
+        if match is None:
+            return
+        msr = int(match.group(1), 16)
+        endian = "little" if msr & 1 else "big"
+        if not msr & 1 and "HSRR0" in registers and ((msr >> 5) & 1) == 0:
+            return
+        if "currently {:s} endian".format(endian) in res:
+            return
+        gdb.execute("set endian {:s}".format(endian), to_string=True)
+        info("Detected {:s} endian".format(endian))
+
+    @staticmethod
+    def set_s390x_endian():
+        from gef.core.process import is_remote_debug
+        if not is_remote_debug() or "s390" not in gdb.execute("show architecture", to_string=True):
+            return
+        res = gdb.execute("show endian", to_string=True)
+        if "automatically" not in res or "currently big endian" in res:
+            return
+        gdb.execute("set endian big", to_string=True)
+        info("Detected big endian")
+
+    @staticmethod
+    def set_loongarch_architecture():
+        from gef.core.process import is_remote_debug
+        if not is_remote_debug():
+            return
+        res = gdb.execute("show architecture", to_string=True)
+        if "auto" not in res or "Loongarch" in res:
+            return
+        try:
+            res = gdb.execute("maintenance packet qXfer:features:read:target.xml:0,ffb", to_string=True)
+        except gdb.error:
+            return
+        if "<architecture>loongarch64</architecture>" not in res:
+            return
+        gdb.execute("set architecture Loongarch64", to_string=True)
+        info("Detected Loongarch64")
+
+    @staticmethod
+    def set_sparc64_architecture():
+        from gef.core.process import is_remote_debug
+        if not is_remote_debug():
+            return
+        res = gdb.execute("show architecture", to_string=True)
+        if "auto" not in res or "sparc" in res:
+            return
+        try:
+            res = gdb.execute("maintenance packet qXfer:features:read:target.xml:0,ffb", to_string=True)
+        except gdb.error:
+            return
+        if "sparc64-core.xml" not in res:
+            return
+        gdb.execute("set endian big", to_string=True)
+        gdb.execute("set architecture sparc:v9", to_string=True)
+        info("Detected sparc:v9, big endian")
+
+    @staticmethod
+    def set_sparc32_architecture():
+        from gef.core.process import is_remote_debug
+        if not is_remote_debug():
+            return
+        res = gdb.execute("show architecture", to_string=True)
+        if "auto" not in res or "sparc" in res:
+            return
+        try:
+            match = re.search(r'received: "(.*)"', gdb.execute("maintenance packet g", to_string=True))
+            if match is None or len(match.group(1)) != 72 * 4 * 2:
+                return
+            registers = gdb.execute("monitor info registers", to_string=True)
+        except gdb.error:
+            return
+        if not re.search(r"(?m)^psr: [0-9a-f]+ .* wim: ", registers):
+            return
+        gdb.execute("set endian big", to_string=True)
+        gdb.execute("set architecture sparc", to_string=True)
+        info("Detected sparc, big endian")
+
+    @staticmethod
+    @Cache.cache_until_next(per_inferior=True)
+    def get_mtree_regions(address_space=None):
+        """Return FlatView regions as exclusive ``(start, end, attr, name)`` tuples."""
+        try:
+            res = gdb.execute("monitor info mtree -f", to_string=True)
+        except gdb.error:
+            return []
+        regions = []
+        for view in re.split(r"(?m)^FlatView", res):
+            if address_space is not None and 'AS "{:s}"'.format(address_space) not in view:
+                continue
+            for start, end, attr, name in re.findall(
+                    r"(?m)^  ([0-9a-f]+)-([0-9a-f]+) \(([^)]*)\): (.*?)\r?$", view):
+                regions.append((int(start, 16), int(end, 16) + 1, attr, name))
+        return regions
 
     @staticmethod
     @Cache.cache_until_next(per_inferior=True)
@@ -265,10 +461,22 @@ class QemuMonitor:
         return objects
 
     @staticmethod
+    def gva2gpa(address):
+        """Translate through the selected CPU's page tables, or return None."""
+        try:
+            res = QemuMonitor.execute_monitor("gva2gpa {:#x}".format(address))
+        except gdb.error:
+            return None
+        match = re.search(r"gpa: (0x[0-9a-fA-F]+|0)\b", res)
+        if match:
+            return int(match.group(1), 16)
+        return None
+
+    @staticmethod
     @Cache.cache_until_next(per_cpu=True, per_inferior=True)
     def get_x86_segments():
         try:
-            res = gdb.execute("monitor info registers", to_string=True)
+            res = QemuMonitor.execute_monitor("info registers")
         except gdb.error:
             return {}
         segments = {}
@@ -426,128 +634,8 @@ class QemuMonitor:
             yield target_mode == "virt"
             return
         if original_mode not in ("virt", "phys"):
-            yield False
-            return
-        if original_mode == target_mode:
-            yield True
-            return
-
-        if target_mode == "phys":
-            switch_mode = enable_phys
-        else:
-            switch_mode = disable_phys
-        if original_mode == "phys":
-            restore_mode = enable_phys
-        else:
-            restore_mode = disable_phys
-        switched = switch_mode() is True
-        try:
-            yield switched
-        finally:
-            if switched and restore_mode() is not True:
-                QemuMonitor.get_current_mmu_mode()
-        return
-
-
-    @staticmethod
-    @Cache.cache_this_session
-    def get_gic_addrs():
-        """Return physical addresses of ARM GIC(General Interrupt Controller)."""
-        from gef.core.process import is_arm32, is_arm64, is_qemu_system
-        if not is_qemu_system():
-            return []
-
-        if not is_arm32() and not is_arm64():
-            return []
-
-        try:
-            res = gdb.execute("monitor info mtree -f", to_string=True)
-        except gdb.error:
-            return []
-
-        gic_list = []
-        for line in res.splitlines():
-            # gef> monitor info mtree -f # these are physical addresses
-            #   0000000008000000-0000000008000fff (prio 0, i/o): gic_dist
-            #   0000000008010000-0000000008011fff (prio 0, i/o): gic_cpu
-            if not line.startswith("  "):
-                continue
-            m = re.search(r"  ([0-9a-f]+)-([0-9a-f]+).*i/o\): gic_(dist|cpu)", line)
-            if not m:
-                continue
-            paddr = int(m.group(1), 16)
-            pend = int(m.group(2), 16)
-            # fix size
-            size = pend - paddr
-            if (size & 0xfff) == 0xfff:
-                size += 1
-            gic_list.append([paddr, paddr + size])
-        return gic_list
-
-    @staticmethod
-    def check_gic_address(addr, length=1, physical=False):
-        """Return True if [addr, addr + length) shares a 4KB page with get_gic_addrs().
-        A page is checked as a whole, because MemoryCache reads the other registers of the page too."""
-        if not QemuMonitor.get_gic_addrs():
-            return False
-        return any(QemuMonitor.is_gic_page(page, physical) for page in range(addr & ~0xfff, addr + length, 0x1000))
-
-    @staticmethod
-    @Cache.cache_this_session
-    def is_gic_page(page, physical):
-        # These devices are mapped at boot and kept mapped, so the answer is kept for the session.
-        paddr = page
-        if not physical:
-            try:
-                ret = gdb.execute("monitor gva2gpa {:#x}".format(page), to_string=True)
-            except gdb.error:
-                return False
-            r = re.search(r"gpa: (0x\S+)", ret)
-            if not r:
-                return False
-            paddr = int(r.group(1), 16) & ~0xfff
-        return any(s < paddr + 0x1000 and paddr < e for s, e in QemuMonitor.get_gic_addrs())
-
-    @staticmethod
-    def get_current_mmu_mode():
-        from gef.core.process import is_qemu_system, is_vmware
-        if is_qemu_system():
-            try:
-                response = gdb.execute("maintenance packet qqemu.PhyMemMode", to_string=True, from_tty=False)
-                if 'received: "0"' in response:
-                    MemoryCache.set_default_namespace("virtual")
-                    return "virt"
-                elif 'received: "1"' in response:
-                    MemoryCache.set_default_namespace("physical")
-                    return "phys"
-                else:
-                    return False
-            except gdb.error:
-                return False
-        elif is_vmware():
-            try:
-                MemoryCache.read_raw(0, 1)
-                MemoryCache.set_default_namespace("physical")
-                return "phys"
-            except gdb.MemoryError:
-                MemoryCache.set_default_namespace("virtual")
-                return "virt"
-        return None
-
-    @staticmethod
-    @contextlib.contextmanager
-    def use_mmu_mode(target_mode):
-        """Temporarily select QEMU/VMware virtual or physical memory mode."""
-        if target_mode not in ("virt", "phys"):
-            raise ValueError("Unsupported MMU mode: {!r}".format(target_mode))
-
-        original_mode = QemuMonitor.get_current_mmu_mode()
-        if original_mode is None:
-            # not QEMU-system/VMware: memory is always virtual
+            # QEMU before 4.1 has no qqemu.PhyMemMode; memory stays virtual.
             yield target_mode == "virt"
-            return
-        if original_mode not in ("virt", "phys"):
-            yield False
             return
         if original_mode == target_mode:
             yield True
@@ -615,70 +703,6 @@ class QemuMonitor:
             return m
         return None
 
-    @staticmethod
-    @Cache.cache_until_next(per_inferior=True)
-    def get_mtree_regions(address_space=None):
-        """Return the regions of `monitor info mtree -f` as a list of (start, end, attr, name).
-        `end` is exclusive and `attr` is like "prio 0, ram". If `address_space` is given, only its FlatView is used."""
-        try:
-            res = gdb.execute("monitor info mtree -f", to_string=True)
-        except gdb.error:
-            return []
-        regions = []
-        for view in re.split(r"(?m)^FlatView", res):
-            if address_space is not None and 'AS "{:s}"'.format(address_space) not in view:
-                continue
-            for start, end, attr, name in re.findall(r"(?m)^  ([0-9a-f]+)-([0-9a-f]+) \(([^)]*)\): (.*?)\r?$", view):
-                # the end is inclusive
-                regions.append((int(start, 16), int(end, 16) + 1, attr, name))
-        return regions
-
-    @staticmethod
-    @Cache.cache_until_next(per_cpu=True, per_inferior=True)
-    def get_x86_segments():
-        try:
-            res = gdb.execute("monitor info registers", to_string=True)
-        except gdb.error:
-            return {}
-        segments = {}
-        for name, selector, base, flags in re.findall(
-                r"^(CS|SS|DS|ES|FS|GS)\s*=\s*([0-9a-f]+)\s+([0-9a-f]+)\s+[0-9a-f]+\s+([0-9a-f]+)",
-                res, re.I | re.M):
-            segments[name.upper()] = (int(selector, 16), int(base, 16), int(flags, 16))
-        base, limit = QemuMonitor.parse_x86_descriptor_table_register(res, "GDT")
-        if base is not None:
-            segments["GDT"] = (base, limit)
-        ldt = QemuMonitor.parse_x86_system_segment(res, "LDT")
-        if ldt and not ldt["base_truncated"]:
-            segments["LDT"] = (ldt["base"], ldt["limit"])
-        cr0 = re.search(r"\bCR0=([0-9a-f]+)", res, re.I)
-        flags = re.search(r"\bEFL=([0-9a-f]+)", res, re.I)
-        vm86 = flags is not None and int(flags.group(1), 16) & (1 << 17)
-        segments["protected"] = bool(cr0 and int(cr0.group(1), 16) & 1 and not vm86)
-        return segments
-
-    @staticmethod
-    def parse_x86_descriptor_table_register(registers, name):
-        match = re.search(r"^{:s}\s*=\s*([0-9a-f]+)\s+([0-9a-f]+)".format(name), registers, re.I | re.M)
-        if not match:
-            return None, None
-        return int(match.group(1), 16), int(match.group(2), 16)
-
-    @staticmethod
-    def parse_x86_system_segment(registers, name):
-        match = re.search(
-            r"^{:s}\s*=\s*([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)".format(name),
-            registers, re.I | re.M,
-        )
-        if not match:
-            return None
-        selector, base, limit, flags = [int(value, 16) for value in match.groups()]
-        efer = re.search(r"\bEFER=([0-9a-f]+)", registers, re.I)
-        truncated = bool(selector & ~3 and efer and int(efer.group(1), 16) & (1 << 10)
-                         and len(match.group(2)) <= 8)
-        return {"selector": selector, "base": base, "limit": limit, "flags": flags, "base_truncated": truncated}
-
-
 def is_supported_physmode():
     """GDB mode determination function for physmem support."""
     return QemuMonitor.get_current_mmu_mode() in ["virt", "phys"]
@@ -689,16 +713,17 @@ def enable_phys():
     if is_qemu_system():
         gdb.execute("maintenance packet Qqemu.PhyMemMode:1", to_string=True, from_tty=False)
         response = gdb.execute("maintenance packet qqemu.PhyMemMode", to_string=True, from_tty=False)
-        gdb.execute("maintenance flush dcache", to_string=True)
+        Cache.flush_gdb_dcache()
         success = 'received: "1"' in response
         if success:
             MemoryCache.set_default_namespace("physical")
         return success
     elif is_vmware():
         gdb.execute("monitor phys", to_string=True)
-        gdb.execute("maintenance flush dcache", to_string=True)
+        Cache.flush_gdb_dcache()
         MemoryCache.set_default_namespace("physical")
         return True
+    return None
 
 
 def disable_phys():
@@ -706,16 +731,17 @@ def disable_phys():
     if is_qemu_system():
         gdb.execute("maintenance packet Qqemu.PhyMemMode:0", to_string=True, from_tty=False)
         response = gdb.execute("maintenance packet qqemu.PhyMemMode", to_string=True, from_tty=False)
-        gdb.execute("maintenance flush dcache", to_string=True)
+        Cache.flush_gdb_dcache()
         success = 'received: "0"' in response
         if success:
             MemoryCache.set_default_namespace("virtual")
         return success
     elif is_vmware():
         gdb.execute("monitor virt", to_string=True)
-        gdb.execute("maintenance flush dcache", to_string=True)
+        Cache.flush_gdb_dcache()
         MemoryCache.set_default_namespace("virtual")
         return True
+    return None
 
 
 class SystemManagementMemory:
@@ -737,13 +763,40 @@ class SystemManagementMemory:
 
         candidates = []
         rank = {"tseg": 4, "smram": 4, "hseg": 3, "abseg": 3}
-        for base, end, _, region_name in QemuMonitor.get_mtree_regions():
+        regions = QemuMonitor.get_mtree_regions()
+        for base, end, _, region_name in regions:
             label = region_name.split(" ")[0]
             words = re.split(r"[^a-z0-9]+", label.lower())
             kind = next((name for name in rank if name in words), None)
             if kind is None or end <= base:
                 continue
             candidates.append((rank[kind], end - base, base, label))
+
+        if not candidates and regions:
+            try:
+                res = gdb.execute("monitor info mtree", to_string=True)
+            except gdb.error:
+                res = ""
+            windows = []
+            container_indent = None
+            for line in res.splitlines():
+                match = re.match(r"^( *)([0-9a-f]+)-([0-9a-f]+) \([^)]*\): (.*?)\s*$", line)
+                if match is None:
+                    container_indent = None
+                    continue
+                indent, start, end, name = len(match.group(1)), match.group(2), match.group(3), match.group(4)
+                if name == "smram":
+                    container_indent = indent
+                    continue
+                if container_indent is None or indent <= container_indent:
+                    container_indent = None
+                    continue
+                alias = re.match(r"alias (\S+) @", name)
+                if alias and "[disabled]" not in name:
+                    windows.append((int(start, 16), int(end, 16) + 1, alias.group(1)))
+            if windows:
+                base, end, label = min(windows)
+                candidates.append((rank["smram"], end - base, base, label))
 
         if candidates:
             _, size, base, label = max(candidates)
@@ -761,14 +814,18 @@ class SystemManagementMemory:
         if not is_qemu_system() or not is_x86():
             return None, None
         try:
-            output = gdb.execute("monitor info registers", to_string=True)
+            output = QemuMonitor.execute_monitor("info registers")
         except gdb.error:
             return None, None
 
         match = re.search(r"\bSMM\s*=\s*(0x[0-9a-f]+|[0-9]+)\b", output, re.IGNORECASE)
         if match:
             token = match.group(1)
-            value = int(token, 16 if token.lower().startswith("0x") else 10)
+            if token.lower().startswith("0x"):
+                base = 16
+            else:
+                base = 10
+            value = int(token, base)
             return value != 0, "SMM={:d}".format(value)
 
         lowered = output.lower()
@@ -781,7 +838,6 @@ class SystemManagementMemory:
     @Cache.cache_until_next(per_cpu=True)
     def get_smm_status():
 
-        from gef.core.kernel import Kernel
         from gef.core.process import is_qemu_system, is_x86
         from gef.core.registers import get_register
         """Return details about the current CPU's SMM state.
@@ -797,7 +853,7 @@ class SystemManagementMemory:
             cs = QemuMonitor.get_x86_segments().get("CS")
             if cs is not None:
                 linear = pc if cs[2] & (1 << 21) else (cs[1] + pc) & 0xffffffff
-                pc_phys = Kernel.v2p(linear)
+                pc_phys = QemuMonitor.gva2gpa(linear)
         if smram is not None and pc_phys is not None:
             base, size, _ = smram
             pc_in_smram = base <= pc_phys < base + size
@@ -839,14 +895,13 @@ class SystemManagementMemory:
         if qemu_pid is None:
             return None
 
-        # TSEG overlays pc.ram with tseg-blackhole. Resolve pc.ram at address zero,
-        # then apply the guest-physical offset ourselves.
+        # Resolve RAM just below SMRAM; each NUMA memdev has its own backing.
         try:
-            output = gdb.execute("monitor gpa2hva 0", to_string=True)
+            output = gdb.execute("monitor gpa2hva {:#x}".format(smram_base - 0x1000), to_string=True)
             match = re.search(r"is\s+(0x[0-9a-f]+)", output, re.IGNORECASE)
             if not match:
                 return None
-            host_address = int(match.group(1), 16) + base
+            host_address = int(match.group(1), 16) + 0x1000 + base - smram_base
             with open("/proc/{:d}/mem".format(qemu_pid), "rb") as file:
                 file.seek(host_address)
                 data = file.read(size)
@@ -869,9 +924,7 @@ class SystemManagementMemory:
                 current = base + offset
                 chunk_size = min(0x1000 - (current & 0xfff), size - offset)
                 try:
-                    output = gdb.execute("monitor gva2gpa {:#x}".format(current), to_string=True)
-                    match = re.search(r"gpa:\s*(0x[0-9a-f]+)", output, re.IGNORECASE)
-                    if match and int(match.group(1), 16) == current:
+                    if QemuMonitor.gva2gpa(current) == current:
                         chunk = read_memory(current, chunk_size)
                         if len(chunk) == chunk_size:
                             chunks.append((offset, chunk))
@@ -885,18 +938,20 @@ class SystemManagementMemory:
 
         from gef.core.utils import align
         """Read SMRAM through the current CPU's SMM address space when possible."""
-        stats = {"smm_chunks": 0, "fallback_chunks": 0, "read_bytes": 0, "unreadable_ranges": []}
+        stats = {"smm_chunks": 0, "fallback_chunks": 0, "read_bytes": 0, "unreadable_ranges": [], "masked": False}
         if size == 0:
             if return_stats:
                 return (b"", stats)
             return b""
         result = SystemManagementMemory.read_smram_backing(base, size)
 
+        physmem_fallback = False
         if result is None:
             try:
                 result = read_physmem(base, size)
             except Exception:
                 result = None
+            physmem_fallback = result is not None
 
         if result is not None:
             fallback_size = min(len(result), size)
@@ -924,6 +979,7 @@ class SystemManagementMemory:
             total_chunks = align((base & 0xfff) + fallback_size, 0x1000) // 0x1000
             stats["fallback_chunks"] = total_chunks - sum(offset < fallback_size for offset, chunk in chunks)
         stats["read_bytes"] = size - sum(end - start for start, end in stats["unreadable_ranges"])
+        stats["masked"] = physmem_fallback and (not in_smm or stats["fallback_chunks"] > 0)
         if stats["unreadable_ranges"]:
             result = None
         else:
@@ -931,3 +987,40 @@ class SystemManagementMemory:
         if return_stats:
             return (result, stats)
         return result
+
+
+class Msr:
+    """Read and write an x86 model-specific register on the stopped CPU."""
+
+    @staticmethod
+    def read_msr(const):
+        from gef.core.exec import ExecAsm
+        from gef.core.process import is_x86_64
+        if not 0 <= const <= 0xffffffff:
+            return None
+        codes = [b"\x0f\x32"]
+        regs = {"$rcx" if is_x86_64() else "$ecx": const}
+        ret = ExecAsm(codes, regs=regs).exec_code(check_complete=True)
+        if ret is None:
+            return None
+        if is_x86_64():
+            edx = ret["reg"]["$rdx"] & 0xffffffff
+            eax = ret["reg"]["$rax"] & 0xffffffff
+        else:
+            edx = ret["reg"]["$edx"]
+            eax = ret["reg"]["$eax"]
+        return ((edx << 32) | eax) & 0xffffffffffffffff
+
+    @staticmethod
+    def write_msr(const, value):
+        from gef.core.exec import ExecAsm
+        from gef.core.process import is_x86_64
+        if not 0 <= const <= 0xffffffff or not 0 <= value <= 0xffffffffffffffff:
+            return False
+        codes = [b"\x0f\x30"]
+        if is_x86_64():
+            regs = {"$rcx": const, "$rdx": value >> 32, "$rax": value & 0xffffffff}
+        else:
+            regs = {"$ecx": const, "$edx": value >> 32, "$eax": value & 0xffffffff}
+        ret = ExecAsm(codes, regs=regs).exec_code(check_complete=True)
+        return bool(ret)
