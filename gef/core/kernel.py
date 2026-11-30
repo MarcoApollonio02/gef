@@ -43440,3 +43440,2117 @@ class KernelKvm(KernelTaskFileScanner):
                 info["mode"] = "shadow"
                 break
         return info
+
+class KernelProcfs(KernelLayoutReader):
+    """Resolve the proc_dir_entry layout, proc_root and init_net->proc_net, and read the entries."""
+
+    # S_IFDIR | S_IRUGO | S_IXUGO, the mode of proc_root in all versions
+    PROC_ROOT_MODE = 0o40555
+    FILE_TYPES = (0o040000, 0o100000, 0o120000)
+    MAX_ENTRIES = 0x10000
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    def initialize(self):
+        self.meta = []
+        kversion = Kernel.version()
+        if kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        if kversion < "5.6":
+            self.ops_name = "proc_fops"
+        else:
+            self.ops_name = "proc_ops"
+
+        self.proc_root = KernelAddressHeuristicFinder.get_proc_root()
+        if self.proc_root is None:
+            self.meta.append(("err", "Could not find proc_root"))
+            return None
+        self.meta.append(("info", "proc_root: {:#x}".format(self.proc_root)))
+
+        self.layout = self.resolve_layout_by_debug_info()
+        if self.layout is not None and self.is_valid_layout():
+            self.meta.append(("info", "layout: debug info"))
+        else:
+            if self.layout is not None:
+                # e.g., the debug information of another build
+                self.meta.append(("warn", "The debug information does not match proc_root"))
+            self.layout = self.resolve_layout()
+            if self.layout is None:
+                message = "Could not resolve the layout (CONFIG_RANDSTRUCT=y needs the debug information)"
+                self.meta.append(("err", message))
+                return None
+            self.meta.append(("info", "layout: heuristic"))
+        if self.layout["link"] == "rb":
+            members = ["parent", "subdir", ("sibling", "subdir_node")]
+        else:
+            members = ["parent", "subdir", ("sibling", "next")]
+        members += ["name", "mode", "proc_iops", ("proc_ops", self.ops_name)]
+        for member in members:
+            if isinstance(member, tuple):
+                key, member = member
+            else:
+                key = member
+            self.meta.append(("info", "offsetof(proc_dir_entry, {:s}): {:#x}".format(member, self.layout[key])))
+        if self.layout["name_inline"]:
+            self.meta.append(("info", "name: inline array"))
+        else:
+            self.meta.append(("info", "name: pointer"))
+
+        self.proc_net = self.find_proc_net()
+        if self.proc_net is not None:
+            self.meta.append(("info", "init_net->proc_net: {:#x}".format(self.proc_net)))
+        elif KernelAddressHeuristicFinderUtil.has_networking_symbols() is False:
+            self.meta.append(("info", "init_net->proc_net: unavailable (CONFIG_NET=n)"))
+        else:
+            self.meta.append(("warn", "Could not find init_net->proc_net"))
+        return True
+
+    def read_name(self, pde):
+        if self.layout["name_inline"]:
+            address = pde + self.layout["name"]
+        else:
+            address = read_int_from_memory(pde + self.layout["name"], safe=True)
+        if not address:
+            return None
+        name = read_cstring_from_memory(address, 0x100, safe=True, allow_non_ascii=True)
+        if name is not None and not name.isprintable():
+            name = name.encode("unicode_escape").decode()
+        return name
+
+    def read_mode(self, pde):
+        return read_int16_from_memory(pde + self.layout["mode"], safe=True)
+
+    def read_children(self, pde):
+        """Return the children of `pde` (not sorted), and whether the walk was incomplete."""
+        subdir = pde + self.layout["subdir"]
+        sibling = self.layout["sibling"]
+        if self.layout["link"] == "rb":
+            tree = KernelRBTree(subdir)
+            nodes = tree.parse(limit=self.MAX_ENTRIES)
+            return [node - sibling for node in nodes], bool(tree.broken)
+        children = []
+        child = read_int_from_memory(subdir, safe=True)
+        while child:
+            if child in children or not is_valid_addr(child) or len(children) >= self.MAX_ENTRIES:
+                return children, True
+            children.append(child)
+            child = read_int_from_memory(child + sibling, safe=True)
+        return children, child is None
+
+    def resolve_layout_by_debug_info(self):
+        """Return the layout from the debug information, or None."""
+        offsetof = GefUtil.offsetof
+        layout = {
+            "parent": offsetof("proc_dir_entry", "parent"),
+            "subdir": offsetof("proc_dir_entry", "subdir"),
+            "name": offsetof("proc_dir_entry", "name"),
+            "mode": offsetof("proc_dir_entry", "mode"),
+            "proc_iops": offsetof("proc_dir_entry", "proc_iops"),
+            # v5.6~
+            "proc_ops": offsetof("proc_dir_entry", "proc_ops"),
+        }
+        if layout["proc_ops"] is None:
+            layout["proc_ops"] = offsetof("proc_dir_entry", "proc_fops")
+        # v3.19~
+        layout["link"], layout["sibling"] = "rb", offsetof("proc_dir_entry", "subdir_node")
+        if layout["sibling"] is None:
+            layout["link"], layout["sibling"] = "list", offsetof("proc_dir_entry", "next")
+        layout["name_inline"] = GefUtil.member_type_code("struct proc_dir_entry", "name") == gdb.TYPE_CODE_ARRAY
+        if None in layout.values():
+            return None
+        return layout
+
+    def is_valid_layout(self):
+        """Check the layout with proc_root (its own parent, "/proc" and S_IFDIR|0555) and the back pointers."""
+        if read_int_from_memory(self.proc_root + self.layout["parent"], safe=True) != self.proc_root:
+            return False
+        if self.read_name(self.proc_root) != "/proc" or self.read_mode(self.proc_root) != self.PROC_ROOT_MODE:
+            return False
+        children, _ = self.read_children(self.proc_root)
+        if not children:
+            return False
+        for child in children:
+            if read_int_from_memory(child + self.layout["parent"], safe=True) != self.proc_root:
+                return False
+            name = self.read_name(child)
+            mode = self.read_mode(child)
+            if not name or "/" in name or mode is None or mode & 0o170000 not in self.FILE_TYPES:
+                return False
+        return True
+
+    def resolve_layout(self):
+        """Return the layout found from the invariants of proc_root and its children, or None."""
+        ptrsize = runtime.current_arch.ptrsize
+        data = read_memory(self.proc_root, 0x400, safe=True)
+        if data is None:
+            return None
+        words = slice_unpack(data, ptrsize)
+        if self.proc_root not in words:
+            return None
+        parent = words.index(self.proc_root) * ptrsize
+        # name is a pointer to "/proc" (~v3.9, v4.17~), or an inline array after `u8 namelen` (v3.10~v4.16)
+        names = []
+        for index, word in enumerate(words):
+            if KernelAddressHeuristicFinderUtil.is_kernel_space(word) and read_memory(word, 6, safe=True) == b"/proc\x00":
+                names.append((index * ptrsize, False))
+        position = data.find(b"\x05/proc\x00")
+        if position >= 0:
+            names.append((position + 1, True))
+        modes = [offset for offset in range(0, len(data) - 1, 2) if u16(data[offset:offset + 2]) == self.PROC_ROOT_MODE]
+        # the children are an rb-tree of subdir_node (v3.19~, rb_root_cached in v4.14~v4.16), or a list by next (~v3.18)
+        links = [("rb", parent + ptrsize * 2), ("rb", parent + ptrsize * 3), ("list", parent - ptrsize)]
+        for (name, name_inline), mode, (link, sibling) in itertools.product(names, modes, links):
+            self.layout = {
+                "parent": parent, "subdir": parent + ptrsize, "link": link, "sibling": sibling,
+                "name": name, "name_inline": name_inline, "mode": mode,
+            }
+            if self.is_valid_layout():
+                return self.resolve_operations(self.layout)
+        return None
+
+    def resolve_operations(self, layout):
+        """Add the offsets of proc_iops and proc_ops to `layout`, decided by the majority of the directories."""
+        # the ones of a directory hold proc_lookup and proc_readdir, and the ones of proc_root hold proc_root_lookup
+        # and proc_root_readdir; a rootkit may replace some of them, so the majority decides
+        # inode_operations has lookup first, and file_operations has readdir/iterate/iterate_shared in the first 10
+        # members; reading further reaches the next table (e.g., proc_root_operations after proc_root_inode_operations)
+        functions = {
+            "proc_iops": (slice(0, 1), {Ksym.get_addr("proc_lookup"), Ksym.get_addr("proc_root_lookup")} - {None}),
+            "proc_ops": (slice(1, 10), {Ksym.get_addr("proc_readdir"), Ksym.get_addr("proc_root_readdir")} - {None}),
+        }
+        children, _ = self.read_children(self.proc_root)
+        directories = [self.proc_root] + [child for child in children if (self.read_mode(child) or 0) & 0o170000 == 0o040000]
+        votes = collections.Counter()
+        members = {}
+        for pde in directories:
+            for offset in range(0, layout["parent"], runtime.current_arch.ptrsize):
+                ops = read_int_from_memory(pde + offset, safe=True)
+                if not ops or not KernelAddressHeuristicFinderUtil.is_kernel_space(ops):
+                    continue
+                if ops not in members:
+                    members[ops] = self.read_words(ops, runtime.current_arch.ptrsize * 10) or []
+                for key, (window, addresses) in functions.items():
+                    if set(members[ops][window]) & addresses:
+                        votes[(key, offset)] += 1
+        for key in functions:
+            candidates = [(count, -offset) for (name, offset), count in votes.items() if name == key]
+            if not candidates:
+                return None
+            _, offset = max(candidates)
+            layout[key] = -offset
+        return layout
+
+    def find_proc_net(self):
+        """Return init_net->proc_net, the root of /proc/net that is not linked from proc_root, or None."""
+        init_net = KernelAddressHeuristicFinder.get_init_net()
+        if init_net is None:
+            return None
+        offset = GefUtil.offsetof("net", "proc_net")
+        if offset is None:
+            offsets = range(0, 0x800, runtime.current_arch.ptrsize)
+        else:
+            offsets = [offset]
+        children, _ = self.read_children(self.proc_root)
+        for offset in offsets:
+            pde = read_int_from_memory(init_net + offset, safe=True)
+            if not pde or not KernelAddressHeuristicFinderUtil.is_kernel_space(pde) or pde in children:
+                continue
+            if read_int_from_memory(pde + self.layout["parent"], safe=True) != self.proc_root:
+                continue
+            if self.read_name(pde) == "net":
+                return pde
+        return None
+
+class KernelCgroup(KernelLayoutReader):
+    """Resolve the cgroup hierarchies from init_css_set (the layouts of css_set, cgroup, cgroup_subsys_state and
+    cgroup_root), the cgroup of each task, and the settings of the main controllers."""
+
+    CONTROLLERS = ["cpuset", "cpu", "memory", "pids", "devices", "freezer"]
+    # CGROUP_SUBSYS_COUNT is the bits of unsigned long in old kernels, so the trailing NULL slots are not counted
+    MAX_SUBSYS = 0x40
+    MAX_CGROUPS = 0x10000
+    # css_set->cgrp_links: the slots of the css_set and the cgroup from the node, in pointers
+    LINK_LAYOUTS = [
+        ("cg_cgroup_link", 2, -1),
+        ("cgrp_cset_link", -3, -4),
+    ]
+    # scale_load(NICE_0_LOAD) of the root task_group
+    NICE_0_LOADS = [1024, 1024 << 10]
+    DEFAULT_CFS_PERIOD = 100000000
+    RUNTIME_INF = 0xffff_ffff_ffff_ffff
+    DEVICE_TYPES = {1: "b", 2: "c", 4: "a"}
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.warnings = []
+        return
+
+    def read_name(self, address, max_length=0x100):
+        return read_cstring_from_memory(address, max_length, safe=True, allow_non_ascii=True)
+
+    def get_links(self, cset):
+        """Return the cgroups that `cset` is linked to (one for each hierarchy), or None. They are distinct, which rejects
+        e.g. task_struct->children whose entries point back with parent."""
+        nodes = self.read_list(cset + self.layout["cset_links"], 0x100)
+        if nodes is None:
+            return None
+        cgroups = []
+        for node in nodes:
+            if read_int_from_memory(node + self.layout["link_cset"], safe=True) != cset:
+                return None
+            cgroups.append(read_int_from_memory(node + self.layout["link_cgrp"], safe=True))
+        if len(set(cgroups)) != len(cgroups):
+            return None
+        return cgroups
+
+    def resolve_links(self, cset):
+        """Return the layout of css_set->cgrp_links whose links point back to `cset`, or None."""
+        ptrsize = runtime.current_arch.ptrsize
+        candidates = []
+        for links, link, node, link_cset, link_cgrp in [
+            ("cgrp_links", "cgrp_cset_link", "cgrp_link", "cset", "cgrp"),
+            ("cg_links", "cg_cgroup_link", "cg_link_list", "cg", "cgrp"),
+        ]:
+            offsets = [GefUtil.offsetof("css_set", links)]
+            offsets += [GefUtil.offsetof(link, member) for member in [node, link_cset, link_cgrp]]
+            if None not in offsets:
+                candidates.append((offsets[0], [(offsets[2] - offsets[1], offsets[3] - offsets[1])]))
+        heuristic = [(cset_slot * ptrsize, cgrp_slot * ptrsize) for _, cset_slot, cgrp_slot in self.LINK_LAYOUTS]
+        # cgrp_links follows e_cset_node[CGROUP_SUBSYS_COUNT] (v3.16~)
+        candidates += [(offset, heuristic) for offset in range(0, 0x400, ptrsize)]
+        for offset, layouts in candidates:
+            nodes = self.read_list(cset + offset, 0x100)
+            if not nodes:
+                continue
+            for link_cset, link_cgrp in layouts:
+                if not all(read_int_from_memory(node + link_cset, safe=True) == cset for node in nodes):
+                    continue
+                self.layout = {"cset_links": offset, "link_cset": link_cset, "link_cgrp": link_cgrp}
+                if self.get_links(cset):
+                    return self.layout
+        return None
+
+    def resolve_task_cgroups(self, tasks):
+        """Return init_css_set and set offsetof(task_struct, cgroups), the layout of the links and subsys[], or None.
+        init_task->cgroups is init_css_set in the kernel image, and cg_list follows it (NULL unless it is linked).
+        The candidate whose subsys[] is also resolved is preferred (a kernel may have no controller)."""
+        ptrsize = runtime.current_arch.ptrsize
+        words = self.read_words(tasks[0], 0x3000)
+        if words is None:
+            return None
+        offset = GefUtil.offsetof("task_struct", "cgroups")
+        if offset is None:
+            offsets = range(0, (len(words) - 1) * ptrsize, ptrsize)
+        else:
+            offsets = [offset]
+        fallback = None
+        for offset in offsets:
+            cset = words[offset // ptrsize]
+            cg_list = words[offset // ptrsize + 1]
+            if cset % ptrsize or not KernelAddressHeuristicFinderUtil.is_kernel_space(cset):
+                continue
+            if not KernelAddressHeuristicFinderUtil.is_in_kernel_image(cset):
+                continue
+            if cg_list and not KernelAddressHeuristicFinderUtil.is_kernel_space(cg_list):
+                continue
+            self.layout = self.resolve_links(cset)
+            if self.layout is None:
+                continue
+            # the other tasks have their css_set at the same place
+            samples = [read_int_from_memory(task + offset, safe=True) for task in tasks[1:8]]
+            if not all(sample and self.get_links(sample) for sample in samples):
+                continue
+            self.layout["task_cgroups"] = offset
+            if self.resolve_subsys(cset, self.get_links(cset)):
+                return cset
+            if fallback is None:
+                fallback = (cset, dict(self.layout))
+        if fallback is None:
+            return None
+        cset, self.layout = fallback
+        return cset
+
+    def resolve_subsys(self, init_cset, roots):
+        """Set the layout of css_set->subsys[] and cgroup->subsys[]. init_css_set->subsys[i] is the root css of
+        each controller, whose cgroup is a root and points back to it. The self css of a cgroup (e.g. the root of
+        css_set->dfl_cgrp) is not the one of a controller, and the longest array is taken."""
+        ptrsize = runtime.current_arch.ptrsize
+        candidates = []
+        offsets = (GefUtil.offsetof("css_set", "subsys"), GefUtil.offsetof("cgroup", "subsys"))
+        if None not in offsets:
+            candidates.append(offsets)
+        for offset in range(0, 0x100, ptrsize):
+            css = read_int_from_memory(init_cset + offset, safe=True)
+            if not css or not KernelAddressHeuristicFinderUtil.is_kernel_space(css):
+                continue
+            cgroup = read_int_from_memory(css, safe=True)
+            if cgroup not in roots or cgroup == css:
+                continue
+            words = self.read_words(cgroup, 0x400) or []
+            candidates += [(offset, index * ptrsize) for index, word in enumerate(words) if word == css]
+        best = None
+        for cset_subsys, cgrp_subsys in candidates:
+            count = 0
+            for index in range(self.MAX_SUBSYS):
+                css = read_int_from_memory(init_cset + cset_subsys + index * ptrsize, safe=True)
+                if css is None:
+                    break
+                if css == 0:
+                    continue
+                cgroup = read_int_from_memory(css, safe=True)
+                if cgroup not in roots or cgroup == css:
+                    break
+                if read_int_from_memory(cgroup + cgrp_subsys + index * ptrsize, safe=True) != css:
+                    break
+                count = index + 1
+            if count and (best is None or count > best[2]):
+                best = (cset_subsys, cgrp_subsys, count)
+        if best is None:
+            return None
+        cset_subsys, cgrp_subsys, count = best
+        self.layout.update({"cset_subsys": cset_subsys, "cgrp_subsys": cgrp_subsys, "nr_subsys": count})
+        return True
+
+    def is_tree_layout(self, roots, children, parent):
+        """Check that the children of each root point back to it with parent, down to the grandchildren.
+        A child is not in the kernel image, and its self css points to itself since v3.16 (as the roots do),
+        which rejects e.g. cset_links with the static init_cgrp_cset_link."""
+        sibling = children - runtime.current_arch.ptrsize * 2
+        has_self = all(read_int_from_memory(root, safe=True) == root for root in roots)
+        has_image = KernelAddressHeuristicFinderUtil.get_kernel_image_range() is not None
+        found = False
+        for root in roots:
+            if read_int_from_memory(root + parent, safe=True) != 0:
+                return False
+            queue = [(root, 0)]
+            while queue:
+                cgroup, depth = queue.pop()
+                nodes = self.read_list(cgroup + children, 0x400)
+                if nodes is None:
+                    return False
+                for node in nodes:
+                    child = node - sibling
+                    if read_int_from_memory(child + parent, safe=True) != cgroup:
+                        return False
+                    if has_self and read_int_from_memory(child, safe=True) != child:
+                        return False
+                    # the freed init memory in the image range is reused for the heap on s390x (~v6.1)
+                    in_image = KernelAddressHeuristicFinderUtil.is_in_kernel_image(child)
+                    if has_image and in_image and not KernelAddressHeuristicFinderUtil.is_in_freed_init_region(child):
+                        return False
+                    found = True
+                    if depth < 2:
+                        queue.append((child, depth + 1))
+        return found
+
+    def resolve_tree(self, roots):
+        """Set offsetof(cgroup, children) and offsetof(cgroup, parent), which are the ones of the self css since v3.16.
+        sibling is just before children. They are unknown when no cgroup has a child."""
+        ptrsize = runtime.current_arch.ptrsize
+        candidates = []
+        for prefix in ["self.", ""]:
+            offsets = (GefUtil.offsetof("cgroup", prefix + "children"), GefUtil.offsetof("cgroup", prefix + "parent"))
+            if None not in offsets:
+                candidates.append(offsets)
+                break
+        for root in roots:
+            words = self.read_words(root, 0x200) or []
+            for index in range(2, len(words) - 1):
+                head = root + index * ptrsize
+                if words[index] == head or not KernelAddressHeuristicFinderUtil.is_kernel_space(words[index]):
+                    continue
+                child = words[index] - (index - 2) * ptrsize
+                child_words = self.read_words(child, 0x200) or []
+                candidates += [(index * ptrsize, i * ptrsize) for i, word in enumerate(child_words) if word == root]
+        for children, parent in candidates:
+            if self.is_tree_layout(roots, children, parent):
+                self.layout.update({"cgrp_children": children, "cgrp_parent": parent})
+                return True
+        return None
+
+    def get_children(self, cgroup):
+        nodes = self.read_list(cgroup + self.layout["cgrp_children"], self.MAX_CGROUPS)
+        if nodes is None:
+            return None
+        return [node - self.layout["cgrp_children"] + runtime.current_arch.ptrsize * 2 for node in nodes]
+
+    def get_cgroup_name(self, cgroup):
+        """Return the name of `cgroup`, or None."""
+        name_type = self.layout.get("name")
+        if name_type is None:
+            return None
+        address = read_int_from_memory(cgroup + self.layout["cgrp_name"], safe=True)
+        if not address:
+            return None
+        if name_type == "kernfs":
+            address = read_int_from_memory(address + self.layout["kn_name"], safe=True)
+            if not address:
+                return None
+        elif name_type == "dentry":
+            return self.kpath.get_dentry_name(address, default=None)
+        return self.read_name(address + self.layout.get("name_offset", 0))
+
+    def resolve_name(self, roots, pairs):
+        """Set the layout of the name, which is cgroup->kn->name (v3.15~), cgroup->name (v3.10~v3.14) or the name of
+        cgroup->dentry. The kn of a child points to the kn of the parent, followed by the name."""
+        ptrsize = runtime.current_arch.ptrsize
+        candidates = []
+        kn = GefUtil.offsetof("cgroup", "kn")
+        kn_parent = GefUtil.offsetof("kernfs_node", "__parent")
+        if kn_parent is None:
+            kn_parent = GefUtil.offsetof("kernfs_node", "parent")
+        kn_name = GefUtil.offsetof("kernfs_node", "name")
+        if None not in (kn, kn_parent, kn_name):
+            candidates.append({"name": "kernfs", "cgrp_name": kn, "kn_parent": kn_parent, "kn_name": kn_name})
+        offsets = (GefUtil.offsetof("cgroup", "name"), GefUtil.offsetof("cgroup_name", "name"))
+        if None not in offsets:
+            candidates.append({"name": "cgroup_name", "cgrp_name": offsets[0], "name_offset": offsets[1]})
+        child, parent = pairs[0]
+        child_words = self.read_words(child, 0x300) or []
+        parent_words = self.read_words(parent, 0x300) or []
+        for index, (kn_child, kn) in enumerate(zip(child_words, parent_words)):
+            if kn_child in [kn, child] or not KernelAddressHeuristicFinderUtil.is_kernel_space(kn_child):
+                continue
+            words = self.read_words(kn_child, 0x80) or []
+            for i in range(len(words) - 1):
+                if words[i] == kn:
+                    candidates.append({
+                        "name": "kernfs", "cgrp_name": index * ptrsize,
+                        "kn_parent": i * ptrsize, "kn_name": (i + 1) * ptrsize
+                    })
+            candidates.append({"name": "cgroup_name", "cgrp_name": index * ptrsize, "name_offset": ptrsize * 2})
+        # cgroup->dentry follows parent (~v3.9); KernelPath is not initialized with a pointer of another member
+        if Kernel.version() < "3.10":
+            candidates.append({"name": "dentry", "cgrp_name": self.layout["cgrp_parent"] + ptrsize})
+        for candidate in candidates:
+            for key in ["name", "cgrp_name", "kn_parent", "kn_name", "name_offset"]:
+                self.layout.pop(key, None)
+            self.layout.update(candidate)
+            if self.is_name_layout(roots, pairs):
+                return True
+        self.layout["name"] = None
+        return None
+
+    def is_name_layout(self, roots, pairs):
+        name_type = self.layout["name"]
+        if name_type == "dentry":
+            dentry = read_int_from_memory(pairs[0][0] + self.layout["cgrp_name"], safe=True)
+            self.kpath = Kernel.path()
+            try:
+                if not dentry or not self.kpath.initialize(dentry=dentry):
+                    return False
+            except (gdb.MemoryError, OverflowError):
+                return False
+        for child, parent in pairs:
+            name = self.get_cgroup_name(child)
+            if not name or not re.fullmatch(r"[\x20-\x2e\x30-\x7e]+", name):
+                return False
+            if name_type == "kernfs":
+                kn = read_int_from_memory(child + self.layout["cgrp_name"], safe=True)
+                kn_parent = read_int_from_memory(parent + self.layout["cgrp_name"], safe=True)
+                if read_int_from_memory(kn + self.layout["kn_parent"], safe=True) != kn_parent:
+                    return False
+            elif name_type == "dentry":
+                dentry = read_int_from_memory(child + self.layout["cgrp_name"], safe=True)
+                dentry_parent = read_int_from_memory(parent + self.layout["cgrp_name"], safe=True)
+                if read_int_from_memory(dentry + self.kpath.offset_d_parent, safe=True) != dentry_parent:
+                    return False
+        # the kn of the root is the one of kernfs_root (""), and cgroup_name of the root is "/"
+        for root in roots:
+            if name_type == "cgroup_name" and self.get_cgroup_name(root) != "/":
+                return False
+            if name_type == "kernfs":
+                kn = read_int_from_memory(root + self.layout["cgrp_name"], safe=True)
+                if not kn or read_int_from_memory(kn + self.layout["kn_parent"], safe=True) != 0:
+                    return False
+        return True
+
+    def read_ss_name(self, address):
+        name = read_cstring_from_memory(read_int_from_memory(address, safe=True) or 0, 0x20, safe=True)
+        if name and re.fullmatch(r"[a-z][a-z0-9_]{1,30}", name):
+            return name
+        return None
+
+    def resolve_subsys_names(self, root_csses):
+        """Return the name of each controller, which is css->ss->name (v3.11~) or the one of the cgroup_subsys
+        linked to cgroupfs_root->subsys_list (~v3.10)."""
+        ptrsize = runtime.current_arch.ptrsize
+        indexes = [index for index, css in enumerate(root_csses) if css]
+        offsets = (GefUtil.offsetof("cgroup_subsys_state", "ss"), GefUtil.offsetof("cgroup_subsys", "name"))
+        candidates = []
+        if None not in offsets:
+            candidates.append(offsets)
+        candidates += [(ptrsize, offset) for offset in range(0, 0x300, ptrsize)]
+        for css_ss, ss_name in candidates:
+            sses = [read_int_from_memory(root_csses[index] + css_ss, safe=True) for index in indexes]
+            if None in sses or len(set(sses)) != len(sses):
+                continue
+            if not all(KernelAddressHeuristicFinderUtil.is_kernel_space(ss) for ss in sses):
+                continue
+            names = [self.read_ss_name(ss + ss_name) for ss in sses]
+            if None not in names:
+                self.layout.update({"css_ss": css_ss, "ss_name": ss_name})
+                result = [None] * len(root_csses)
+                for index, name in zip(indexes, names):
+                    result[index] = name
+                return result
+        return self.resolve_subsys_list_names(len(root_csses))
+
+    def resolve_subsys_list_names(self, count):
+        """~v3.10: cgroupfs_root->subsys_list is just before top_cgroup, and it links the cgroup_subsys bound to the
+        hierarchy with sibling. cgroup_subsys->root is just before sibling, and name and subsys_id are before it."""
+        ptrsize = runtime.current_arch.ptrsize
+        entries = []
+        for hierarchy in self.hierarchies:
+            root = hierarchy["cgrp"]
+            nodes = self.read_list(root - ptrsize * 2, 0x40)
+            if nodes is None:
+                return None
+            for node in nodes:
+                if not 0 < root - (read_int_from_memory(node - ptrsize, safe=True) or 0) < 0x100:
+                    return None
+                entries.append((hierarchy, node))
+        if not entries:
+            return None
+        for name_offset in range(-ptrsize * 2, -0x100, -ptrsize):
+            names = [self.read_ss_name(node + name_offset) for _, node in entries]
+            if None in names:
+                continue
+            for id_offset in range(name_offset - 4, name_offset - 0x28, -4):
+                ids = [read_int32_from_memory(node + id_offset, safe=True) for _, node in entries]
+                if len(set(ids)) != len(ids):
+                    continue
+                if not all(subsys_id in hierarchy["bound"] for subsys_id, (hierarchy, _) in zip(ids, entries)):
+                    continue
+                self.layout.update({"ss_name": name_offset, "ss_id": id_offset})
+                result = [None] * count
+                for subsys_id, name in zip(ids, names):
+                    result[subsys_id] = name
+                return result
+        return None
+
+    def resolve_root(self):
+        """Set the layout of cgroup->root (after subsys[]), hierarchy_id (0 in the default or dummy hierarchy only)
+        and the name of a named hierarchy."""
+        ptrsize = runtime.current_arch.ptrsize
+        roots = [hierarchy["cgrp"] for hierarchy in self.hierarchies]
+        candidates = []
+        offset = GefUtil.offsetof("cgroup", "root")
+        if offset is not None:
+            candidates.append(offset)
+        start = 0
+        if self.layout["cgrp_subsys"] is not None:
+            start = self.layout["cgrp_subsys"] + self.layout["nr_subsys"] * ptrsize
+        candidates += range(start, start + 0x400, ptrsize)
+        for offset in candidates:
+            bases = [read_int_from_memory(root + offset, safe=True) or 0 for root in roots]
+            if len(set(bases)) != len(bases) or not all(0 < root - base < 0x2000 for root, base in zip(roots, bases)):
+                continue
+            valid = True
+            for hierarchy, base in zip(self.hierarchies, bases):
+                for entry in hierarchy["cgroups"]:
+                    if read_int_from_memory(entry["cgroup"] + offset, safe=True) != base:
+                        valid = False
+                        break
+                if not valid:
+                    break
+            if valid:
+                self.layout["cgrp_root"] = offset
+                break
+        else:
+            return None
+        has_image = KernelAddressHeuristicFinderUtil.get_kernel_image_range() is not None
+        for hierarchy, base in zip(self.hierarchies, bases):
+            hierarchy["base"] = base
+            # the freed init memory in the image range is reused for the heap on s390x (~v6.1)
+            in_image = has_image and KernelAddressHeuristicFinderUtil.is_in_kernel_image(base)
+            hierarchy["static"] = in_image and not KernelAddressHeuristicFinderUtil.is_in_freed_init_region(base)
+
+        candidates = []
+        for struct_name in ["cgroup_root", "cgroupfs_root"]:
+            hierarchy_id = GefUtil.offsetof(struct_name, "hierarchy_id")
+            if hierarchy_id is not None:
+                candidates.append((hierarchy_id, GefUtil.offsetof(struct_name, "name")))
+                break
+        # hierarchy_id follows a pointer and subsys_mask, which is unsigned long (~v3.14) or unsigned int (v3.15~).
+        # A zero subsys_mask of a single hierarchy also passes as an ID, so the larger offset is tried first.
+        candidates += [(offset, None) for offset in dict.fromkeys([ptrsize * 2, ptrsize + 4])]
+        for hierarchy_id, name in candidates:
+            ids = [read_int32_from_memory(base + hierarchy_id, safe=True) for base in bases]
+            if len(set(ids)) != len(ids) or ids.count(0) != 1 or not all(0 <= x < 0x10000 for x in ids):
+                continue
+            if has_image and not self.hierarchies[ids.index(0)]["static"]:
+                continue
+            others = [(hierarchy, x) for hierarchy, x in zip(self.hierarchies, ids) if not hierarchy["static"]]
+            if others and all(x == sum(1 << index for index in hierarchy["bound"]) for hierarchy, x in others):
+                continue
+            self.layout.update({"root_id": hierarchy_id, "root_name": name})
+            break
+        else:
+            if len(roots) != 1:
+                return None
+            self.layout.update({"root_id": None, "root_name": None})
+        if self.layout["root_name"] is None:
+            self.layout["root_name"] = self.find_root_name()
+        for hierarchy in self.hierarchies:
+            if self.layout["root_id"] is None:
+                hierarchy["id"] = 0
+            else:
+                hierarchy["id"] = read_int32_from_memory(hierarchy["base"] + self.layout["root_id"], safe=True)
+            hierarchy["name"] = ""
+            if self.layout["root_name"] is not None:
+                hierarchy["name"] = self.read_name(hierarchy["base"] + self.layout["root_name"], 0x40) or ""
+        return True
+
+    def find_root_name(self):
+        """Return the offset of the name of the hierarchy, which is found from a named hierarchy without controllers.
+        The name follows release_agent_path[PATH_MAX] after cgrp, or it is just before cgrp (v6.19~)."""
+        for hierarchy in self.hierarchies:
+            if hierarchy["bound"] or hierarchy["static"]:
+                continue
+            delta = hierarchy["cgrp"] - hierarchy["base"]
+            if delta > 0x1000:
+                start = delta - 0x80
+                data = read_memory(hierarchy["base"] + start, 0x80, safe=True)
+            else:
+                start = delta + 0x1000
+                data = read_memory(hierarchy["base"] + start, 0x1400, safe=True)
+            if data is None:
+                continue
+            match = re.search(rb"(?<=\x00)[A-Za-z0-9_.-]{1,63}\x00", data)
+            if match:
+                return start + match.start()
+        return None
+
+    def root_css_at(self, index):
+        return read_int_from_memory(self.init_cset + self.layout["cset_subsys"] + index * runtime.current_arch.ptrsize, safe=True)
+
+    def root_css(self, controller):
+        index = self.subsys_index.get(controller)
+        if index is None:
+            return None
+        return self.root_css_at(index)
+
+    def cpumask_words(self):
+        """Return the number of the words of a cpumask to read, which covers nr_cpu_ids."""
+        percpu = Kernel.per_cpu()
+        bits = runtime.current_arch.ptrsize * 8
+        return max(1, (max(percpu.nr_cpu_ids or 1, percpu.nr_cpus or 1) + bits - 1) // bits)
+
+    def get_css(self, cgroup, index):
+        """Return the css of the controller of `index` in `cgroup`, or None."""
+        css = read_int_from_memory(cgroup + self.layout["cgrp_subsys"] + index * runtime.current_arch.ptrsize, safe=True)
+        if css and read_int_from_memory(css, safe=True) == cgroup:
+            return css
+        return None
+
+    def resolve_css_size(self):
+        """Return sizeof(struct cgroup_subsys_state) and how it is found, or (None, None). Each controller places
+        its own members after the css. It is found from the root css of pids, the level of the cgroups and the root
+        css of cpu, in this order."""
+        ptrsize = runtime.current_arch.ptrsize
+        size = GefUtil.sizeof("cgroup_subsys_state")
+        if size:
+            return size, "debug info"
+        # pids: counter is just after the css, where it is aligned to 8 (i386 aligns the css to 4)
+        css = self.root_css("pids")
+        if css and is_64bit():
+            limit = self.find_pids_limit(css)
+            if limit is not None:
+                return limit - 8, "pids"
+        # struct cgroup (v4.5~): self, unsigned long flags, int id (~v5.4) and int level (the depth)
+        entries = [entry for hierarchy in self.hierarchies for entry in hierarchy["cgroups"]]
+        offsets = []
+        if self.layout.get("cgrp_children") is not None and any(entry["depth"] for entry in entries):
+            if all(read_int_from_memory(entry["cgroup"], safe=True) == entry["cgroup"] for entry in entries):
+                offsets = range(self.layout["cgrp_children"] + ptrsize * 2, 0x200, 4)
+        if offsets and Kernel.version() < "4.5" and self.layout.get("name") == "kernfs":
+            # v3.16~v4.4: self, unsigned long flags, int id (1 in the root), int populated_cnt and kn
+            offset = self.layout["cgrp_name"] - 8
+            for hierarchy in self.hierarchies:
+                ids = [read_int32_from_memory(entry["cgroup"] + offset, safe=True) for entry in hierarchy["cgroups"]]
+                if ids[0] != 1 or len(set(ids)) != len(ids):
+                    break
+            else:
+                return offset - ptrsize, "cgroup"
+            offsets = []
+        level = None
+        for offset in offsets:
+            if all(read_int32_from_memory(entry["cgroup"] + offset, safe=True) == entry["depth"] for entry in entries):
+                level = offset
+                break
+        # v4.14~: level (0 in the root), max_depth (INT_MAX), nr_descendants, nr_dying_descendants and
+        # max_descendants (INT_MAX), which are found without a child
+        roots = [hierarchy["cgrp"] for hierarchy in self.hierarchies]
+        if level is None and all(read_int_from_memory(root, safe=True) == root for root in roots):
+            for offset in range(ptrsize * 4, 0x300, 4):
+                values = [[read_int32_from_memory(root + offset + i * 4, safe=True) for i in [-1, 0, 3]] for root in roots]
+                if all(value == [0, 0x7fffffff, 0x7fffffff] for value in values):
+                    level = offset - 4
+                    break
+        if level is not None:
+            ids = [read_int32_from_memory(root + level - 4, safe=True) for root in roots]
+            if (is_64bit() and level % 8 == 4) or (is_32bit() and ids.count(1) == len(roots)):
+                return level - 4 - ptrsize, "cgroup"
+            return level - ptrsize, "cgroup"
+        # cpu: shares follows se and cfs_rq (sharing one allocation) after `int idle` (v6.12~), or `int idle` and
+        # the per-cpu cfs_rq
+        css = self.root_css("cpu")
+        words = None
+        if css:
+            words = self.read_words(css, 0x200)
+        for index in range(2, len(words or [])):
+            if words[index] not in self.NICE_0_LOADS:
+                continue
+            first, second = words[index - 2], words[index - 1]
+            if KernelAddressHeuristicFinderUtil.is_kernel_space(first) and 0 < second - first <= 0x10000:
+                if (second - first) % ptrsize == 0 and Kernel.version() < "6.12":
+                    return (index - 2) * ptrsize, "cpu"
+                if (second - first) % ptrsize == 0:
+                    return (index - 3) * ptrsize, "cpu"
+            if first == 0 and second and is_valid_addr(Kernel.per_cpu().addr_of(second, 0) or 0):
+                return (index - 2) * ptrsize, "cpu"
+        return None, None
+
+    def find_pids_limit(self, css):
+        """Return the offset of pids_cgroup->limit, which is PIDS_MAX (PID_MAX_LIMIT + 1) in the root."""
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pids_max = [4 * 1024 * 1024 + 1, 0x8000 + 1, page_size * 8 + 1]
+        data = read_memory(css, 0x300, safe=True)
+        if data is None:
+            return None
+        # atomic64_t is aligned to 8 even on i386
+        for offset in range(0x10, len(data) - 7, 8):
+            if u64(data[offset:offset + 8]) in pids_max:
+                return offset
+        return None
+
+    def get_csses(self, controller):
+        """Return [(css, cgroup, css of the parent cgroup), ...] of `controller`."""
+        index = self.subsys_index.get(controller)
+        if index is None:
+            return []
+        csses = []
+        for hierarchy in self.hierarchies:
+            for entry in hierarchy["cgroups"]:
+                css = self.get_css(entry["cgroup"], index)
+                if css is None:
+                    continue
+                parent = None
+                if entry["parent"] is not None:
+                    parent = self.get_css(entry["parent"], index)
+                csses.append((css, entry["cgroup"], parent))
+        return csses
+
+    def read_bits(self, address, words):
+        bits = runtime.current_arch.ptrsize * 8
+        values = self.read_words(address, words * runtime.current_arch.ptrsize)
+        if values is None or len(values) < words:
+            return None
+        return {index * bits + bit for index, value in enumerate(values) for bit in range(bits) if (value >> bit) & 1}
+
+    def resolve_cpuset(self, css_size):
+        """Return the layout of struct cpuset: flags, cpus_allowed, mems_allowed, effective_cpus and effective_mems
+        (v3.17~). cpumask_var_t is a pointer if CONFIG_CPUMASK_OFFSTACK=y."""
+        ptrsize = runtime.current_arch.ptrsize
+        root = self.root_css("cpuset")
+        if not root:
+            return None
+        offsets = [GefUtil.offsetof("cpuset", member) for member in ["cpus_allowed", "mems_allowed"]]
+        if None not in offsets:
+            effective = [GefUtil.offsetof("cpuset", member) for member in ["effective_cpus", "effective_mems"]]
+            offstack = GefUtil.member_type_code("struct cpuset", "cpus_allowed") == gdb.TYPE_CODE_PTR
+            if offstack:
+                cpu_words = self.cpumask_words()
+            else:
+                cpu_words = GefUtil.member_type_size("struct cpuset", "cpus_allowed") // ptrsize
+            node_words = GefUtil.member_type_size("struct cpuset", "mems_allowed") // ptrsize
+            return {
+                "offstack": offstack, "cpus": offsets[0], "mems": offsets[1], "effective_cpus": effective[0],
+                "effective_mems": effective[1], "cpu_words": cpu_words, "node_words": node_words
+            }
+        # CS_CPU_EXCLUSIVE and CS_MEM_EXCLUSIVE are set in top_cpuset (after CS_ONLINE in v3.9~v6.17)
+        if css_size is None:
+            start = ptrsize * 3
+            root_cgroup = self.hierarchies[0]["cgrp"]
+            if self.layout.get("cgrp_children") is not None and read_int_from_memory(root_cgroup, safe=True) == root_cgroup:
+                # after css->children, id, flags and serial_nr (v3.16~)
+                start = self.layout["cgrp_children"] + ptrsize * 2 + 16
+            candidates = range(start, 0x200, ptrsize)
+        else:
+            candidates = [css_size]
+        for flags in candidates:
+            value = read_int_from_memory(root + flags, safe=True)
+            if value is None or value >= 0x200 or (value & 3 != 3 and value & 6 != 6):
+                continue
+            layout = self.resolve_cpuset_masks(root, flags + ptrsize)
+            if layout is not None:
+                return layout
+        return None
+
+    def resolve_cpuset_masks(self, root, start):
+        """Return the layout of the masks of top_cpuset, where the number of the words of an inline cpumask and
+        nodemask is the smallest one that makes each mask a non-empty subset of the possible cpus or nodes."""
+        ptrsize = runtime.current_arch.ptrsize
+        bits = ptrsize * 8
+        possible = Kernel.per_cpu().get_cpu_masks().get("possible")
+        min_words = self.cpumask_words()
+        words = self.read_words(root + start, 0x800)
+        if words is None:
+            return None
+
+        def to_set(values):
+            return {index * bits + bit for index, value in enumerate(values) for bit in range(bits) if (value >> bit) & 1}
+
+        def is_cpus(cpus):
+            return cpus and (possible is None or cpus <= possible)
+
+        def is_mask_pointer(value):
+            return KernelAddressHeuristicFinderUtil.is_kernel_space(value) and is_cpus(self.read_bits(value, min_words))
+
+        for has_effective in [Kernel.version() >= "3.17", Kernel.version() < "3.17"]:
+            if is_mask_pointer(words[0]):
+                for node_words in [1, 2, 4, 8, 16]:
+                    mems = to_set(words[1:1 + node_words])
+                    if not mems:
+                        continue
+                    if not has_effective:
+                        return {
+                            "offstack": True, "cpus": start, "mems": start + ptrsize, "effective_cpus": None,
+                            "effective_mems": None, "cpu_words": min_words, "node_words": node_words
+                        }
+                    effective_mems = to_set(words[2 + node_words:2 + node_words * 2])
+                    if is_mask_pointer(words[1 + node_words]) and effective_mems and effective_mems <= mems:
+                        return {
+                            "offstack": True, "cpus": start, "mems": start + ptrsize,
+                            "effective_cpus": start + (1 + node_words) * ptrsize,
+                            "effective_mems": start + (2 + node_words) * ptrsize,
+                            "cpu_words": min_words, "node_words": node_words
+                        }
+                continue
+            for node_words in [1, 2, 4, 8, 16]:
+                for cpu_words in range(min_words, 0x81):
+                    end = cpu_words + node_words
+                    if not is_cpus(to_set(words[:cpu_words])) or not to_set(words[cpu_words:end]):
+                        continue
+                    layout = {
+                        "offstack": False, "cpus": start, "mems": start + cpu_words * ptrsize,
+                        "effective_cpus": None, "effective_mems": None,
+                        "cpu_words": cpu_words, "node_words": node_words
+                    }
+                    if not has_effective:
+                        return layout
+                    effective_cpus = to_set(words[end:end + cpu_words])
+                    effective_mems = to_set(words[end + cpu_words:end * 2])
+                    if is_cpus(effective_cpus) and effective_mems and effective_mems <= to_set(words[cpu_words:end]):
+                        layout["effective_cpus"] = start + end * ptrsize
+                        layout["effective_mems"] = start + (end + cpu_words) * ptrsize
+                        return layout
+        return None
+
+    def resolve_cpu(self, css_size):
+        """Return the layout of struct task_group: shares (CONFIG_FAIR_GROUP_SCHED=y), and the period and quota of
+        cfs_bandwidth (CONFIG_CFS_BANDWIDTH=y), which are 100ms and RUNTIME_INF in the root."""
+        root = self.root_css("cpu")
+        if not root:
+            return None
+        layout = {"shares": GefUtil.offsetof("task_group", "shares")}
+        layout["period"] = GefUtil.offsetof("task_group", "cfs_bandwidth.period")
+        layout["quota"] = GefUtil.offsetof("task_group", "cfs_bandwidth.quota")
+        dwarf = GefUtil.sizeof("task_group") is not None
+        # shares follows se and cfs_rq, after `int idle` (v6.12~v7.0), or `int idle` and cfs_rq
+        if not dwarf and css_size is not None:
+            for index in [2, 3]:
+                offset = css_size + runtime.current_arch.ptrsize * index
+                if read_int_from_memory(root + offset, safe=True) in self.NICE_0_LOADS:
+                    layout["shares"] = offset
+                    break
+        shares = None
+        if layout["shares"] is not None:
+            shares = read_int_from_memory(root + layout["shares"], safe=True)
+        if shares not in self.NICE_0_LOADS:
+            layout["shares"] = None
+        # SCHED_FIXEDPOINT_SHIFT of a 64-bit kernel (v4.7~)
+        layout["shift"] = 0
+        if shares == self.NICE_0_LOADS[1]:
+            layout["shift"] = 10
+        if dwarf:
+            return layout
+        data = read_memory(root, 0x800, safe=True)
+        if data is None:
+            return layout
+        if is_x86_32():
+            step = 4
+        else:
+            step = 8
+        start = (layout["shares"] or css_size or 0) + step - 1
+        for offset in range(start // step * step, len(data) - 15, step):
+            period, quota = u64(data[offset:offset + 8]), u64(data[offset + 8:offset + 16])
+            if period == self.DEFAULT_CFS_PERIOD and quota == self.RUNTIME_INF:
+                layout.update({"period": offset, "quota": offset + 8})
+                break
+        return layout
+
+    def resolve_memory(self, css_size):
+        """Return the layout of struct mem_cgroup: the usage and max of memory (page_counter, or res_counter ~v3.18).
+        The counter of a child points to the same one of the parent (unless use_hierarchy=0 of v1), and the root
+        follows mem_cgroup_id (v4.6~) otherwise. max is the last one of the first run of PAGE_COUNTER_MAX in the root,
+        and limit is the first one of RES_COUNTER_MAX."""
+        ptrsize = runtime.current_arch.ptrsize
+        root = self.root_css("memory")
+        if not root:
+            return None
+        page_counter_max = (1 << (ptrsize * 8 - 1)) - 1
+        if is_64bit():
+            page_counter_max //= KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        layout = None
+        for counter, usage, limit in [("memory", "usage", "max"), ("memory", "count", "limit"), ("res", "usage", "limit")]:
+            offsets = [GefUtil.offsetof("mem_cgroup", counter + "." + member) for member in [usage, limit]]
+            if None not in offsets:
+                layout = {"usage": offsets[0], "max": offsets[1], "res_counter": counter == "res"}
+                layout["unlimited"] = page_counter_max
+                if layout["res_counter"]:
+                    layout["unlimited"] = read_int64_from_memory(root + offsets[1], safe=True)
+                return layout
+
+        usage = None
+        root_words = self.read_words(root, 0x400) or []
+        for css, _, parent in self.get_csses("memory"):
+            if parent is None:
+                continue
+            for index, word in enumerate(self.read_words(css, 0x400) or []):
+                if 0 < word - parent < index * ptrsize and index < len(root_words) and root_words[index] == 0:
+                    if usage is None or word - parent < usage:
+                        usage = word - parent
+        if usage is None and css_size is not None:
+            usage = css_size
+            if Kernel.version() >= "4.6" and read_int32_from_memory(root + css_size, safe=True) == 1:
+                usage += 8
+        if usage is None:
+            return None
+        data = read_memory(root + usage, 0x400, safe=True)
+        if data is None:
+            return None
+        words = slice_unpack(data, ptrsize)
+        for res_counter in [Kernel.version() < "3.19", Kernel.version() >= "3.19"]:
+            if res_counter:
+                for offset in range(8, len(data) - 7, 4):
+                    value = u64(data[offset:offset + 8])
+                    if value in [(1 << 63) - 1, (1 << 64) - 1]:
+                        return {"usage": usage, "max": usage + offset, "res_counter": True, "unlimited": value}
+                continue
+            for index in range(1, len(words)):
+                if words[index] != page_counter_max:
+                    continue
+                while index + 1 < len(words) and words[index + 1] == page_counter_max:
+                    index += 1
+                return {"usage": usage, "max": usage + index * ptrsize, "res_counter": False, "unlimited": page_counter_max}
+        return None
+
+    def resolve_pids(self, _css_size):
+        """Return the layout of struct pids_cgroup (v4.3~): counter and limit."""
+        root = self.root_css("pids")
+        if not root:
+            return None
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        offsets = [GefUtil.offsetof("pids_cgroup", member) for member in ["counter", "limit"]]
+        if None in offsets:
+            limit = self.find_pids_limit(root)
+            if limit is None:
+                return None
+            offsets = [limit - 8, limit]
+        unlimited = read_int64_from_memory(root + offsets[1], safe=True)
+        if unlimited not in [4 * 1024 * 1024 + 1, 0x8000 + 1, page_size * 8 + 1]:
+            return None
+        return {"counter": offsets[0], "limit": offsets[1], "unlimited": unlimited}
+
+    def is_device_item(self, item):
+        major, minor = read_int32_from_memory(item, safe=True), read_int32_from_memory(item + 4, safe=True)
+        device_type, access = read_int16_from_memory(item + 8, safe=True), read_int16_from_memory(item + 10, safe=True)
+        return None not in (major, minor) and device_type in self.DEVICE_TYPES and access in range(1, 8)
+
+    def resolve_devices(self, css_size):
+        """Return the layout of struct dev_cgroup: exceptions and behavior (v3.7~), or whitelist (~v3.6).
+        The list links dev_exception_item {u32 major, minor; short type, access; struct list_head list}.
+        behavior is {ALLOW, DENY} (~v3.9) or {NONE, ALLOW, DENY} (v3.10~), and the root allows."""
+        ptrsize = runtime.current_arch.ptrsize
+        root = self.root_css("devices")
+        if not root:
+            return None
+        layout = {"list": css_size, "behavior": None, "item": (12 + ptrsize - 1) // ptrsize * ptrsize}
+        for member in ["exceptions", "whitelist"]:
+            offset = GefUtil.offsetof("dev_cgroup", member)
+            if offset is not None:
+                layout.update({"list": offset, "behavior": GefUtil.offsetof("dev_cgroup", "behavior")})
+                break
+        else:
+            if css_size is not None and Kernel.version() >= "3.7":
+                layout["behavior"] = css_size + ptrsize * 2
+        if layout["list"] is None:
+            return None
+        if layout["behavior"] is not None:
+            allow = read_int32_from_memory(root + layout["behavior"], safe=True)
+            if allow not in [0, 1]:
+                return None
+            layout["deny"] = allow + 1
+        for css, _, _ in self.get_csses("devices"):
+            nodes = self.read_list(css + layout["list"])
+            if nodes is None or not all(self.is_device_item(node - layout["item"]) for node in nodes):
+                return None
+            if layout["behavior"] is not None and read_int32_from_memory(css + layout["behavior"], safe=True) not in [
+                    layout["deny"] - 1, layout["deny"]]:
+                return None
+        return layout
+
+    def resolve_freezer(self, css_size):
+        """Return the layout of struct freezer: state, which is the flags with CGROUP_FREEZER_ONLINE in the root
+        (v3.8~), or enum freezer_state (~v3.7)."""
+        root = self.root_css("freezer")
+        if not root:
+            return None
+        offset = GefUtil.offsetof("freezer", "state")
+        if offset is None:
+            offset = css_size
+        if offset is None:
+            return None
+        value = read_int32_from_memory(root + offset, safe=True)
+        if value not in [0, 1]:
+            return None
+        for css, _, _ in self.get_csses("freezer"):
+            state = read_int32_from_memory(css + offset, safe=True)
+            if value == 1 and (state is None or state > 0xf or state & 1 == 0):
+                return None
+            if value == 0 and state not in [0, 1, 2]:
+                return None
+        return {"state": offset, "flags": value == 1}
+
+    def get_settings(self, controller, css):
+        """Return the settings of `css` as a string, like the files of the controller."""
+        layout = self.controllers.get(controller)
+        if layout is None:
+            return None
+        items = []
+        if controller == "cpuset":
+            for name in ["cpus", "mems", "effective_cpus", "effective_mems"]:
+                offset = layout[name]
+                if offset is None:
+                    continue
+                if name.endswith("mems"):
+                    values = self.read_bits(css + offset, layout["node_words"])
+                elif layout["offstack"]:
+                    values = self.read_bits(read_int_from_memory(css + offset, safe=True) or 0, layout["cpu_words"])
+                else:
+                    values = self.read_bits(css + offset, layout["cpu_words"])
+                if values is None:
+                    items.append("{:s}=?".format(name))
+                    continue
+                # the bits from nr_cpu_ids of an inline cpumask are not initialized
+                nr_cpu_ids = Kernel.per_cpu().nr_cpu_ids
+                if nr_cpu_ids and name.endswith("cpus"):
+                    values = {x for x in values if x < nr_cpu_ids}
+                items.append("{:s}={:s}".format(name, KernelPerCpu.format_cpus(values)))
+        elif controller == "cpu":
+            if layout["shares"] is not None:
+                shares = (read_int_from_memory(css + layout["shares"], safe=True) or 0) >> layout["shift"]
+                items.append("shares={:d} weight={:d}".format(shares, (shares * 100 + 512) // 1024))
+            if layout["period"] is not None:
+                period = read_int64_from_memory(css + layout["period"], safe=True) or 0
+                quota = read_int64_from_memory(css + layout["quota"], safe=True) or 0
+                if quota == self.RUNTIME_INF:
+                    items.append("quota=max period={:d}".format(period // 1000))
+                else:
+                    items.append("quota={:d} period={:d}".format(quota // 1000, period // 1000))
+        elif controller == "memory":
+            if layout["res_counter"]:
+                usage = read_int64_from_memory(css + layout["usage"], safe=True)
+                limit = read_int64_from_memory(css + layout["max"], safe=True)
+                scale = 1
+            else:
+                usage = read_int_from_memory(css + layout["usage"], safe=True)
+                limit = read_int_from_memory(css + layout["max"], safe=True)
+                scale = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+            if limit == layout["unlimited"]:
+                items.append("max=max")
+            else:
+                items.append("max={:d}".format((limit or 0) * scale))
+            items.append("current={:d}".format((usage or 0) * scale))
+        elif controller == "pids":
+            limit = read_int64_from_memory(css + layout["limit"], safe=True)
+            if limit == layout["unlimited"]:
+                items.append("max=max")
+            else:
+                items.append("max={:d}".format(limit or 0))
+            items.append("current={:d}".format(read_int64_from_memory(css + layout["counter"], safe=True) or 0))
+        elif controller == "devices":
+            exceptions = []
+            for node in self.read_list(css + layout["list"]) or []:
+                item = node - layout["item"]
+                numbers = []
+                for value in [read_int32_from_memory(item, safe=True), read_int32_from_memory(item + 4, safe=True)]:
+                    if value == 0xffffffff:
+                        numbers.append("*")
+                    else:
+                        numbers.append(str(value))
+                access = read_int16_from_memory(item + 10, safe=True) or 0
+                access = "".join(c for bit, c in [(2, "r"), (4, "w"), (1, "m")] if access & bit)
+                device_type = self.DEVICE_TYPES.get(read_int16_from_memory(item + 8, safe=True), "?")
+                exceptions.append("{:s} {:s}:{:s} {:s}".format(device_type, numbers[0], numbers[1], access))
+            if layout["behavior"] is None or read_int32_from_memory(css + layout["behavior"], safe=True) == layout["deny"]:
+                items.append("default=deny")
+            else:
+                items.append("default=allow")
+            items.append("exceptions={:s}".format(",".join(exceptions) or "none"))
+        elif controller == "freezer":
+            state = read_int32_from_memory(css + layout["state"], safe=True) or 0
+            if layout["flags"]:
+                # CGROUP_FROZEN, and CGROUP_FREEZING_SELF | CGROUP_FREEZING_PARENT
+                if state & 8:
+                    items.append("state=FROZEN")
+                elif state & 6:
+                    items.append("state=FREEZING")
+                else:
+                    items.append("state=THAWED")
+            else:
+                items.append("state={:s}".format({0: "THAWED", 1: "FREEZING", 2: "FROZEN"}.get(state, "?")))
+        return " ".join(items)
+
+    def walk_tree(self, hierarchy, cgroup, parent, depth, path, label, prefix):
+        hierarchy["cgroups"].append({"cgroup": cgroup, "parent": parent, "depth": depth, "path": path, "label": label})
+        self.paths[cgroup] = (hierarchy, path)
+        if self.layout.get("cgrp_children") is None:
+            return
+        children = self.get_children(cgroup)
+        if children is None:
+            self.warnings.append("The children of {:s} are incomplete".format(path))
+            return
+        entries = []
+        for child in children:
+            name = self.get_cgroup_name(child) or "?"
+            if not name.isprintable():
+                name = name.encode("unicode_escape").decode()
+            entries.append((name, child))
+        entries.sort()
+        for index, (name, child) in enumerate(entries):
+            if len(self.paths) >= self.MAX_CGROUPS:
+                self.warnings.append("Stopped at the cgroup limit ({:#x})".format(self.MAX_CGROUPS))
+                return
+            if index == len(entries) - 1:
+                tree, next_prefix = "└── ", prefix + "    "
+            else:
+                tree, next_prefix = "├── ", prefix + "│   "
+            if read_int_from_memory(child + self.layout["cgrp_parent"], safe=True) != cgroup or child in self.paths:
+                self.warnings.append("{:#x} under {:s} is not linked consistently".format(child, path))
+                continue
+            self.walk_tree(
+                hierarchy, child, cgroup, depth + 1, path.rstrip("/") + "/" + name, prefix + tree + name, next_prefix
+            )
+        return
+
+    def initialize(self):
+        self.meta = []
+        self.warnings = []
+        self.kversion = Kernel.version()
+        if self.kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        if Ksym.get_addr("cgroup_init") is None:
+            self.meta.append(("err", "cgroup is unavailable (CONFIG_CGROUPS=n)"))
+            return None
+
+        self.task_command = Kernel.task()
+        task_ready = self.task_command.initialize()
+        self.meta.extend(self.task_command.meta)
+        if not task_ready:
+            return None
+        self.tasks = self.task_command.get_tasks()
+        if not self.tasks:
+            self.meta.append(("err", "Could not list the tasks"))
+            return None
+
+        # task_struct->cgroups, and the roots linked to init_css_set
+        self.init_cset = self.resolve_task_cgroups([info["task"] for info in self.tasks])
+        if self.init_cset is None:
+            self.meta.append(("err", "Could not find task_struct->cgroups"))
+            return None
+        roots = self.get_links(self.init_cset)
+        layout = self.layout
+        self.meta.append(("info", "offsetof(task_struct, cgroups): {:#x}".format(layout["task_cgroups"])))
+        self.meta.append(("info", "init_css_set: {:#x}".format(self.init_cset)))
+        self.meta.append(("info", "offsetof(css_set, cgrp_links): {:#x}".format(layout["cset_links"])))
+        self.meta.append(("info", "the css_set and cgroup of a link from the node: {:+#x}, {:+#x}".format(
+            layout["link_cset"], layout["link_cgrp"])))
+        self.meta.append(("info", "Number of hierarchies: {:d}".format(len(roots))))
+
+        if "nr_subsys" not in layout:
+            self.layout.update({"cset_subsys": None, "cgrp_subsys": None, "nr_subsys": 0})
+            self.meta.append(("warn", "Could not find css_set->subsys[] (no controllers?)"))
+        else:
+            self.meta.append(("info", "offsetof(css_set, subsys): {:#x}".format(layout["cset_subsys"])))
+            self.meta.append(("info", "offsetof(cgroup, subsys): {:#x}".format(layout["cgrp_subsys"])))
+            self.meta.append(("info", "Number of controllers: {:d}".format(layout["nr_subsys"])))
+
+        if self.resolve_tree(roots):
+            self.meta.append(("info", "offsetof(cgroup, children): {:#x}".format(layout["cgrp_children"])))
+            self.meta.append(("info", "offsetof(cgroup, parent): {:#x}".format(layout["cgrp_parent"])))
+            pairs = [(child, root) for root in roots for child in self.get_children(root) or []]
+            if self.resolve_name(roots, pairs):
+                self.meta.append(("info", "name: {:s}, offset: {:#x}".format(layout["name"], layout["cgrp_name"])))
+                if layout["name"] == "kernfs":
+                    self.meta.append(("info", "offsetof(kernfs_node, parent): {:#x}".format(layout["kn_parent"])))
+                    self.meta.append(("info", "offsetof(kernfs_node, name): {:#x}".format(layout["kn_name"])))
+            else:
+                self.meta.append(("warn", "Could not find the name of a cgroup"))
+        else:
+            self.layout["cgrp_children"] = None
+            self.meta.append(("info", "cgroup->children: unknown (no cgroup has a child)"))
+
+        # the trees
+        self.paths = {}
+        self.hierarchies = []
+        for root in roots:
+            hierarchy = {"cgrp": root, "cgroups": [], "bound": [], "base": None, "static": False, "id": None, "name": ""}
+            self.walk_tree(hierarchy, root, None, 0, "/", "/", "")
+            for index in range(layout["nr_subsys"]):
+                if self.get_css(root, index):
+                    hierarchy["bound"].append(index)
+            self.hierarchies.append(hierarchy)
+
+        # the controllers
+        self.subsys_names = []
+        if layout["nr_subsys"]:
+            root_csses = [self.root_css_at(index) or 0 for index in range(layout["nr_subsys"])]
+            self.subsys_names = self.resolve_subsys_names(root_csses)
+            if self.subsys_names is None:
+                self.subsys_names = ["ss{:d}".format(index) for index in range(layout["nr_subsys"])]
+                self.meta.append(("warn", "Could not find the names of the controllers"))
+            elif "css_ss" in layout:
+                self.meta.append(("info", "offsetof(cgroup_subsys_state, ss): {:#x}".format(layout["css_ss"])))
+                self.meta.append(("info", "offsetof(cgroup_subsys, name): {:#x}".format(layout["ss_name"])))
+            self.meta.append(("info", "controllers: {:s}".format(", ".join(x or "-" for x in self.subsys_names))))
+        self.subsys_index = {name: index for index, name in enumerate(self.subsys_names) if name}
+
+        if self.resolve_root():
+            self.meta.append(("info", "offsetof(cgroup, root): {:#x}".format(layout["cgrp_root"])))
+            for key, member in [("root_id", "hierarchy_id"), ("root_name", "name")]:
+                if layout[key] is not None:
+                    self.meta.append(("info", "offsetof(cgroup_root, {:s}): {:#x}".format(member, layout[key])))
+        else:
+            for hierarchy in self.hierarchies:
+                hierarchy["id"] = None
+            self.meta.append(("warn", "Could not find cgroup->root"))
+        for hierarchy in self.hierarchies:
+            names = [self.subsys_names[index] for index in hierarchy["bound"]]
+            if hierarchy["id"] == 0:
+                names = []
+            if hierarchy["name"]:
+                names.append("name=" + hierarchy["name"])
+            if hierarchy["id"] is None:
+                hierarchy["label"] = "?:" + ",".join(names)
+            else:
+                hierarchy["label"] = "{:d}:{:s}".format(hierarchy["id"], ",".join(names))
+
+        css_size, source = self.resolve_css_size()
+        if css_size is None:
+            self.meta.append(("info", "sizeof(cgroup_subsys_state): unknown"))
+        else:
+            self.meta.append(("info", "sizeof(cgroup_subsys_state): {:#x} (from {:s})".format(css_size, source)))
+        self.controllers = {}
+        resolvers = {
+            "cpuset": self.resolve_cpuset,
+            "cpu": self.resolve_cpu,
+            "memory": self.resolve_memory,
+            "pids": self.resolve_pids,
+            "devices": self.resolve_devices,
+            "freezer": self.resolve_freezer,
+        }
+        for controller in self.CONTROLLERS:
+            if controller not in self.subsys_index:
+                continue
+            resolver = resolvers[controller]
+            try:
+                controller_layout = resolver(css_size)
+            except (gdb.MemoryError, OverflowError):
+                controller_layout = None
+            if controller_layout is None:
+                self.meta.append(("warn", "Could not resolve the layout of {:s}".format(controller)))
+                continue
+            self.controllers[controller] = controller_layout
+            for key, value in controller_layout.items():
+                if isinstance(value, int) and not isinstance(value, bool) and key not in ["unlimited", "shift", "deny"]:
+                    self.meta.append(("info", "{:s}: {:s}: {:#x}".format(controller, key, value)))
+        return True
+
+    def get_memberships(self):
+        """Return the css_set and the cgroups (None if the css_set is broken) of each task."""
+        memberships = []
+        for info in self.tasks:
+            cset = read_int_from_memory(info["task"] + self.layout["task_cgroups"], safe=True)
+            cgroups = None
+            if cset:
+                cgroups = self.get_links(cset)
+            memberships.append({
+                "task": info["task"], "pid": info["pid"], "comm": info["comm"] or "?",
+                "cset": cset, "cgroups": cgroups
+            })
+        return memberships
+
+class KernelBinder(KernelLayoutReader):
+    """Resolve binder_proc from the binder fds (with the debug information or the invariants of the objects), and read
+    its binder_thread, binder_node, binder_ref, binder_transaction and binder_work."""
+
+    # enum binder_work_type, where the others vary by version
+    WORK_TRANSACTION = 1
+    WORK_TRANSACTION_COMPLETE = 2
+    MAX_ITEMS = 0x1000
+    # the keys of the layout: (key, struct, members), where the first member found in the debug information is used
+    MEMBERS = [
+        ("proc_node", "binder_proc", ["proc_node"]),
+        ("proc_threads", "binder_proc", ["threads"]),
+        ("proc_nodes", "binder_proc", ["nodes"]),
+        ("proc_refs", "binder_proc", ["refs_by_desc"]),
+        ("proc_pid", "binder_proc", ["pid"]),
+        ("proc_tsk", "binder_proc", ["tsk"]),
+        ("proc_todo", "binder_proc", ["todo"]),
+        ("proc_context", "binder_proc", ["context"]),
+        ("context_mgr_node", "binder_context", ["binder_context_mgr_node"]),
+        ("context_name", "binder_context", ["name"]),
+        ("thread_proc", "binder_thread", ["proc"]),
+        ("thread_rb", "binder_thread", ["rb_node"]),
+        ("thread_pid", "binder_thread", ["pid"]),
+        ("thread_looper", "binder_thread", ["looper"]),
+        ("thread_stack", "binder_thread", ["transaction_stack"]),
+        ("thread_todo", "binder_thread", ["todo"]),
+        ("node_id", "binder_node", ["debug_id"]),
+        ("node_work", "binder_node", ["work"]),
+        ("node_rb", "binder_node", ["rb_node"]),
+        ("node_proc", "binder_node", ["proc"]),
+        ("node_refs", "binder_node", ["refs"]),
+        ("node_internal_strong", "binder_node", ["internal_strong_refs"]),
+        ("node_local_weak", "binder_node", ["local_weak_refs"]),
+        ("node_local_strong", "binder_node", ["local_strong_refs"]),
+        ("node_ptr", "binder_node", ["ptr"]),
+        ("node_cookie", "binder_node", ["cookie"]),
+        ("node_async_todo", "binder_node", ["async_todo"]),
+        ("ref_id", "binder_ref", ["data.debug_id", "debug_id"]),
+        ("ref_desc", "binder_ref", ["data.desc", "desc"]),
+        ("ref_strong", "binder_ref", ["data.strong", "strong"]),
+        ("ref_weak", "binder_ref", ["data.weak", "weak"]),
+        ("ref_rb", "binder_ref", ["rb_node_desc"]),
+        ("ref_node_entry", "binder_ref", ["node_entry"]),
+        ("ref_proc", "binder_ref", ["proc"]),
+        ("ref_node", "binder_ref", ["node"]),
+        ("ref_death", "binder_ref", ["death"]),
+        ("work_type", "binder_work", ["type"]),
+        ("t_id", "binder_transaction", ["debug_id"]),
+        ("t_work", "binder_transaction", ["work"]),
+        ("t_from", "binder_transaction", ["from"]),
+        ("t_from_pid", "binder_transaction", ["from_pid"]),
+        ("t_from_tid", "binder_transaction", ["from_tid"]),
+        ("t_from_parent", "binder_transaction", ["from_parent"]),
+        ("t_to_proc", "binder_transaction", ["to_proc"]),
+        ("t_to_thread", "binder_transaction", ["to_thread"]),
+        ("t_to_parent", "binder_transaction", ["to_parent"]),
+        ("t_buffer", "binder_transaction", ["buffer"]),
+        ("t_code", "binder_transaction", ["code"]),
+        ("t_flags", "binder_transaction", ["flags"]),
+        ("buffer_transaction", "binder_buffer", ["transaction"]),
+        ("buffer_target_node", "binder_buffer", ["target_node"]),
+        ("buffer_data_size", "binder_buffer", ["data_size"]),
+        ("buffer_offsets_size", "binder_buffer", ["offsets_size"]),
+    ]
+    # context is v4.11~, and from_pid and from_tid are v6.5~
+    OPTIONAL_MEMBERS = ["proc_context", "context_mgr_node", "context_name", "t_from_pid", "t_from_tid"]
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        self.warnings = []
+        return
+
+    def read_tree(self, owner, root, back):
+        """Return the entries of the rb-tree at `owner + root` whose member at `back` points back to `owner`, where
+        `back` is the offset from the rb_node."""
+        tree = KernelRBTree(owner + root)
+        nodes = tree.parse(limit=self.MAX_ITEMS)
+        if tree.broken:
+            self.warnings.append("The rb-tree at {:#x} is broken".format(owner + root))
+        return [node for node in nodes if read_int_from_memory(node + back, safe=True) == owner]
+
+    def read_works(self, head):
+        """Return the binder_works linked from the list_head at `head` as [(work, type), ...], or None."""
+        nodes = self.read_list(head, self.MAX_ITEMS)
+        if nodes is None:
+            return None
+        return [(node, read_int32_from_memory(node + self.layout["work_type"], safe=True)) for node in nodes]
+
+    def is_list_head(self, address):
+        try:
+            return is_double_link_list(address)
+        except gdb.MemoryError:
+            return False
+
+    def is_binder_file(self, file):
+        """Return True if file->f_op holds binder_ioctl. f_op is in the head of struct file in all versions."""
+        f_op = GefUtil.field_int(GefUtil.typed_struct(file, "struct file"), "f_op")
+        if f_op is None:
+            candidates = self.read_words(file, 0x80) or []
+        else:
+            candidates = [f_op]
+        for ops in candidates:
+            if ops not in self.binder_fops:
+                # the file_operations are in the kernel image
+                self.binder_fops[ops] = False
+                if KernelAddressHeuristicFinderUtil.is_kernel_space(ops) and is_valid_addr(ops):
+                    if KernelAddressHeuristicFinderUtil.is_in_kernel_image(ops):
+                        self.binder_fops[ops] = self.binder_ioctl in (self.read_words(ops, 0x100) or [])
+            if self.binder_fops[ops]:
+                return True
+        return False
+
+    def is_proc(self, proc):
+        """Check a binder_proc with the back pointer of proc_node (hlist_node), and tsk that is a task of the
+        process pid. The offsets of pid and tsk are resolved by the first one."""
+        ptrsize = runtime.current_arch.ptrsize
+        if proc % ptrsize or not KernelAddressHeuristicFinderUtil.is_kernel_space(proc):
+            return False
+        node = proc + self.layout.get("proc_node", 0)
+        pprev = read_int_from_memory(node + ptrsize, safe=True)
+        if not pprev or read_int_from_memory(pprev, safe=True) != node:
+            return False
+        if "proc_pid" not in self.layout:
+            return self.resolve_proc(proc)
+        pid = read_int32_from_memory(proc + self.layout["proc_pid"], safe=True)
+        tsk = read_int_from_memory(proc + self.layout["proc_tsk"], safe=True)
+        return bool(pid) and self.tgids.get(tsk) == pid
+
+    def resolve_proc(self, proc):
+        """Set the offsets of binder_proc->pid and tsk. pid follows the 4 rb_roots (~v4.13) or waiting_threads (v4.14~),
+        and tsk follows it (or vma and vma_vm_mm until v4.13)."""
+        ptrsize = runtime.current_arch.ptrsize
+        words = self.read_words(proc, ptrsize * 16)
+        if words is None or len(words) < 16:
+            return False
+        for pid_slot in [6, 8]:
+            pid = read_int32_from_memory(proc + ptrsize * pid_slot, safe=True)
+            for tsk_slot in range(pid_slot + 1, pid_slot + 5):
+                if not pid or self.tgids.get(words[tsk_slot]) != pid:
+                    continue
+                self.layout.update({
+                    "proc_node": 0, "proc_threads": ptrsize * 2, "proc_nodes": ptrsize * 3, "proc_refs": ptrsize * 4,
+                    "proc_pid": ptrsize * pid_slot, "proc_tsk": ptrsize * tsk_slot, "fine_grained": pid_slot == 8,
+                })
+                return True
+        return False
+
+    def proc_from_file(self, file):
+        """Return file->private_data that is a binder_proc. The window can reach the next file object, so the smallest
+        offset is taken."""
+        private_data = GefUtil.field_int(GefUtil.typed_struct(file, "struct file"), "private_data")
+        if private_data is None:
+            candidates = self.read_words(file, 0x200) or []
+        else:
+            candidates = [private_data]
+        for proc in candidates:
+            if self.is_proc(proc):
+                return proc
+        return None
+
+    def collect_procs(self, found):
+        """Return the binder_procs linked from binder_procs by proc_node. Without the symbol, the head is found by
+        following pprev back to the one that is not an hlist_node, i.e., binder_procs itself."""
+        ptrsize = runtime.current_arch.ptrsize
+        offset = self.layout["proc_node"]
+        head = Ksym.get_addr("binder_procs")
+        if head is None:
+            node = found[0] + offset
+            seen = set()
+            while node not in seen and len(seen) < self.MAX_ITEMS:
+                seen.add(node)
+                pprev = read_int_from_memory(node + ptrsize, safe=True)
+                if not pprev:
+                    break
+                back = read_int_from_memory(pprev + ptrsize, safe=True)
+                if not back or read_int_from_memory(back, safe=True) != pprev:
+                    head = pprev
+                    break
+                node = pprev
+        procs = []
+        if head is not None:
+            prev, node = head, read_int_from_memory(head, safe=True)
+            while node and len(procs) < self.MAX_ITEMS and node - offset not in procs:
+                if read_int_from_memory(node + ptrsize, safe=True) != prev:
+                    self.warnings.append("binder_procs is broken at {:#x}".format(node - offset))
+                    break
+                procs.append(node - offset)
+                prev, node = node, read_int_from_memory(node, safe=True)
+        self.binder_procs = head
+        return procs + [proc for proc in found if proc not in procs]
+
+    def resolve_context(self, owners):
+        """Set the offsets of binder_proc->context and binder_context->name (v4.11~), where the name is the one of the
+        device (e.g. "binder" of /dev/binder or /dev/binderfs/binder)."""
+        ptrsize = runtime.current_arch.ptrsize
+        names = [(proc, path.rsplit("/", 1)[-1]) for proc, path in owners if path.rsplit("/", 1)[-1]]
+        if not names:
+            return False
+
+        def read_name(proc, index, slot):
+            context = read_int_from_memory(proc + index * ptrsize, safe=True)
+            pointer = read_int_from_memory((context or 0) + slot * ptrsize, safe=True)
+            return read_cstring_from_memory(pointer or 0, 0x40, safe=True)
+
+        # e.g. debugfs_entry of the first proc can lead to "binder" too, so all the procs are checked
+        proc, name = names[0]
+        words = self.read_words(proc, 0x800) or []
+        for index in range(self.layout["proc_tsk"] // ptrsize + 1, len(words)):
+            context = words[index]
+            if context % ptrsize or not KernelAddressHeuristicFinderUtil.is_kernel_space(context):
+                continue
+            if proc <= context < proc + 0x800 or context in self.task_infos:
+                continue
+            for slot, pointer in enumerate(self.read_words(context, 0x100) or []):
+                if not KernelAddressHeuristicFinderUtil.is_kernel_space(pointer):
+                    continue
+                if read_cstring_from_memory(pointer, 0x40, safe=True) != name:
+                    continue
+                if all(read_name(other, index, slot) == other_name for other, other_name in names):
+                    self.layout.update({
+                        "proc_context": index * ptrsize, "context_mgr_node": 0,
+                        "context_name": slot * ptrsize
+                    })
+                    return True
+        return False
+
+    def resolve_thread(self, threads):
+        """Set the layout of binder_thread from [(pid of the proc, thread), ...]. pid follows rb_node (~v4.13) or
+        waiting_thread_node (v4.14~), and transaction_stack and todo follow looper (and looper_need_return)."""
+        ptrsize = runtime.current_arch.ptrsize
+        slots = [4, 6]
+        if self.layout["fine_grained"]:
+            slots = [6, 4]
+        counts = {}
+        for slot in slots:
+            counts[slot] = 0
+            for pid, thread in threads:
+                tid = read_int32_from_memory(thread + ptrsize * slot, safe=True)
+                counts[slot] += tid in self.tids.get(pid, ())
+        slot = slots[0]
+        if counts[slots[1]] > counts[slot]:
+            slot = slots[1]
+        pid = ptrsize * slot
+        if slot == 6:
+            stack = align_to_ptrsize(pid + 9)
+        else:
+            stack = align_to_ptrsize(pid + 8)
+        self.layout.update({
+            "thread_proc": 0, "thread_rb": ptrsize, "thread_pid": pid, "thread_looper": pid + 4,
+            "thread_stack": stack, "thread_todo": stack + ptrsize
+        })
+        return all(self.is_list_head(thread + stack + ptrsize) for _, thread in threads)
+
+    def resolve_ref(self):
+        """Set the layout of binder_ref. Since v4.14, binder_ref_data {debug_id, desc, strong, weak} is the first.
+        Until v4.13, debug_id is the first, and desc, strong and weak follow node."""
+        ptrsize = runtime.current_arch.ptrsize
+        if self.layout["fine_grained"]:
+            rb = 16
+            self.layout.update({"ref_id": 0, "ref_desc": 4, "ref_strong": 8, "ref_weak": 12, "ref_death": rb + ptrsize * 10})
+        else:
+            rb = ptrsize
+            desc = rb + ptrsize * 10
+            self.layout.update({
+                "ref_id": 0, "ref_desc": desc, "ref_strong": desc + 4, "ref_weak": desc + 8,
+                "ref_death": align_to_ptrsize(desc + 12)
+            })
+        self.layout.update({
+            "ref_rb": rb, "ref_node_entry": rb + ptrsize * 6, "ref_proc": rb + ptrsize * 8,
+            "ref_node": rb + ptrsize * 9
+        })
+        return
+
+    def resolve_node(self, rbs, anchors):
+        """Set the layout of binder_node from the rb_nodes and the anchors (binder_node pointed by ref->node and
+        binder_context->binder_context_mgr_node). proc and refs follow rb_node, then 3 counters (~v4.13) or 4, ptr,
+        cookie, the flags and async_todo. ptr is 32 bits with the old 32-bit API (~v3.13, ANDROID_BINDER_IPC_32BIT)."""
+        ptrsize = runtime.current_arch.ptrsize
+        votes = collections.Counter(offset for base in anchors for offset in range(0, 0x100, 4) if base + offset in rbs)
+        if votes:
+            offset_rb, _ = votes.most_common(1)[0]
+            self.layout["node_rb_source"] = "the pointers to it"
+        elif self.layout["fine_grained"] and ptrsize == 4:
+            # debug_id, spinlock_t (4 bytes) and binder_work
+            offset_rb = ptrsize * 5
+            self.layout["node_rb_source"] = "guessed"
+        else:
+            offset_rb = ptrsize * 4
+            self.layout["node_rb_source"] = "guessed"
+        if self.layout["fine_grained"]:
+            counters = 4
+        else:
+            counters = 3
+        if ptrsize == 8:
+            options = [(8, 8)]
+        elif is_x86_32():
+            options = [(4, 4), (8, 4)]
+        else:
+            options = [(4, 4), (8, 8)]
+        sample = min(rbs, default=None)
+        for size, alignment in options:
+            if sample is None:
+                break
+            ptr = align(sample + ptrsize * 5 + counters * 4, alignment) - sample
+            todo = align_to_ptrsize(ptr + size * 2 + 4)
+            if all(self.is_list_head(rb + todo) for rb in rbs):
+                break
+        else:
+            return False
+        if sample is None:
+            size = options[0][0]
+            ptr = ptrsize * 5 + counters * 4
+            todo = align_to_ptrsize(ptr + size * 2 + 4)
+        self.layout.update({
+            "node_id": 0, "node_work": offset_rb - ptrsize * 3, "node_rb": offset_rb, "node_proc": offset_rb + ptrsize * 3,
+            "node_refs": offset_rb + ptrsize * 4, "node_internal_strong": offset_rb + ptrsize * 5,
+            "node_local_weak": offset_rb + ptrsize * 5 + 4, "node_local_strong": offset_rb + ptrsize * 5 + 8,
+            "node_ptr": offset_rb + ptr, "node_cookie": offset_rb + ptr + size, "node_flags": offset_rb + ptr + size * 2,
+            "node_async_todo": offset_rb + todo, "ptr_size": size,
+        })
+        return True
+
+    def resolve_transaction(self, transactions):
+        """Set the layout of binder_transaction. from follows debug_id and work, and from_parent follows it, or from_pid
+        and from_tid (v6.5~). to_proc is a binder_proc, and buffer->transaction points back."""
+        ptrsize = runtime.current_arch.ptrsize
+        for parent in [ptrsize * 5, ptrsize * 5 + 8]:
+            valid = []
+            for t in transactions:
+                to_proc = read_int_from_memory(t + parent + ptrsize, safe=True)
+                buffer = read_int_from_memory(t + parent + ptrsize * 5, safe=True)
+                back = read_int_from_memory((buffer or 0) + ptrsize * 6, safe=True)
+                valid.append(to_proc in self.procs and (buffer == 0 or back == t))
+            if not valid or not all(valid):
+                continue
+            if parent == ptrsize * 5:
+                self.layout.update({"t_from_pid": None, "t_from_tid": None})
+            else:
+                self.layout.update({"t_from_pid": ptrsize * 5, "t_from_tid": ptrsize * 5 + 4})
+            self.layout.update({
+                "t_id": 0, "t_work": ptrsize, "t_from": ptrsize * 4, "t_from_parent": parent, "t_to_proc": parent + ptrsize,
+                "t_to_thread": parent + ptrsize * 2, "t_to_parent": parent + ptrsize * 3, "t_buffer": parent + ptrsize * 5,
+                "t_code": parent + ptrsize * 6, "t_flags": parent + ptrsize * 6 + 4,
+                "buffer_transaction": ptrsize * 6, "buffer_target_node": ptrsize * 7, "buffer_data_size": ptrsize * 8,
+                "buffer_offsets_size": ptrsize * 9,
+            })
+            return True
+        return False
+
+    def resolve_proc_todo(self):
+        """Set offsetof(binder_proc, todo): the first list_head after tsk whose works are the ones to the proc
+        (a transaction to it, or the work of its node). A list of the others (e.g. buffers until v4.13) is skipped."""
+        ptrsize = runtime.current_arch.ptrsize
+        best = None
+        for proc, info in self.procs.items():
+            words = self.read_words(proc, 0x600) or []
+            nodes = {node + self.layout["node_work"] for node in info["nodes"]}
+            for index in range(self.layout["proc_tsk"] // ptrsize + 1, len(words) - 1):
+                if best is not None and index * ptrsize >= best:
+                    break
+                head = proc + index * ptrsize
+                if words[index] == head or not self.is_list_head(head):
+                    continue
+                works = self.read_works(head) or []
+                transactions = [work - self.layout["t_work"] for work, work_type in works if work_type == self.WORK_TRANSACTION]
+                if "t_to_proc" not in self.layout and transactions:
+                    self.resolve_transaction(transactions)
+                # all the transactions are to the proc, and at least one work is verified
+                verified = False
+                for work, work_type in works:
+                    if work_type is None or not 0 < work_type < 0x20:
+                        verified = False
+                        break
+                    if work_type == self.WORK_TRANSACTION:
+                        t = work - self.layout["t_work"]
+                        verified = read_int_from_memory(t + self.layout.get("t_to_proc", 0), safe=True) == proc
+                        if not verified:
+                            break
+                    elif work in nodes:
+                        verified = True
+                if verified:
+                    best = index * ptrsize
+        self.layout["proc_todo"] = best
+        return best is not None
+
+    def resolve_layout_by_debug_info(self):
+        """Return the layout from the debug information, or None."""
+        layout = {}
+        for key, type_name, members in self.MEMBERS:
+            for member in members:
+                layout[key] = GefUtil.offsetof(type_name, member)
+                if layout[key] is not None:
+                    break
+        layout["ptr_size"] = GefUtil.member_type_size("struct binder_node", "ptr")
+        if None in [value for key, value in layout.items() if key not in self.OPTIONAL_MEMBERS]:
+            return None
+        # the bit-fields of has_strong_ref and has_weak_ref follow cookie
+        layout["node_flags"] = layout["node_cookie"] + layout["ptr_size"]
+        # binder_ref_data (v4.14~)
+        layout["fine_grained"] = GefUtil.offsetof("binder_ref", "data") is not None
+        layout["node_rb_source"] = "debug info"
+        return layout
+
+    def get_work_names(self):
+        """Return {value: name} of enum binder_work_type from the debug information."""
+        field = GefUtil.lookup_field("struct binder_work", "type")
+        names = {self.WORK_TRANSACTION: "TRANSACTION", self.WORK_TRANSACTION_COMPLETE: "TRANSACTION_COMPLETE"}
+        if field is None:
+            return names
+        try:
+            for enumerator in field.type.strip_typedefs().fields():
+                names[int(enumerator.enumval)] = enumerator.name.replace("BINDER_WORK_", "")
+        except (gdb.error, AttributeError, TypeError):
+            pass
+        return names
+
+    def read_proc(self, proc):
+        """Return the threads, nodes and refs of `proc`."""
+        layout = self.layout
+        tsk = read_int_from_memory(proc + layout["proc_tsk"], safe=True)
+        thread_nodes = self.read_tree(proc, layout["proc_threads"], layout["thread_proc"] - layout["thread_rb"])
+        ref_nodes = self.read_tree(proc, layout["proc_refs"], layout["ref_proc"] - layout["ref_rb"])
+        info = {
+            "pid": read_int32_from_memory(proc + layout["proc_pid"], safe=True), "tsk": tsk, "context": None,
+            "owners": self.owners.get(proc, []),
+            "threads": [node - layout["thread_rb"] for node in thread_nodes],
+            "refs": [node - layout["ref_rb"] for node in ref_nodes],
+        }
+        if "node_rb" in layout:
+            back = layout["node_proc"] - layout["node_rb"]
+            info["nodes"] = [node - layout["node_rb"] for node in self.read_tree(proc, layout["proc_nodes"], back)]
+        else:
+            # binder_node->proc is 3 pointers after rb_node; the start of binder_node is resolved later
+            info["node_rbs"] = self.read_tree(proc, layout["proc_nodes"], runtime.current_arch.ptrsize * 3)
+        if layout.get("proc_context") is not None:
+            context = read_int_from_memory(proc + layout["proc_context"], safe=True)
+            name = read_int_from_memory((context or 0) + layout["context_name"], safe=True)
+            info["context"] = read_cstring_from_memory(name or 0, 0x40, safe=True)
+            info["context_mgr_node"] = read_int_from_memory((context or 0) + layout["context_mgr_node"], safe=True)
+        return info
+
+    def initialize_heuristic(self, procs, owners):
+        """Resolve the layout from the invariants of the binder_procs."""
+        ptrsize = runtime.current_arch.ptrsize
+        layout = self.layout
+        if not self.resolve_context(owners):
+            layout["proc_context"] = None
+        layout.update({"thread_proc": 0, "thread_rb": ptrsize})
+        self.resolve_ref()
+        self.procs = {proc: self.read_proc(proc) for proc in procs}
+        threads = [(info["pid"], thread) for info in self.procs.values() for thread in info["threads"]]
+        if not self.resolve_thread(threads):
+            self.meta.append(("warn", "The layout of binder_thread is not verified"))
+
+        # binder_node, whose start is found from the pointers to it
+        rbs = {rb for info in self.procs.values() for rb in info["node_rbs"]}
+        refs = (ref for info in self.procs.values() for ref in info["refs"])
+        anchors = {read_int_from_memory(ref + layout["ref_node"], safe=True) for ref in refs}
+        anchors |= {info.get("context_mgr_node") for info in self.procs.values()}
+        anchors -= {0, None}
+        if not self.resolve_node(rbs, anchors):
+            self.meta.append(("err", "Could not resolve the layout of binder_node"))
+            return False
+        for info in self.procs.values():
+            info["nodes"] = [rb - layout["node_rb"] for rb in info.pop("node_rbs")]
+
+        # binder_transaction, from the stacks of the threads and the todo lists
+        layout.update({"work_type": ptrsize * 2, "t_work": ptrsize})
+        samples = []
+        for info in self.procs.values():
+            for thread in info["threads"]:
+                t = read_int_from_memory(thread + layout["thread_stack"], safe=True)
+                if t:
+                    samples.append(t)
+                for work, work_type in self.read_works(thread + layout["thread_todo"]) or []:
+                    if work_type == self.WORK_TRANSACTION:
+                        samples.append(work - ptrsize)
+            for node in info["nodes"]:
+                for work, work_type in self.read_works(node + layout["node_async_todo"]) or []:
+                    if work_type == self.WORK_TRANSACTION:
+                        samples.append(work - ptrsize)
+        if samples and not self.resolve_transaction(samples):
+            self.meta.append(("err", "Could not resolve the layout of binder_transaction"))
+            return False
+        if not self.resolve_proc_todo():
+            self.meta.append(("info", "binder_proc->todo: unknown (no proc has a pending work)"))
+        if "t_to_proc" not in layout:
+            self.meta.append(("info", "binder_transaction: unknown (no transaction)"))
+        return True
+
+    def initialize(self):
+        self.meta = []
+        self.warnings = []
+        self.kversion = Kernel.version()
+        if self.kversion is None:
+            self.meta.append(("err", "Could not find Linux kernel"))
+            return None
+        self.binder_ioctl = Ksym.get_addr("binder_ioctl")
+        if self.binder_ioctl is None:
+            self.meta.append(("err", "binder is unavailable (CONFIG_ANDROID_BINDER_IPC=n)"))
+            return None
+        self.meta.append(("info", "binder_ioctl: {:#x}".format(self.binder_ioctl)))
+
+        self.task_command = Kernel.task()
+        task_ready = self.task_command.initialize(files=True, threads=True)
+        self.meta.extend(self.task_command.meta)
+        if not task_ready or not self.task_command.enabled["files"]:
+            return None
+        self.task_infos = {info["task"]: info for info in self.task_command.get_tasks(threads=True)}
+        # the thread group of each task, where tsk of binder_proc is the group leader (or the opener until v4.13)
+        offset_group_leader = getattr(self.task_command, "offset_group_leader", None)
+        self.tgids = {}
+        self.tids = {}
+        for task, info in self.task_infos.items():
+            leader = None
+            if offset_group_leader is not None:
+                leader = read_int_from_memory(task + offset_group_leader, safe=True)
+            tgid = self.task_infos.get(leader, info)["pid"]
+            self.tgids[task] = tgid
+            self.tids.setdefault(tgid, set()).add(info["pid"])
+
+        # the binder fds of the processes
+        self.layout = self.resolve_layout_by_debug_info()
+        if self.layout is None:
+            self.layout = {}
+        self.binder_fops = {}
+        files = []
+        for task, info in self.task_infos.items():
+            if not info["mm"] or info["is_thread"]:
+                continue
+            entries, _ = self.task_command.get_open_files(task)
+            files += [(task, fd, file) for fd, file, _ in entries if self.is_binder_file(file)]
+        if not files:
+            self.meta.append(("err", "Could not find any binder fd"))
+            return None
+        found = [self.proc_from_file(file) for _, _, file in files]
+        if not any(found) and self.layout:
+            # e.g., the debug information of another build
+            self.meta.append(("warn", "The debug information does not match binder_proc"))
+            self.layout = {}
+            found = [self.proc_from_file(file) for _, _, file in files]
+        if not any(found):
+            self.meta.append(("err", "Could not find binder_proc (CONFIG_RANDSTRUCT=y needs the debug information)"))
+            return None
+        self.owners = {}
+        owners = []
+        for (task, fd, file), proc in zip(files, found):
+            if proc is None:
+                continue
+            try:
+                path = self.task_command.kpath.get_file_path(file)
+            except (gdb.MemoryError, OverflowError, RuntimeError):
+                # the fd is still an owner, but its unknown path cannot tell the device name to resolve_context()
+                self.owners.setdefault(proc, []).append({"task": task, "fd": fd, "file": file, "path": "???"})
+                continue
+            self.owners.setdefault(proc, []).append({"task": task, "fd": fd, "file": file, "path": path})
+            owners.append((proc, path))
+
+        procs = self.collect_procs(list(self.owners))
+        if self.binder_procs is None:
+            self.meta.append(("warn", "Could not find binder_procs, so only the binder_procs of the fds are listed"))
+        else:
+            self.meta.append(("info", "binder_procs: {:#x}".format(self.binder_procs)))
+        self.meta.append(("info", "Number of binder_procs: {:d}".format(len(procs))))
+        if self.layout.get("node_rb_source") != "debug info":
+            self.meta.append(("info", "layout: heuristic"))
+            if not self.initialize_heuristic(procs, owners):
+                return None
+        else:
+            self.meta.append(("info", "layout: debug info"))
+            self.procs = {proc: self.read_proc(proc) for proc in procs}
+        for key, type_name, members in self.MEMBERS:
+            if key not in self.layout:
+                continue
+            member = members[0]
+            if not self.layout["fine_grained"]:
+                member = members[-1]
+            value = self.layout[key]
+            if value is None:
+                value_text = "unavailable"
+            else:
+                value_text = "{:#x}".format(value)
+            self.meta.append(("info", "offsetof({:s}, {:s}): {:s}".format(type_name, member, value_text)))
+        if "node_flags" in self.layout:
+            message = "offsetof(binder_node, has_strong_ref): {:#x} (has_weak_ref is bit 2)".format(self.layout["node_flags"])
+            self.meta.append(("info", message))
+            self.meta.append(("info", "sizeof(binder_node->ptr): {:#x}".format(self.layout["ptr_size"])))
+            self.meta.append(("info", "the start of binder_node: {:s}".format(self.layout["node_rb_source"])))
+
+        self.work_names = self.get_work_names()
+        self.nodes = {node: proc for proc, info in self.procs.items() for node in info["nodes"]}
+        self.deaths = set()
+        for info in self.procs.values():
+            for ref in info["refs"]:
+                self.deaths.add(read_int_from_memory(ref + self.layout["ref_death"], safe=True))
+        self.deaths -= {0, None}
+        return True
+
+    def proc_pid(self, proc):
+        if not proc:
+            return 0
+        return read_int32_from_memory(proc + self.layout["proc_pid"], safe=True) or 0
+
+    def thread_pid(self, thread):
+        if not thread:
+            return 0
+        return read_int32_from_memory(thread + self.layout["thread_pid"], safe=True) or 0
+
+    def walk_stack(self, thread):
+        """Return [(transaction, "outgoing" or "incoming"), ...] of the transaction_stack of `thread`. A transaction
+        from the thread is followed by from_parent, and the one to the thread by to_parent."""
+        layout = self.layout
+        result = []
+        t = read_int_from_memory(thread + layout["thread_stack"], safe=True)
+        while t and len(result) < self.MAX_ITEMS and t not in [x for x, _ in result]:
+            if read_int_from_memory(t + layout["t_from"], safe=True) == thread:
+                result.append((t, "outgoing"))
+                t = read_int_from_memory(t + layout["t_from_parent"], safe=True)
+            elif read_int_from_memory(t + layout["t_to_thread"], safe=True) == thread:
+                result.append((t, "incoming"))
+                t = read_int_from_memory(t + layout["t_to_parent"], safe=True)
+            else:
+                result.append((t, "bad"))
+                break
+        return result
+
+    def work_name(self, work, work_type, thread):
+        """Return the name of a binder_work other than a transaction."""
+        if work_type in self.work_names:
+            return self.work_names[work_type]
+        if work - self.layout["node_work"] in self.nodes:
+            return "NODE"
+        if work in self.deaths:
+            return "DEATH_NOTIFICATION (type {:d})".format(work_type)
+        # binder_thread->return_error and reply_error
+        if thread and 0 < work - thread < 0x100:
+            return "RETURN_ERROR"
+        return "type {:d}".format(work_type or 0)
+
+    def read_transaction(self, t):
+        layout = self.layout
+        if layout["t_from_pid"] is None:
+            from_thread = read_int_from_memory(t + layout["t_from"], safe=True)
+            from_proc = read_int_from_memory((from_thread or 0) + layout["thread_proc"], safe=True)
+            from_text = "{:d}:{:d}".format(self.proc_pid(from_proc), self.thread_pid(from_thread))
+        else:
+            from_pid = read_int32_from_memory(t + layout["t_from_pid"], safe=True) or 0
+            from_tid = read_int32_from_memory(t + layout["t_from_tid"], safe=True) or 0
+            from_text = "{:d}:{:d}".format(from_pid, from_tid)
+        to_proc = read_int_from_memory(t + layout["t_to_proc"], safe=True)
+        to_thread = read_int_from_memory(t + layout["t_to_thread"], safe=True)
+        to_text = "{:d}:{:d}".format(self.proc_pid(to_proc), self.thread_pid(to_thread))
+        code = read_int32_from_memory(t + layout["t_code"], safe=True) or 0
+        flags = read_int32_from_memory(t + layout["t_flags"], safe=True) or 0
+        node_text, size_text = "-", "-"
+        buffer = read_int_from_memory(t + layout["t_buffer"], safe=True)
+        if buffer:
+            target = read_int_from_memory(buffer + layout["buffer_target_node"], safe=True)
+            if target:
+                node_text = str(read_int32_from_memory(target + layout["node_id"], safe=True))
+            data_size = read_int_from_memory(buffer + layout["buffer_data_size"], safe=True) or 0
+            offsets_size = read_int_from_memory(buffer + layout["buffer_offsets_size"], safe=True) or 0
+            size_text = "{:d}:{:d}".format(data_size, offsets_size)
+        return {
+            "id": read_int32_from_memory(t + layout["t_id"], safe=True), "from": from_text, "to": to_text,
+            "code": code, "flags": flags, "node": node_text, "size": size_text,
+        }
+
+    def collect_works(self, proc, info, threads):
+        """Return the transactions [(transaction, where, state), ...] and the other works [(work, where, name), ...]."""
+        layout = self.layout
+        lists = []
+        transactions = []
+        for pid, thread in threads:
+            for t, state in self.walk_stack(thread):
+                transactions.append((t, "thread {:d}".format(pid), state))
+            lists.append((thread + layout["thread_todo"], "thread {:d}".format(pid), "pending", thread))
+        if layout["proc_todo"] is not None:
+            lists.append((proc + layout["proc_todo"], "proc", "pending", None))
+        for node in info["nodes"]:
+            node_id = read_int32_from_memory(node + layout["node_id"], safe=True)
+            lists.append((node + layout["node_async_todo"], "node {:d}".format(node_id or 0), "async", None))
+        others = []
+        for head, where, state, thread in lists:
+            works = self.read_works(head)
+            if works is None:
+                self.warnings.append("The list at {:#x} is broken".format(head))
+                continue
+            for work, work_type in works:
+                if work_type == self.WORK_TRANSACTION:
+                    transactions.append((work - layout["t_work"], where, state))
+                else:
+                    others.append((work, where, self.work_name(work, work_type, thread)))
+        return transactions, others
+
+    def thread_looper(self, thread):
+        return read_int32_from_memory(thread + self.layout["thread_looper"], safe=True) or 0
+
+    def read_node(self, node):
+        """Return the members of binder_node `node`, and the pids of the procs of the refs to it."""
+        layout = self.layout
+        refs = self.read_hlist(node + layout["node_refs"])
+        proc_offset = layout["ref_proc"] - layout["ref_node_entry"]
+        procs = [self.proc_pid(read_int_from_memory(entry + proc_offset, safe=True)) for entry in refs]
+        flags = read_int8_from_memory(node + layout["node_flags"], safe=True) or 0
+        members = ["node_local_strong", "node_local_weak", "node_internal_strong"]
+        counters = [read_int32_from_memory(node + layout[key], safe=True) or 0 for key in members]
+        if layout["ptr_size"] == 4:
+            read_ptr = read_int32_from_memory
+        else:
+            read_ptr = read_int64_from_memory
+        return {
+            "node": node, "id": read_int32_from_memory(node + layout["node_id"], safe=True) or 0, "flags": flags,
+            "procs": procs, "counters": counters, "ptr": read_ptr(node + layout["node_ptr"], safe=True) or 0,
+            "cookie": read_ptr(node + layout["node_cookie"], safe=True) or 0,
+        }
+
+    def read_ref(self, ref):
+        """Return the members of binder_ref `ref`. node_pid is None if the node is dead (it has no proc)."""
+        layout = self.layout
+        node = read_int_from_memory(ref + layout["ref_node"], safe=True) or 0
+        node_proc = read_int_from_memory(node + layout["node_proc"], safe=True)
+        node_pid = None
+        if node_proc:
+            node_pid = self.proc_pid(node_proc)
+        return {
+            "ref": ref, "id": read_int32_from_memory(ref + layout["ref_id"], safe=True),
+            "desc": read_int32_from_memory(ref + layout["ref_desc"], safe=True) or 0,
+            "node_id": read_int32_from_memory(node + layout["node_id"], safe=True), "node_pid": node_pid,
+            "strong": read_int32_from_memory(ref + layout["ref_strong"], safe=True),
+            "weak": read_int32_from_memory(ref + layout["ref_weak"], safe=True),
+            "death": read_int_from_memory(ref + layout["ref_death"], safe=True) or 0,
+        }
+
+    def read_hlist(self, head):
+        """Return the hlist_nodes linked from the hlist_head at `head`."""
+        nodes = []
+        node = read_int_from_memory(head, safe=True)
+        while node and len(nodes) < self.MAX_ITEMS and node not in nodes:
+            nodes.append(node)
+            node = read_int_from_memory(node, safe=True)
+        return nodes
