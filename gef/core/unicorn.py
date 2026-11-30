@@ -446,6 +446,9 @@ class UnicornEmulator:
 
         # safety cap for `-t`/`-n` runs that would otherwise loop forever
         MAX_INSNS = 100000
+        # Inferior-controlled mmap/munmap/brk intervals must not make GDB walk
+        # an effectively unbounded number of pages.
+        MAX_SYSCALL_MAPPING_SIZE = 0x1000_0000
 
         def __init__(self, kwargs):
             """Initialize Unicorn state from the current inferior context."""
@@ -1324,7 +1327,7 @@ class UnicornEmulator:
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             if a2 == 0 or (a2 & 0xfff) != 0:
                 return False
-            if a2 > 0x1000_0000: # heuristic value (0x800_0000 is used to create thread arena)
+            if a2 > self.MAX_SYSCALL_MAPPING_SIZE: # heuristic value (0x800_0000 is used to create thread arena)
                 return False
             a3 = self.emu.reg_read(self.regs[entry.arg_regs[2]]) & 7
             a4 = self.emu.reg_read(self.regs[entry.arg_regs[3]])
@@ -1360,8 +1363,15 @@ class UnicornEmulator:
                 return False # not found space
             try:
                 self.emu.mem_map(map_start, a2, a3)
+            except Exception:
+                return False
+            try:
                 self.emu.reg_write(self.regs[entry.ret_regs[0]], map_start)
             except Exception:
+                try:
+                    self.emu.mem_unmap(map_start, a2)
+                except Exception:
+                    pass
                 return False
             for page in range(map_start & self.page_mask, map_start + a2, self.page_size):
                 self.mapped.add(page)
@@ -1381,6 +1391,14 @@ class UnicornEmulator:
             a1 = self.emu.reg_read(self.regs[entry.arg_regs[0]])
             a2 = self.emu.reg_read(self.regs[entry.arg_regs[1]])
             if a2 == 0 or (a2 & 0xfff) != 0:
+                return False
+            max_address = (1 << (runtime.current_arch.ptrsize * 8)) - 1
+            if (
+                a1 < 0
+                or a1 > max_address
+                or a2 > self.MAX_SYSCALL_MAPPING_SIZE
+                or a2 > max_address - a1 + 1
+            ):
                 return False
             # Only the touched pages are mapped (e.g., a mmapped chunk of try-free), so unmap them one by one.
             for page in range(a1 & self.page_mask, a1 + a2, self.page_size):
@@ -1413,8 +1431,19 @@ class UnicornEmulator:
                 return True
 
             # brk is byte-granular, but the heap mapping is bounded by page-aligned breaks
+            max_address = (1 << (runtime.current_arch.ptrsize * 8)) - 1
+            if (
+                a1 < 0
+                or a1 > max_address - (self.page_size - 1)
+                or self.current_brk < 0
+                or self.current_brk > max_address - (self.page_size - 1)
+            ):
+                return False
             old_end = (self.current_brk + self.page_size - 1) & self.page_mask
             new_end = (a1 + self.page_size - 1) & self.page_mask
+            if abs(new_end - old_end) > self.MAX_SYSCALL_MAPPING_SIZE:
+                return False
+            newly_mapped = []
             if new_end > old_end:
                 for page in range(old_end, new_end, self.page_size):
                     if page in self.mapped:
@@ -1422,8 +1451,15 @@ class UnicornEmulator:
                     try:
                         self.emu.mem_map(page, self.page_size, Permission.ALL)
                     except Exception:
+                        for mapped_page in reversed(newly_mapped):
+                            try:
+                                self.emu.mem_unmap(mapped_page, self.page_size)
+                            except Exception:
+                                pass
+                            self.mapped.discard(mapped_page)
                         return False
                     self.mapped.add(page)
+                    newly_mapped.append(page)
             else:
                 for page in range(new_end, old_end, self.page_size):
                     if page not in self.mapped:
@@ -1434,7 +1470,16 @@ class UnicornEmulator:
                         return False
                     self.mapped.discard(page)
 
-            self.emu.reg_write(self.regs[entry.ret_regs[0]], a1)
+            try:
+                self.emu.reg_write(self.regs[entry.ret_regs[0]], a1)
+            except Exception:
+                for mapped_page in reversed(newly_mapped):
+                    try:
+                        self.emu.mem_unmap(mapped_page, self.page_size)
+                    except Exception:
+                        pass
+                    self.mapped.discard(mapped_page)
+                return False
             if not self.kwargs["quiet"]:
                 gef_print("  --> syscall={:d} (emulated)".format(sysno))
                 gef_print("    --> {:#x} = brk({:#x})".format(a1, a1))

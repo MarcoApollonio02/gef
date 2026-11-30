@@ -145,4 +145,112 @@ finally:
     unicorn_core.is_core_file = saved_core
     unicorn_core.ProcessMap.process_lookup_address = saved_lookup
 
+
+class FakeEntry:
+    def __init__(self, nr, argc):
+        self.nr = nr
+        self.arg_regs = list(range(argc))
+        self.ret_regs = [99]
+
+
+class FakeSyscallUc:
+    def __init__(self, values, fail_write=False, fail_map_at=None):
+        self.values = values
+        self.fail_write = fail_write
+        self.fail_map_at = fail_map_at
+        self.map_calls = []
+        self.unmap_calls = []
+
+    def reg_read(self, reg):
+        return self.values[reg]
+
+    def reg_write(self, _reg, _value):
+        if self.fail_write:
+            raise FakeUcError("reg_write failed")
+
+    def mem_regions(self):
+        return [(0x100000, 0x100fff, 7)]
+
+    def mem_map(self, address, size, permission):
+        self.map_calls.append((address, size, permission))
+        if self.fail_map_at is not None and len(self.map_calls) == self.fail_map_at:
+            raise FakeUcError("mem_map failed")
+
+    def mem_unmap(self, address, size):
+        self.unmap_calls.append((address, size))
+
+
+def make_syscall_emulator(engine):
+    emulator = UnicornEmulator.Emulator.__new__(UnicornEmulator.Emulator)
+    emulator.emu = engine
+    emulator.regs = {index: index for index in range(100)}
+    emulator.page_size = 0x1000
+    emulator.page_mask = -0x1000
+    emulator.mapped = set()
+    emulator.synthetic_pages = set()
+    emulator.kwargs = {"quiet": True}
+    emulator.current_brk = 0x1000
+    return emulator
+
+
+saved_maps = unicorn_core.ProcessMap.get_process_maps
+saved_is_64bit = unicorn_core.is_64bit
+saved_arch = runtime.current_arch
+try:
+    unicorn_core.ProcessMap.get_process_maps = lambda: []
+    unicorn_core.is_64bit = lambda: False
+    runtime.current_arch = types.SimpleNamespace(ptrsize=8)
+
+    engine = FakeSyscallUc({0: 0, 1: 0x1000, 2: 7, 3: 0x22, 4: 0xffffffff, 5: 0}, fail_write=True)
+    emulator = make_syscall_emulator(engine)
+    emulator.mmap_entry = FakeEntry(9, 6)
+    assert not emulator.emulate_mmap(9)
+    assert len(engine.map_calls) == 1
+    assert engine.unmap_calls == [(engine.map_calls[0][0], 0x1000)]
+    assert emulator.mapped == set()
+    assert emulator.synthetic_pages == set()
+
+    engine = FakeSyscallUc({0: 0, 1: 0x2000_0000})
+    emulator = make_syscall_emulator(engine)
+    emulator.page_size = 0x1000_0000
+    emulator.page_mask = -0x1000_0000
+    emulator.munmap_entry = FakeEntry(11, 2)
+    assert not emulator.emulate_munmap(11)
+    assert engine.map_calls == []
+    assert engine.unmap_calls == []
+
+    engine = FakeSyscallUc({0: (1 << 64) - 0x800, 1: 0x1000})
+    emulator = make_syscall_emulator(engine)
+    emulator.munmap_entry = FakeEntry(11, 2)
+    assert not emulator.emulate_munmap(11)
+    assert engine.map_calls == []
+    assert engine.unmap_calls == []
+
+    engine = FakeSyscallUc({0: 0x2000_1000})
+    emulator = make_syscall_emulator(engine)
+    emulator.brk_entry = FakeEntry(12, 1)
+    assert not emulator.emulate_brk(12)
+    assert engine.map_calls == []
+    assert engine.unmap_calls == []
+
+    engine = FakeSyscallUc({0: (1 << 64) - 1})
+    emulator = make_syscall_emulator(engine)
+    emulator.brk_entry = FakeEntry(12, 1)
+    assert not emulator.emulate_brk(12)
+    assert engine.map_calls == []
+    assert engine.unmap_calls == []
+
+    engine = FakeSyscallUc({0: 0x4000}, fail_map_at=2)
+    emulator = make_syscall_emulator(engine)
+    emulator.brk_entry = FakeEntry(12, 1)
+    assert not emulator.emulate_brk(12)
+    assert [call[0] for call in engine.map_calls] == [0x1000, 0x2000]
+    assert engine.unmap_calls == [(0x1000, 0x1000)]
+    assert emulator.mapped == set()
+    assert emulator.current_brk == 0x1000
+finally:
+    unicorn_core.ProcessMap.get_process_maps = saved_maps
+    unicorn_core.is_64bit = saved_is_64bit
+    runtime.current_arch = saved_arch
+
 print("UPSTREAM UNICORN CORE PASS")
