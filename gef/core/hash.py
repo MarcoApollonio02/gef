@@ -17422,7 +17422,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -17439,9 +17440,12 @@ class Hash:
                         )
                         ffi = cffi.FFI()
                         ffi.cdef(base_class.DEF_TEMPLATE)
-                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"])
+                        # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                        tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
                     base_class.cffi_cache[base_class] = (ffi, lib)
                 except Exception:
+                    base_class.cffi_cache[key] = None
                     self.USE_CFFI = False
                     return
 
@@ -17463,6 +17467,7 @@ class Hash:
                     rows_final = ffi.new("uint16_t[]", flatten_ntt_rows(self.ntt_rows_final))
                     p_xor_table = ffi.new("uint8_t[]", tuple(self.p_xor_table))
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
@@ -19647,7 +19652,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -19664,9 +19670,12 @@ class Hash:
                         )
                         ffi = cffi.FFI()
                         ffi.cdef(base_class.DEF_TEMPLATE)
-                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"])
+                        # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                        tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
                     base_class.cffi_cache[base_class] = (ffi, lib)
                 except Exception:
+                    base_class.cffi_cache[key] = None
                     self.USE_CFFI = False
                     return
 
@@ -19690,6 +19699,7 @@ class Hash:
                 rc = ffi.new("uint8_t[]", flatten_rc(self.rc))
                 mix_pair = ffi.new("uint8_t[]", flatten_mix_pair(self.MIX_PAIR))
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
@@ -20232,7 +20242,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -20246,8 +20257,11 @@ class Hash:
                     )
                     ffi = cffi.FFI()
                     ffi.cdef(base_class.DEF_TEMPLATE)
-                    lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"])
+                    # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                    tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                    lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
@@ -34159,7 +34173,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -34176,9 +34191,12 @@ class Hash:
                         )
                         ffi = cffi.FFI()
                         ffi.cdef(base_class.DEF_TEMPLATE)
-                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"])
+                        # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                        tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
                     base_class.cffi_cache[base_class] = (ffi, lib)
                 except Exception:
+                    base_class.cffi_cache[key] = None
                     self.USE_CFFI = False
                     return
 
@@ -34215,6 +34233,7 @@ class Hash:
                 smooth_vectors = pack_smooth_vectors(self.smooth_vectors)
                 sbox = pack_sbox(self.sbox)
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 

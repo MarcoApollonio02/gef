@@ -40,6 +40,14 @@ GROUP_2_HASHES = (
 )
 
 
+GROUP_3_HASHES = (
+    (Hash.PhotonBeetle, Hash.PhotonBeetle, "dc5662956bbd5ef559268636b4544585bad9472712e953fd006c965f48f1c258"),
+    (Hash.SIMDBase, Hash.SIMD256, "071bda9fa6887f45d9a5993e01ad6dc89a20414c84020ae0c1ef5c1a56589d08"),
+    (Hash.SWIFFTXBase, Hash.SWIFFTX256, "b76bf4fdfcf51bcb5b8fe337b19975506b0432e9f591cf4284f3b00bac3f2365"),
+    (Hash.Xoodyak, Hash.Xoodyak, "661f71b331a0c1214441c4b4a811697e9109bc0b3c4e1e647c4d1127b18e2a1e"),
+)
+
+
 class FakeFFI:
     def __init__(self, fail_verify=False, fail_new=False):
         self.fail_verify = fail_verify
@@ -256,6 +264,64 @@ def test_murmurhash3_x86_32_known_answer():
 def test_murmurhash3_x86_32_rejects_non_bytes_input():
     with pytest.raises(TypeError, match="data must be bytes-like"):
         Hash.MurmurHash3_x86_32("abc")
+
+
+@pytest.mark.parametrize("base_class,hash_class,expected", GROUP_3_HASHES)
+def test_group_3_hashes_fall_back_after_cached_cffi_failure(
+    monkeypatch, base_class, hash_class, expected
+):
+    monkeypatch.setitem(sys.modules, "cffi", types.ModuleType("cffi"))
+    monkeypatch.setattr(base_class, "cffi_cache", {hash_class: None}, raising=False)
+
+    instance = hash_class()
+    assert instance.USE_CFFI is False
+    assert instance.update(b"abc").hexdigest() == expected
+
+
+@pytest.mark.parametrize("base_class,hash_class,_expected", GROUP_3_HASHES)
+def test_group_3_hashes_cache_cffi_verify_failure(
+    monkeypatch, base_class, hash_class, _expected
+):
+    ffi = install_fake_cffi(monkeypatch, fail_verify=True)
+    cache = {}
+    monkeypatch.setattr(base_class, "cffi_cache", cache, raising=False)
+
+    first = hash_class()
+    second = hash_class()
+
+    assert ffi.verify_tmpdirs == [hash_mod.os.path.join(hash_mod.GEF_TEMP_DIR, "cffi")]
+    assert cache[hash_class] is None
+    assert first.USE_CFFI is False
+    assert second.USE_CFFI is False
+
+
+@pytest.mark.parametrize(
+    "base_class,hash_class",
+    (
+        (Hash.PhotonBeetle, Hash.PhotonBeetle),
+        (Hash.SIMDBase, Hash.SIMD256),
+        (Hash.SWIFFTXBase, Hash.SWIFFTX256),
+    ),
+)
+def test_group_3_hashes_cache_cffi_packing_failure(monkeypatch, base_class, hash_class):
+    ffi = install_fake_cffi(monkeypatch, fail_new=True)
+    cache = {}
+    monkeypatch.setattr(base_class, "cffi_cache", cache, raising=False)
+
+    first = hash_class()
+    second = hash_class()
+
+    assert ffi.verify_tmpdirs == [hash_mod.os.path.join(hash_mod.GEF_TEMP_DIR, "cffi")]
+    assert ffi.new_calls == 1
+    assert cache[hash_class] is None
+    assert first.USE_CFFI is False
+    assert second.USE_CFFI is False
+
+
+@pytest.mark.parametrize("_base_class,hash_class,_expected", GROUP_3_HASHES)
+def test_group_3_hashes_reject_non_bytes_input(_base_class, hash_class, _expected):
+    with pytest.raises(TypeError, match="data must be bytes-like"):
+        hash_class("abc")
 
 
 def test_floppsy_update_uses_math():
