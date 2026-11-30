@@ -11209,6 +11209,7 @@ class KernelFileSystem:
     """
 
     MAX_FILE_SYSTEM_TYPES = 0x400
+    MAX_MOUNT_INSTANCES = 0x10000
 
     FsEntry = collections.namedtuple("FsEntry", "fst name super_block devname major minor mount parsed_mount mount_point")
 
@@ -11850,7 +11851,15 @@ class KernelFileSystem:
             return None
 
         ret = None
+        seen = set()
         while is_valid_addr(mnt_instance):
+            if mnt_instance in seen:
+                self.meta.append(("warn", "Stopped at cyclic mount instance: {:#x}".format(mnt_instance)))
+                break
+            if len(seen) >= self.MAX_MOUNT_INSTANCES:
+                self.meta.append(("warn", "Stopped at mount instance traversal limit: {:#x}".format(mnt_instance)))
+                break
+            seen.add(mnt_instance)
             mount = self.get_mount(mnt_instance)
             # the s_mounts list head also looks like a mnt_instance, so reject what is not a mount
             if not self.kpath.is_mount(mount):
@@ -11978,6 +11987,7 @@ class KernelMM:
     It also reads the user-land memory of a task through the page table of its mm->pgd."""
 
     VmArea = collections.namedtuple("VmArea", "start end flags file")
+    MAX_VM_MM_SCAN_WORDS = 0x100
 
     @classmethod
     @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
@@ -12172,17 +12182,21 @@ class KernelMM:
 
         # slow path
         for task in self.task_addrs:
-            mm = read_int_from_memory(task + self.offset_task_mm)
+            mm = read_int_from_memory(task + self.offset_task_mm, safe=True)
+            if mm is None:
+                continue
             if mm == 0:
                 continue
             vm_area_struct = self.get_vm_area_struct(mm)[0]
             if vm_area_struct is None:
                 return None
-            current = vm_area_struct
-            while True:
-                if read_int_from_memory(current) == mm:
+            for i in range(self.MAX_VM_MM_SCAN_WORDS):
+                current = vm_area_struct + runtime.current_arch.ptrsize * i
+                value = read_int_from_memory(current, safe=True)
+                if value is None:
+                    return None
+                if value == mm:
                     return current - vm_area_struct
-                current += runtime.current_arch.ptrsize
         return None
 
     @Cache.cache_this_session(cache_None=False, per_cpu=True)
@@ -12367,7 +12381,7 @@ class KernelMM:
         elif is_s390x():
             # Linux fills a region or segment table (4 pages, 2048 entries) with the entries of its type (TT), even
             # the empty ones. A page that is not one is not walked, since zeros would map the lowcore everywhere.
-            data = read_physmem(pgd_phys, 0x4000)
+            data = SecureMemory.read_phys(pgd_phys, 0x4000)
             if data is None:
                 return []
             entries = struct.unpack(">2048Q", data)
@@ -12400,7 +12414,10 @@ class KernelMM:
             entry = AddrMap.find_virtual(current, maps=maps)
             if entry is None:
                 break
-            chunk = read_physmem(entry.pstart + current - entry.vstart, min(size - len(data), entry.vend - current))
+            chunk = SecureMemory.read_phys(
+                entry.pstart + current - entry.vstart,
+                min(size - len(data), entry.vend - current),
+            )
             if not chunk:
                 break
             data += chunk
