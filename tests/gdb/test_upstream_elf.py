@@ -8,6 +8,7 @@ Run from the repository root:
 import os
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 
@@ -23,14 +24,29 @@ from gef.core.elf import Checksec, Elf  # noqa: E402
 Gef.main()
 
 
-def test_local_elf_and_symbol_values():
+def test_local_elf():
     elf = Elf(sys.executable)
     assert elf.is_valid()
     assert elf.phdrs
     assert elf.get_bits() in (32, 64)
-    values = elf.get_symbol_values(("main", "Py_Main", "_start"), dynamic=True)
-    assert isinstance(values, dict)
-    assert all(name in ("main", "Py_Main", "_start") for name in values)
+
+
+def test_symbol_values_match_independent_nm_value():
+    source = "int gef_symbol_fixture = 0x12345678; int main(void) { return gef_symbol_fixture == 0; }\n"
+    with tempfile.TemporaryDirectory(prefix="gef-elf-symbol-") as directory:
+        source_path = os.path.join(directory, "symbol.c")
+        binary_path = os.path.join(directory, "symbol")
+        with open(source_path, "w") as stream:
+            stream.write(source)
+        subprocess.check_call(["gcc", "-g", "-no-pie", source_path, "-o", binary_path])
+
+        nm_lines = subprocess.check_output(["nm", "-P", binary_path], text=True).splitlines()
+        nm_output = next(line.split() for line in nm_lines if line.startswith("gef_symbol_fixture "))
+        expected_value = int(nm_output[2], 16)
+        assert expected_value != 0
+
+        values = Elf(binary_path).get_symbol_values(("gef_symbol_fixture",))
+        assert values == {"gef_symbol_fixture": expected_value}
 
 
 def test_get_elf_cache_tracks_replaced_file_identity():
