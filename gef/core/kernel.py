@@ -44628,35 +44628,54 @@ class KernelCgroup(KernelLayoutReader):
         return " ".join(items)
 
     def walk_tree(self, hierarchy, cgroup, parent, depth, path, label, prefix):
-        hierarchy["cgroups"].append({"cgroup": cgroup, "parent": parent, "depth": depth, "path": path, "label": label})
-        self.paths[cgroup] = (hierarchy, path)
-        if self.layout.get("cgrp_children") is None:
-            return
-        children = self.get_children(cgroup)
-        if children is None:
-            self.warnings.append("The children of {:s} are incomplete".format(path))
-            return
-        entries = []
-        for child in children:
-            name = self.get_cgroup_name(child) or "?"
-            if not name.isprintable():
-                name = name.encode("unicode_escape").decode()
-            entries.append((name, child))
-        entries.sort()
-        for index, (name, child) in enumerate(entries):
-            if len(self.paths) >= self.MAX_CGROUPS:
-                self.warnings.append("Stopped at the cgroup limit ({:#x})".format(self.MAX_CGROUPS))
-                return
-            if index == len(entries) - 1:
-                tree, next_prefix = "└── ", prefix + "    "
-            else:
-                tree, next_prefix = "├── ", prefix + "│   "
-            if read_int_from_memory(child + self.layout["cgrp_parent"], safe=True) != cgroup or child in self.paths:
-                self.warnings.append("{:#x} under {:s} is not linked consistently".format(child, path))
+        stack = [("node", cgroup, parent, depth, path, label, prefix)]
+        while stack:
+            action, current, current_parent, current_depth, current_path, current_label, current_prefix = stack.pop()
+            if action == "child":
+                if len(self.paths) >= self.MAX_CGROUPS:
+                    self.warnings.append("Stopped at the cgroup limit ({:#x})".format(self.MAX_CGROUPS))
+                    return
+                if (read_int_from_memory(current + self.layout["cgrp_parent"], safe=True) != current_parent
+                        or current in self.paths):
+                    self.warnings.append(
+                        "{:#x} under {:s} is not linked consistently".format(
+                            current, self.paths[current_parent][1]
+                        )
+                    )
+                    continue
+                stack.append((
+                    "node", current, current_parent, current_depth, current_path, current_label, current_prefix
+                ))
                 continue
-            self.walk_tree(
-                hierarchy, child, cgroup, depth + 1, path.rstrip("/") + "/" + name, prefix + tree + name, next_prefix
-            )
+
+            hierarchy["cgroups"].append({
+                "cgroup": current, "parent": current_parent, "depth": current_depth,
+                "path": current_path, "label": current_label,
+            })
+            self.paths[current] = (hierarchy, current_path)
+            if self.layout.get("cgrp_children") is None:
+                continue
+            children = self.get_children(current)
+            if children is None:
+                self.warnings.append("The children of {:s} are incomplete".format(current_path))
+                continue
+            entries = []
+            for child in children:
+                name = self.get_cgroup_name(child) or "?"
+                if not name.isprintable():
+                    name = name.encode("unicode_escape").decode()
+                entries.append((name, child))
+            entries.sort()
+            for index in range(len(entries) - 1, -1, -1):
+                name, child = entries[index]
+                if index == len(entries) - 1:
+                    tree, next_prefix = "└── ", current_prefix + "    "
+                else:
+                    tree, next_prefix = "├── ", current_prefix + "│   "
+                stack.append((
+                    "child", child, current, current_depth + 1,
+                    current_path.rstrip("/") + "/" + name, current_prefix + tree + name, next_prefix,
+                ))
         return
 
     def initialize(self):

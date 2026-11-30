@@ -64,6 +64,51 @@ def test_cgroup_tree_rejects_cycle_and_bad_parent():
     assert all("not linked consistently" in warning for warning in reader.warnings)
 
 
+def test_cgroup_deep_tree_is_iterative_and_preserves_sibling_order():
+    reader = kernel.KernelCgroup()
+    reader.layout = {"cgrp_children": 0x20, "cgrp_parent": 0x18}
+    reader.paths = {}
+    reader.warnings = []
+    reader.MAX_CGROUPS = 0x1000
+    depth = 2000
+    root = 0x1000
+    chain = [root + index * 0x100 for index in range(depth + 1)]
+    children = {node: [chain[index + 1]] for index, node in enumerate(chain[:-1])}
+    children[chain[-1]] = []
+    children[root] = [chain[1], 0x900000, 0x800000]
+    children[0x800000] = []
+    children[0x900000] = []
+    parents = {child + 0x18: parent for parent, items in children.items() for child in items}
+    names = {node: "n{:04d}".format(index) for index, node in enumerate(chain)}
+    names.update({0x800000: "aaa", 0x900000: "zzz"})
+    reader.get_children = lambda cgroup: children[cgroup]
+    reader.get_cgroup_name = lambda cgroup: names[cgroup]
+    original_read = kernel.read_int_from_memory
+    kernel.read_int_from_memory = lambda address, safe=False: parents.get(address)
+    hierarchy = {"cgroups": []}
+    try:
+        reader.walk_tree(hierarchy, root, None, 0, "/", "/", "")
+    finally:
+        kernel.read_int_from_memory = original_read
+    visited = [entry["cgroup"] for entry in hierarchy["cgroups"]]
+    assert len(visited) == depth + 3
+    assert visited[:3] == [root, 0x800000, chain[1]]
+    assert visited[-1] == 0x900000
+    assert reader.warnings == []
+
+    reader.paths = {}
+    reader.warnings = []
+    reader.MAX_CGROUPS = 3
+    hierarchy = {"cgroups": []}
+    kernel.read_int_from_memory = lambda address, safe=False: parents.get(address)
+    try:
+        reader.walk_tree(hierarchy, root, None, 0, "/", "/", "")
+    finally:
+        kernel.read_int_from_memory = original_read
+    assert [entry["cgroup"] for entry in hierarchy["cgroups"]] == [root, 0x800000, chain[1]]
+    assert reader.warnings == ["Stopped at the cgroup limit (0x3)"]
+
+
 def test_binder_hlist_is_bounded_and_cycle_safe():
     reader = kernel.KernelBinder()
     reader.MAX_ITEMS = 3
@@ -114,6 +159,7 @@ def test_procfs_and_binder_rbtree_reads_are_bounded():
 try:
     test_procfs_list_reader_rejects_cycle_and_unreadable_child()
     test_cgroup_tree_rejects_cycle_and_bad_parent()
+    test_cgroup_deep_tree_is_iterative_and_preserves_sibling_order()
     test_binder_hlist_is_bounded_and_cycle_safe()
     test_procfs_and_binder_rbtree_reads_are_bounded()
 except Exception as exc:
