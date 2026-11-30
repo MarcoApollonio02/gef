@@ -145,6 +145,36 @@ def test_buddy_max_order_stops_at_terminator_and_hard_cap():
         kernel.runtime.current_arch = original_arch
 
 
+def test_buddy_get_nodes_preserves_capped_layout_incomplete_signal():
+    original_eval = kernel.gdb.parse_and_eval
+    original_link = kernel.is_double_link_list
+    original_arch = kernel.runtime.current_arch
+    try:
+        kernel.runtime.current_arch = type("Arch", (), {"ptrsize": 8})()
+        kernel.gdb.parse_and_eval = lambda expression: (_ for _ in ()).throw(gdb.error("no types"))
+        kernel.is_double_link_list = lambda address: True
+        buddy = object.__new__(kernel.KernelBuddy)
+        buddy.nodes = [0x1000]
+        buddy.node_ids = [7]
+        buddy.offset_free_area = 0x100
+        buddy.sizeof_free_area = 0x20
+        buddy.MIGRATE_TYPES = 1
+        buddy.list_scan_incomplete = False
+        buddy.initialize = lambda: buddy.resolve_MAX_ORDER() or True
+        buddy.resolve_migratetype_names = lambda: None
+        walked = []
+        buddy.walk_node = lambda node, options: walked.append(node) or []
+
+        assert buddy.get_nodes() == [{"index": 7, "address": 0x1000, "zones": []}]
+        assert walked == [0x1000]
+        assert buddy.MAX_ORDER == 64
+        assert buddy.list_scan_incomplete is True
+    finally:
+        kernel.gdb.parse_and_eval = original_eval
+        kernel.is_double_link_list = original_link
+        kernel.runtime.current_arch = original_arch
+
+
 def test_vmalloc_unique_purge_chain_stops_at_hard_cap():
     original_read = kernel.read_int_from_memory
     try:
@@ -221,6 +251,7 @@ test_ksym_duplicate_address_uses_first_symbol_and_init_range()
 test_irq_action_rejects_malformed_and_accepts_matching_irq()
 test_buddy_sort_contains_and_vmalloc_cycle_are_bounded()
 test_buddy_max_order_stops_at_terminator_and_hard_cap()
+test_buddy_get_nodes_preserves_capped_layout_incomplete_signal()
 test_vmalloc_unique_purge_chain_stops_at_hard_cap()
 test_addrmap_bare_riscv_and_net_device_minimal_layout()
 print("UPSTREAM KERNEL 7G1 PASS")

@@ -9729,6 +9729,7 @@ class KernelBuddy:
         self.meta = []
         self.MIGRATE_PCPTYPES = migrate_pcptypes
         self.list_scan_incomplete = False
+        self.layout_scan_incomplete = False
         return
 
     @Cache.cache_this_session(cache_None=False)
@@ -9968,6 +9969,7 @@ class KernelBuddy:
         nodes = []
         for index, node in ProgressBar(enumerate(self.nodes), total=len(self.nodes), desc="node", disable=quiet):
             nodes.append({"index": self.node_ids[index], "address": node, "zones": self.walk_node(node, options)})
+        self.list_scan_incomplete |= self.layout_scan_incomplete
         return nodes
 
     @staticmethod
@@ -10487,6 +10489,7 @@ class KernelBuddy:
         return
 
     def resolve_MAX_ORDER(self):
+        self.layout_scan_incomplete = False
         # fast path
         try:
             self.MAX_ORDER = to_unsigned_long(gdb.parse_and_eval(
@@ -10508,6 +10511,7 @@ class KernelBuddy:
                 break
             current += self.sizeof_free_area
         else:
+            self.layout_scan_incomplete = True
             self.list_scan_incomplete = True
         self.MAX_ORDER = (current - free_area) // self.sizeof_free_area
         return
