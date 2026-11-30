@@ -16,6 +16,7 @@ gef.commands.*) are imported lazily inside the referencing function/method to
 avoid the process<->qemu import cycle. `is_alive` (gef.py L12539) lives here
 per the plan's module table.
 """
+import bisect
 import collections
 import gdb
 import os
@@ -1065,41 +1066,45 @@ class ProcessMap:
 
     @staticmethod
     @Cache.cache_until_next
-    def get_process_maps_linux(pid, remote=False):
-        """Parse the Linux process `/proc/pid/maps` file."""
+    def get_process_maps_linux(pid, remote=False, tid=None, with_thread_info=True):
+        """Parse the Linux process `/proc/pid/maps` (or `/proc/pid/task/tid/maps`) file."""
 
         if Config.get_gef_setting("context.disable_vmmap"):
             return []
 
         # open & read maps
-        proc_map_file = "/proc/{:d}/maps".format(pid)
+        if tid is None:
+            proc_map_file = "/proc/{:d}/maps".format(pid)
+        else:
+            proc_map_file = "/proc/{:d}/task/{:d}/maps".format(pid, tid)
         if remote:
             data = Path.read_remote_file(proc_map_file, as_byte=False)
             if not data:
                 return []
             lines = data.splitlines()
         else:
-            if not os.path.exists(proc_map_file):
-                return []
-            lines = open(proc_map_file, "r").readlines()
+            try:
+                with open(proc_map_file, "r", errors="backslashreplace") as fdw:
+                    lines = fdw.readlines()
+            except OSError:
+                return [] # the process is already gone, or it is not ours
 
         # tls and $sp of each threads
         extra_info = []
-        if is_x86():
+        if with_thread_info and is_x86() and not is_qemu():
             tls_list = []
-            orig_thread = gdb.selected_thread()
-            orig_frame = gdb.selected_frame()
-            if orig_thread: # orig_thread may be None if under winedbg
-                for thread in gdb.selected_inferior().threads():
-                    thread.switch() # change thread
-                    tls = None
-                    if is_x86_64():
-                        tls = get_register("$fs_base") # note: for speed up
-                    if is_x86_32() or tls is None:
-                        tls = runtime.current_arch.get_tls()
-                    tls_list.append([thread.num, tls, runtime.current_arch.sp])
-                orig_thread.switch() # revert thread
-                orig_frame.select()
+            if gdb.selected_thread(): # selected_thread may be None if under winedbg
+                from gef.commands.base import ContextManager
+                threads = (thread for thread in gdb.selected_inferior().threads() if thread.is_stopped())
+                with ContextManager.threads(threads) as threads:
+                    for thread in threads:
+                        if is_x86_64():
+                            tls = get_register("$fs_base") # note: for speed up
+                        else:
+                            tls = None
+                        if is_x86_32() or tls is None:
+                            tls = runtime.current_arch.get_tls()
+                        tls_list.append([thread.num, tls, runtime.current_arch.sp])
                 extra_info = sorted(tls_list)
 
                 # When using gdbserver, thread.num may start from 2 even though there is no thread.
@@ -1146,15 +1151,17 @@ class ProcessMap:
     # Fortunately, memory maps rarely change.
     # The cache is cleared and rechecked when the `vmmap` command is called explicitly.
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(cache_None=False, per_inferior=True)
     def get_explored_regions():
         """Return sections from auxv exploring."""
 
         if Config.get_gef_setting("context.disable_vmmap"):
             return []
 
+        if not is_alive():
+            return None
         if runtime.current_arch is None:
-            return []
+            return None
 
         from gef.commands.process.general import ElfInfoCommand
 
@@ -1162,7 +1169,7 @@ class ProcessMap:
             try:
                gdb.selected_inferior().read_memory(addr, 1)
                return True
-            except gdb.MemoryError:
+            except gdb.error: # gdb.MemoryError, or "unavailable" of a core file
                 return False
 
         def get_region_start_end(addr):
@@ -1220,9 +1227,8 @@ class ProcessMap:
             for _ in range(128):
                 if addr < 0 or addr > upper_bound:
                     return None
-                try:
-                    e_magic = read_memory(addr, 4)
-                except gdb.MemoryError:
+                e_magic = read_memory(addr, 4, safe=True)
+                if e_magic is None:
                     return None
                 if e_magic == b"\x7fELF":
                     return Elf.get_elf(addr)
@@ -1234,14 +1240,23 @@ class ProcessMap:
             if elf is None:
                 return []
 
+            # QEMU user-mode VDSOs may use absolute p_vaddr values.
+            # Subtract the PT_LOAD image base so those addresses are not rebased twice.
+            load_bases = [phdr.p_vaddr - phdr.p_offset for phdr in elf.phdrs if phdr.p_type == Elf.Phdr.PT_LOAD]
+            if not load_bases:
+                return []
+
             pages = []
             for phdr in elf.phdrs:
+                # the pages are from PT_LOAD, and only PT_GNU_RELRO lowers their permission (e.g., PT_TLS covers .data)
+                if phdr.p_type not in (Elf.Phdr.PT_LOAD, Elf.Phdr.PT_GNU_RELRO):
+                    continue
                 if not phdr.p_memsz:
                     continue
 
                 vaddr = phdr.p_vaddr
                 if elf.is_pie():
-                    vaddr += elf.addr
+                    vaddr += elf.addr - min(load_bases)
                 vaddr_end = vaddr + phdr.p_memsz
 
                 offset = phdr.p_offset
@@ -1304,6 +1319,8 @@ class ProcessMap:
 
             # get interp
             elf = get_ehdr(addr & get_pagesize_mask_high())
+            if elf is None:
+                return None
             phdr = elf.get_phdr(Elf.Phdr.PT_INTERP)
             if phdr is None:
                 return None
@@ -1321,6 +1338,8 @@ class ProcessMap:
 
             # get dynamic
             elf = get_ehdr(addr & get_pagesize_mask_high())
+            if elf is None:
+                return None
             phdr = elf.get_phdr(Elf.Phdr.PT_DYNAMIC)
             if phdr is None:
                 return None
@@ -1332,19 +1351,29 @@ class ProcessMap:
                 vaddr_end += elf.addr
 
             # search DT_DEBUG
+            dt_debug = None
+            rld_map = None
             for tag_addr in range(vaddr, vaddr_end, runtime.current_arch.ptrsize * 2):
                 tag = read_int_from_memory(tag_addr)
                 if tag == 21: # DT_DEBUG
                     dt_debug = read_int_from_memory(tag_addr + runtime.current_arch.ptrsize)
-                    break
-            else:
+                    if dt_debug:
+                        break
+                elif is_mips() and tag == 0x70000035: # DT_MIPS_RLD_MAP_REL, relative to the entry itself
+                    value = read_int_from_memory(tag_addr + runtime.current_arch.ptrsize)
+                    rld_map = (tag_addr + value) & ((1 << (runtime.current_arch.ptrsize * 8)) - 1)
+                elif is_mips() and tag == 0x70000016 and rld_map is None: # DT_MIPS_RLD_MAP
+                    rld_map = read_int_from_memory(tag_addr + runtime.current_arch.ptrsize)
+
+            if not dt_debug and rld_map is not None:
+                dt_debug = read_int_from_memory(rld_map, safe=True)
+            if not dt_debug:
                 # not found
                 return None
 
             # get link_map
-            try:
-                link_map = read_int_from_memory(dt_debug + runtime.current_arch.ptrsize)
-            except gdb.MemoryError:
+            link_map = read_int_from_memory(dt_debug + runtime.current_arch.ptrsize, safe=True)
+            if link_map is None:
                 return None
             return link_map
 
@@ -1352,16 +1381,15 @@ class ProcessMap:
             filepath = Path.get_filepath()
             if filepath:
                 return filepath
-            filepath = gdb.current_progspace().filename
-            if filepath and filepath.startswith("target:"):
-                filepath = filepath[7:]
-            return filepath
+            return Path.get_remote_filepath()
 
-        def parse_region_from_link_map(link_map):
+        def parse_region_from_link_map(link_map, codebase):
             current = link_map
             new_regions = []
             while True:
                 l_addr = read_int_from_memory(current + runtime.current_arch.ptrsize * 0)
+                if current == link_map and not l_addr:
+                    l_addr = codebase
                 l_name = read_int_from_memory(current + runtime.current_arch.ptrsize * 1)
                 l_next = read_int_from_memory(current + runtime.current_arch.ptrsize * 3)
                 name = read_cstring_from_memory(l_name)
@@ -1384,7 +1412,7 @@ class ProcessMap:
             # plan1: from link_map info (code, all loaded shared library)
             link_map = get_link_map(codebase)
             if link_map:
-                new_regions += parse_region_from_link_map(link_map)
+                new_regions += parse_region_from_link_map(link_map, codebase)
 
             # plan2: use each auxv info (for code, linker)
             else:
@@ -1410,7 +1438,10 @@ class ProcessMap:
             auxv = Auxv.get_auxiliary_values()
             if auxv and "AT_PHDR" in auxv:
                 elf = get_ehdr(auxv["AT_PHDR"] & get_pagesize_mask_high())
-                phdr = elf.get_phdr(Elf.Phdr.PT_GNU_STACK)
+                if elf:
+                    phdr = elf.get_phdr(Elf.Phdr.PT_GNU_STACK)
+                else:
+                    phdr = None
                 if phdr:
                     stack_permission = ElfInfoCommand.pflags[phdr.p_flags].lower()
                 else:
@@ -1441,12 +1472,14 @@ class ProcessMap:
 
             # contiguous areas are removed from the queue
             merged_queue = []
+            merged_addresses = set()
             for addr in sorted(queue):
                 if not is_valid_addr(addr):
                     continue
-                if addr - get_pagesize() in merged_queue:
+                if addr - get_pagesize() in merged_addresses:
                     continue
                 merged_queue.append(addr)
+                merged_addresses.add(addr)
 
             # add regions
             new_regions = []
@@ -1498,14 +1531,21 @@ class ProcessMap:
               0x400000801000     0x400000802000     0x1000        0x0  r-xp
         """
         maps = []
-        for line in res.splitlines()[4:]:
+        has_perms = "Perms" in res
+        for line in res.splitlines():
             line = line.strip()
-            addr_start, addr_end, size, offset, perm, *path = line.split()
+            if not line.startswith("0x"):
+                continue
+            if has_perms:
+                addr_start, addr_end, size, offset, perm, *path = line.split(None, 5)
+                perm = Permission.from_process_maps(perm)
+            else:
+                addr_start, addr_end, size, offset, *path = line.split(None, 4)
+                perm = Permission(value=Permission.READ)
             addr_start = int(addr_start, 16)
             addr_end = int(addr_end, 16)
             size = int(size, 16)
             offset = int(offset, 16)
-            perm = Permission.from_process_maps(perm)
             if len(path) == 1:
                 path = path[0]
             else:
@@ -1517,38 +1557,73 @@ class ProcessMap:
             maps.append(sect)
         return maps
 
-    __gef_use_info_proc_mappings__ = None # the flag to use `info proc mappings`
+    @staticmethod
+    def get_core_code_ranges():
+        """Return the executable ranges of a core file."""
+        res = gdb.execute("maintenance info sections", to_string=True).split("Core file:")[-1]
+        code_ranges = []
+        for start, end, flags in re.findall(r"(0x[0-9a-f]+)->(0x[0-9a-f]+) at 0x[0-9a-f]+: \S+(.*)", res):
+            if "CODE" in flags.split():
+                code_ranges.append((int(start, 16), int(end, 16)))
+        return code_ranges
+
+    @staticmethod
+    def get_core_writable_ranges():
+        """Return the writable ranges of a core file."""
+        res = gdb.execute("maintenance info sections", to_string=True).split("Core file:")[-1]
+        writable_ranges = []
+        for start, end, name, flags in re.findall(r"(0x[0-9a-f]+)->(0x[0-9a-f]+) at 0x[0-9a-f]+: (\S+)(.*)", res):
+            if name.startswith("load") and "READONLY" not in flags.split():
+                writable_ranges.append((int(start, 16), int(end, 16)))
+        return writable_ranges
+
+    @staticmethod
+    def lookup_range(address):
+        """Return the (start, end) of the mapping that contains the address, or None."""
+        if is_core_file():
+            for start, end in ProcessMap.get_core_writable_ranges():
+                if start <= address < end:
+                    return start, end
+            return None
+        section = ProcessMap.process_lookup_address(address)
+        if section is None:
+            return None
+        return section.page_start, section.page_end
+
+    __gef_use_info_proc_mappings__ = None # override automatic capability detection
+
+    @staticmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def supports_info_proc_mappings():
+        try:
+            res = gdb.execute("info proc mappings", to_string=True)
+            return "warning" not in res and ("Perms" in res or "File" in res)
+        except gdb.error:
+            return False
 
     @staticmethod
     def get_process_maps_heuristic():
         if Config.get_gef_setting("context.disable_vmmap"):
             return []
 
-        if ProcessMap.__gef_use_info_proc_mappings__ is None:
-            try:
-                res = gdb.execute("info proc mappings", to_string=True)
-                if "warning" in res:
-                    ProcessMap.__gef_use_info_proc_mappings__ = False
-                elif "Perms" not in res: # xtensa-linux-gdb
-                    ProcessMap.__gef_use_info_proc_mappings__ = False
-                else: # for core files
-                    ProcessMap.__gef_use_info_proc_mappings__ = True
-            except gdb.error:
-                ProcessMap.__gef_use_info_proc_mappings__ = False
+        use_info_proc = ProcessMap.__gef_use_info_proc_mappings__
+        if use_info_proc is None:
+            use_info_proc = ProcessMap.supports_info_proc_mappings()
 
         # fast path
-        if ProcessMap.__gef_use_info_proc_mappings__ is True:
-            res = ProcessMap.get_process_maps_from_info_proc() # don't use cache
+        if use_info_proc:
+            try:
+                res = ProcessMap.get_process_maps_from_info_proc() # don't use cache
+            except (gdb.error, ValueError):
+                res = []
             if res:
                 return res
-            # something is wrong
-            ProcessMap.__gef_use_info_proc_mappings__ = False
 
         # slow path
-        return ProcessMap.get_explored_regions() # use cache
+        return ProcessMap.get_explored_regions() or [] # use cache
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def get_process_maps(outer=False):
         """Return the mapped memory sections."""
         if Config.get_gef_setting("context.disable_vmmap"):
@@ -1584,7 +1659,10 @@ class ProcessMap:
         elif is_remote_debug():
             remote_pid = Pid.get_pid(remote=True)
             if remote_pid:
-                return ProcessMap.get_process_maps_linux(remote_pid, remote=True)
+                r = ProcessMap.get_process_maps_linux(remote_pid, remote=True)
+                if r:
+                    return r
+                return ProcessMap.get_process_maps_linux(remote_pid, remote=True, tid=gdb.selected_thread().ptid[1])
 
         elif is_rr():
             return ProcessMap.get_process_maps_from_info_proc()
@@ -1595,11 +1673,14 @@ class ProcessMap:
                 r = ProcessMap.get_process_maps_linux(pid)
                 if r:
                     return r
+                r = ProcessMap.get_process_maps_linux(pid, tid=gdb.selected_thread().ptid[1])
+                if r:
+                    return r
 
         return ProcessMap.get_process_maps_heuristic()
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def get_process_maps_exclude_special_regions(outer=False, allow_vdso=False, allow_vsyscall=False):
         """Return the mapped memory sections,
         exclude [vvar], [vvar_vclock], [vdso], [vsyscall], [sigpage], etc."""
@@ -1627,7 +1708,7 @@ class ProcessMap:
         return valid_maps
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def get_loaded_files():
         files = set()
         for m in ProcessMap.get_process_maps():
@@ -1646,23 +1727,28 @@ class ProcessMap:
     # Fortunately, zone information rarely changes.
     # The cache is retained until explicitly cleared.
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def get_info_files():
         """Retrieve all the files loaded by debuggee."""
         lines = gdb.execute("info files", to_string=True).splitlines()
         info_files = []
-        seen = []
+        seen = set()
+        in_core = False
         for line in lines:
             line = line.strip()
             if not line:
                 break
             if not line.startswith("0x"):
+                if line.endswith(":"):
+                    in_core = line == "Local core dump file:"
+                continue
+            if in_core:
                 continue
             if line in seen:
                 continue
-            seen.append(line)
+            seen.add(line)
 
-            blobs = [x.strip() for x in line.split(" ")]
+            blobs = line.split(None, 6)
             addr_start = int(blobs[0], 16)
             addr_end = int(blobs[2], 16)
             if len(blobs) > 4:
@@ -1674,14 +1760,14 @@ class ProcessMap:
             elif len(blobs) == 7:
                 filepath = blobs[6]
             else:
-                filepath = Path.get_filepath(append_proc_root_prefix=False)
+                filepath = Path.get_filepath(append_proc_root_prefix=False) or Path.get_remote_filepath() or ""
             Zone = collections.namedtuple("Zone", ["name", "zone_start", "zone_end", "filename"])
             info = Zone(section_name, addr_start, addr_end, filepath)
             info_files.append(info)
         return info_files
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def process_lookup_address(addr):
         """Look up for an address in memory. Return an Address object if found, None otherwise."""
         if not is_alive():
@@ -1689,13 +1775,16 @@ class ProcessMap:
             return None
         if is_qemu_system() or is_vmware() or is_kgdb():
             return None
-        for sect in ProcessMap.get_process_maps():
-            if sect.page_start <= addr < sect.page_end:
-                return sect
+        starts, maps = ProcessMap.get_process_map_index()
+        if starts is None:
+            return next((section for section in maps if section.page_start <= addr < section.page_end), None)
+        index = bisect.bisect_right(starts, addr) - 1
+        if index >= 0 and addr < maps[index].page_end:
+            return maps[index]
         return None
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def process_lookup_path(names, perm_mask=Permission.ALL):
         """Look up for paths in the process memory mapping.
         Return a Section object of the load base address if found, None otherwise."""
@@ -1705,19 +1794,38 @@ class ProcessMap:
         if isinstance(names, str):
             names = (names,) # make tuple to iterate
         for sect in ProcessMap.get_process_maps():
+            if sect.path in names and sect.permission.value & perm_mask:
+                return sect
+        for sect in ProcessMap.get_process_maps():
             for name in names:
                 if name in sect.path and sect.permission.value & perm_mask:
                     return sect
         return None
 
     @staticmethod
-    @Cache.cache_until_next
+    def is_target_region(name, path):
+        """Return whether the region path matches the name given by the user (e.g., heap, libc or a full path).
+        None matches any region."""
+        if name is None:
+            return True
+        path = re.sub(r"(<[^<>]*>)+$", "", path)
+        if path == name or path == "[{:s}]".format(name):
+            return True
+        basename = os.path.basename(path)
+        if basename == name:
+            return True
+        return basename.startswith((name + ".so", name + "-"))
+
+    @staticmethod
+    @Cache.cache_until_next(per_inferior=True)
     def file_lookup_address(addr):
         """Look up for a file by its address. Return a Zone object if found, None otherwise."""
         if is_qemu_system() or is_vmware() or is_kgdb():
             # If FGKASLR is enabled, there are too many sections and it will take a long time, so skip them.
             return None
         for info in ProcessMap.get_info_files():
+            if info.name == ".tbss":
+                continue
             if info.zone_start <= addr < info.zone_end:
                 return info
         return None
@@ -1732,10 +1840,42 @@ class ProcessMap:
     @Cache.cache_until_next
     def lookup_address(addr):
         """Try to find the address in the process address space. Return an Address object with caching."""
-        return Address(addr)
+        return ProcessMap.lookup(addr)
 
     @staticmethod
-    @Cache.cache_until_next
+    def get_section_load_base_address(section):
+        base_address = section.page_start
+        if section.path and section.offset:
+            load_bases = []
+            for entry in ProcessMap.get_process_maps():
+                if entry.path != section.path or entry.inode != section.inode:
+                    continue
+                if entry.offset == 0 and entry.page_start < section.page_start:
+                    load_bases.append(entry.page_start)
+            if load_bases:
+                base_address = max(load_bases)
+        return base_address
+
+    @staticmethod
+    def lookup_file_section(address):
+        addr = ProcessMap.lookup(address)
+        if addr.section and addr.section.path.startswith("/"):
+            return addr.section
+        if not addr.info:
+            return addr.section
+        file_sections = []
+        for zone in ProcessMap.get_info_files():
+            if zone.filename != addr.info.filename or zone.zone_start > address:
+                continue
+            zone_section = ProcessMap.process_lookup_address(zone.zone_start)
+            if zone_section and zone_section.path.startswith("/"):
+                file_sections.append(zone_section)
+        if file_sections:
+            return max(file_sections, key=lambda x: x.page_start)
+        return addr.section
+
+    @staticmethod
+    @Cache.cache_until_next(per_inferior=True)
     def get_section_base_address(name):
         if name is None:
             return None
@@ -1757,8 +1897,22 @@ class ProcessMap:
         return None
 
     @staticmethod
-    @Cache.cache_this_session
+    def get_section_base_address_by_basename(pattern):
+        for section in ProcessMap.get_process_maps():
+            if section.path and re.fullmatch(pattern, os.path.basename(section.path)):
+                return section.page_start
+        return None
+
+    @staticmethod
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def get_codebase():
+        auxv = Auxv.get_auxiliary_values() or {}
+        addr = auxv.get("AT_PHDR") or auxv.get("AT_ENTRY")
+        if addr is not None:
+            section = ProcessMap.process_lookup_address(addr)
+            if section is not None and section.path:
+                return ProcessMap.get_section_load_base_address(section)
+
         filepath = Path.get_filepath(append_proc_root_prefix=is_container_attach())
         code_base = ProcessMap.get_section_base_address(filepath)
         if code_base is not None:
@@ -1777,16 +1931,6 @@ class ProcessMap:
         if any(first.page_end > second.page_start for first, second in zip(ordered, ordered[1:])):
             return None, maps
         return [section.page_start for section in ordered], ordered
-
-    @staticmethod
-    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    def supports_info_proc_mappings():
-        try:
-            res = gdb.execute("info proc mappings", to_string=True)
-            return "warning" not in res and "Perms" in res
-        except gdb.error:
-            return False
-
 
 class LinuxSignal:
     """Linux signal names and sigaction flags shared by userland and kernel commands."""
