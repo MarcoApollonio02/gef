@@ -21,6 +21,7 @@ import collections
 import gdb
 import os
 import re
+import sys
 
 from gef.core import runtime
 from gef.core.runtime import ArchRegistry, set_current_arch
@@ -165,14 +166,16 @@ def is_over_serial():
         return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_kgdb():
     """GDB mode determination function for KGDB."""
     # Forcing KGDB mode is useful when KGDB is being used via agent-proxy
     # and thus GDB cannot see the serial device name.
     if Config.get_gef_setting("gef.kgdb_force") is True:
         return True
-    return bool((is_x86_64() or is_arm64()) and is_over_serial())
+    if not is_alive():
+        return None
+    return bool((is_x86_64() or is_arm64() or is_riscv()) and is_over_serial())
 
 
 @Cache.cache_this_session
@@ -236,9 +239,10 @@ def is_wine():
     return Pid.get_pid_from_tcp_session(filepath="wineserver") is not None
 
 
-@Cache.cache_until_next
+@Cache.cache_until_next(per_cpu=True)
 def is_in_kernel():
-    """GDB mode determination function for kernel mode."""
+    """GDB mode determination function for kernel mode.
+    The answer comes from the current CPU registers, so it must not be reused for another CPU."""
     if not is_alive():
         return False
     if is_arm32_cortex_m():
@@ -267,11 +271,38 @@ def is_in_kernel():
         if cpsr is None:
             return False
         return ((cpsr >> 2) & 0b11) == 1
-    elif is_riscv64() or is_riscv32():
+    elif is_riscv():
         priv = get_register("priv")
         if priv is None:
             return False
         return priv == 1
+    elif is_mips():
+        sr = get_register("$sr")
+        if sr is None:
+            return False
+        if sr & 0b110 != 0:
+            return True
+        return (sr >> 3) & 0b11 == 0
+    elif is_ppc():
+        msr = get_register("$msr")
+        if msr is None:
+            return False
+        return msr & (1 << 14) == 0
+    elif is_s390x():
+        pswm = get_register("$pswm")
+        if pswm is None:
+            return False
+        return (pswm >> 48) & 1 == 0
+    elif is_loongarch64():
+        pc = runtime.current_arch.pc
+        if pc is None:
+            return False
+        return AddressUtil.is_msb_on(pc)
+    elif is_sparc32():
+        psr = get_register("$psr")
+        if psr is None:
+            return False
+        return psr & 0x80 != 0
     # All other architectures are considered userland.
     return False
 
@@ -389,17 +420,12 @@ def is_x86_32():
 
 def is_x86():
     """Architecture determination function for x86-32 or x86-64 or x86_16."""
-    return is_x86_32() or is_x86_64() or is_x86_16()
+    return runtime.current_arch and runtime.current_arch.arch == "X86"
 
 
 def is_x86_16():
     """Architecture determination function for x86-16."""
     return runtime.current_arch and runtime.current_arch.arch == "X86" and runtime.current_arch.mode == "16"
-
-
-def is_x86():
-    """Architecture determination function for x86-32 or x86-64 or x86_16."""
-    return is_x86_32() or is_x86_64() or is_x86_16()
 
 
 def is_arm32():
@@ -417,6 +443,11 @@ def is_arm64():
     return runtime.current_arch and runtime.current_arch.arch == "ARM64"
 
 
+def is_arm():
+    """Architecture determination function for ARM 32 bit or ARM 64 bit."""
+    return runtime.current_arch and runtime.current_arch.arch in ["ARM", "ARM64"]
+
+
 def is_mips32():
     """Architecture determination function for mips 32 bit (o32 ABI)."""
     return runtime.current_arch and runtime.current_arch.arch == "MIPS" and runtime.current_arch.mode == "32"
@@ -432,6 +463,11 @@ def is_mipsn32():
     return runtime.current_arch and runtime.current_arch.arch == "MIPS" and runtime.current_arch.mode == "n32"
 
 
+def is_mips():
+    """Architecture determination function for all MIPS modes."""
+    return runtime.current_arch and runtime.current_arch.arch == "MIPS"
+
+
 def is_ppc32():
     """Architecture determination function for powerpc 32 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "PPC" and runtime.current_arch.mode == "32"
@@ -440,6 +476,11 @@ def is_ppc32():
 def is_ppc64():
     """Architecture determination function for powerpc 64 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "PPC" and runtime.current_arch.mode == "64"
+
+
+def is_ppc():
+    """Architecture determination function for all PowerPC modes."""
+    return runtime.current_arch and runtime.current_arch.arch == "PPC"
 
 
 def is_sparc32():
@@ -457,6 +498,11 @@ def is_sparc64():
     return runtime.current_arch and runtime.current_arch.arch == "SPARC" and runtime.current_arch.mode == "64"
 
 
+def is_sparc():
+    """Architecture determination function for all SPARC modes."""
+    return runtime.current_arch and runtime.current_arch.arch == "SPARC"
+
+
 def is_riscv32():
     """Architecture determination function for RISC-V 32 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "RISCV" and runtime.current_arch.mode == "32"
@@ -465,6 +511,11 @@ def is_riscv32():
 def is_riscv64():
     """Architecture determination function for RISC-V 64 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "RISCV" and runtime.current_arch.mode == "64"
+
+
+def is_riscv():
+    """Architecture determination function for all RISC-V modes."""
+    return runtime.current_arch and runtime.current_arch.arch == "RISCV"
 
 
 def is_s390x():
@@ -776,26 +827,37 @@ class Pid:
     @staticmethod
     def get_tcp_sess(pid):
         # get inode information from opened file descriptor
-        inodes = []
-        for openfd in os.listdir("/proc/{:d}/fd".format(pid)):
+        inodes = set()
+        try:
+            openfds = os.listdir("/proc/{:d}/fd".format(pid))
+        except (FileNotFoundError, ProcessLookupError, OSError):
+            return []
+        for openfd in openfds:
             try:
                 fdname = os.readlink("/proc/{:d}/fd/{:s}".format(pid, openfd))
             except (FileNotFoundError, ProcessLookupError, OSError):
                 continue
             if fdname.startswith("socket:["):
                 inode = fdname[8:-1]
-                inodes.append(inode)
+                inodes.add(inode)
 
         def decode(addr):
             ip, port = addr.split(":")
             import socket
-            ip = socket.inet_ntop(socket.AF_INET, bytes.fromhex(ip)[::-1])
+            ip = bytes.fromhex(ip)
+            if sys.byteorder == "little":
+                ip = ip[::-1]
+            ip = socket.inet_ntop(socket.AF_INET, ip)
             port = int(port, 16)
             return (ip, port)
 
         # get connection information
         sessions = []
-        with open("/proc/{:d}/net/tcp".format(pid)) as fd:
+        try:
+            fd = open("/proc/{:d}/net/tcp".format(pid))
+        except (FileNotFoundError, ProcessLookupError, OSError):
+            return []
+        with fd:
             for line in fd.readlines()[1:]:
                 _, laddr, raddr, status, _, _, _, _, _, inode = line.split()[:10]
                 if status != "01": # ESTABLISHED
@@ -850,6 +912,22 @@ class Pid:
         gdb_tcp_sess = [x["raddr"] for x in Pid.get_tcp_sess(os.getpid())]
         if not gdb_tcp_sess:
             return None
+        connection = getattr(gdb.selected_inferior(), "connection", None)
+        if connection is not None and connection.type in ("remote", "extended-remote"):
+            try:
+                host, port = connection.details.rsplit(":", 1)
+                port = int(port)
+            except (AttributeError, ValueError):
+                return None
+            if host.startswith("tcp:"):
+                host = host[4:]
+            if host:
+                import socket
+                try:
+                    host = socket.gethostbyname(host)
+                except OSError:
+                    return None
+            gdb_tcp_sess = [addr for addr in gdb_tcp_sess if addr[1] == port and (not host or addr[0] == host)]
         for process in Pid.get_all_process():
             if filepath and not process["filepath"].startswith(filepath):
                 continue
@@ -866,10 +944,12 @@ class Pid:
 
         def get_external_pipe_inodes(pid):
             inodes = set()
-            if not os.path.exists("/proc/{:d}/".format(pid)):
-                return inodes
             # get inode information from opened file descriptor
-            for openfd in os.listdir("/proc/{:d}/fd".format(pid)):
+            try:
+                openfds = os.listdir("/proc/{:d}/fd".format(pid))
+            except (FileNotFoundError, ProcessLookupError, OSError):
+                return inodes
+            for openfd in openfds:
                 try:
                     fdname = os.readlink("/proc/{:d}/fd/{:s}".format(pid, openfd))
                 except (FileNotFoundError, ProcessLookupError, OSError):
@@ -892,21 +972,69 @@ class Pid:
         return None
 
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(per_inferior=True)
+    def get_pid_pin(tid):
+        peer_pid = Pid.get_pid_from_tcp_session()
+        if peer_pid is None:
+            return None
+        candidates = [peer_pid]
+        if tid > 0 and tid != peer_pid:
+            try:
+                with open("/proc/{:d}/status".format(tid), "rb") as status:
+                    for line in status:
+                        if line.startswith(b"Tgid:"):
+                            candidates.append(int(line.split()[1]))
+                            break
+            except OSError:
+                pass
+        for pid in candidates:
+            try:
+                with open("/proc/{:d}/maps".format(pid), errors="backslashreplace") as maps:
+                    for line in maps:
+                        fields = line.rstrip().split(maxsplit=5)
+                        if len(fields) == 6 and fields[5].split(" (deleted)", 1)[0].endswith("/pinbin"):
+                            break
+                    else:
+                        continue
+            except OSError:
+                continue
+            if pid == peer_pid:
+                return pid
+            peer_sessions = {(s["laddr"], s["raddr"]) for s in Pid.get_tcp_sess(peer_pid)}
+            for session in Pid.get_tcp_sess(pid):
+                if (session["raddr"], session["laddr"]) in peer_sessions:
+                    return pid
+        return None
+
+    @staticmethod
+    @Cache.cache_this_session(cache_None=False, per_inferior=True)
     def get_pid(remote=False):
         """Return the PID of the debuggee process."""
+        if not is_alive():
+            return None
+        if is_core_file():
+            if remote:
+                return gdb.selected_inferior().pid or None
+            return None
         if is_pin():
-            return Pid.get_pid_from_tcp_session()
+            thread = gdb.selected_thread()
+            if thread is None:
+                return None
+            return Pid.get_pid_pin(thread.ptid[1])
         elif is_qemu_user() or is_qemu_system():
             pid = Pid.get_pid_from_tcp_session("qemu") # strict way
             if pid is None:
-                pid = Pid.get_pid_from_name("qemu") # ambiguous way
+                tids = Pid.get_qemu_thread_ids()
+                if tids:
+                    pid = Pid.get_pid_from_thread_ids(tids, "qemu")
+                else:
+                    pid = Pid.get_pid_from_name("qemu") # ambiguous way
             return pid
         elif is_wine():
             return Pid.get_pid_wine()
         elif remote is False and is_remote_debug():
             return None # gdbserver etc.
-        return gdb.selected_inferior().pid
+        return gdb.selected_inferior().pid or None
 
     @staticmethod
     def get_tid():
@@ -924,9 +1052,12 @@ class Pid:
             own_tids = set()
             try:
                 for tid in os.listdir("/proc/{:d}/task".format(pid)):
-                    status = open("/proc/{:d}/task/{:s}/status".format(pid, tid)).read()
+                    status = open("/proc/{:d}/task/{:s}/status".format(pid, tid), errors="backslashreplace").read()
                     m = re.search(r"^NSpid:\s+(.+)$", status, re.MULTILINE)
-                    own_tids.add(int(m.group(1).split()[-1]) if m else int(tid))
+                    if m:
+                        own_tids.add(int(m.group(1).split()[-1]))
+                    else:
+                        own_tids.add(int(tid))
             except (FileNotFoundError, ProcessLookupError, OSError):
                 continue
             if tids <= own_tids:
@@ -975,7 +1106,7 @@ class Path:
         return os.path.join(prefix, relative_path)
 
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def get_filepath(append_proc_root_prefix=True):
         """Return the local absolute path of the file currently debugged."""
         filepath = gdb.current_progspace().filename
@@ -1012,13 +1143,16 @@ class Path:
             response = gdb.execute("info proc", to_string=True)
         except gdb.error:
             return None
-        for x in response.splitlines():
-            if x.startswith("exe = "):
-                return x.split(" = ")[1].replace("'", "")
+        match = re.search(r"(?ms)^exe = (.*?)(?=^\w+ = |\Z)", response)
+        if match:
+            path = match.group(1).rstrip("\n")
+            if path.startswith("'") and path.endswith("'"):
+                return path[1:-1]
+            return path
         return None
 
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def get_filename():
         """Return the full filename of the file currently debugged."""
         filename = Path.get_filepath()
@@ -1028,17 +1162,21 @@ class Path:
 
     @staticmethod
     def read_remote_file(filepath, as_byte=True):
-        from gef.core.utils import GEF_TEMP_DIR
-        tmp_name = os.path.join(GEF_TEMP_DIR, "read_remote_file.tmp")
+        from gef.core.utils import GefUtil
+        tmp_fd, tmp_name = GefUtil.mkstemp(prefix="read_remote_file", suffix=".tmp")
+        os.close(tmp_fd)
         try:
-            gdb.execute("remote get {!r} {!r}".format(filepath, tmp_name), to_string=True)
+            gdb.execute("remote get {:s} {:s}".format(
+                GefUtil.quote_gdb_argument(filepath), GefUtil.quote_gdb_argument(tmp_name),
+            ), to_string=True)
+            if as_byte:
+                data = open(tmp_name, "rb").read()
+            else:
+                data = open(tmp_name, "r", errors="backslashreplace").read()
         except gdb.error:
-            return ""
-        if as_byte:
-            data = open(tmp_name, "rb").read()
-        else:
-            data = open(tmp_name, "r").read()
-        os.unlink(tmp_name)
+            data = ""
+        finally:
+            os.unlink(tmp_name)
         return data
 
     @staticmethod
@@ -1989,19 +2127,45 @@ class LinuxSignal:
             KERNEL_NAMES[number] = "SIGRTMAX"
 
     # the libc reserves the first RT signals for its internal use and moves its SIGRTMIN after them
-    LIBC_NAMES = {
+    LIBC_RESERVED_NAMES = {
         "glibc": {32: "SIGCANCEL", 33: "SIGSETXID"},
         "musl": {32: "SIGTIMER", 33: "SIGCANCEL", 34: "SIGSYNCCALL"},
     }
+    # Compatibility for command consumers that have not yet moved to get_libc_names().
+    LIBC_NAMES = {libc: dict(names) for libc, names in LIBC_RESERVED_NAMES.items()}
     for libc_names, rtmin in [(LIBC_NAMES["glibc"], 34), (LIBC_NAMES["musl"], 35)]:
-        libc_names[rtmin] = "SIGRTMIN"
+        libc_names.update({rtmin: "SIGRTMIN"})
         for number in range(rtmin + 1, 50):
             libc_names[number] = "SIGRTMIN+{:d}".format(number - rtmin)
         for number in range(50, 65):
-            if number < 64:
-                libc_names[number] = "SIGRTMAX-{:d}".format(64 - number)
-            else:
-                libc_names[number] = "SIGRTMAX"
+            libc_names[number] = "SIGRTMAX" if number == 64 else "SIGRTMAX-{:d}".format(64 - number)
+
+    ARCH_NAMES = {
+        "MIPS": [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT", "SIGFPE",
+            "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGUSR1",
+            "SIGUSR2", "SIGCHLD", "SIGPWR", "SIGWINCH", "SIGURG", "SIGIO", "SIGSTOP", "SIGTSTP",
+            "SIGCONT", "SIGTTIN", "SIGTTOU", "SIGVTALRM", "SIGPROF", "SIGXCPU", "SIGXFSZ",
+        ],
+        "ALPHA": [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT", "SIGFPE",
+            "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGURG",
+            "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO", "SIGXCPU",
+            "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGPWR", "SIGUSR1", "SIGUSR2",
+        ],
+        "SPARC": [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT", "SIGFPE",
+            "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGURG",
+            "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO", "SIGXCPU",
+            "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGPWR", "SIGUSR1", "SIGUSR2",
+        ],
+        "HPPA": [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGSTKFLT", "SIGFPE",
+            "SIGKILL", "SIGBUS", "SIGSEGV", "SIGXCPU", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGUSR1",
+            "SIGUSR2", "SIGCHLD", "SIGPWR", "SIGVTALRM", "SIGPROF", "SIGIO", "SIGWINCH", "SIGSTOP",
+            "SIGTSTP", "SIGCONT", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXFSZ", "SIGSYS",
+        ],
+    }
 
     FLAGS = (
         (0x0000_0001, "SA_NOCLDSTOP"),
@@ -2017,15 +2181,50 @@ class LinuxSignal:
         (0x8000_0000, "SA_RESETHAND"),
     )
 
+    ARCH_FLAGS = {
+        "MIPS": ((0x1, "SA_NOCLDSTOP"), (0x8, "SA_SIGINFO"), (0x400, "SA_UNSUPPORTED"),
+                 (0x800, "SA_EXPOSE_TAGBITS"), (0x10000, "SA_NOCLDWAIT"), (0x08000000, "SA_ONSTACK"),
+                 (0x10000000, "SA_RESTART"), (0x40000000, "SA_NODEFER"), (0x80000000, "SA_RESETHAND")),
+        "ALPHA": ((0x1, "SA_ONSTACK"), (0x2, "SA_RESTART"), (0x4, "SA_NOCLDSTOP"),
+                  (0x8, "SA_NODEFER"), (0x10, "SA_RESETHAND"), (0x20, "SA_NOCLDWAIT"),
+                  (0x40, "SA_SIGINFO"), (0x400, "SA_UNSUPPORTED"), (0x800, "SA_EXPOSE_TAGBITS")),
+        "SPARC": ((0x1, "SA_ONSTACK"), (0x2, "SA_RESTART"), (0x4, "SA_RESETHAND"),
+                  (0x8, "SA_NOCLDSTOP"), (0x20, "SA_NODEFER"), (0x100, "SA_NOCLDWAIT"),
+                  (0x200, "SA_SIGINFO"), (0x400, "SA_UNSUPPORTED"), (0x800, "SA_EXPOSE_TAGBITS")),
+        "HPPA": ((0x1, "SA_ONSTACK"), (0x4, "SA_RESETHAND"), (0x8, "SA_NOCLDSTOP"),
+                 (0x10, "SA_SIGINFO"), (0x20, "SA_NODEFER"), (0x40, "SA_RESTART"),
+                 (0x80, "SA_NOCLDWAIT"), (0x400, "SA_UNSUPPORTED"), (0x800, "SA_EXPOSE_TAGBITS")),
+    }
+
     # the flags that only the kernel sees
     KERNEL_FLAGS = (
         (0x0080_0000, "SA_IMMUTABLE"),
     )
 
+    @staticmethod
+    def get_rt_names(rtmin, rtmax):
+        middle = (rtmin + rtmax) // 2
+        names = {rtmin: "SIGRTMIN"}
+        for number in range(rtmin + 1, middle + 1):
+            names[number] = "SIGRTMIN+{:d}".format(number - rtmin)
+        for number in range(middle + 1, rtmax):
+            names[number] = "SIGRTMAX-{:d}".format(rtmax - number)
+        names[rtmax] = "SIGRTMAX"
+        return names
+
+    @classmethod
+    def get_libc_names(cls, libc, rtmax=64):
+        names = dict(cls.LIBC_RESERVED_NAMES.get(libc, {}))
+        if not names:
+            return names
+        names.update(cls.get_rt_names(max(names) + 1, rtmax))
+        return names
+
     @classmethod
     def format_flags(cls, flags, extra=()):
         from gef.core.utils import GefUtil
-        names, unknown = GefUtil.flags_to_names(flags, cls.FLAGS + tuple(extra))
+        flags_table = cls.ARCH_FLAGS.get(runtime.current_arch.arch, cls.FLAGS)
+        names, unknown = GefUtil.flags_to_names(flags, flags_table + tuple(extra))
         if unknown:
             names.append("{:#x}".format(unknown))
         if names:
@@ -2033,14 +2232,17 @@ class LinuxSignal:
         return "-"
 
     @classmethod
-    def format_mask(cls, mask, names=None, compact=False):
+    def format_mask(cls, mask, names=None, compact=False, nsig=64):
         if names is None:
             names = cls.NAMES
-        if compact and bin(mask & 0xffff_ffff_ffff_ffff).count("1") > 32:
-            # a mask made by sigfillset() is shown by the signals it lacks
-            return "all except " + (cls.format_mask(~mask & 0xffff_ffff_ffff_ffff, names) if ~mask & 0xffff_ffff_ffff_ffff else "none")
+        full_mask = (1 << nsig) - 1
+        if compact and bin(mask & full_mask).count("1") > nsig // 2:
+            missing = ~mask & full_mask
+            if missing:
+                return "all except " + cls.format_mask(missing, names, nsig=nsig)
+            return "all except none"
         names = [names.get(number, "SIG{:d}".format(number))
-                 for number in range(1, 65) if mask & (1 << (number - 1))]
+                 for number in range(1, nsig + 1) if mask & (1 << (number - 1))]
         if names:
             return ",".join(names)
         return "-"
