@@ -34749,6 +34749,9 @@ class KernelDmesg:
     def get_ring(self):
         """Return the resolved KernelDmesg*Ring of the printk format in use, or None (see self.meta).
         It is detected and resolved again every time."""
+        from gef.commands.kernel.advanced import (KernelDmesgLegacyRing, KernelDmesgModernRing,
+                                                   KernelDmesgOldestRing)
+
         self.meta = []
         kversion = Kernel.version()
         vmcoreinfo = self.get_vmcoreinfo()

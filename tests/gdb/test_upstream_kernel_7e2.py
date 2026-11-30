@@ -13,6 +13,7 @@ gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
 from gef.core import kernel  # noqa: E402
+from gef.commands.kernel import advanced  # noqa: E402
 
 Gef.main()
 
@@ -101,8 +102,63 @@ def test_dmesg_vmcoreinfo_and_syscall_filter_helpers():
     ) == ((0, 1, 2), (1, 2))
 
 
+def test_dmesg_ring_selects_all_layouts_and_propagates_failed_metadata():
+    original_version = kernel.Kernel.__dict__["version"]
+    original_vmcoreinfo = kernel.KernelDmesg.__dict__["get_vmcoreinfo"]
+    original_lookup = kernel.GefUtil.__dict__["cached_lookup_type"]
+    original_ksym = kernel.Ksym.__dict__["get_addr"]
+    original_classes = (
+        advanced.KernelDmesgModernRing,
+        advanced.KernelDmesgOldestRing,
+        advanced.KernelDmesgLegacyRing,
+    )
+
+    class Ring:
+        def __init__(self, vmcoreinfo, kind, resolves=True):
+            self.vmcoreinfo = vmcoreinfo
+            self.kind = kind
+            self.resolves = resolves
+            self.meta = [("warn", kind + " failed")]
+
+        def resolve(self):
+            return self.resolves
+
+    try:
+        advanced.KernelDmesgModernRing = lambda values: Ring(values, "modern")
+        advanced.KernelDmesgOldestRing = lambda values: Ring(values, "oldest")
+        advanced.KernelDmesgLegacyRing = lambda values: Ring(values, "legacy")
+        kernel.KernelDmesg.get_vmcoreinfo = staticmethod(lambda: {("SIZE", "printk_log"): 16})
+        kernel.GefUtil.cached_lookup_type = staticmethod(lambda name: None)
+        kernel.Ksym.get_addr = staticmethod(lambda name: None)
+
+        kernel.Kernel.version = staticmethod(lambda: kernel.KernelVersion(0, "", 6, 8, 0))
+        modern = kernel.KernelDmesg().get_ring()
+        assert modern.kind == "modern"
+        assert modern.vmcoreinfo == {("SIZE", "printk_log"): 16}
+
+        kernel.Kernel.version = staticmethod(lambda: kernel.KernelVersion(0, "", 3, 4, 0))
+        assert kernel.KernelDmesg().get_ring().kind == "oldest"
+
+        kernel.Kernel.version = staticmethod(lambda: kernel.KernelVersion(0, "", 4, 19, 0))
+        assert kernel.KernelDmesg().get_ring().kind == "legacy"
+
+        advanced.KernelDmesgLegacyRing = lambda values: Ring(values, "legacy", resolves=False)
+        dmesg = kernel.KernelDmesg()
+        assert dmesg.get_ring() is None
+        assert dmesg.meta == [("warn", "legacy failed")]
+    finally:
+        kernel.Kernel.version = original_version
+        kernel.KernelDmesg.get_vmcoreinfo = original_vmcoreinfo
+        kernel.GefUtil.cached_lookup_type = original_lookup
+        kernel.Ksym.get_addr = original_ksym
+        (advanced.KernelDmesgModernRing,
+         advanced.KernelDmesgOldestRing,
+         advanced.KernelDmesgLegacyRing) = original_classes
+
+
 test_timer_hlist_reads_nodes_and_stops_at_malformed_backlink()
 test_workqueue_reads_work_and_rejects_unreadable_input()
 test_dmesg_vmcoreinfo_and_syscall_filter_helpers()
+test_dmesg_ring_selects_all_layouts_and_propagates_failed_metadata()
 print("UPSTREAM KERNEL 7E2 PASS")
 gdb.execute("quit")
