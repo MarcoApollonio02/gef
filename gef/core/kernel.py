@@ -19834,7 +19834,43 @@ class KernelKeyring:
         return records
 
 
-class KernelSlub:
+class KernelSlabAllocator:
+    """The common part of the slab allocator resolvers (KernelSlub, KernelSlubTiny, KernelSlab and KernelSlob).
+    The subclass resolves `slab_caches`, `kmem_cache_offset_list` and `kmem_cache_offset_name`."""
+
+    @Cache.cache_until_next
+    def parse_kmem_caches_for_initialize(self):
+        # `slab_caches` is a static list head, so it should not be broken.
+        return KernelListHead(self.slab_caches).parse() or []
+
+    def get_next_kmem_cache(self, addr, point_to_base=True, *, reverse_walk=False):
+        if point_to_base:
+            addr += self.kmem_cache_offset_list
+        if reverse_walk:
+            return read_int_from_memory(addr) - self.kmem_cache_offset_list
+        else:
+            return read_int_from_memory(addr + runtime.current_arch.ptrsize) - self.kmem_cache_offset_list
+
+    def get_name(self, addr):
+        name_addr = read_int_from_memory(addr + self.kmem_cache_offset_name)
+        return read_cstring_from_memory(name_addr)
+
+    @staticmethod
+    def read_inuse_objects_frozen(addr):
+        """Return (inuse, objects, frozen) of `unsigned inuse:16; unsigned objects:15; unsigned frozen:1;`
+        in struct slab (struct page before v5.17) of SLUB and SLUB_TINY.
+        A big-endian compiler allocates the bit-fields from the most significant bit.
+        Before v3.1, struct page has `u16 inuse; u16 objects;`, which are not bit-fields, and no frozen."""
+        x = read_int32_from_memory(addr)
+        if Kernel.version() < "3.1":
+            if Endian.is_big_endian():
+                return x >> 16, x & 0xffff, 0
+            return x & 0xffff, x >> 16, 0
+        if Endian.is_big_endian():
+            return x >> 16, (x >> 1) & 0x7fff, x & 1
+        return x & 0xffff, (x >> 16) & 0x7fff, x >> 31
+
+class KernelSlub(KernelSlabAllocator):
     """Resolve SLUB layouts and read slab caches and free lists."""
 
     """
@@ -19869,9 +19905,11 @@ class KernelSlub:
         void (*ctor)(void *);
         unsigned int inuse;
         unsigned int align;
-        unsigned int red_left_pad;
+        unsigned int reserved;                   // if kernel < 4.18
+        unsigned int red_left_pad;               // if 4.13 <= kernel
         const char *name;
         struct list_head list; <-----> struct list_head <-----> struct list_head <-----> ...
+        unsigned int red_left_pad;               // if 4.6 <= kernel < 4.13
         struct kobject kobj;                     // if CONFIG_SYSFS=y
         struct work_struct kobj_remove_work;     // if CONFIG_SYSFS=y && kernel < 5.9
         struct memcg_cache_params memcg_params;  // if CONFIG_MEMCG=y && kernel < 5.9
@@ -19990,8 +20028,8 @@ class KernelSlub:
     """
     struct kmem_cache {                          // if CONFIG_SLAB_VIRTUAL=y
         ...
-        struct kmem_cache_order_objects min;     // [ANNOTATION]
-        struct kmem_cache_order_objects oo;      //    In kernel < 6.1.56, `min` and `oo` are swapped.
+        struct kmem_cache_order_objects oo;      // [ANNOTATION]
+        struct kmem_cache_order_objects min;     //    In kernel < 6.1.56, `oo` and `min` are swapped.
         unsigned long nr_freed_pages;            // if CONFIG_SLAB_VIRTUAL=y && kernel < 6.1.56
         struct list_head freed_slabs_normal;     // if CONFIG_SLAB_VIRTUAL=y && kernel < 6.1.56
         struct list_head freed_slabs_min;        // if CONFIG_SLAB_VIRTUAL=y && kernel < 6.1.56
@@ -20083,6 +20121,11 @@ class KernelSlub:
             self.meta.append(("err", "Failed to resolve kernel version"))
             return None
 
+        # MIPS, PowerPC and LoongArch resolve the page size from the page tables, which may fail
+        if Kernel.slab_page_size() is None:
+            self.meta.append(("err", "Failed to resolve the page size"))
+            return None
+
         # resolve slab_caches
         self.slab_caches = KernelAddressHeuristicFinder.get_slab_caches()
         if self.slab_caches is None:
@@ -20167,8 +20210,18 @@ class KernelSlub:
         self.meta.append(("info", "offsetof(kmem_cache, offset): {:#x}".format(self.kmem_cache_offset_offset)))
 
         # offsetof(kmem_cache, red_left_pad)
-        self.kmem_cache_offset_red_left_pad = self.kmem_cache_offset_name - runtime.current_arch.ptrsize
-        self.meta.append(("info", "offsetof(kmem_cache, red_left_pad): {:#x}".format(self.kmem_cache_offset_red_left_pad)))
+        self.kmem_cache_offset_red_left_pad = GefUtil.offsetof("kmem_cache", "red_left_pad")
+        if self.kmem_cache_offset_red_left_pad is None and "4.6" <= kversion:
+            if kversion < "4.13":
+                self.kmem_cache_offset_red_left_pad = self.kmem_cache_offset_list + runtime.current_arch.ptrsize * 2
+            elif kversion < "4.18":
+                self.kmem_cache_offset_red_left_pad = self.kmem_cache_offset_name - 4
+            else:
+                self.kmem_cache_offset_red_left_pad = self.kmem_cache_offset_name - runtime.current_arch.ptrsize
+        if self.kmem_cache_offset_red_left_pad is None:
+            self.meta.append(("info", "offsetof(kmem_cache, red_left_pad): Not present"))
+        else:
+            self.meta.append(("info", "offsetof(kmem_cache, red_left_pad): {:#x}".format(self.kmem_cache_offset_red_left_pad)))
 
         # offsetof(kmem_cache, random)
         self.resolve_kmem_cache_offset_random()
@@ -20210,10 +20263,18 @@ class KernelSlub:
             )))
 
             # offsetof(kmem_cache_cpu, partial)
-            if kversion < "3.2":
+            # `partial` is in kernel >= 3.2, and needs CONFIG_SLUB_CPU_PARTIAL=y (depends on CONFIG_SMP) since 4.13
+            if GefUtil.sizeof("kmem_cache_cpu") is not None:
+                self.kmem_cache_cpu_offset_partial = GefUtil.offsetof("kmem_cache_cpu", "partial")
+            elif kversion < "3.2":
+                self.kmem_cache_cpu_offset_partial = None
+            elif "4.13" <= kversion and self.percpu.per_cpu_offset is None:
                 self.kmem_cache_cpu_offset_partial = None
             else:
                 self.kmem_cache_cpu_offset_partial = runtime.current_arch.ptrsize * 3
+            if self.kmem_cache_cpu_offset_partial is None:
+                self.meta.append(("info", "offsetof(kmem_cache_cpu, partial): Not present"))
+            else:
                 self.meta.append(("info", "offsetof(kmem_cache_cpu, partial): {:#x}".format(
                     self.kmem_cache_cpu_offset_partial,
                 )))
@@ -20347,17 +20408,17 @@ class KernelSlub:
             return None
         return self.walk_caches(list(target_names), list(range(self.ncpus)))[1:]
 
+    def walk_cache_list(self, target_names=(), reverse_walk=False):
+        """Return the kmem_caches in slab_caches as `slub-dump --list` lists them (only the members of each kmem_cache
+        itself are parsed). As walk_caches() returns, [0] is slab_caches itself."""
+        return self.walk_caches(list(target_names), None, names_only=True, reverse_walk=reverse_walk)
+
     @staticmethod
     @Cache.cache_this_session(per_inferior=True)
     def warmup_page2virt():
-        if is_x86() or is_arm32():
-            gdb.execute("page2virt 0", to_string=True)
+        if is_x86() or is_arm() or is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+            Kernel.page2virt(0)
         return
-
-    @Cache.cache_until_next
-    def parse_kmem_caches_for_initialize(self):
-        # `slab_caches` is a static list head, so it should not be broken.
-        return KernelListHead(self.slab_caches).parse() or []
 
     def resolve_kmem_cache_offset_list(self):
         """
@@ -20392,9 +20453,11 @@ class KernelSlub:
             void (*ctor)(void *);
             unsigned int inuse;
             unsigned int align;
-            unsigned int red_left_pad;
+            unsigned int reserved;                   // if kernel < 4.18
+            unsigned int red_left_pad;               // if 4.13 <= kernel
             const char *name;
             struct list_head list; <-----> struct list_head <-----> struct list_head <-----> ...
+            unsigned int red_left_pad;               // if 4.6 <= kernel < 4.13
             ...
         """
 
@@ -20425,10 +20488,20 @@ class KernelSlub:
                 else:
                     seen.add(val)
 
-                for cpuoff in self.percpu.offsets: # allow []
-                    if not is_valid_addr(AddressUtil.normalize_address(val + cpuoff)):
-                        found = False
-                        break
+                # cpu_slab of CONFIG_SMP=n is a pointer itself ([0]). Nothing is checked if __per_cpu_offset is unknown.
+                for cpuoff in self.percpu.effective_offsets:
+                    addr = AddressUtil.normalize_address(val + cpuoff)
+                    if is_valid_addr(addr):
+                        continue
+                    # gdb can read only the pages in the TLB of MIPS, so the per-cpu chunks allocated later
+                    # in the vmalloc area may be unreadable
+                    if is_mips():
+                        consts = KernelAddressHeuristicFinder.consts()
+                        if consts.VMALLOC_START is not None and consts.VMALLOC_END is not None:
+                            if consts.VMALLOC_START <= addr < consts.VMALLOC_END:
+                                continue
+                    found = False
+                    break
 
             if found:
                 self.kmem_cache_offset_list = candidate_offset
@@ -20454,6 +20527,11 @@ class KernelSlub:
         return True
 
     def resolve_kmem_cache_offset_random(self):
+        # user specified (`--no-xor` also applies when DWARF is available, since `slub-dump` hides the xor key)
+        if self.no_xor:
+            self.kmem_cache_offset_random = None
+            return
+
         # fast path
         # find kmem_cache.random
         self.kmem_cache_offset_random = GefUtil.offsetof("kmem_cache", "random")
@@ -20468,10 +20546,6 @@ class KernelSlub:
             pass
 
         # slow path
-        if self.no_xor:
-            self.kmem_cache_offset_random = None
-            return
-
         if self.offset_random is not None:
             self.kmem_cache_offset_random = self.offset_random
             return
@@ -20498,7 +20572,7 @@ class KernelSlub:
             unsigned int useroffset;                 // kernel < 6.2 || (6.2 <= kernel && CONFIG_HARDENED_USERCOPY=y)
             unsigned int usersize;                   // kernel < 6.2 || (6.2 <= kernel && CONFIG_HARDENED_USERCOPY=y)
             struct kmem_cache_stats __percpu *cpu_stats // CONFIG_SLUB_STATS && 7.0 <= kernel
-            struct kmem_cache_node *node[MAX_NUMNODES]; // kernel < 7.1 (<-- this includes SPINLOCK_MAGIC if CONFIG_DEBUG_SPINLOCK=y)
+            struct kmem_cache_node *node[MAX_NUMNODES]; // kernel < 7.1 (includes SPINLOCK_MAGIC with CONFIG_DEBUG_SPINLOCK=y)
             struct kmem_cache_per_node_ptrs {           // 7.1 <= kernel
                 struct node_barn *barn;                 // 7.1 <= kernel
                 struct kmem_cache_node *node;           // 7.1 <= kernel
@@ -20507,8 +20581,19 @@ class KernelSlub:
         """
 
         kmem_caches = self.parse_kmem_caches_for_initialize()
+        # The members are in the object, and the bytes after it may look random (e.g., the padding of kmem_cache
+        # on s390x). kmem_cache itself is allocated from the cache named "kmem_cache".
+        limit = None
+        for kmem_cache in kmem_caches:
+            kmem_cache_top = kmem_cache - self.kmem_cache_offset_list
+            if self.get_name(kmem_cache_top) == "kmem_cache":
+                limit = read_int32_from_memory(kmem_cache_top + self.kmem_cache_offset_object_size)
+                limit -= self.kmem_cache_offset_list
+                break
         for i in range(2, 0x40):
             candidate_offset = runtime.current_arch.ptrsize * i
+            if limit is not None and candidate_offset + runtime.current_arch.ptrsize > limit:
+                break
             found = True
             count = 0
             seen = set()
@@ -20521,9 +20606,6 @@ class KernelSlub:
                 # random may happen to be a valid address, so some are acceptable
                 if is_valid_addr(val):
                     count += 1
-                    if count >= 3:
-                        found = False
-                        break
                 else:
                     if val > 0xff_ffff:
                         count -= 1
@@ -20536,25 +20618,31 @@ class KernelSlub:
                     seen.add(val)
 
             if found:
+                # Judge the whole sample; the first keys may all happen to be mapped addresses.
+                if count >= 3:
+                    found = False
                 # Too few random numbers
-                if len(seen) < 10:
+                elif len(seen) < 10:
                     found = False
 
                 # Occurrences of non-negative small integers are stochastically rare
-                elif sum([0 < x < 0x10_0000 for x in seen]) >= 3:
+                elif sum(0 < x < 0x10_0000 for x in seen) >= 3:
                     found = False
 
                 # Occurrences of big integers are stochastically rare
-                elif sum([0xffff_0000_0000_0000 < x <= 0xffff_ffff_ffff_ffff for x in seen]) >= 3:
+                elif sum(0xffff_0000_0000_0000 < x <= 0xffff_ffff_ffff_ffff for x in seen) >= 3:
                     found = False
 
                 # Occurrences of 0xXXXX000 are stochastically rare
-                elif sum([x and (x & 0xfff) == 0 for x in seen]) >= 3:
+                elif sum(x and (x & 0xfff) == 0 for x in seen) >= 3:
                     found = False
 
             if found:
                 # search for `struct kmem_cache_node *node` or `unsigned int *random_seq`
                 for i in range(1, 9):
+                    if limit is not None and candidate_offset + runtime.current_arch.ptrsize * (i + 1) > limit:
+                        found = False
+                        break
                     maybe_ptrs = []
                     for kmem_cache in kmem_caches:
                         v = read_int_from_memory(kmem_cache + candidate_offset + runtime.current_arch.ptrsize * i)
@@ -20627,7 +20715,7 @@ class KernelSlub:
             unsigned int useroffset;                 // kernel < 6.2 || (6.2 <= kernel && CONFIG_HARDENED_USERCOPY=y)
             unsigned int usersize;                   // kernel < 6.2 || (6.2 <= kernel && CONFIG_HARDENED_USERCOPY=y)
             struct kmem_cache_stats __percpu *cpu_stats // CONFIG_SLUB_STATS && 7.0 <= kernel
-            struct kmem_cache_node *node[MAX_NUMNODES]; // kernel < 7.1 (<-- this includes SPINLOCK_MAGIC if CONFIG_DEBUG_SPINLOCK=y)
+            struct kmem_cache_node *node[MAX_NUMNODES]; // kernel < 7.1 (includes SPINLOCK_MAGIC with CONFIG_DEBUG_SPINLOCK=y)
             struct kmem_cache_per_node_ptrs {           // 7.1 <= kernel
                 struct node_barn *barn;                 // 7.1 <= kernel
                 struct kmem_cache_node *node;           // 7.1 <= kernel
@@ -20653,6 +20741,16 @@ class KernelSlub:
                 self.kmem_cache_offset_node = offset
                 self.kmem_cache_node_step = runtime.current_arch.ptrsize
             else:
+                # per_node[0].barn is NULL in a cache without sheaves (e.g., booted with slub_debug), and then
+                # the first valid pointer is per_node[0].node. per_node[0].node is never NULL, so the slot after
+                # the barn is valid in all caches. Its content is not checked, since the lock of PREEMPT_RT with
+                # LOCK_STAT pushes `partial` out of the window of is_kmem_cache_node().
+                for kmem_cache in kmem_caches:
+                    kmem_cache_top = kmem_cache - self.kmem_cache_offset_list
+                    node = read_int_from_memory(kmem_cache_top + offset + runtime.current_arch.ptrsize, safe=True)
+                    if not node or not is_valid_addr(node):
+                        offset -= runtime.current_arch.ptrsize
+                        break
                 self.kmem_cache_offset_barn = offset
                 self.kmem_cache_offset_node = offset + runtime.current_arch.ptrsize
                 self.kmem_cache_node_step = runtime.current_arch.ptrsize * 2
@@ -20724,8 +20822,10 @@ class KernelSlub:
                     return True
                 if not is_valid_addr(next_) or not is_valid_addr(prev):
                     continue
-                if (read_int_from_memory(next_ + runtime.current_arch.ptrsize, safe=True) == head
-                        and read_int_from_memory(prev, safe=True) == head):
+                if (
+                    read_int_from_memory(next_ + runtime.current_arch.ptrsize, safe=True) == head
+                    and read_int_from_memory(prev, safe=True) == head
+                ):
                     return True
             return False
 
@@ -20807,7 +20907,8 @@ class KernelSlub:
                 remote_node_defrag_ratio_1000_count = 0
                 for kmem_cache in kmem_caches:
                     kmem_cache_top = kmem_cache - self.kmem_cache_offset_list
-                    remote_node_defrag_ratio = read_int32_from_memory(kmem_cache_top + candidate_offset)
+                    # the window may reach an unmapped page after kmem_cache
+                    remote_node_defrag_ratio = read_int32_from_memory(kmem_cache_top + candidate_offset, safe=True)
                     if remote_node_defrag_ratio == 0x3e8:
                         remote_node_defrag_ratio_1000_count += 1
                 if remote_node_defrag_ratio_1000_count < len(kmem_caches) // 10: # heuristic threshold: 10%
@@ -20868,7 +20969,9 @@ class KernelSlub:
                 if user_offset != 0 and user_size == 0:
                     found = False
                     break
-                if object_size < user_size:
+                # the usercopy region is in the object. On 32-bit PPC, a pointer of kobj and kobj.kref (1)
+                # satisfy the check of the size alone.
+                if object_size < user_offset + user_size:
                     found = False
                     break
 
@@ -20879,6 +20982,9 @@ class KernelSlub:
                 # kernel < 5.9), not node.
                 node_offset = candidate_offset + 4 + 4
                 node_addr = read_int_from_memory(kmem_cache_top + node_offset)
+                if "7.1" <= kversion and node_addr == 0:
+                    # per_node[0].barn is NULL in a cache without sheaves, so check per_node[0].node instead
+                    node_addr = read_int_from_memory(kmem_cache_top + node_offset + runtime.current_arch.ptrsize)
                 if not is_valid_addr(node_addr) or node_addr == kmem_cache_top + node_offset:
                     if kversion < "7.0":
                         found = False
@@ -20887,6 +20993,8 @@ class KernelSlub:
                         # cpu_stats may exist (if CONFIG_SLUB_STATS=y)
                         node_offset = candidate_offset + 4 + 4 + runtime.current_arch.ptrsize
                         node_addr = read_int_from_memory(kmem_cache_top + node_offset)
+                        if "7.1" <= kversion and node_addr == 0:
+                            node_addr = read_int_from_memory(kmem_cache_top + node_offset + runtime.current_arch.ptrsize)
                         if not is_valid_addr(node_addr) or node_addr == kmem_cache_top + node_offset:
                             found = False
                             break
@@ -21028,8 +21136,8 @@ class KernelSlub:
         else:
             # Heuristic detection that CONFIG_SLAB_VIRTUAL is enabled or not from `struct kmem_cache`.
             # If enabled, `struct kmem_cache` has 2 doubly-link-lists above `kmem_cache->name`.
-            #     - kmem_cache->freed_slabs_normal (6.1.56 <= kernel)
-            #     - kmem_cache->freed_slabs (kernel < 6.1.56)
+            #     - kmem_cache->freed_slabs_normal (kernel < 6.1.56)
+            #     - kmem_cache->virtual.freed_slabs (6.1.56 <= kernel)
             #     - kmem_cache->freed_slabs_min
 
             def has_freed_slabs_lists(freed_slabs_normal, freed_slabs_min):
@@ -21057,15 +21165,17 @@ class KernelSlub:
             self.meta.append(("info", "CONFIG_SLAB_VIRTUAL: detected"))
 
             # 1. get global queue buffering freed slabs
+            # The offsets below are needed even without the queue, which only `--tlbflush-queue` uses.
             self.slub_tlbflush_queue = KernelAddressHeuristicFinder.get_slub_tlbflush_queue()
-            if not self.slub_tlbflush_queue:
-                return False
-            self.meta.append(("info", "slub_tlbflush_queue: {:#x}".format(self.slub_tlbflush_queue)))
+            if self.slub_tlbflush_queue is None:
+                self.meta.append(("info", "slub_tlbflush_queue: Not found"))
+            else:
+                self.meta.append(("info", "slub_tlbflush_queue: {:#x}".format(self.slub_tlbflush_queue)))
 
             # 2. parse extra members of kmem_cache
-            #   - kmem_cache->nr_freed_pages (6.1-based, 6.12-based) or kmem_cache->virtual.nr_freed_pages (6.6-based)
-            #   - kmem_cache->freed_slabs_normal (6.1-based, 6.12-based) or kmem_cache->virtual.freed_slabs (6.6-based)
-            #   - kmem_cache->freed_slabs_min (6.1-based, 6.12-based) or kmem_cache->virtual.freed_slabs_min (6.6-based)
+            #   - kmem_cache->nr_freed_pages (6.1-based) or kmem_cache->virtual.nr_freed_pages (6.6-based, 6.12-based)
+            #   - kmem_cache->freed_slabs_normal (6.1-based) or kmem_cache->virtual.freed_slabs (6.6-based, 6.12-based)
+            #   - kmem_cache->freed_slabs_min (6.1-based) or kmem_cache->virtual.freed_slabs_min (6.6-based, 6.12-based)
 
             # offsetof(kmem_cache, nr_freed_pages)
             if kversion < "6.1.56":
@@ -21127,7 +21237,7 @@ class KernelSlub:
         top = kmem_caches[0] - self.kmem_cache_offset_list
 
         node = read_int_from_memory(top + self.kmem_cache_offset_node)
-        for i in range(1, 16):
+        for i in range(1, 0x20):
             offset_partial = runtime.current_arch.ptrsize * i
             if is_double_link_list(node + offset_partial):
                 self.kmem_cache_node_offset_partial = offset_partial
@@ -21171,7 +21281,7 @@ class KernelSlub:
                 struct task_struct *owner;
             #endif
                 u8 acquired;
-            } local_trylock_t lock;
+            } local_trylock_t lock; // spinlock_t if CONFIG_PREEMPT_RT=y
             struct slab_sheaf *main;
             struct slab_sheaf *spare;
             struct slab_sheaf *rcu_free;
@@ -21179,6 +21289,9 @@ class KernelSlub:
         """
 
         # slow path
+        # The lock size depends on the config, and the owner of an unlocked lock is NULL.
+        # So search the first sheaf whose `cache` points back to the kmem_cache.
+        # The bootstrap sheaf (v7.0~, for kmem_cache, kmem_cache_node, etc.) has NULL `cache`, so try other caches.
         kmem_caches = self.parse_kmem_caches_for_initialize()
         for kmem_cache in kmem_caches:
             kmem_cache_top = kmem_cache - self.kmem_cache_offset_list
@@ -21189,22 +21302,14 @@ class KernelSlub:
                 if not is_valid_addr(slub_percpu_sheaves):
                     continue
 
-                # CONFIG_DEBUG_LOCK_ALLOC=n
-                acquired = read_int_from_memory(slub_percpu_sheaves)
-                main = read_int_from_memory(slub_percpu_sheaves + runtime.current_arch.ptrsize)
-                if acquired in [0, 1] and is_valid_addr(main):
-                    self.slub_percpu_sheaves_offset_main = runtime.current_arch.ptrsize
-                    return
-
-                # CONFIG_DEBUG_LOCK_ALLOC=y
-                for i in range(5, 8):
-                    v = read_int_from_memory(slub_percpu_sheaves + runtime.current_arch.ptrsize * i)
-                    if is_valid_addr(v): # owner
-                        acquired = read_int_from_memory(slub_percpu_sheaves + runtime.current_arch.ptrsize * (i + 1))
-                        main = read_int_from_memory(slub_percpu_sheaves + runtime.current_arch.ptrsize * (i + 2))
-                        if acquired in [0, 1] and is_valid_addr(main):
-                            self.slub_percpu_sheaves_offset_main = runtime.current_arch.ptrsize * (i + 2)
-                            return
+                for i in range(0x20):
+                    sheaf = read_int_from_memory(slub_percpu_sheaves + runtime.current_arch.ptrsize * i, safe=True)
+                    if not is_valid_addr(sheaf):
+                        continue
+                    # slab_sheaf->cache
+                    if read_int_from_memory(sheaf + runtime.current_arch.ptrsize * 2, safe=True) == kmem_cache_top:
+                        self.slub_percpu_sheaves_offset_main = runtime.current_arch.ptrsize * i
+                        return
         return
 
     def resolve_kmem_cache_node_offset_barn(self):
@@ -21252,10 +21357,16 @@ class KernelSlub:
                     offset_candidate_list_head = runtime.current_arch.ptrsize * i
                     if is_double_link_list(kmem_cache_node + offset_candidate_list_head):
                         offset_candidate = offset_candidate_list_head + runtime.current_arch.ptrsize * 2
-                        # search valid pointer which locates next to it
-                        if is_valid_addr_addr(kmem_cache_node + offset_candidate):
-                            self.kmem_cache_node_offset_barn = offset_candidate
-                            return
+                        # search valid pointer which locates next to it.
+                        # `nr_slabs` after `partial` (CONFIG_SLUB_DEBUG=y) is a small integer, which is readable on
+                        # s390x (the lowcore), so check that it points to node_barn, which has the sheaves lists.
+                        barn = read_int_from_memory(kmem_cache_node + offset_candidate, safe=True)
+                        if not barn or not is_valid_addr(barn):
+                            continue
+                        if not any(is_double_link_list(barn + runtime.current_arch.ptrsize * j) for j in range(0x20)):
+                            continue
+                        self.kmem_cache_node_offset_barn = offset_candidate
+                        return
         return
 
     def get_node_barn(self, kmem_cache_addr, kmem_cache_node, node_index):
@@ -21409,18 +21520,6 @@ class KernelSlub:
             flags.append(hex(unparsed_flags))
         return "|".join(flags) or "none"
 
-    def get_next_kmem_cache(self, addr, point_to_base=True, *, reverse_walk=False):
-        if point_to_base:
-            addr += self.kmem_cache_offset_list
-        if reverse_walk:
-            return read_int_from_memory(addr) - self.kmem_cache_offset_list
-        else:
-            return read_int_from_memory(addr + runtime.current_arch.ptrsize) - self.kmem_cache_offset_list
-
-    def get_name(self, addr):
-        name_addr = read_int_from_memory(addr + self.kmem_cache_offset_name)
-        return read_cstring_from_memory(name_addr)
-
     def get_random(self, addr):
         if self.kmem_cache_offset_random is None:
             return 0
@@ -21433,13 +21532,13 @@ class KernelSlub:
         return AddressUtil.normalize_address(kmem_cache_cpu)
 
     def page2virt(self, page, kmem_cache, freelist_fastpath=(), *, skip_page2virt=False):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         if self.slab_virtual_enabled:
-            ret = gdb.execute("slab-virtual --quiet to_virt {:#x}".format(page["address"]), to_string=True)
-            r = re.search(r"Virt: (\S+)", ret)
-            if r:
-                return int(r.group(1), 16)
-            return None
+            kslabv = Kernel.slab_virtual()
+            if not kslabv.initialize():
+                return None
+            virt, _ = kslabv.slab_to_virt(page["address"])
+            return virt
 
         if not skip_page2virt:
             r = Kernel.page2virt(page["address"])
@@ -21473,7 +21572,7 @@ class KernelSlub:
 
     def page2virt_by_freelist(self, page, kmem_cache, freelist_fastpath=()):
         # set up for heuristic search from freelist
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         freelist = list(freelist_fastpath) + page["freelist"]
         freelist = [x for x in freelist if isinstance(x, int) and x != 0] # ignore str and 0
         if not freelist:
@@ -21603,6 +21702,16 @@ class KernelSlub:
                 # the MSB check below would take this end-of-freelist for pattern1
                 chunk = pattern2(addr, chunk, cache)
                 self.swap = True
+            elif is_s390x():
+                # The MSB check does not work for the low kernel addresses of s390x. The next free chunk is
+                # in the same slab, so the right pattern gives the address near `addr`.
+                chunk1, chunk2 = pattern1(addr, chunk, cache), pattern2(addr, chunk, cache)
+                if abs(chunk1 - addr) < abs(chunk2 - addr):
+                    chunk = chunk1
+                    self.swap = False
+                else:
+                    chunk = chunk2
+                    self.swap = True
             elif (chunk >> shift_bits) == (cache["random"] >> shift_bits):
                 chunk = pattern1(addr, chunk, cache)
                 self.swap = False
@@ -21645,16 +21754,17 @@ class KernelSlub:
         return freelist
 
     def walk_caches_active_page(self, cpu, kmem_cache, *, simple=False, skip_page2virt=False):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         active_page = {}
         active_page["address"] = page = read_int_from_memory(
             kmem_cache["kmem_cache_cpu"][cpu]["address"] + self.kmem_cache_cpu_offset_page,
         )
-        if is_valid_addr(page):
-            x = read_int_from_memory(page + self.page_offset_inuse_objects_frozen)
-            active_page["inuse"] = x & 0xffff
-            active_page["objects"] = (x >> 16) & 0x7fff
-            active_page["frozen"] = (x >> 31) & 1
+        # NULL is readable on s390x (the lowcore)
+        if page and is_valid_addr(page):
+            inuse, objects, frozen = self.read_inuse_objects_frozen(page + self.page_offset_inuse_objects_frozen)
+            active_page["inuse"] = inuse
+            active_page["objects"] = objects
+            active_page["frozen"] = frozen
             active_chunk = read_int_from_memory(page + self.page_offset_freelist)
             active_page["freelist"] = self.walk_freelist(active_chunk, kmem_cache, simple=simple)
             pages_needed = (
@@ -21674,7 +21784,7 @@ class KernelSlub:
         return
 
     def walk_caches_partial_page(self, cpu, kmem_cache, *, simple=False, skip_page2virt=False):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         kmem_cache["kmem_cache_cpu"][cpu]["partial_pages"] = []
         if self.kmem_cache_cpu_offset_partial is None:
             return
@@ -21685,15 +21795,23 @@ class KernelSlub:
         while True:
             partial_page = {}
             partial_page["address"] = current_partial_page
-            if not is_valid_addr(current_partial_page):
+            # NULL is readable on s390x (the lowcore)
+            if not current_partial_page or not is_valid_addr(current_partial_page):
                 kmem_cache["kmem_cache_cpu"][cpu]["partial_pages"].append(partial_page)
                 break
-            x = read_int_from_memory(current_partial_page + self.page_offset_inuse_objects_frozen)
-            partial_page["inuse"] = x & 0xffff
-            partial_page["objects"] = (x >> 16) & 0x7fff
+            # A partial slab belongs to this cache. Without CONFIG_SLUB_CPU_PARTIAL (e.g., SMP and no DWARF),
+            # the word is a member after `slab` or the next per-cpu variable.
+            slab_cache = read_int_from_memory(current_partial_page + self.page_offset_slab_cache, safe=True)
+            if slab_cache != kmem_cache["address"]:
+                break
+            inuse, objects, frozen = self.read_inuse_objects_frozen(
+                current_partial_page + self.page_offset_inuse_objects_frozen,
+            )
+            partial_page["inuse"] = inuse
+            partial_page["objects"] = objects
             if partial_page["objects"] == 0 or partial_page["inuse"] > partial_page["objects"]:
                 break # something is wrong
-            partial_page["frozen"] = (x >> 31) & 1
+            partial_page["frozen"] = frozen
             partial_chunk = read_int_from_memory(current_partial_page + self.page_offset_freelist)
             partial_page["freelist"] = self.walk_freelist(partial_chunk, kmem_cache, simple=simple)
             pages_needed = (
@@ -21714,7 +21832,7 @@ class KernelSlub:
         return
 
     def walk_node_list(self, kmem_cache, kmem_cache_node, offset_list, *, simple=False, skip_page2virt=False):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         node_page_list = []
         node_page_head = kmem_cache_node + offset_list
         if not is_valid_addr(node_page_head):
@@ -21730,12 +21848,14 @@ class KernelSlub:
             if not is_valid_addr(node_page["address"]):
                 node_page_list.append(node_page)
                 break
-            x = read_int_from_memory(node_page["address"] + self.page_offset_inuse_objects_frozen)
-            node_page["inuse"] = x & 0xffff
-            node_page["objects"] = (x >> 16) & 0x7fff
+            inuse, objects, frozen = self.read_inuse_objects_frozen(
+                node_page["address"] + self.page_offset_inuse_objects_frozen,
+            )
+            node_page["inuse"] = inuse
+            node_page["objects"] = objects
             if node_page["objects"] == 0 or node_page["inuse"] > node_page["objects"]:
                 break # something is wrong
-            node_page["frozen"] = (x >> 31) & 1
+            node_page["frozen"] = frozen
             node_chunk = read_int_from_memory(node_page["address"] + self.page_offset_freelist)
             node_page["freelist"] = self.walk_freelist(node_chunk, kmem_cache, simple=simple)
             pages_needed = (
@@ -21755,8 +21875,7 @@ class KernelSlub:
         if not self.sheaves_enabled:
             return
 
-        if "node_barn" not in kmem_cache:
-            kmem_cache["node_barn"] = []
+        kmem_cache.setdefault("node_barn", [])
 
         def read_link_list(addr):
             seen = []
@@ -21773,7 +21892,8 @@ class KernelSlub:
 
         node_barn = {}
         node_barn["address"] = self.get_node_barn(kmem_cache["address"], kmem_cache_node, node_index)
-        if is_valid_addr(node_barn["address"]):
+        # NULL is readable on s390x (the lowcore)
+        if node_barn["address"] and is_valid_addr(node_barn["address"]):
             # full
             node_barn["sheaves_full"] = []
             sheaves_full = read_link_list(node_barn["address"] + self.node_barn_offset_sheaves_full)
@@ -21791,7 +21911,7 @@ class KernelSlub:
         kmem_cache["node_barn"].append(node_barn)
         return
 
-    def walk_caches_node_page(self, kmem_cache, *, simple=False, skip_page2virt=False, slub_debug_y=False):
+    def walk_caches_node_page(self, kmem_cache, *, simple=False, skip_page2virt=False, slub_debug_y=False, barn=True):
         if not self.kmem_cache_offset_node:
             return
         if not self.kmem_cache_node_offset_partial:
@@ -21836,8 +21956,9 @@ class KernelSlub:
                  simple=simple, skip_page2virt=skip_page2virt)
                 kmem_cache["nodes_full"].append(node_page_list_full)
 
-            # node barn
-            self.walk_node_barn_list(kmem_cache, current_kmem_cache_node, node_index)
+            # node barn (`--skip-sheaf` skips it with cpu_sheaves)
+            if barn:
+                self.walk_node_barn_list(kmem_cache, current_kmem_cache_node, node_index)
 
         return
 
@@ -21864,7 +21985,8 @@ class KernelSlub:
     def walk_sheaf(self, addr, kmem_cache_addr):
         sheaf = {}
         sheaf["address"] = addr
-        if not is_valid_addr(sheaf["address"]):
+        # NULL is readable on s390x (the lowcore)
+        if not sheaf["address"] or not is_valid_addr(sheaf["address"]):
             return sheaf
         sheaf["kmem_cache"] = read_int_from_memory(sheaf["address"] + self.slab_sheaf_offset_kmem_cache)
         assert sheaf["kmem_cache"] in [0, kmem_cache_addr]
@@ -21879,8 +22001,7 @@ class KernelSlub:
         if not self.sheaves_enabled:
             return
 
-        if "cpu_sheaves" not in kmem_cache:
-            kmem_cache["cpu_sheaves"] = {}
+        kmem_cache.setdefault("cpu_sheaves", {})
 
         # cpu_sheaves
         kmem_cache["cpu_sheaves"][cpu] = {}
@@ -21925,7 +22046,7 @@ class KernelSlub:
         return objects
 
     def get_page_sheaf_objects(self, kmem_cache, page):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         if page["virt_addr"] is None:
             return []
 
@@ -21938,11 +22059,16 @@ class KernelSlub:
             and (chunk - start_addr) % kmem_cache["size"] == 0
         ]
 
-    def walk_caches(self, target_names, cpus, *, names_only=False, reverse_walk=False, simple=False,
-                    skip_page2virt=False, quiet=True, slub_debug_y=False, active=True, partial=True,
-                    node=True, cpu_sheaves=True):
+    def walk_caches(
+        self, target_names, cpus, *, names_only=False, reverse_walk=False, simple=False,
+        skip_page2virt=False, quiet=True, slub_debug_y=False, active=True, partial=True,
+        node=True, cpu_sheaves=True, target_cache=None,
+    ):
         self.swap = self.byte_swap
-        current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
+        if target_cache is not None:
+            current_kmem_cache = target_cache
+        else:
+            current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
         parsed_caches = [{"name": "slab_caches", "next": current_kmem_cache}]
 
         # first, parse kmem_cache
@@ -21964,7 +22090,9 @@ class KernelSlub:
             kmem_cache["size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_size)
             kmem_cache["object_size"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_object_size)
             kmem_cache["offset"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_offset)
-            kmem_cache["red_left_pad"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_red_left_pad)
+            kmem_cache["red_left_pad"] = 0
+            if self.kmem_cache_offset_red_left_pad is not None:
+                kmem_cache["red_left_pad"] = read_int32_from_memory(current_kmem_cache + self.kmem_cache_offset_red_left_pad)
             kmem_cache["random"] = self.get_random(current_kmem_cache)
             kmem_cache["next"] = self.get_next_kmem_cache(current_kmem_cache, reverse_walk=reverse_walk)
             # parse extra members for feat. CONFIG_SLAB_VIRTUAL
@@ -21977,6 +22105,8 @@ class KernelSlub:
                     current_kmem_cache + self.kmem_cache_offset_freed_slabs_min, self.page_offset_next,
                 )
             parsed_caches.append(kmem_cache)
+            if target_cache is not None:
+                break
 
             # goto next
             current_kmem_cache = kmem_cache["next"]
@@ -22019,12 +22149,52 @@ class KernelSlub:
                     self.walk_cpu_sheaves(cpu, kmem_cache)
             # parse node
             if node:
-                self.walk_caches_node_page(kmem_cache, simple=simple, skip_page2virt=skip_page2virt, slub_debug_y=slub_debug_y)
+                self.walk_caches_node_page(
+                    kmem_cache, simple=simple, skip_page2virt=skip_page2virt, slub_debug_y=slub_debug_y, barn=cpu_sheaves,
+                )
         return parsed_caches
 
+    @staticmethod
+    def get_cache_pages(kmem_cache):
+        """Return [(page, freelist_fastpath), ...] of the slab pages of the parsed `kmem_cache`: the active and partial
+        pages of each cpu, then the node pages. freelist_fastpath is the freelist of kmem_cache_cpu for the active page,
+        otherwise []."""
+        pages = []
+        for kmem_cache_cpu in kmem_cache.get("kmem_cache_cpu", {}).values():
+            pages.append((kmem_cache_cpu["active_page"], kmem_cache_cpu["freelist"]))
+            pages += [(page, []) for page in kmem_cache_cpu.get("partial_pages", [])]
+        for node_pages in kmem_cache.get("nodes_partial", []) + kmem_cache.get("nodes_full", []):
+            pages += [(page, []) for page in node_pages]
+        return pages
+
+    @staticmethod
+    def get_page_layout(kmem_cache, page, freelist_fastpath, freelist_sheaf):
+        """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "fast" or "slow" with the
+        next chunk of the freelist, "sheaf", "never-used" or "in-use"."""
+        pagesize = Kernel.slab_page_size()
+        freelist = page["freelist"]
+        end_virt = page["virt_addr"] + page["num_pages"] * pagesize
+        start_addr = page["virt_addr"] + kmem_cache["red_left_pad"]
+        layout = []
+        for idx, chunk in enumerate(range(start_addr, end_virt, kmem_cache["size"])):
+            # an object takes `size` bytes from its left red zone, which is before `chunk`
+            if chunk - kmem_cache["red_left_pad"] + kmem_cache["size"] > end_virt:
+                break
+            if chunk in freelist_fastpath[:-1]:
+                layout.append((idx, chunk, "fast", freelist_fastpath[freelist_fastpath.index(chunk) + 1]))
+            elif chunk in freelist[:-1]:
+                layout.append((idx, chunk, "slow", freelist[freelist.index(chunk) + 1]))
+            elif chunk in freelist_sheaf:
+                layout.append((idx, chunk, "sheaf", None))
+            elif page["objects"] <= idx:
+                layout.append((idx, chunk, "never-used", None))
+            else:
+                layout.append((idx, chunk, "in-use", None))
+        return layout
 
 
-class KernelSlubTiny:
+
+class KernelSlubTiny(KernelSlabAllocator):
     """Resolve SLUB-TINY layouts and read slab caches and free lists."""
 
     """
@@ -22126,6 +22296,11 @@ class KernelSlubTiny:
             self.meta.append(("err", "Failed to resolve kernel version"))
             return None
 
+        # MIPS, PowerPC and LoongArch resolve the page size from the page tables, which may fail
+        if Kernel.slab_page_size() is None:
+            self.meta.append(("err", "Failed to resolve the page size"))
+            return None
+
         # resolve slab_caches
         self.slab_caches = KernelAddressHeuristicFinder.get_slab_caches()
         if self.slab_caches is None:
@@ -22145,6 +22320,9 @@ class KernelSlubTiny:
 
         # offsetof(kmem_cache, list)
         self.resolve_kmem_cache_offset_list()
+        if self.kmem_cache_offset_list is None:
+            self.meta.append(("info", "offsetof(kmem_cache, list): Not found"))
+            return None
         self.meta.append(("info", "offsetof(kmem_cache, list): {:#x}".format(self.kmem_cache_offset_list)))
 
         # offsetof(kmem_cache, name)
@@ -22167,12 +22345,16 @@ class KernelSlubTiny:
         self.kmem_cache_offset_red_left_pad = self.kmem_cache_offset_name - runtime.current_arch.ptrsize
         self.meta.append(("info", "offsetof(kmem_cache, red_left_pad): {:#x}".format(self.kmem_cache_offset_red_left_pad)))
 
-        # offsetof(kmem_cache, node)
+        # offsetof(kmem_cache, node) or offsetof(kmem_cache, per_node[0].node)
         self.resolve_kmem_cache_offset_node()
-        if self.kmem_cache_offset_node is None:
-            self.meta.append(("info", "offsetof(kmem_cache, node): Not found"))
+        if kversion < "7.1":
+            node_member = "node"
         else:
-            self.meta.append(("info", "offsetof(kmem_cache, node): {:#x}".format(self.kmem_cache_offset_node)))
+            node_member = "per_node[0].node"
+        if self.kmem_cache_offset_node is None:
+            self.meta.append(("info", "offsetof(kmem_cache, {:s}): Not found".format(node_member)))
+            return None
+        self.meta.append(("info", "offsetof(kmem_cache, {:s}): {:#x}".format(node_member, self.kmem_cache_offset_node)))
 
         # offsetof(slab, next)
         self.slab_offset_next = runtime.current_arch.ptrsize * 2
@@ -22207,11 +22389,6 @@ class KernelSlubTiny:
             return None
         return self.walk_caches(list(target_names))[1:]
 
-    @Cache.cache_until_next
-    def parse_kmem_caches_for_initialize(self):
-        # `slab_caches` is a static list head, so it should not be broken.
-        return KernelListHead(self.slab_caches).parse() or []
-
     def resolve_kmem_cache_offset_list(self):
         # fast path
         self.kmem_cache_offset_list = GefUtil.offsetof("kmem_cache", "list")
@@ -22220,7 +22397,15 @@ class KernelSlubTiny:
 
         # slow path
         kmem_caches = self.parse_kmem_caches_for_initialize()
-        candidate = (-1, -1) # (count, candidate_offset)
+        kmalloc_sizes = []
+        for kmem_cache in kmem_caches:
+            name_addr = read_int_from_memory(kmem_cache - runtime.current_arch.ptrsize)
+            if not is_valid_addr(name_addr):
+                continue
+            match = re.fullmatch(r"kmalloc-(\d+)", read_cstring_from_memory(name_addr))
+            if match:
+                kmalloc_sizes.append((kmem_cache, int(match.group(1))))
+        candidate = (-1, -1, -1) # (flags_count, kmalloc_matches, candidate_offset)
         for candidate_offset in range(runtime.current_arch.ptrsize * 2, 0x70, runtime.current_arch.ptrsize):
             # backward search for `flags`
             if not self.is_valid_flags_distance(candidate_offset):
@@ -22230,11 +22415,18 @@ class KernelSlubTiny:
                 val = read_int_from_memory(kmem_cache - candidate_offset)
                 if val & 0x4000_0000: # __CMPXCHG_DOUBLE
                     count += 1
-            if candidate[0] < count:
-                candidate = (count, candidate_offset)
+            # SLUB_TINY may set this flag in no caches; kmalloc object sizes break the tie.
+            offset_object_size = runtime.current_arch.ptrsize * 2 - candidate_offset + 4
+            matches = sum(read_int32_from_memory(cache + offset_object_size) == size for cache, size in kmalloc_sizes)
+            candidate = max(candidate, (count, matches, candidate_offset))
+
+        # every candidate fails if a kmem_cache cannot be read
+        if candidate[2] == -1:
+            self.kmem_cache_offset_list = None
+            return
 
         # `flags` is not the head of the structure since v6.18, so add it back
-        self.kmem_cache_offset_list = candidate[1] + self.kmem_cache_offset_flags
+        self.kmem_cache_offset_list = candidate[2] + self.kmem_cache_offset_flags
         return
 
     def is_valid_flags_distance(self, distance):
@@ -22258,7 +22450,11 @@ class KernelSlubTiny:
 
     def resolve_kmem_cache_offset_node(self):
         # fast path
-        self.kmem_cache_offset_node = GefUtil.offsetof("kmem_cache", "node")
+        # kmem_cache has `per_node[]` of {barn, node} instead of `node[]` since v7.1
+        if Kernel.version() < "7.1":
+            self.kmem_cache_offset_node = GefUtil.offsetof("kmem_cache", "node")
+        else:
+            self.kmem_cache_offset_node = GefUtil.offsetof("kmem_cache", "per_node[0].node")
         if self.kmem_cache_offset_node is not None:
             return
 
@@ -22267,44 +22463,47 @@ class KernelSlubTiny:
         kmem_caches = self.parse_kmem_caches_for_initialize()
         start_offset = self.kmem_cache_offset_list + runtime.current_arch.ptrsize * 2 # sizeof(kmem_cache.list)
         for candidate_offset in range(start_offset, start_offset + 0x100, runtime.current_arch.ptrsize):
-            # walk from list for heuristic search
-            found = True
-            for kmem_cache in kmem_caches:
-                top = kmem_cache - self.kmem_cache_offset_list
-                maybe_node = read_int_from_memory(top + candidate_offset)
-                if not is_valid_addr(maybe_node):
-                    found = False
-                    break
-                # skip node[0].{list_lock,nr_partial} and check node[0].partial.next
-                if not is_valid_addr(maybe_node + runtime.current_arch.ptrsize * 2):
-                    found = False
-                    break
-                # node[0].partial.next is slab
-                # maybe_slab actually points to &slab.next, not to the beginning of the structure
-                maybe_slab = read_int_from_memory(maybe_node + runtime.current_arch.ptrsize * 2)
-                if not is_valid_addr(maybe_slab):
-                    found = False
-                    break
-                # slab.next (it's actually the list_head)
-                a = read_int_from_memory(maybe_slab)
-                if not is_valid_addr(a):
-                    found = False
-                    break
-                b = read_int_from_memory(maybe_slab + runtime.current_arch.ptrsize)
-                if not is_valid_addr(b):
-                    found = False
-                    break
-                # something is in linklist
-                if a != maybe_node + runtime.current_arch.ptrsize * 2:
-                    # check slab->slab_cache
-                    c = read_int_from_memory(maybe_slab - runtime.current_arch.ptrsize)
-                    if c != top:
+            # skip node[0].{list_lock,nr_partial} and check node[0].partial.next.
+            # list_lock is 0 bytes without CONFIG_SMP (and CONFIG_DEBUG_SPINLOCK), e.g., SPARC32.
+            for offset_partial in (runtime.current_arch.ptrsize * 2, runtime.current_arch.ptrsize):
+                # walk from list for heuristic search
+                found = True
+                for kmem_cache in kmem_caches:
+                    top = kmem_cache - self.kmem_cache_offset_list
+                    maybe_node = read_int_from_memory(top + candidate_offset)
+                    # NULL is readable on s390x (the lowcore)
+                    if not maybe_node or not is_valid_addr(maybe_node):
                         found = False
                         break
+                    if not is_valid_addr(maybe_node + offset_partial):
+                        found = False
+                        break
+                    # node[0].partial.next is slab
+                    # maybe_slab actually points to &slab.next, not to the beginning of the structure
+                    maybe_slab = read_int_from_memory(maybe_node + offset_partial)
+                    if not maybe_slab or not is_valid_addr(maybe_slab):
+                        found = False
+                        break
+                    # slab.next (it's actually the list_head)
+                    a = read_int_from_memory(maybe_slab)
+                    if not a or not is_valid_addr(a):
+                        found = False
+                        break
+                    b = read_int_from_memory(maybe_slab + runtime.current_arch.ptrsize)
+                    if not b or not is_valid_addr(b):
+                        found = False
+                        break
+                    # something is in linklist
+                    if a != maybe_node + offset_partial:
+                        # check slab->slab_cache
+                        c = read_int_from_memory(maybe_slab - runtime.current_arch.ptrsize, safe=True)
+                        if c != top:
+                            found = False
+                            break
 
-            if found:
-                self.kmem_cache_offset_node = candidate_offset
-                return
+                if found:
+                    self.kmem_cache_offset_node = candidate_offset
+                    return
         return
 
     def resolve_kmem_cache_node_offset_partial(self):
@@ -22316,33 +22515,23 @@ class KernelSlubTiny:
         # slow path
         self.kmem_cache_node_offset_partial = None
         kmem_caches = self.parse_kmem_caches_for_initialize()
+        if self.kmem_cache_offset_node is None:
+            return
         node = read_int_from_memory(kmem_caches[0] - self.kmem_cache_offset_list + self.kmem_cache_offset_node)
-        for i in range(2, 16):
+        # list_lock is 0 bytes without CONFIG_SMP, so partial may follow nr_partial at the first word
+        for i in range(1, 16):
             offset_partial = runtime.current_arch.ptrsize * i
             if is_double_link_list(node + offset_partial):
                 self.kmem_cache_node_offset_partial = offset_partial
                 return
         return
 
-    def get_next_kmem_cache(self, addr, point_to_base=True, *, reverse_walk=False):
-        if point_to_base:
-            addr += self.kmem_cache_offset_list
-        if reverse_walk:
-            return read_int_from_memory(addr) - self.kmem_cache_offset_list
-        else:
-            return read_int_from_memory(addr + runtime.current_arch.ptrsize) - self.kmem_cache_offset_list
-
-    def get_name(self, addr):
-        name_addr = read_int_from_memory(addr + self.kmem_cache_offset_name)
-        return read_cstring_from_memory(name_addr)
-
     def page2virt(self, page, kmem_cache, *, skip_page2virt=False):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         if not skip_page2virt:
-            ret = gdb.execute("page2virt {:#x}".format(page["address"]), to_string=True)
-            r = re.search(r"Virt: (\S+)", ret)
-            if r:
-                return int(r.group(1), 16)
+            r = Kernel.page2virt(page["address"])
+            if r is not None:
+                return r
 
         # set up for heuristic search from freelist
         freelist = page["freelist"]
@@ -22426,17 +22615,22 @@ class KernelSlubTiny:
         return freelist
 
     def walk_caches_node_page(self, kmem_cache, *, simple=False, skip_page2virt=False):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         kmem_cache["nodes"] = []
         kmem_cache["node_addresses"] = []
         kmem_cache["node_ids"] = []
         kmem_cache_node_array = kmem_cache["address"] + self.kmem_cache_offset_node
         kversion = Kernel.version()
-        step = runtime.current_arch.ptrsize * (2 if kversion and kversion >= "7.1" else 1)
+        if kversion and kversion >= "7.1":
+            step = runtime.current_arch.ptrsize * 2
+            array = "((struct kmem_cache *)0)->per_node"
+        else:
+            step = runtime.current_arch.ptrsize
+            array = "((struct kmem_cache *)0)->node"
         count_offset = self.kmem_cache_offset_node - (step - runtime.current_arch.ptrsize)
         count = GefUtil.get_kernel_cache_node_count(self, count_offset, step)
         for node_index, current_kmem_cache_node in GefUtil.iter_kernel_node_pointers(
-                kmem_cache_node_array, "((struct kmem_cache *)0)->node", step=step, count=count):
+                kmem_cache_node_array, array, step=step, count=count):
             # node list
             node_page_list = []
             node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_partial
@@ -22453,12 +22647,14 @@ class KernelSlubTiny:
                 if not is_valid_addr(node_page["address"]):
                     node_page_list.append(node_page)
                     break
-                x = read_int_from_memory(node_page["address"] + self.slab_offset_inuse_objects_frozen)
-                node_page["inuse"] = x & 0xffff
-                node_page["objects"] = (x >> 16) & 0x7fff
+                inuse, objects, frozen = self.read_inuse_objects_frozen(
+                    node_page["address"] + self.slab_offset_inuse_objects_frozen,
+                )
+                node_page["inuse"] = inuse
+                node_page["objects"] = objects
                 if node_page["objects"] == 0 or node_page["inuse"] > node_page["objects"]:
                     break # something is wrong
-                node_page["frozen"] = (x >> 31) & 1
+                node_page["frozen"] = frozen
                 node_chunk = read_int_from_memory(node_page["address"] + self.slab_offset_freelist)
                 node_page["freelist"] = self.walk_freelist(node_chunk, kmem_cache, simple=simple)
                 pages_needed = (
@@ -22478,8 +22674,10 @@ class KernelSlubTiny:
 
         return
 
-    def walk_caches(self, target_names, *, names_only=False, reverse_walk=False, simple=False,
-                    skip_page2virt=False, quiet=True):
+    def walk_caches(
+        self, target_names, *, names_only=False, reverse_walk=False, simple=False,
+        skip_page2virt=False, quiet=True
+    ):
         current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
         parsed_caches = [{"name": "slab_caches", "next": current_kmem_cache}]
 
@@ -22523,9 +22721,36 @@ class KernelSlubTiny:
 
         return parsed_caches
 
+    @staticmethod
+    def get_cache_pages(kmem_cache):
+        """Return [page, ...] of the node pages of the parsed `kmem_cache`."""
+        return [page for node_pages in kmem_cache.get("nodes", []) for page in node_pages]
+
+    @staticmethod
+    def get_page_layout(kmem_cache, page):
+        """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "freed" with the next
+        chunk of the freelist, "never-used" or "in-use"."""
+        pagesize = Kernel.slab_page_size()
+        freelist = page["freelist"]
+        end_virt = page["virt_addr"] + page["num_pages"] * pagesize
+        start_addr = page["virt_addr"] + kmem_cache["red_left_pad"]
+        layout = []
+        # like slub-dump, the index starts from the object after the left red zone (always 0 in SLUB_TINY),
+        # and the remainder of a slab is not an object
+        for idx, chunk in enumerate(range(start_addr, end_virt, kmem_cache["size"])):
+            if chunk - kmem_cache["red_left_pad"] + kmem_cache["size"] > end_virt:
+                break
+            if chunk in freelist[:-1]:
+                layout.append((idx, chunk, "freed", freelist[freelist.index(chunk) + 1]))
+            elif page["objects"] <= idx:
+                layout.append((idx, chunk, "never-used", None))
+            else:
+                layout.append((idx, chunk, "in-use", None))
+        return layout
 
 
-class KernelSlab:
+
+class KernelSlab(KernelSlabAllocator):
     """Resolve SLAB layouts and read slab caches and free lists."""
 
     """
@@ -22657,6 +22882,11 @@ class KernelSlab:
             self.meta.append(("err", "Failed to resolve kernel version"))
             return None
 
+        # MIPS, PowerPC and LoongArch resolve the page size from the page tables, which may fail
+        if Kernel.slab_page_size() is None:
+            self.meta.append(("err", "Failed to resolve the page size"))
+            return None
+
         # resolve slab_caches
         self.slab_caches = KernelAddressHeuristicFinder.get_slab_caches()
         if self.slab_caches is None:
@@ -22728,8 +22958,15 @@ class KernelSlab:
         if self.kmem_cache_offset_list is None:
             offset_colour = align_to_ptrsize(self.kmem_cache_offset_gfporder + 8)
             offset_freelist_cache = align_to_ptrsize(offset_colour + runtime.current_arch.ptrsize + 4)
-            offset_freelist_size = offset_freelist_cache + (runtime.current_arch.ptrsize if kversion < "6.1" else 0)
-            offset_ctor = align_to_ptrsize(offset_freelist_size + (8 if kversion < "3.7" else 4))
+            if kversion < "6.1":
+                offset_freelist_size = offset_freelist_cache + runtime.current_arch.ptrsize
+            else:
+                # v6.1~ has no freelist_cache, so freelist_size follows colour_off without the pointer alignment
+                offset_freelist_size = offset_colour + runtime.current_arch.ptrsize + 4
+            if kversion < "3.7":
+                offset_ctor = align_to_ptrsize(offset_freelist_size + 8)
+            else:
+                offset_ctor = align_to_ptrsize(offset_freelist_size + 4)
             self.kmem_cache_offset_list = offset_ctor + runtime.current_arch.ptrsize * 2
         self.meta.append(("info", "offsetof(kmem_cache, list): {:#x}".format(self.kmem_cache_offset_list)))
 
@@ -22787,8 +23024,37 @@ class KernelSlab:
             self.kmem_cache_node_offset_slabs_free,
         )))
 
+        # offsetof(kmem_cache_node, shared)
+        self.resolve_kmem_cache_node_offset_shared()
+        if self.kmem_cache_node_offset_shared is None:
+            # UP has no shared array_cache
+            self.meta.append(("info", "offsetof(kmem_cache_node, shared): Not found"))
+        else:
+            self.meta.append(("info", "offsetof(kmem_cache_node, shared): {:#x}".format(
+                self.kmem_cache_node_offset_shared,
+            )))
+
+            # offsetof(kmem_cache_node, alien)
+            self.kmem_cache_node_offset_alien = self.kmem_cache_node_offset_shared + runtime.current_arch.ptrsize
+            self.meta.append(("info", "offsetof(kmem_cache_node, alien): {:#x}".format(
+                self.kmem_cache_node_offset_alien,
+            )))
+
+            # offsetof(alien_cache, ac)
+            # alien[] points to `struct alien_cache { spinlock_t lock; struct array_cache ac; }` since 3.18,
+            # and to array_cache itself before.
+            if kversion < "3.18":
+                self.alien_cache_offset_ac = 0
+            else:
+                self.alien_cache_offset_ac = GefUtil.offsetof("alien_cache", "ac")
+                if self.alien_cache_offset_ac is None:
+                    # sizeof(spinlock_t) aligned to the pointer, the same as before slabs_partial
+                    self.alien_cache_offset_ac = self.kmem_cache_node_offset_slabs_partial
+                self.meta.append(("info", "offsetof(alien_cache, ac): {:#x}".format(self.alien_cache_offset_ac)))
+
         if kversion < "3.13":
             self.page_offset_next = 0
+            self.page_offset_colouroff = runtime.current_arch.ptrsize * 2
             self.page_offset_s_mem = runtime.current_arch.ptrsize * 3
             self.page_offset_active = runtime.current_arch.ptrsize * 4
             self.page_offset_freelist = self.page_offset_active + 4
@@ -22796,7 +23062,7 @@ class KernelSlab:
             self.array_cache_offset_avail = 0
             self.array_cache_offset_limit = 4
             self.array_cache_offset_entry = 16 + self.resolve_legacy_array_lock_size()
-            for member in ("next", "s_mem", "active", "freelist"):
+            for member in ("next", "colouroff", "s_mem", "active", "freelist"):
                 self.meta.append(("info", "offsetof(slab, {:s}): {:#x}".format(
                     member, getattr(self, "page_offset_" + member),
                 )))
@@ -22890,14 +23156,28 @@ class KernelSlab:
         offset = GefUtil.offsetof("array_cache", "entry")
         if offset is not None:
             return offset - 16
-        for entry in self.parse_kmem_caches_for_initialize()[:8]:
+        # kmem_cache_node (3.7~) starts with list_lock, which is spinlock_t like array_cache.lock
+        if "3.7" <= Kernel.version():
+            return self.kmem_cache_node_offset_slabs_partial
+        # the lock may have the pointers to the static lockdep data in the kernel image (CONFIG_DEBUG_LOCK_ALLOC)
+        image_start, image_end = KernelAddressHeuristicFinderUtil.get_kernel_image_range() or (0, 0)
+        # the newest caches at the head of the list are rarely used, and all their arrays may be empty
+        for entry in self.parse_kmem_caches_for_initialize():
             cache = entry - self.kmem_cache_offset_list
             array = self.get_array_cache_cpu(cache, 0)
             avail = read_int32_from_memory(array, safe=True)
             if not avail:
                 continue
             for offset in range(16, 0x80, runtime.current_arch.ptrsize):
-                if is_valid_addr_addr(array + offset):
+                value = read_int_from_memory(array + offset, safe=True)
+                if value is None:
+                    break
+                # SPINLOCK_MAGIC (CONFIG_DEBUG_SPINLOCK) is a valid address on 32-bit 3G/1G with RAM over about 490MB
+                if value == 0xdead_4ead:
+                    continue
+                if image_start <= value < image_end:
+                    continue
+                if is_valid_addr(value):
                     return offset - 16
         return 0
 
@@ -22912,8 +23192,14 @@ class KernelSlab:
         if base is None or consts.PAGE_OFFSET is None:
             return None
         caches = self.walk_caches(["size-256", "kmalloc-256"], [], simple=True)
-        samples = [(cache["address"], page) for cache in caches[1:] for node in cache["nodes"]
-                   for pages in node.values() for page in pages if "s_mem_base" in page][:8]
+        samples = []
+        for cache in caches[1:]:
+            for node in cache["nodes"]:
+                for pages in node.values():
+                    for page in pages:
+                        if "s_mem_base" in page:
+                            samples.append((cache["address"], page))
+        samples = samples[:8]
         if len(samples) < 2:
             return None
         candidates = set(range(runtime.current_arch.ptrsize * 4, 0x101, runtime.current_arch.ptrsize))
@@ -22922,8 +23208,7 @@ class KernelSlab:
             valid = set()
             for size in candidates:
                 page = base + pfn * size
-                words = [read_int_from_memory(page + offset, safe=True)
-                         for offset in range(0, size, runtime.current_arch.ptrsize)]
+                words = [read_int_from_memory(page + offset, safe=True) for offset in range(0, size, runtime.current_arch.ptrsize)]
                 if cache in words and slab["address"] in words:
                     valid.add(size)
             candidates &= valid
@@ -22942,8 +23227,8 @@ class KernelSlab:
         if page is None:
             return obj
         obj["pages"].append(page)
-        words = [read_int_from_memory(page + offset, safe=True)
-                 for offset in range(0, consts.sizeof_struct_page, runtime.current_arch.ptrsize)]
+        offsets = range(0, consts.sizeof_struct_page, runtime.current_arch.ptrsize)
+        words = [read_int_from_memory(page + offset, safe=True) for offset in offsets]
         caches = self.walk_caches([], [], names_only=True)[1:]
         for cache in caches:
             kmem_cache = cache["address"]
@@ -22955,15 +23240,17 @@ class KernelSlab:
                 if not slab or slab == kmem_cache:
                     continue
                 s_mem = read_int_from_memory(slab + self.page_offset_s_mem, safe=True)
-                colour = read_int_from_memory(slab + runtime.current_arch.ptrsize * 2, safe=True)
+                colour = read_int_from_memory(slab + self.page_offset_colouroff, safe=True)
                 if s_mem is None or colour is None:
                     continue
                 base = s_mem - colour
                 if base & (consts.PAGE_SIZE - 1) or not base <= address < base + (consts.PAGE_SIZE << order):
                     continue
-                obj.update({"kmem_cache": kmem_cache, "base": base, "name": cache["name"],
-                            "object_size": cache["object_size"], "chunk_size": cache["size"],
-                            "num_pages": 1 << order, "object_base": None, "offset": None})
+                obj.update({
+                    "kmem_cache": kmem_cache, "base": base, "name": cache["name"],
+                    "object_size": cache["object_size"], "chunk_size": cache["size"],
+                    "num_pages": 1 << order, "object_base": None, "offset": None
+                })
                 delta = address - s_mem
                 if delta < 0 or delta >= objects * cache["size"]:
                     if delta < 0:
@@ -22983,22 +23270,44 @@ class KernelSlab:
             return None
         return self.walk_caches(list(target_names), list(range(self.ncpus)))[1:]
 
-    @Cache.cache_until_next
-    def parse_kmem_caches_for_initialize(self):
-        # `slab_caches` is a static list head, so it should not be broken.
-        return KernelListHead(self.slab_caches).parse() or []
-
     def iter_slab_pages_for_initialize(self):
         for entry in self.parse_kmem_caches_for_initialize():
             cache = entry - self.kmem_cache_offset_list
             node = read_int_from_memory(cache + self.kmem_cache_offset_node, safe=True)
             if not node:
                 continue
-            for offset in (self.kmem_cache_node_offset_slabs_partial, self.kmem_cache_node_offset_slabs_full,
-                           self.kmem_cache_node_offset_slabs_free):
+            for offset in (
+                self.kmem_cache_node_offset_slabs_partial, self.kmem_cache_node_offset_slabs_full,
+                self.kmem_cache_node_offset_slabs_free
+            ):
                 yield from KernelListHead(node + offset).iter_entries()
 
     def resolve_kmem_cache_offset_node(self):
+
+        def has_node_lists(offset):
+            # node[0] has slabs_partial, slabs_full and slabs_free after list_lock
+            valid = 0
+            for entry in self.parse_kmem_caches_for_initialize()[:8]:
+                cache = entry - self.kmem_cache_offset_list
+                # `nodelists[MAX_NUMNODES]` (~v3.0) and `node[MAX_NUMNODES]` (v3.18~) are in kmem_cache,
+                # while `**node` (v3.1 ~ v3.17) points to the array
+                if Kernel.version() < "3.1" or "3.18" <= Kernel.version():
+                    array = cache + offset
+                else:
+                    array = read_int_from_memory(cache + offset, safe=True)
+                if array:
+                    node = read_int_from_memory(array, safe=True)
+                else:
+                    node = None
+                if not node:
+                    continue
+                for start in range(0, 0x80, runtime.current_arch.ptrsize):
+                    head = node + start
+                    if all(is_double_link_list(head + i * runtime.current_arch.ptrsize * 2) for i in range(3)):
+                        valid += 1
+                        break
+            return valid >= 3
+
         # fast path
         self.kmem_cache_offset_node = GefUtil.offsetof("kmem_cache", "node")
         if self.kmem_cache_offset_node is not None:
@@ -23007,26 +23316,14 @@ class KernelSlab:
         self.kmem_cache_offset_node = GefUtil.offsetof("kmem_cache", "nodelists")
         if self.kmem_cache_offset_node is not None:
             return
+        search_range = range(
+            self.kmem_cache_offset_list + runtime.current_arch.ptrsize * 2,
+            self.kmem_cache_offset_list + 0x100, runtime.current_arch.ptrsize
+        )
         if Kernel.version() < "4.16":
             self.kmem_cache_offset_node = None
-            for offset in range(self.kmem_cache_offset_list + runtime.current_arch.ptrsize * 2,
-                                self.kmem_cache_offset_list + 0x100, runtime.current_arch.ptrsize):
-                valid = 0
-                for entry in self.parse_kmem_caches_for_initialize()[:8]:
-                    cache = entry - self.kmem_cache_offset_list
-                    if Kernel.version() < "3.1":
-                        array = cache + offset
-                    else:
-                        array = read_int_from_memory(cache + offset, safe=True)
-                    if array:
-                        node = read_int_from_memory(array, safe=True)
-                    else:
-                        node = None
-                    if node and any(all(is_double_link_list(node + start + i * runtime.current_arch.ptrsize * 2)
-                                        for i in range(3))
-                                    for start in range(0, 0x80, runtime.current_arch.ptrsize)):
-                        valid += 1
-                if valid >= 3:
+            for offset in search_range:
+                if has_node_lists(offset):
                     self.kmem_cache_offset_node = offset
                     return
             return
@@ -23048,7 +23345,9 @@ class KernelSlab:
                 if user_offset != 0 and user_size == 0:
                     found = False
                     break
-                if object_size < user_size:
+                # the usercopy region is in the object. On 32-bit PPC, a pointer of kobj and kobj.kref (1)
+                # satisfy the check of the size alone.
+                if object_size < user_offset + user_size:
                     found = False
                     break
                 node_addr_ptr = kmem_cache_top + candidate_offset + 4 + 4
@@ -23058,8 +23357,14 @@ class KernelSlab:
                     found = False
                     break
 
-            if found:
+            if found and has_node_lists(align_to_ptrsize(candidate_offset + 4 * 2)):
                 self.kmem_cache_offset_node = align_to_ptrsize(candidate_offset + 4 * 2)
+                return
+
+        # useroffset and usersize do not exist without CONFIG_HARDENED_USERCOPY since v6.2
+        for offset in search_range:
+            if has_node_lists(offset):
+                self.kmem_cache_offset_node = offset
                 return
         return
 
@@ -23106,17 +23411,43 @@ class KernelSlab:
                 return
         return
 
-    def get_next_kmem_cache(self, addr, point_to_base=True, *, reverse_walk=False):
-        if point_to_base:
-            addr += self.kmem_cache_offset_list
-        if reverse_walk:
-            return read_int_from_memory(addr) - self.kmem_cache_offset_list
-        else:
-            return read_int_from_memory(addr + runtime.current_arch.ptrsize) - self.kmem_cache_offset_list
+    def resolve_kmem_cache_node_offset_shared(self):
+        # fast path
+        self.kmem_cache_node_offset_shared = GefUtil.offsetof("kmem_cache_node", "shared")
+        if self.kmem_cache_node_offset_shared is None:
+            self.kmem_cache_node_offset_shared = GefUtil.offsetof("kmem_list3", "shared")
+        if self.kmem_cache_node_offset_shared is not None:
+            return
 
-    def get_name(self, addr):
-        name_addr = read_int_from_memory(addr + self.kmem_cache_offset_name)
-        return read_cstring_from_memory(name_addr)
+        # slow path
+        # `shared` follows free_objects, free_limit and colour_next (and list_lock before 3.7) after slabs_free,
+        # and the counters before free_objects change (num_slabs in 4.9, total_slabs and free_slabs since 4.10).
+        # So search the array_cache that alloc_arraycache() creates with the batchcount 0xbaadf00d.
+        # `shared` is NULL in a cache whose size is over PAGE_SIZE, and in all caches on UP.
+        kversion = Kernel.version()
+        start_offset = self.kmem_cache_node_offset_slabs_free + runtime.current_arch.ptrsize * 2
+        for entry in self.parse_kmem_caches_for_initialize():
+            cache = entry - self.kmem_cache_offset_list
+            # `nodelists[MAX_NUMNODES]` (~v3.0) and `node[MAX_NUMNODES]` (v3.18~) are in kmem_cache,
+            # while `**node` (v3.1 ~ v3.17) points to the array
+            if kversion < "3.1" or "3.18" <= kversion:
+                array = cache + self.kmem_cache_offset_node
+            else:
+                array = read_int_from_memory(cache + self.kmem_cache_offset_node, safe=True)
+            if not array:
+                continue
+            node = read_int_from_memory(array, safe=True)
+            if not node or not is_valid_addr(node):
+                continue
+            for offset in range(start_offset, start_offset + 0x80, runtime.current_arch.ptrsize):
+                shared = read_int_from_memory(node + offset, safe=True)
+                if not shared or not is_valid_addr(shared):
+                    continue
+                # array_cache.batchcount
+                if read_int32_from_memory(shared + 4 * 2, safe=True) == 0xbaad_f00d:
+                    self.kmem_cache_node_offset_shared = offset
+                    return
+        return
 
     def get_array_cache_cpu(self, addr, cpu):
         kversion = Kernel.version()
@@ -23127,20 +23458,29 @@ class KernelSlab:
         else:
             return read_int_from_memory(addr + self.kmem_cache_offset_array + runtime.current_arch.ptrsize * cpu)
 
-    def walk_array_cache(self, array_cache, cpu, kmem_cache, *, simple=False):
-        if simple:
-            return []
+    def walk_array_cache(self, array_cache, *, simple=False):
+        """Return {"address", "avail", "limit", "freelist"} of the array_cache, or {} if it is unavailable."""
+        # NULL is readable on s390x (the lowcore)
+        if not array_cache or not is_valid_addr(array_cache):
+            return {}
 
-        freelist = []
+        parsed = {}
+        parsed["address"] = array_cache
+        parsed["avail"] = read_int32_from_memory(array_cache + self.array_cache_offset_avail)
+        parsed["limit"] = read_int32_from_memory(array_cache + self.array_cache_offset_limit)
+        parsed["freelist"] = []
+        if simple:
+            return parsed
+
         entry = array_cache + self.array_cache_offset_entry
-        end = entry + kmem_cache["array_cache"][cpu]["avail"] * runtime.current_arch.ptrsize
+        end = entry + parsed["avail"] * runtime.current_arch.ptrsize
         for current in range(entry, end, runtime.current_arch.ptrsize):
             chunk = read_int_from_memory(current)
-            freelist.append(chunk)
-        return freelist
+            parsed["freelist"].append(chunk)
+        return parsed
 
-    def walk_node_list(self, node_page_head, current_node_page, kmem_cache, *, simple=False):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+    def walk_node_list(self, node_page_head, current_node_page, kmem_cache, *, simple=False, skip_page2virt=False):
+        pagesize = Kernel.slab_page_size()
         kversion = Kernel.version()
         node_page_list = []
         seen = set() # avoid infinity loop
@@ -23154,7 +23494,27 @@ class KernelSlab:
                 node_page_list.append(node_page)
                 break
             node_page["s_mem"] = read_int_from_memory(node_page["address"] + self.page_offset_s_mem)
-            node_page["s_mem_base"] = node_page["s_mem"] & -pagesize
+            # The colour may be over a page in a slab of 2 or more pages, so the base is not `s_mem & -pagesize`.
+            if kversion < "3.13":
+                # `colouroff` of struct slab includes struct slab and kmem_bufctl_t[] if they are on the slab
+                colouroff = read_int_from_memory(node_page["address"] + self.page_offset_colouroff)
+                node_page["s_mem_base"] = node_page["s_mem"] - colouroff
+                node_page["freelist_addr"] = node_page["address"]
+            else:
+                if skip_page2virt:
+                    virt = None
+                else:
+                    virt = Kernel.page2virt(node_page["address"])
+                if virt is None:
+                    # page2virt itself uses the slabs of kmalloc-256, whose colour is in the first page
+                    virt = node_page["s_mem"] & -pagesize
+                node_page["s_mem_base"] = virt
+                node_page["freelist_addr"] = read_int_from_memory(node_page["address"] + self.page_offset_freelist)
+            # the management before the objects (~4.5) is not the colour
+            if node_page["s_mem_base"] <= node_page["freelist_addr"] < node_page["s_mem"]:
+                node_page["colour_off"] = node_page["freelist_addr"] - node_page["s_mem_base"]
+            else:
+                node_page["colour_off"] = node_page["s_mem"] - node_page["s_mem_base"]
 
             if not simple and kversion < "3.13":
                 freelist = []
@@ -23168,7 +23528,7 @@ class KernelSlab:
                 node_page["freelist"] = freelist
 
             if not simple and "3.13" <= kversion:
-                freelist_addr = read_int_from_memory(node_page["address"] + self.page_offset_freelist)
+                freelist_addr = node_page["freelist_addr"]
                 if is_valid_addr(freelist_addr):
                     active = read_int32_from_memory(node_page["address"] + self.page_offset_active)
                     if "3.15" <= kversion:
@@ -23184,7 +23544,9 @@ class KernelSlab:
             current_node_page = read_int_from_memory(node_page["address"] + self.page_offset_next)
         return node_page_list
 
-    def walk_caches(self, target_names, cpus, *, names_only=False, reverse_walk=False, simple=False, quiet=True):
+    def walk_caches(
+        self, target_names, cpus, *, names_only=False, reverse_walk=False, simple=False, quiet=True, skip_page2virt=False,
+    ):
         kversion = Kernel.version()
         current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
         parsed_caches = [{"name": "slab_caches", "next": current_kmem_cache}]
@@ -23217,7 +23579,7 @@ class KernelSlab:
                     pass
                 if index_type is not None:
                     kmem_cache["freelist_idx_size"] = int(index_type.sizeof)
-                elif KernelAddressHeuristicFinder.consts().PAGE_SIZE >> 8 <= min_size:
+                elif Kernel.slab_page_size() >> 8 <= min_size:
                     kmem_cache["freelist_idx_size"] = 1
                 else:
                     kmem_cache["freelist_idx_size"] = 2
@@ -23242,14 +23604,9 @@ class KernelSlab:
             kmem_cache["array_cache"] = {}
             kmem_cache["array_cache"]["freelist_all"] = []
             for cpu in cpus:
-                kmem_cache["array_cache"][cpu] = {}
-                if not is_valid_addr(self.get_array_cache_cpu(kmem_cache["address"], cpu)):
-                    continue
-                kmem_cache["array_cache"][cpu]["address"] = array_cache = self.get_array_cache_cpu(kmem_cache["address"], cpu)
-                kmem_cache["array_cache"][cpu]["avail"] = read_int32_from_memory(array_cache + self.array_cache_offset_avail)
-                kmem_cache["array_cache"][cpu]["limit"] = read_int32_from_memory(array_cache + self.array_cache_offset_limit)
-                kmem_cache["array_cache"][cpu]["freelist"] = self.walk_array_cache(array_cache, cpu, kmem_cache, simple=simple)
-                kmem_cache["array_cache"]["freelist_all"].extend(kmem_cache["array_cache"][cpu]["freelist"])
+                array_cache = self.get_array_cache_cpu(kmem_cache["address"], cpu)
+                kmem_cache["array_cache"][cpu] = self.walk_array_cache(array_cache, simple=simple)
+                kmem_cache["array_cache"]["freelist_all"].extend(kmem_cache["array_cache"][cpu].get("freelist", []))
 
             # parse node
             kmem_cache["nodes"] = []
@@ -23277,28 +23634,98 @@ class KernelSlab:
                 if is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
                     slabs_list["slabs_partial"] = self.walk_node_list(
-                        node_page_head, current_node_page, kmem_cache, simple=simple,
+                        node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
                     )
 
                 node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_slabs_full
                 if is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
-                    slabs_list["slabs_full"] = self.walk_node_list(node_page_head, current_node_page, kmem_cache, simple=simple)
+                    slabs_list["slabs_full"] = self.walk_node_list(
+                        node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
+                    )
 
                 node_page_head = current_kmem_cache_node + self.kmem_cache_node_offset_slabs_free
                 if is_valid_addr(node_page_head):
                     current_node_page = read_int_from_memory(node_page_head)
-                    slabs_list["slabs_free"] = self.walk_node_list(node_page_head, current_node_page, kmem_cache, simple=simple)
+                    slabs_list["slabs_free"] = self.walk_node_list(
+                        node_page_head, current_node_page, kmem_cache, simple=simple, skip_page2virt=skip_page2virt,
+                    )
 
                 kmem_cache["node_ids"].append(node_index)
                 kmem_cache["node_addresses"].append(current_kmem_cache_node)
                 kmem_cache["nodes"].append(slabs_list)
 
+            # parse the shared array_cache and the alien array_caches of each node.
+            # A free object in them is not in the freelist of the slab, like one in the array_cache of a cpu.
+            if self.kmem_cache_node_offset_shared is not None:
+                kmem_cache["shared"] = []
+                kmem_cache["alien"] = []
+                for node_addr in kmem_cache["node_addresses"]:
+                    shared = read_int_from_memory(node_addr + self.kmem_cache_node_offset_shared, safe=True)
+                    kmem_cache["shared"].append(self.walk_array_cache(shared, simple=simple))
+                    kmem_cache["array_cache"]["freelist_all"].extend(kmem_cache["shared"][-1].get("freelist", []))
+
+                    # alien[] is indexed by the node id (NUMA only), and it is NULL for the node itself
+                    aliens = {}
+                    alien = read_int_from_memory(node_addr + self.kmem_cache_node_offset_alien, safe=True)
+                    if alien and is_valid_addr(alien):
+                        for node_id in kmem_cache["node_ids"]:
+                            alien_cache = read_int_from_memory(alien + runtime.current_arch.ptrsize * node_id, safe=True)
+                            if not alien_cache:
+                                continue
+                            parsed_alien = self.walk_array_cache(alien_cache + self.alien_cache_offset_ac, simple=simple)
+                            if parsed_alien:
+                                aliens[node_id] = parsed_alien
+                                kmem_cache["array_cache"]["freelist_all"].extend(parsed_alien["freelist"])
+                    kmem_cache["alien"].append(aliens)
+
         return parsed_caches
 
+    @staticmethod
+    def get_cache_pages(kmem_cache):
+        """Return [page, ...] of slabs_partial, slabs_full and slabs_free of each node of the parsed `kmem_cache`."""
+        return [page for slabs in kmem_cache.get("nodes", []) for pages in slabs.values() for page in pages]
+
+    @staticmethod
+    def get_page_layout(kmem_cache, page):
+        """Return [(index, chunk, state, next), ...] of the objects in `page`. The state is "freed" with the next
+        index of the freelist (None at the end), "array_cache" or "in-use".
+        The colour ("never-used") and the management on the slab are the entries whose index is None."""
+        pagesize = Kernel.slab_page_size()
+        freelist = page["freelist"]
+        end_virt = page["s_mem_base"] + kmem_cache["pagesperslab"] * pagesize
+        objects_end = page["s_mem"] + kmem_cache["objperslab"] * kmem_cache["size"]
+        if Kernel.version() < "3.13":
+            management = "struct slab + freelist"
+        else:
+            management = "freelist"
+        layout = []
+        if page["colour_off"]:
+            layout.append((None, page["s_mem_base"], "never-used", None))
+        # struct slab and kmem_bufctl_t[] (~3.12) or freelist_idx_t[] (~4.5) on the slab are before the objects
+        if page["s_mem_base"] + page["colour_off"] < page["s_mem"]:
+            layout.append((None, page["s_mem_base"] + page["colour_off"], management, None))
+        # the remainder of the slab after the last object is not an object
+        for idx in range(kmem_cache["objperslab"]):
+            chunk = page["s_mem"] + idx * kmem_cache["size"]
+            if idx in freelist:
+                next_idx = freelist.index(idx) + 1
+                if next_idx == len(freelist):
+                    layout.append((idx, chunk, "freed", None))
+                else:
+                    layout.append((idx, chunk, "freed", freelist[next_idx]))
+            elif "array_cache" in kmem_cache and chunk in kmem_cache["array_cache"]["freelist_all"]:
+                layout.append((idx, chunk, "array_cache", None))
+            else:
+                layout.append((idx, chunk, "in-use", None))
+        # freelist_idx_t[] on the slab is at the end of it since 4.6 (OBJFREELIST_SLAB uses a free object instead)
+        if objects_end <= page["freelist_addr"] < end_virt:
+            layout.append((None, page["freelist_addr"], management, None))
+        return layout
 
 
-class KernelSlob:
+
+class KernelSlob(KernelSlabAllocator):
     """Resolve SLOB layouts and read slab caches and free lists."""
 
     """
@@ -23363,6 +23790,11 @@ class KernelSlob:
             self.meta.append(("err", "Failed to resolve kernel version"))
             return None
 
+        # MIPS, PowerPC and LoongArch resolve the page size from the page tables, which may fail
+        if Kernel.slab_page_size() is None:
+            self.meta.append(("err", "Failed to resolve the page size"))
+            return None
+
         # resolve slab_caches
         self.slab_caches = KernelAddressHeuristicFinder.get_slab_caches()
         if self.slab_caches is None:
@@ -23374,7 +23806,10 @@ class KernelSlob:
         # resolve global freelists
         free_lists = {name: Ksym.get_addr("free_slob_" + name) for name in ("large", "medium", "small")}
         if not all(free_lists.values()):
-            free_lists = self.resolve_free_slob_lists() or free_lists
+            if is_x86() or is_arm() or is_riscv():
+                free_lists = self.resolve_free_slob_lists() or free_lists
+            else:
+                free_lists = self.resolve_free_slob_lists_from_code() or free_lists
         self.free_slob_large = free_lists["large"]
         if self.free_slob_large is None:
             self.meta.append(("err", "Failed to resolve `free_slob_large`"))
@@ -23397,7 +23832,10 @@ class KernelSlob:
             self.meta.append(("info", "free_slob_small: {:#x}".format(self.free_slob_small)))
 
         # offsetof(kmem_cache, list)
-        if kversion < "4.16":
+        if kversion < "4.15" and is_64bit():
+            # `flags` is `unsigned long` before slab_flags_t (v4.15~), so it is 8 bytes after the padding
+            self.kmem_cache_offset_list = runtime.current_arch.ptrsize * 3 + 4 * 4 + 8
+        elif kversion < "4.16":
             self.kmem_cache_offset_list = runtime.current_arch.ptrsize * 3 + 4 * 4
         else:
             self.kmem_cache_offset_list = runtime.current_arch.ptrsize * 3 + 4 * 6
@@ -23416,13 +23854,16 @@ class KernelSlob:
         self.meta.append(("info", "offsetof(kmem_cache, size): {:#x}".format(self.kmem_cache_offset_size)))
 
         # offsetof(kmem_cache, flags)
-        self.kmem_cache_offset_flags = 4 * 3
+        if kversion < "4.15" and is_64bit():
+            self.kmem_cache_offset_flags = 4 * 4
+        else:
+            self.kmem_cache_offset_flags = 4 * 3
         self.meta.append(("info", "offsetof(kmem_cache, flags): {:#x}".format(self.kmem_cache_offset_flags)))
 
         page_offset_union = runtime.current_arch.ptrsize
         if "4.18" <= kversion < "5.17":
-            entries = (entry for head in (self.free_slob_large, self.free_slob_medium, self.free_slob_small)
-                       for entry in KernelListHead(head).iter_entries())
+            heads = (self.free_slob_large, self.free_slob_medium, self.free_slob_small)
+            entries = (entry for head in heads for entry in KernelListHead(head).iter_entries())
             page_offset_union = GefUtil.resolve_page_slab_list_offset(entries)
 
         # offsetof(page, next) / offsetof(slab, next)
@@ -23454,6 +23895,13 @@ class KernelSlob:
             self.page_offset_units = runtime.current_arch.ptrsize * 5
         self.meta.append(("info", "offsetof({:s}, units): {:#x}".format(Kernel.slab_page_str(), self.page_offset_units)))
 
+        # sizeof(slob_t), whose slobidx_t is s16 if PAGE_SIZE <= 32767 * 2, otherwise s32
+        if Kernel.slab_page_size() <= 32767 * 2:
+            self.sizeof_slob_t = 2
+        else:
+            self.sizeof_slob_t = 4
+        self.meta.append(("info", "sizeof(slob_t): {:#x}".format(self.sizeof_slob_t)))
+
         return True
 
     @ModuleLoader.load_capstone
@@ -23467,20 +23915,25 @@ class KernelSlob:
             arguments = ("$rdi", "$rsi", "$rdx", "$rcx")
         elif is_x86_32():
             arguments = ("$eax", "$edx", "$ecx")
-        elif is_arm32():
-            arguments = ("$r0", "$r1", "$r2", "$r3")
         elif is_arm64():
             arguments = ("$x0", "$x1", "$x2", "$x3")
+        elif is_arm32():
+            arguments = ("$r0", "$r1", "$r2", "$r3")
+        elif is_riscv():
+            arguments = ("$a0", "$a1", "$a2", "$a3")
         else:
             return None
 
         def read_head(emu, access, address, length, value, user_data):
             emulator, selected = user_data
             address = emulator.from_emu(address)
-            if (KernelAddressHeuristicFinderUtil.is_in_kernel_image(address)
-                    and is_double_link_list(address)):
+            if (
+                KernelAddressHeuristicFinderUtil.is_in_kernel_image(address)
+                and is_double_link_list(address)
+            ):
                 selected.append(address)
                 emu.emu_stop()
+            return
 
         free_lists = {}
         for name, size in (("small", 0x80), ("medium", 0x200), ("large", 0x800)):
@@ -23513,6 +23966,136 @@ class KernelSlob:
             return None
         return free_lists
 
+    def resolve_free_slob_lists_from_code(self):
+        from gef.commands.debugging.context import ContextCodeCommand
+
+        """Resolve the free lists from `slob_free` (and `slob_alloc` unless it is inlined), which chooses
+        free_slob_small if `size < 256`, free_slob_medium if `size < 1024`, or free_slob_large.
+        The three list heads are adjacent and medium is the middle, but which end is small depends on the compiler.
+        So follow both sides of the branch after the compare with 256 (or 1024) up to the next branch.
+        If one side builds medium, the other side builds small (or large)."""
+        if is_mips():
+            gen = KernelAddressHeuristicFinderUtil.mips_lui_use
+        elif is_ppc():
+            gen = functools.partial(KernelAddressHeuristicFinderUtil.ppc_addis_use, follow_addi=True)
+        elif is_s390x():
+            gen = KernelAddressHeuristicFinderUtil.s390x_larl_use
+        elif is_loongarch64():
+            gen = functools.partial(KernelAddressHeuristicFinderUtil.loongarch_pcalau12i_use, follow_addi=True)
+        elif is_sparc32():
+            gen = KernelAddressHeuristicFinderUtil.sparc32_sethi_use
+        else:
+            return None
+
+        def slots(insn):
+            """Return the numbers of the delay slots run when the branch is taken and when not."""
+            if is_mips():
+                # a compact branch of R6 has no delay slot
+                if insn.mnemonic.endswith("c"):
+                    return 0, 0
+                return 1, 1
+            elif is_sparc32():
+                # an annulled branch runs the delay slot only if taken
+                if ",a" in insn.mnemonic:
+                    return 1, 0
+                return 1, 1
+            return 0, 0
+
+        def walk(i, path):
+            """Return the addresses built on the path from insns[i], following the direct jumps."""
+            # a side of the branch is a few instructions
+            for _ in range(32):
+                if i is None or i >= len(insns):
+                    break
+                insn = insns[i]
+                path.append(lines[i])
+                if not insn.is_branch:
+                    i += 1
+                    continue
+                # stop at a conditional branch, a call or a return
+                if runtime.current_arch.is_conditional_branch(insn):
+                    break
+                if not runtime.current_arch.is_jump(insn):
+                    break
+                _, fall_slots = slots(insn)
+                path.extend(lines[i + 1:i + 1 + fall_slots])
+                i = index.get(ContextCodeCommand.get_branch_addr(insn))
+            return list(gen("\n".join(path)))
+
+        found = set()
+        for addr in Ksym.get_addrs("slob_free", match="split") + Ksym.get_addrs("slob_alloc", match="split"):
+            end = Ksym.get_next_addr(addr)
+            if end is None:
+                continue
+            insns = list(Disasm.gdb_disassemble(addr, end_pc=end - 1) or [])
+            lines = ["{:#x}: {:s} {:s}".format(x.address, x.mnemonic, ", ".join(x.operands)) for x in insns]
+            index = {x.address: i for i, x in enumerate(insns)}
+            candidates = set(gen("\n".join(lines)))
+            branches = []
+            for i, insn in enumerate(insns):
+                # `size < 256` or `size <= 255` (SLOB_BREAK1), and `size < 1024` or `size <= 1023` (SLOB_BREAK2).
+                # The target of a branch is not an immediate to compare.
+                if insn.is_branch:
+                    ops = ", ".join(insn.operands[:-1])
+                else:
+                    ops = ", ".join(insn.operands)
+                m = re.search(r"(?:^|[\s,])(255|256|1023|1024|0xff|0x100|0x3ff|0x400)(?:$|[\s,])", ops)
+                if not m:
+                    continue
+                # the branch after the compare. A compare and branch of s390x has the immediate itself.
+                # clang chooses them without a branch (`movn`, `isel`, `locgr`), which is not supported.
+                j = None
+                for k in range(i, min(i + 5, len(insns))):
+                    if runtime.current_arch.is_conditional_branch(insns[k]):
+                        j = k
+                        break
+                if j is None:
+                    continue
+                taken_slots, fall_slots = slots(insns[j])
+                target = index.get(ContextCodeCommand.get_branch_addr(insns[j]))
+                # what runs between the compare and the branch is on both sides
+                sides = (
+                    walk(target, lines[i:j] + lines[j + 1:j + 1 + taken_slots]),
+                    walk(j + 1 + taken_slots, lines[i:j] + lines[j + 1:j + 1 + fall_slots]),
+                )
+                # a list head may be built only on a side, such as by `lui` in the delay slot of the branch
+                candidates.update(sides[0] + sides[1])
+                branches.append((int(m.group(1), 0) < 0x200, sides))
+
+            heads = set()
+            for v in candidates:
+                if KernelAddressHeuristicFinderUtil.is_in_kernel_image(v) and is_double_link_list(v):
+                    heads.add(v)
+            heads = sorted(heads)
+            if len(heads) != 3:
+                continue
+            # the three are adjacent
+            size = runtime.current_arch.ptrsize * 2 # sizeof(struct list_head)
+            if heads[1] - heads[0] != size or heads[2] - heads[1] != size:
+                continue
+
+            for is_small, sides in branches:
+                taken = [v for v in sides[0] if v in heads]
+                fall = [v for v in sides[1] if v in heads]
+                # the side of `size >= 256` can build medium, and then the other side builds small.
+                # The side of `size < 1024` can build medium, and then the other side builds large.
+                # The last one built counts. PowerPC builds one before the branch and the other after it, and
+                # PowerPC and LoongArch build the others from the first one (the section anchor).
+                for one, other in ((taken, fall), (fall, taken)):
+                    if not one or one[-1] == heads[1]:
+                        continue
+                    if heads[1] not in other or other[-1] == one[-1]:
+                        continue
+                    if is_small:
+                        small = one[-1]
+                    else:
+                        small = heads[0] + heads[2] - one[-1]
+                    found.add((small, heads[1], heads[0] + heads[2] - small))
+        if len(found) != 1:
+            return None
+        small, medium, large = found.pop()
+        return {"small": small, "medium": medium, "large": large}
+
     def get_kmem_caches(self, target_names=()):
         """Return the parsed caches, or None if initialization fails."""
         if not self.initialize():
@@ -23520,27 +24103,12 @@ class KernelSlob:
         parsed_caches, _ = self.walk_caches(list(target_names), names_only=True)
         return parsed_caches[1:]
 
-    def get_next_kmem_cache(self, addr, point_to_base=True, *, reverse_walk=False):
-        if point_to_base:
-            addr += self.kmem_cache_offset_list
-        if reverse_walk:
-            return read_int_from_memory(addr) - self.kmem_cache_offset_list
-        else:
-            return read_int_from_memory(addr + runtime.current_arch.ptrsize) - self.kmem_cache_offset_list
-
-    def get_name(self, addr):
-        name_addr = read_int_from_memory(addr + self.kmem_cache_offset_name)
-        return read_cstring_from_memory(name_addr)
-
     def walk_freelist(self, head, page, *, simple=False):
         if simple:
             return []
 
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
-        if pagesize <= 32767:
-            unit = 2
-        else:
-            unit = 4
+        pagesize = Kernel.slab_page_size()
+        unit = self.sizeof_slob_t
         if unit == 2:
             read_index = read_int16_from_memory
         else:
@@ -23573,7 +24141,7 @@ class KernelSlob:
         return freelist
 
     def walk_page_freelist(self, head, *, simple=False):
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         seen = {head}
         page_freelist = []
         current = read_int_from_memory(head)
@@ -23581,7 +24149,11 @@ class KernelSlob:
             seen.add(current)
             page = {}
             page["address"] = current - self.page_offset_next
-            page["units"] = read_int32_from_memory(page["address"] + self.page_offset_units)
+            if Kernel.version() < "5.17":
+                page["units"] = read_int32_from_memory(page["address"] + self.page_offset_units)
+            else:
+                # `long units` of struct slab
+                page["units"] = read_int_from_memory(page["address"] + self.page_offset_units)
             freelist_head = read_int_from_memory(page["address"] + self.page_offset_freelist)
             page["virt_addr"] = freelist_head & -pagesize
             page["num_pages"] = 1
@@ -23593,8 +24165,10 @@ class KernelSlob:
             warn("Corrupted SLOB page list (Loop detected at {:#x})".format(current - self.page_offset_next))
         return page_freelist
 
-    def walk_caches(self, target_names, *, names_only=False, reverse_walk=False, simple=False,
-                    large=True, medium=True, small=True):
+    def walk_caches(
+        self, target_names, *, names_only=False, reverse_walk=False, simple=False,
+        large=True, medium=True, small=True
+    ):
         current_kmem_cache = self.get_next_kmem_cache(self.slab_caches, point_to_base=False, reverse_walk=reverse_walk)
         parsed_caches = [{"name": "slab_caches", "next": current_kmem_cache}]
 
@@ -23637,6 +24211,586 @@ class KernelSlob:
             parsed_freelist["small"] = self.walk_page_freelist(self.free_slob_small, simple=simple)
 
         return parsed_caches, parsed_freelist
+
+class KernelSlabContains:
+    """Resolve the slab object containing a kernel virtual address."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.slab_virtual_enabled = False
+        return
+
+    @Cache.cache_this_session(cache_None=False)
+    def initialize(self, allocator):
+        if allocator == "SLAB":
+            resolver = Kernel.slab()
+        elif allocator == "SLUB_TINY":
+            resolver = Kernel.slub_tiny()
+        else:
+            resolver = Kernel.slub()
+        if not resolver.initialize():
+            return None
+        if allocator == "SLAB" and Kernel.version() < "3.13":
+            return True
+
+        if allocator == "SLUB_TINY":
+            prefix = "slab"
+        else:
+            prefix = "page"
+        self.page_offset_slab_cache = getattr(resolver, prefix + "_offset_slab_cache")
+        self.page_offset_next = getattr(resolver, prefix + "_offset_next")
+        self.kmem_cache_offset_name = resolver.kmem_cache_offset_name
+        self.kmem_cache_offset_size = resolver.kmem_cache_offset_size
+        self.kmem_cache_offset_object_size = resolver.kmem_cache_offset_object_size
+        self.slab_virtual_enabled = allocator == "SLUB" and resolver.slab_virtual_enabled
+        if self.slab_virtual_enabled:
+            self.kmem_cache_offset_freed_slabs_min = resolver.kmem_cache_offset_freed_slabs_min
+        if allocator == "SLAB":
+            self.page_offset_s_mem = resolver.page_offset_s_mem
+            self.kmem_cache_offset_gfporder = resolver.kmem_cache_offset_gfporder
+            self.kmem_cache_offset_num = resolver.kmem_cache_offset_num
+        else:
+            self.kmem_cache_offset_red_left_pad = resolver.kmem_cache_offset_red_left_pad
+            self.page_offset_inuse_objects_frozen = getattr(resolver, prefix + "_offset_inuse_objects_frozen")
+            self.resolve_kfence()
+        return True
+
+    def resolve_kfence(self):
+        """Resolve the pool and the metadata of KFENCE (v5.12~). It needs CONFIG_KALLSYMS_ALL=y."""
+        self.kfence_pool = None
+
+        """
+        struct kfence_metadata {
+            struct list_head list;
+            struct rcu_head rcu_head;
+            raw_spinlock_t lock;
+            enum kfence_object_state state;
+            unsigned long addr;
+            size_t size;
+            struct kmem_cache *cache;
+            ...
+        };
+        """
+
+        pool_ptr = Ksym.get_addr("__kfence_pool")
+        metadata = Ksym.get_addr("kfence_metadata")
+        if not pool_ptr or not metadata:
+            return
+        # NULL if KFENCE is disabled (e.g., kfence.sample_interval=0)
+        pool = read_int_from_memory(pool_ptr, safe=True)
+        if not pool:
+            return
+        # the static array became a pointer to the array allocated with the pool in 6.6
+        if "6.6" <= Kernel.version():
+            metadata = read_int_from_memory(metadata, safe=True)
+            if not metadata:
+                return
+        configs = Kernel.config().get_configs() or {}
+
+        # fast path
+        offset_addr = GefUtil.offsetof("kfence_metadata", "addr")
+        sizeof_metadata = GefUtil.sizeof("kfence_metadata")
+
+        # slow path
+        # ALIGN_DOWN(kfence_metadata[i].addr, PAGE_SIZE) is always the page of the object i,
+        # which is __kfence_pool + PAGE_SIZE * 2 * (i + 1). So search `addr` and the next metadata.
+        if offset_addr is None or sizeof_metadata is None:
+            pagesize = Kernel.slab_page_size()
+            data = read_memory(metadata, 0x2000, safe=True)
+            if data is None:
+                return
+            pages = [x & -pagesize for x in slice_unpack(data, runtime.current_arch.ptrsize)]
+            offset_addr = None
+            for i in range(0x100 // runtime.current_arch.ptrsize):
+                if pages[i] != pool + pagesize * 2:
+                    continue
+                for stride in range(1, (len(pages) - i) // 3):
+                    if pages[i + stride] == pool + pagesize * 4 and pages[i + stride * 2] == pool + pagesize * 6:
+                        offset_addr = runtime.current_arch.ptrsize * i
+                        sizeof_metadata = runtime.current_arch.ptrsize * stride
+                        break
+                if offset_addr is not None:
+                    break
+            if offset_addr is None:
+                return
+
+        self.kfence_pool = pool
+        self.kfence_num_objects = int(configs.get("CONFIG_KFENCE_NUM_OBJECTS", "255"))
+        self.kfence_metadata = metadata
+        self.kfence_metadata_offset_addr = offset_addr
+        self.sizeof_kfence_metadata = sizeof_metadata
+        return
+
+    def virt2page_wrapper(self, vaddr):
+        if self.slab_virtual_enabled:
+            kslabv = Kernel.slab_virtual()
+            if not kslabv.initialize():
+                return None
+            slab, _ = kslabv.virt_to_slab(vaddr)
+            return slab
+        return Kernel.virt2page(vaddr)
+
+    @staticmethod
+    def is_freed(object_base, slab_cache_name, cache_addr=None):
+        """Return True if `object_base` is in a freelist of the cache, or None if the cache cannot be parsed."""
+        if is_kgdb() and cache_addr is not None and Kernel.get_slab_type() == "SLUB":
+            allocator = "SLUB"
+            resolver = Kernel.slub()
+            if not resolver.initialize():
+                return None
+            kmem_caches = resolver.walk_caches([], list(range(resolver.ncpus)), target_cache=cache_addr)[1:]
+        else:
+            allocator, kmem_caches = Kernel.get_slab_caches([slab_cache_name])
+        if not kmem_caches:
+            return None
+        kmem_cache = kmem_caches[0]
+        freed_addresses = []
+        if allocator == "SLUB":
+            for page, freelist_fastpath in KernelSlub.get_cache_pages(kmem_cache):
+                freed_addresses += freelist_fastpath + page.get("freelist", [])
+            freed_addresses += KernelSlub.get_sheaf_objects(kmem_cache)
+        elif allocator == "SLUB_TINY":
+            for page in KernelSlubTiny.get_cache_pages(kmem_cache):
+                freed_addresses += page.get("freelist", [])
+        elif allocator == "SLAB":
+            freed_addresses += kmem_cache["array_cache"]["freelist_all"]
+            for page in KernelSlab.get_cache_pages(kmem_cache):
+                freed_addresses += [page["s_mem"] + kmem_cache["size"] * idx for idx in page.get("freelist", [])]
+        return object_base in freed_addresses
+
+    def get_slab_object(self, address):
+        """Return the dict of the slab object that contains `address`.
+        `error` is set if it is not resolved, and the other members are set as far as they are resolved."""
+        pagesize = Kernel.slab_page_size()
+        allocator = Kernel.get_slab_type()
+        if allocator == "SLAB" and Kernel.version() < "3.13":
+            return Kernel.slab().get_legacy_slab_object(address)
+        obj = {"pages": [], "error": None}
+        if not self.initialize(allocator):
+            obj["error"] = "Failed to initialize"
+            return obj
+
+        kversion = Kernel.version()
+        current = address & -pagesize
+        try:
+            while True:
+                page = self.virt2page_wrapper(current)
+                if page is None:
+                    obj["error"] = "Invalid address"
+                    return obj
+
+                obj["pages"].append(page)
+
+                # ~v4.3: a tail page has PG_tail (or PG_compound with PG_reclaim) and `first_page`,
+                # which is in the union with slab_cache, instead of the bit 0 of compound_head
+                if kversion < "4.4":
+                    if KernelPage.get_head_page(page) != page:
+                        current -= pagesize
+                        continue
+
+                page_next = read_int_from_memory(page + self.page_offset_next)
+                if page_next & 1:
+                    current -= pagesize
+                    continue
+
+                kmem_cache = read_int_from_memory(page + self.page_offset_slab_cache)
+                if kmem_cache == 0:
+                    obj["error"] = "This address is not managed by slab (kmem_cache=0)"
+                    return obj
+
+                if (kmem_cache & -pagesize) == 0xdead_0000_0000_0000:
+                    current -= pagesize
+                    continue
+
+                # slab_cache is in the union with compound_head since v6.2. Before that, it is in the union with
+                # `mapping`, which is odd in an anonymous page.
+                if "6.2" <= kversion and kmem_cache & 1:
+                    current -= pagesize
+                    continue
+
+                # the head page is a slab page (PG_slab ~v6.9, the page type v6.10~)
+                if not self.slab_virtual_enabled:
+                    if kversion < "6.10":
+                        is_slab = KernelPage.has_flag(read_int_from_memory(page), "PG_slab")
+                    else:
+                        page_type = read_int32_from_memory(page + KernelPage.get_page_layout()["mapcount"])
+                        is_slab = "slab" in KernelPage.get_pagetype_str(page_type)
+                    if not is_slab:
+                        obj["error"] = "This address is not managed by slab (not a slab page)"
+                        return obj
+
+                obj["kmem_cache"] = kmem_cache
+                obj["base"] = current
+                break
+        except (gdb.MemoryError, ZeroDivisionError):
+            obj["error"] = "Memory read error"
+            return obj
+
+        try:
+            slab_cache_name_ptr = read_int_from_memory(kmem_cache + self.kmem_cache_offset_name)
+            slab_cache_name = read_cstring_from_memory(slab_cache_name_ptr)
+            # Every kmem_cache has a non-empty printable name. Anything else means that `slab_cache`
+            # aliases another field of a non-slab page (e.g. `ptdesc->pt_list` of a page-table page).
+            if not slab_cache_name:
+                obj["error"] = 'This address is not managed by slab (slab_cache_name="")'
+                return obj
+
+            slab_cache_size = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_size)
+            slab_cache_object_size = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_object_size)
+
+            if allocator in ["SLUB", "SLUB_TINY"]:
+                if self.kmem_cache_offset_red_left_pad is not None:
+                    red_left_pad = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_red_left_pad)
+                else:
+                    red_left_pad = 0
+                color_offset = 0
+                # KFENCE places an object at either end of a page in its pool, and the slab has `objects = 1`
+                if self.kfence_pool is not None:
+                    index = (current - self.kfence_pool) // pagesize // 2 - 1
+                    if 0 <= index < self.kfence_num_objects:
+                        meta = self.kfence_metadata + self.sizeof_kfence_metadata * index
+                        kfence_addr = read_int_from_memory(meta + self.kfence_metadata_offset_addr, safe=True)
+                        # ALIGN_DOWN(meta->addr, PAGE_SIZE) is the page of the object, which is not a guard page
+                        if kfence_addr is not None and kfence_addr & -pagesize == current:
+                            red_left_pad = 0
+                            color_offset = kfence_addr - current
+                _, objects, _ = KernelSlabAllocator.read_inuse_objects_frozen(page + self.page_offset_inuse_objects_frozen)
+                pages_needed = (slab_cache_size * objects + (pagesize - 1)) // pagesize
+                # Round the required page count up to 2^n.
+                if pages_needed:
+                    num_pages = 1 << (pages_needed - 1).bit_length()
+                else:
+                    num_pages = 0
+            else:
+                red_left_pad = 0
+                # the first object is `s_mem`, whose colour may be over a page in a slab of 2 or more pages
+                s_mem = read_int_from_memory(page + self.page_offset_s_mem)
+                color_offset = s_mem - current
+                gfporder = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_gfporder)
+                num_pages = 1 << gfporder
+                objects = read_int32_from_memory(kmem_cache + self.kmem_cache_offset_num)
+
+            # `inuse` is not resolved because it is not a reliable reference value.
+            # The value of `slab->inuse` also includes the number of chunks registered in `kmem_cache_cpu->freelist` etc.
+            # However, what the user actually wants is the number of chunks that are truly in use,
+            # excluding those accounted for by `kmem_cache_cpu->freelist`.
+            # Accurately deriving that value is non-trivial.
+            obj["name"] = slab_cache_name
+            obj["object_size"] = slab_cache_object_size
+            obj["chunk_size"] = slab_cache_size
+            obj["num_pages"] = num_pages
+
+            first_object = current + red_left_pad + color_offset
+            delta = address - first_object
+            if delta < 0 or delta >= objects * slab_cache_size:
+                obj["object_base"] = None
+                obj["offset"] = None
+                if delta < 0:
+                    obj["error"] = "before first object"
+                else:
+                    obj["error"] = "after last object (slab padding)"
+            else:
+                obj["object_base"] = first_object + (delta // slab_cache_size) * slab_cache_size
+                obj["offset"] = delta % slab_cache_size
+        except (gdb.MemoryError, ZeroDivisionError):
+            obj["error"] = "Memory read error"
+        return obj
+
+class KernelKmemCacheAlias:
+    """Resolve the slab cache (kmem_cache) aliases from the slab sysfs directory (kernfs)."""
+
+    @classmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def get_instance(cls):
+        return cls()
+
+    def __init__(self):
+        self.meta = []
+        return
+
+    @Cache.cache_this_session(cache_None=False)
+    def initialize(self):
+        self.meta = []
+
+        self.slab_kset = KernelAddressHeuristicFinder.get_slab_kset()
+        if self.slab_kset is None:
+            self.meta.append(("err", "Could not find slab_kset"))
+            return None
+        self.meta.append(("info", "slab_kset: {:#x}".format(self.slab_kset)))
+
+        """
+        struct kset {
+            struct list_head list;
+            spinlock_t list_lock;
+            struct kobject {
+                const char *name; // -> "slab"
+                struct list_head entry;
+                struct kobject *parent;
+                struct kset *kset;
+                const struct kobj_type *ktype;
+                struct kernfs_node *sd;
+                ...
+            } kobj;
+            const struct kset_uevent_ops *uevent_ops;
+        } __randomize_layout;
+        """
+        kset = read_int_from_memory(self.slab_kset)
+        for i in range(0x40):
+            if not is_valid_addr(kset + runtime.current_arch.ptrsize * i):
+                continue
+            name_ptr = read_int_from_memory(kset + runtime.current_arch.ptrsize * i)
+            name = read_cstring_from_memory(name_ptr)
+            if name != "slab":
+                continue
+            if not is_double_link_list(kset + runtime.current_arch.ptrsize * (i + 1)):
+                continue
+            # found
+            self.offset_kobj_sd = runtime.current_arch.ptrsize * (i + 6)
+            self.meta.append(("info", "offsetof(kset, kobj.sd): {:#x}".format(self.offset_kobj_sd)))
+            break
+        else:
+            self.meta.append(("err", "Could not find offsetof(kset, kobj.sd)"))
+            return None
+
+        """
+        struct kernfs_node {
+            atomic_t count;
+            atomic_t active;
+        #ifdef CONFIG_DEBUG_LOCK_ALLOC
+            struct lockdep_map dep_map;
+        #endif
+            struct kernfs_node __rcu *__parent;
+            const char __rcu *name;
+            struct rb_node {
+                unsigned long __rb_parent_color;
+                struct rb_node *rb_right;
+                struct rb_node *rb_left;
+            } __attribute__((aligned(sizeof(long)))) rb;
+            const void *ns;
+            unsigned int hash;
+            unsigned short flags; // v6.9~
+            umode_t mode; // unsigned short, v6.9~
+            union {
+                struct kernfs_elem_dir {
+                    unsigned long subdirs;
+                    struct rb_root children;
+                    struct kernfs_root *root;
+                } dir;
+                struct kernfs_elem_symlink {
+                    struct kernfs_node *target_kn;
+                } symlink;
+                struct kernfs_elem_attr attr;
+            };
+            u64 id;
+            void *priv;
+            struct kernfs_iattrs *iattr;
+            struct rcu_head rcu;
+        };
+        """
+
+        sd = read_int_from_memory(kset + self.offset_kobj_sd)
+        for i in range(0x20):
+            if not is_valid_addr(sd + runtime.current_arch.ptrsize * i):
+                continue
+            name_ptr = read_int_from_memory(sd + runtime.current_arch.ptrsize * i)
+            name = read_cstring_from_memory(name_ptr)
+            if name != "slab":
+                continue
+            # found
+            self.offset_name = runtime.current_arch.ptrsize * i
+            self.offset_rb = self.offset_name + runtime.current_arch.ptrsize
+            self.offset_union = self.offset_rb + runtime.current_arch.ptrsize * 5
+            subdirs = read_int_from_memory(sd + self.offset_union)
+            if subdirs == 0 or subdirs > 0x1000:
+                # subdirs should be small positive number (~0x200), at most, it should not be 0x1000.
+                # so there exists padding or flags||mode if not.
+                self.offset_union += runtime.current_arch.ptrsize
+            self.offset_dir_children = self.offset_union + runtime.current_arch.ptrsize
+            self.offset_symlink_target_kn = self.offset_union
+            self.meta.append(("info", "offsetof(kernfs_node, name): {:#x}".format(self.offset_name)))
+            self.meta.append(("info", "offsetof(kernfs_node, rb): {:#x}".format(self.offset_rb)))
+            self.meta.append(("info", "offsetof(kernfs_node, dir.children): {:#x}".format(self.offset_dir_children)))
+            self.meta.append(
+                ("info", "offsetof(kernfs_node, symlink.target_kn): {:#x}".format(self.offset_symlink_target_kn))
+            )
+            break
+        else:
+            self.meta.append(("err", "Could not find offsetof(kernfs_node, name)"))
+            return None
+
+        return True
+
+    def get_alias_groups(self):
+        """Return the alias groups of SLUB, or None if they are not resolved."""
+        kversion = Kernel.version()
+        if kversion is None or kversion < "3.14":
+            return None
+        allocator = Kernel.get_slab_type()
+        if allocator != "SLUB" or not self.initialize():
+            return None
+        alias_groups, _meta = self.parse_kmem_cache_alias(allocator)
+        return alias_groups
+
+    @staticmethod
+    def get_used_caches(allocator):
+        """Return the kmem_caches of `allocator` ("SLUB" or "SLUB_TINY") in the order of `slub-dump --list`
+        (or `slub-tiny-dump --list`): sorted by object size, chunk size and name. A cache whose name is empty or has
+        a whitespace is skipped, as it cannot be told apart in that list. Return None if the allocator is not resolved."""
+        # slub-dump and slub-tiny-dump resolve page2virt first
+        KernelSlub.warmup_page2virt()
+        if allocator == "SLUB":
+            if not Kernel.version():
+                return None
+            kslub = Kernel.slub()
+            if not kslub.initialize():
+                return None
+            parsed_caches = kslub.walk_cache_list()
+        else:
+            kslub_tiny = Kernel.slub_tiny()
+            if not kslub_tiny.initialize():
+                return None
+            parsed_caches = kslub_tiny.walk_caches([], names_only=True)
+        caches = sorted(parsed_caches[1:], key=lambda x: (x["object_size"], x["size"], x["name"]))
+        return [kmem_cache for kmem_cache in caches if re.fullmatch(r"\S+", kmem_cache["name"])]
+
+    def parse_kmem_cache_alias(self, allocator):
+        """Return (alias_groups, meta). `meta` is the (level, message) list of the caches that are not found.
+        alias_groups is None if the caches in use are not resolved."""
+        meta = []
+
+        # get children_root
+        kset = read_int_from_memory(self.slab_kset)
+        sd = read_int_from_memory(kset + self.offset_kobj_sd)
+
+        # parse
+        alias_groups = {}
+        nodes = KernelRBTree(sd + self.offset_dir_children).parse()
+        for node in nodes:
+            node = node - self.offset_rb
+            name_ptr = read_int_from_memory(node + self.offset_name)
+            name = read_cstring_from_memory(name_ptr)
+
+            target_kn = read_int_from_memory(node + self.offset_symlink_target_kn)
+            alias = "-"
+            # a symlink points to a directory in the slab directory (the parent is right before the name).
+            # dir.subdirs of a directory at the same offset is a small number, which is a valid address on s390x.
+            parent_kn = None
+            if is_valid_addr(target_kn):
+                parent_kn = read_int_from_memory(target_kn + self.offset_name - runtime.current_arch.ptrsize, safe=True)
+            if parent_kn == sd:
+                alias_ptr = read_int_from_memory(target_kn + self.offset_name)
+                alias = read_cstring_from_memory(alias_ptr)
+            # rare case: L2TP!IPv6 -> L2TP/IPv6
+            if "!" in name:
+                name = name.replace("!", "/")
+            alias_groups[name] = {
+                "alias": alias,
+                "slab_cache_name": None,
+                "name": name,
+                "object_size": 0,
+                "chunk_size": 0,
+                "kmem_cache": None,
+                "unresolved": False,
+            }
+
+        def add_unresolved_cache(name, object_size, chunk_size, kmem_cache):
+            unresolved_key = "{:s}@{:#x}".format(name, kmem_cache)
+            alias_groups[unresolved_key] = {
+                "alias": "<UNRESOLVED>",
+                "slab_cache_name": name,
+                "name": name,
+                "object_size": object_size,
+                "chunk_size": chunk_size,
+                "kmem_cache": kmem_cache,
+                "unresolved": True,
+            }
+            return
+
+        # the caches in use, as `slub-dump --list` (or `slub-tiny-dump --list`) lists them
+        used_caches = self.get_used_caches(allocator)
+        if used_caches is None:
+            return None, meta
+        used_names = []
+        for kmem_cache in used_caches:
+            used_names.append([kmem_cache["object_size"], kmem_cache["size"], kmem_cache["name"], kmem_cache["address"]])
+
+        # identify the actual slab_cache name in use
+        for object_size, chunk_size, slab_cache_name, kmem_cache in used_names:
+            # In v4.0-v5.8 with CONFIG_MEMCG_KMEM, slab_caches also has the memcg child caches named after
+            # the parent, css->serial_nr and the cgroup, such as "kmalloc-512(342:serial-getty@ttyAMA0.service)".
+            # They are not aliases, and their sysfs directories are in "<parent>/cgroup/", not in the slab directory.
+            # So a cache is skipped if its name before the parentheses is in the slab directory.
+            if slab_cache_name not in alias_groups:
+                if "(" in slab_cache_name:
+                    if slab_cache_name[:slab_cache_name.find("(")] in alias_groups:
+                        continue
+
+            # skip if not found
+            if slab_cache_name not in alias_groups:
+                meta.append(("err", "Could not find key: {:s}".format(slab_cache_name)))
+                add_unresolved_cache(slab_cache_name, object_size, chunk_size, kmem_cache)
+                continue
+
+            target_name = alias_groups[slab_cache_name]["alias"]
+            target_size = re.search(r"^:[A-Za-z]*-?(\d+)$", target_name)
+            if target_size and int(target_size.group(1)) != chunk_size:
+                # Different caches may have the same name. In that case sysfs keeps
+                # only the last alias, so use the unclaimed group with the right size.
+                candidates = []
+                for k, v in alias_groups.items():
+                    group_size = re.search(r"^:[A-Za-z]*-?(\d+)$", k)
+                    if v["alias"] == "-" and not v["slab_cache_name"] and group_size:
+                        if int(group_size.group(1)) == chunk_size:
+                            candidates.append(k)
+                if len(candidates) != 1:
+                    add_unresolved_cache(slab_cache_name, object_size, chunk_size, kmem_cache)
+                    continue
+                target_name = candidates[0]
+
+            resolved = False
+            for k in alias_groups.keys():
+                # already resolved
+                if alias_groups[k]["slab_cache_name"]:
+                    continue
+
+                if alias_groups[k]["alias"] == "-":
+                    if k == target_name:
+                        # k: ":0000256" -> "-"
+                        # slab_cache_name: "key_jar" -> ":0000256"
+                        alias_groups[k]["slab_cache_name"] = slab_cache_name
+                        alias_groups[k]["object_size"] = object_size
+                        alias_groups[k]["chunk_size"] = chunk_size
+                        alias_groups[k]["kmem_cache"] = kmem_cache
+                        resolved = True
+                    elif k == slab_cache_name:
+                        # k: "kmalloc-256" -> "-"
+                        # slab_cache_name: "kmalloc-256" -> "-"
+                        alias_groups[k]["slab_cache_name"] = slab_cache_name
+                        alias_groups[k]["object_size"] = object_size
+                        alias_groups[k]["chunk_size"] = chunk_size
+                        alias_groups[k]["kmem_cache"] = kmem_cache
+                        resolved = True
+                else:
+                    if alias_groups[k]["alias"] == target_name:
+                        # k: "key_jar" -> ":0000256"
+                        # slab_cache_name: "key_jar" -> ":0000256"
+                        alias_groups[k]["slab_cache_name"] = slab_cache_name
+                        alias_groups[k]["object_size"] = object_size
+                        alias_groups[k]["chunk_size"] = chunk_size
+                        alias_groups[k]["kmem_cache"] = kmem_cache
+                        resolved = True
+
+            # A cache with no unclaimed sysfs node must remain visible as an
+            # unresolved physical cache instead of being folded into another
+            # cache with the same name.
+            if not resolved:
+                if not any(v["kmem_cache"] == kmem_cache for v in alias_groups.values()):
+                    add_unresolved_cache(slab_cache_name, object_size, chunk_size, kmem_cache)
+        return alias_groups, meta
 
 
 class KernelPipe:
