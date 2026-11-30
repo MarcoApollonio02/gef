@@ -6,6 +6,9 @@ raised NameError on user-reachable code paths. These tests pin the names as real
 module globals *and* exercise the paths that were broken.
 """
 
+import sys
+import types
+
 import pytest
 
 import gef.core.hash as hash_mod
@@ -14,6 +17,15 @@ from gef.core.hash import Hash, String
 
 # The 7 globals that were undefined after the extraction (verbatim from gef.py).
 MISSING_GLOBALS = ("GEF_TEMP_DIR", "String", "collections", "math", "os", "re", "sys")
+
+
+GROUP_1_HASHES = (
+    (Hash.CubeHash, Hash.CubeHash, "a220b4bf5023e750c2a34dcd5564a8523d32e17fab6fbe0f18a0b0bf5a65632b"),
+    (Hash.ECOHBase, Hash.ECOH224, "1e77cba613e3ffc0559fbd9f05656cb194efada12e4e6838c4e8ec72"),
+    (Hash.ESSENCEBase, Hash.ESSENCE256, "bc18d5031327f5b4a8d8ee93b46bf1dd6038bbebd98d9cd1aa88e074d0d2c6bc"),
+    (Hash.HamsiBase, Hash.Hamsi256, "6b017b90971fdb646700dea0e50e7ac1f6a75a849b2809a55eedcde4c65daf1f"),
+    (Hash.JHBase, Hash.JH256, "924bc82f24a76d519d4f69493da7fa70dc88bdb6016b6d1cc1dcf7def15e9cdd"),
+)
 
 
 def test_module_imports_without_gdb():
@@ -70,6 +82,26 @@ def test_cubehash_set_params_uses_re():
     # An invalid spec must still be rejected (proves re.fullmatch actually ran).
     with pytest.raises(ValueError):
         Hash.CubeHash(params="not-a-cubehash-spec")
+
+
+@pytest.mark.parametrize("base_class,hash_class,expected", GROUP_1_HASHES)
+def test_group_1_hashes_fall_back_after_cached_cffi_failure(
+    monkeypatch, base_class, hash_class, expected
+):
+    # A failed native build is cached so every later instance must use the
+    # pure-Python backend, while retaining the algorithm's known answer.
+    monkeypatch.setitem(sys.modules, "cffi", types.ModuleType("cffi"))
+    monkeypatch.setattr(base_class, "cffi_cache", {hash_class: None}, raising=False)
+
+    instance = hash_class()
+    assert instance.USE_CFFI is False
+    assert instance.update(b"abc").hexdigest() == expected
+
+
+@pytest.mark.parametrize("_base_class,hash_class,_expected", GROUP_1_HASHES)
+def test_group_1_hashes_reject_non_bytes_input(_base_class, hash_class, _expected):
+    with pytest.raises(TypeError, match="data must be bytes-like"):
+        hash_class("abc")
 
 
 def test_floppsy_update_uses_math():

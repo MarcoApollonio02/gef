@@ -3879,7 +3879,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -3893,8 +3894,11 @@ class Hash:
                     )
                     ffi = cffi.FFI()
                     ffi.cdef(base_class.DEF_TEMPLATE)
-                    lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"])
+                    # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                    tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                    lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
@@ -12338,7 +12342,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -12352,8 +12357,11 @@ class Hash:
                     )
                     ffi = cffi.FFI()
                     ffi.cdef(base_class.DEF_TEMPLATE)
-                    lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"])
+                    # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                    tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                    lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
@@ -15913,7 +15921,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -15930,9 +15939,12 @@ class Hash:
                         )
                         ffi = cffi.FFI()
                         ffi.cdef(base_class.DEF_TEMPLATE)
-                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"])
+                        # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                        tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
                     base_class.cffi_cache[base_class] = (ffi, lib)
                 except Exception:
+                    base_class.cffi_cache[key] = None
                     self.USE_CFFI = False
                     return
 
@@ -15961,6 +15973,7 @@ class Hash:
                 elif self.block_size == 8:
                     tables = pack_tables(self.expand_big_tables, 8)
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
@@ -25240,7 +25253,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -25270,8 +25284,11 @@ class Hash:
                     )
                     ffi = cffi.FFI()
                     ffi.cdef(base_class.DEF_TEMPLATE)
-                    lib = ffi.verify(C_TEMPLATE, extra_compile_args=["-O2"])
+                    # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                    tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                    lib = ffi.verify(C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
@@ -25288,6 +25305,7 @@ class Hash:
                 gx = to_limbs(self.curve.g[0], nlimbs)
                 gy = to_limbs(self.curve.g[1], nlimbs)
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
@@ -26250,7 +26268,8 @@ class Hash:
             # fast return
             if key in base_class.cffi_cache:
                 self.cffi = base_class.cffi_cache[key]
-                self.USE_CFFI = True
+                # None means that the build failed, which takes much time to retry
+                self.USE_CFFI = self.cffi is not None
                 return
 
             # ffi, lib
@@ -26267,9 +26286,12 @@ class Hash:
                         )
                         ffi = cffi.FFI()
                         ffi.cdef(base_class.DEF_TEMPLATE)
-                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"])
+                        # keep the build out of the directory of this file (e.g., a git clone or a read-only place)
+                        tmpdir = os.path.join(GEF_TEMP_DIR, "cffi")
+                        lib = ffi.verify(base_class.C_TEMPLATE, extra_compile_args=["-O2"], tmpdir=tmpdir)
                     base_class.cffi_cache[base_class] = (ffi, lib)
                 except Exception:
+                    base_class.cffi_cache[key] = None
                     self.USE_CFFI = False
                     return
 
@@ -26292,6 +26314,7 @@ class Hash:
                 else:
                     l_table = pack_u32(self.l32_table)
             except Exception:
+                base_class.cffi_cache[key] = None
                 self.USE_CFFI = False
                 return
 
