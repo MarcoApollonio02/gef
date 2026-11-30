@@ -230,7 +230,7 @@ class Architecture:
     def ptrsize(self):
         return AddressUtil.get_memory_alignment()
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
@@ -239,7 +239,8 @@ class Architecture:
         else:
             from gef.core.memory import read_int_from_memory
             i -= len(self.function_parameters)
-            sp = runtime.current_arch.sp
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
             loc = sp + (i * sz)
             val = read_int_from_memory(loc)

@@ -13,6 +13,7 @@ gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
 from gef.arch import arc, cris, csky, xtensa  # noqa: E402
+from gef.core import arch_base, memory, runtime  # noqa: E402
 from gef.core.instruction import Instruction  # noqa: E402
 
 Gef.main()
@@ -36,6 +37,8 @@ def test_arc_v2_flags_jump_forms_and_branch_aliases():
         assert arch.is_branch_taken(insn("bbit1", ("r0", "3", "0x2000"))) == (
             True, "r0&1<<3!=0",
         )
+        assert arch.decode_cookie(0x10, 0x3) == 0x10
+        assert arch.encode_cookie(0x10, 0x3) == 0x10
     finally:
         arc.get_arch = original_get_arch
         arc.get_register = original_get_register
@@ -71,6 +74,8 @@ def test_csky_abiv1_registers_instructions_and_pop_return():
     assert arch.ret_insn == b"\xcf\x00"
     assert arch.syscall_insn == b"\x08\x00"
     assert arch.is_ret(insn("pop"))
+    assert arch.decode_cookie(0x10, 0x3) == 0x13
+    assert arch.encode_cookie(0x10, 0x3) == 0x13
 
 
 def test_xtensa_endian_opcodes_windowed_parameters_and_return_address():
@@ -96,7 +101,28 @@ def test_xtensa_endian_opcodes_windowed_parameters_and_return_address():
         xtensa.get_register = original_get_register
 
 
+def test_xtensa_stack_parameters_use_explicit_and_default_stack_pointer():
+    arch = xtensa.XTENSA()
+    original_read = memory.read_int_from_memory
+    original_get_register = arch_base.get_register
+    original_alignment = xtensa.AddressUtil.get_memory_alignment
+    original_arch = runtime.current_arch
+    memory.read_int_from_memory = lambda address: address + 1
+    arch_base.get_register = lambda register: 0x2000 if register == "$sp" else None
+    xtensa.AddressUtil.get_memory_alignment = staticmethod(lambda: 4)
+    runtime.set_current_arch(arch)
+    try:
+        assert arch.get_ith_parameter(6, sp=0x1000) == ("[sp + 0x0]", 0x1001)
+        assert arch.get_ith_parameter(7) == ("[sp + 0x4]", 0x2005)
+    finally:
+        memory.read_int_from_memory = original_read
+        arch_base.get_register = original_get_register
+        xtensa.AddressUtil.get_memory_alignment = original_alignment
+        runtime.set_current_arch(original_arch)
+
+
 try:
+    test_xtensa_stack_parameters_use_explicit_and_default_stack_pointer()
     test_arc_v2_flags_jump_forms_and_branch_aliases()
     test_cris_v32_registers_calls_returns_and_unreadable_flags()
     test_csky_abiv1_registers_instructions_and_pop_return()
