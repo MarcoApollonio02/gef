@@ -181,7 +181,7 @@ def slice_unpack(data, n):
     """Helper function for slice then unpack."""
     if n in [1, 2, 4, 8]:
         length = len(data) // n
-        fmt = "{:s}{:d}{:s}".format(Endian.endian_str(), length, {1: "B", 2: "H", 4: "I", 8: "Q"}[n])
+        fmt = "{:s}{:d}{:s}".format(Endian.arrow_str(), length, {1: "B", 2: "H", 4: "I", 8: "Q"}[n])
         return struct.unpack(fmt, data)
     elif n == 16:
         return [u128(data[i:i + 16]) for i in range(0, len(data), 16)]

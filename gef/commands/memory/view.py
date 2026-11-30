@@ -381,7 +381,7 @@ class HexdumpFlexibleCommand(GenericCommand, BufferingOutput):
 
         fmt = args.format
         if not fmt.startswith(("<", ">")):
-            fmt = Endian.endian_str() + fmt
+            fmt = Endian.arrow_str() + fmt
         try:
             size = struct.calcsize(fmt.replace("-", ""))
         except struct.error:

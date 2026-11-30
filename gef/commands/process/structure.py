@@ -527,7 +527,7 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
 
     def parse_rings(self, data, offset=0):
         """Recognize struct io_rings (Linux v5.4-)."""
-        fmt = Endian.endian_str() + "6I"
+        fmt = Endian.arrow_str() + "6I"
         for cacheline in self.CACHELINE_SIZES:
             pos = offset + cacheline * 4
             if len(data) < pos + 0x18:
@@ -591,7 +591,7 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         n = layout["sq_entries"]
         if n < 2:
             return None, None
-        identity = struct.pack("{:s}{:d}I".format(Endian.endian_str(), n), *range(n))
+        identity = struct.pack("{:s}{:d}I".format(Endian.arrow_str(), n), *range(n))
         for cqe32 in [False, True]:
             for cacheline in self.SMP_CACHE_BYTES:
                 pos = self.sq_array_offset(layout, cqe32, cacheline)

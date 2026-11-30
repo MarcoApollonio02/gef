@@ -87,7 +87,7 @@ class PrintFormatCommand(GenericCommand):
             err("Range size must be a multiple of {:d}".format(unit_size))
             return None
 
-        bit_format = Endian.endian_str() + {8: "B", 16: "H", 32: "I", 64: "Q"}[self.args.bitlen]
+        bit_format = Endian.arrow_str() + {8: "B", 16: "H", 32: "I", 64: "Q"}[self.args.bitlen]
         data = []
         for address in range(self.args.location, end_addr, unit_size):
             mem = read_memory(address, unit_size, safe=True)

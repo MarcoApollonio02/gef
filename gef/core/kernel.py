@@ -21210,7 +21210,7 @@ class KernelBpf:
                 base = m + align_to_ptrsize(self.offset_max_entries + 4)
             data = read_memory(base, 0x400 + 4)
             for i in range(0, 0x400, runtime.current_arch.ptrsize):
-                x, y = struct.unpack_from(Endian.endian_str() + "II", data, i)
+                x, y = struct.unpack_from(Endian.arrow_str() + "II", data, i)
                 if x == value_size_aligned_8 and y == index_mask:
                     self.offset_union_array = align((base + i - m) + 4 * 2 + runtime.current_arch.ptrsize, 8)
                     break

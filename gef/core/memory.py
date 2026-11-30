@@ -820,72 +820,72 @@ def is_double_link_list(addr, min_len=0):
 def p8(x, s=False):
     """Pack one byte respecting the current architecture endianness."""
     if not s:
-        return struct.pack("{}B".format(Endian.endian_str()), x)
+        return struct.pack("{}B".format(Endian.arrow_str()), x)
     else:
-        return struct.pack("{}b".format(Endian.endian_str()), x)
+        return struct.pack("{}b".format(Endian.arrow_str()), x)
 
 
 @Cache.cache_this_session
 def p16(x, s=False):
     """Pack one word respecting the current architecture endianness."""
     if not s:
-        return struct.pack("{}H".format(Endian.endian_str()), x)
+        return struct.pack("{}H".format(Endian.arrow_str()), x)
     else:
-        return struct.pack("{}h".format(Endian.endian_str()), x)
+        return struct.pack("{}h".format(Endian.arrow_str()), x)
 
 
 @Cache.cache_this_session
 def p32(x, s=False):
     """Pack one dword respecting the current architecture endianness."""
     if not s:
-        return struct.pack("{}I".format(Endian.endian_str()), x)
+        return struct.pack("{}I".format(Endian.arrow_str()), x)
     else:
-        return struct.pack("{}i".format(Endian.endian_str()), x)
+        return struct.pack("{}i".format(Endian.arrow_str()), x)
 
 
 @Cache.cache_this_session
 def p64(x, s=False):
     """Pack one qword respecting the current architecture endianness."""
     if not s:
-        return struct.pack("{}Q".format(Endian.endian_str()), x)
+        return struct.pack("{}Q".format(Endian.arrow_str()), x)
     else:
-        return struct.pack("{}q".format(Endian.endian_str()), x)
+        return struct.pack("{}q".format(Endian.arrow_str()), x)
 
 
 @Cache.cache_this_session
 def u8(x, s=False):
     """Unpack one byte respecting the current architecture endianness."""
     if not s:
-        return struct.unpack("{}B".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}B".format(Endian.arrow_str()), x)[0]
     else:
-        return struct.unpack("{}b".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}b".format(Endian.arrow_str()), x)[0]
 
 
 @Cache.cache_this_session
 def u16(x, s=False):
     """Unpack one word respecting the current architecture endianness."""
     if not s:
-        return struct.unpack("{}H".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}H".format(Endian.arrow_str()), x)[0]
     else:
-        return struct.unpack("{}h".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}h".format(Endian.arrow_str()), x)[0]
 
 
 @Cache.cache_this_session
 def u32(x, s=False):
     """Unpack one dword respecting the current architecture endianness."""
     if not s:
-        return struct.unpack("{}I".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}I".format(Endian.arrow_str()), x)[0]
     else:
-        return struct.unpack("{}i".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}i".format(Endian.arrow_str()), x)[0]
 
 
 @Cache.cache_this_session
 def u64(x, s=False):
     """Unpack one qword respecting the current architecture endianness."""
     if not s:
-        return struct.unpack("{}Q".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}Q".format(Endian.arrow_str()), x)[0]
     else:
-        return struct.unpack("{}q".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}q".format(Endian.arrow_str()), x)[0]
 
 
 @Cache.cache_this_session
