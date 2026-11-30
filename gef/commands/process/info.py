@@ -112,29 +112,40 @@ class AuxvCommand(GenericCommand):
         51 : "AT_MINSIGSTKSZ",       # stack needed for signal delivery
     }
 
+    ADDRESS_TYPES = [
+        "AT_PHDR", "AT_BASE", "AT_ENTRY", "AT_RANDOM", "AT_EXECFN", "AT_PLATFORM", "AT_BASE_PLATFORM",
+        "AT_SYSINFO", "AT_SYSINFO_EHDR",
+    ]
+
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @require_arch_set
     def do_invoke(self, args):
-        auxval = Auxv.get_auxiliary_values(args.force_heuristic)
-        if not auxval:
-            return None
+        # Do not use the cache, since -f reads memory that the program can modify.
+        entries = Auxv.get_auxiliary_entries(args.force_heuristic)
+        if not entries:
+            from gef.core.config import Config
 
-        reverse_AT_CONSTS = {v: "{:#04x}".format(k) for k, v in self.AT_CONSTANTS.items()}
+            if Config.get_gef_setting("context.disable_auxv"):
+                err("auxv is disabled by `gef config context.disable_auxv True`")
+            else:
+                err("Could not find the auxiliary vector")
+            return
 
         gef_print(titlify("ELF auxiliary vector"))
         fmt = "{:6s} {:22s} {:s}"
         legend = ["Const", "Name", "Value"]
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
-        for k, v in auxval.items():
-            num = reverse_AT_CONSTS.get(k, "?")
+        for key, v in entries:
+            num = "{:#04x}".format(key)
+            k = self.AT_CONSTANTS.get(key, "???")
             additional_message = ""
             if k == "AT_NULL":
                 additional_message = " (End of vector)"
-            elif k in ["AT_EXECFN", "AT_PLATFORM"]:
-                s = read_cstring_from_memory(v)
+            elif k in ["AT_EXECFN", "AT_PLATFORM", "AT_BASE_PLATFORM"]:
+                s = read_cstring_from_memory(v, allow_non_ascii=True)
                 if s is None:
                     s = "Cannot access memory"
                 s = Color.yellowify(repr(s))
@@ -157,8 +168,9 @@ class AuxvCommand(GenericCommand):
                     s = Color.yellowify(repr("Cannot access memory"))
                     additional_message = " -> {:s}".format(s)
 
-            if is_valid_addr(v):
-                v = str(ProcessMap.lookup_address(v))
+            # A small number can be a valid address too (for example qemu-hppa's gateway page).
+            if k in self.ADDRESS_TYPES and is_valid_addr(v):
+                v = str(ProcessMap.lookup(v))
             else:
                 v = hex(v)
             gef_print("{:6s} {:22s} {:s}{:s}".format(num, k + ":", v, additional_message))

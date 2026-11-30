@@ -34,6 +34,18 @@ def test_auxiliary_entries_and_initial_arrays_on_local_inferior():
     assert argv != 0 and envp > argv
 
 
+def test_auxv_command_supports_default_and_forced_heuristic_paths():
+    output = gdb.execute("auxv", to_string=True)
+    assert "ELF auxiliary vector" in output, repr(output)
+    assert "AT_ENTRY:" in output
+    assert "AT_NULL:" in output
+
+    forced_output = gdb.execute("auxv --force-heuristic", to_string=True)
+    assert "ELF auxiliary vector" in forced_output, repr(forced_output)
+    assert "AT_ENTRY:" in forced_output
+    assert "AT_NULL:" in forced_output
+
+
 def _prepare_local_inferior():
     directory = tempfile.mkdtemp(prefix="gef-auxv-")
     source = os.path.join(directory, "inferior.c")
