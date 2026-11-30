@@ -17,6 +17,7 @@ gdb.execute("set pagination off")
 from gef import Gef  # noqa: E402
 from gef.core import runtime  # noqa: E402
 from gef.core.instruction import Disasm, Instruction, get_insn_prev  # noqa: E402
+import gef.commands.debugging.context as context_module  # noqa: E402
 
 Gef.main()
 
@@ -74,6 +75,40 @@ def test_previous_instruction_search_skips_unreadable_boundary_probe():
         runtime.current_arch = saved_arch
         Disasm.gdb_disassemble = saved_disassemble
         sys.modules["gef.core.instruction"].get_insn = saved_get_insn
+
+
+def test_branch_rendering_honors_use_regs_and_safe_unreadable_targets():
+    command = context_module.ContextCodeCommand
+    saved_is_x86 = context_module.is_x86
+    saved_get_register = context_module.get_register
+    saved_parse_and_eval = context_module.gdb.parse_and_eval
+    saved_read_int = context_module.read_int_from_memory
+    safe_reads = []
+
+    register_branch = Instruction(0x3000, "call", "rax", b"\xff\xd0")
+    memory_branch = Instruction(0x3002, "call", "QWORD PTR [rax]", b"\xff\x10")
+
+    try:
+        context_module.is_x86 = lambda: True
+        context_module.get_register = lambda name: 0x41414141
+        context_module.gdb.parse_and_eval = lambda expression: gdb.Value(0x5000)
+
+        def unreadable(addr, safe=False, signed=False):
+            safe_reads.append((addr, safe, signed))
+            return None
+
+        context_module.read_int_from_memory = unreadable
+
+        assert command.get_branch_addr(register_branch, use_regs=True) == 0x41414141
+        assert command.get_branch_addr(register_branch, use_regs=False) is None
+        assert command.get_branch_addr(memory_branch, use_regs=True) is None
+        assert command.get_branch_addr(memory_branch, to_str=True, use_regs=True) == "*0x5000"
+        assert safe_reads == [(0x5000, True, False), (0x5000, True, False)]
+    finally:
+        context_module.is_x86 = saved_is_x86
+        context_module.get_register = saved_get_register
+        context_module.gdb.parse_and_eval = saved_parse_and_eval
+        context_module.read_int_from_memory = saved_read_int
 
 
 _failures = []

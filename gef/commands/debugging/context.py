@@ -10,6 +10,7 @@ import sys
 
 import gdb
 
+from gef.arch.x86 import X86
 from gef.commands.base import (
     GenericCommand,
     exclude_specific_gdb_mode,
@@ -31,6 +32,7 @@ from gef.core.memory import (
     is_double_link_list,
     is_valid_addr,
     read_int_from_memory,
+    read_int16_from_memory,
     read_memory,
     u32,
     u64,
@@ -55,7 +57,13 @@ from gef.core.process import (
     is_ppc32,
     is_ppc64,
     is_qemu_system,
+    is_riscv,
     is_s390x,
+    is_sh4,
+    is_m68k,
+    is_alpha,
+    is_sparc,
+    is_ppc,
     is_vmware,
     is_wine,
     is_x86,
@@ -986,9 +994,12 @@ class ContextCodeCommand(GenericCommand):
     RE_SUB_BRANCH_ADDR5 = re.compile(r".* (PTR|ptr) gs:\[?(0x[a-fA-F0-9]+)\]?.*")
     RE_SUB_BRANCH_ADDR6 = re.compile(r"^.*\s+([-0-9]+)$")
     RE_SUB_BRANCH_ADDR7 = re.compile(r".*(0x[a-fA-F0-9]+).*")
+    RE_SUB_BRANCH_ADDR8 = re.compile(r".* PTR ds:(0x[a-fA-F0-9]+).*")
+    RE_SUB_BRANCH_ADDR9 = re.compile(r".* @ \(?(0x[a-fA-F0-9]+).*")
 
     @staticmethod
-    def get_branch_addr(insn, to_str=False):
+    def get_branch_addr(insn, to_str=False, use_regs=True):
+        """Return the branch target of `insn`. Set use_regs=False to return None for a target by registers."""
         ops = " ".join(insn.operands)
         ops = re.sub(r"<.*?>", "", ops)
 
@@ -997,16 +1008,14 @@ class ContextCodeCommand(GenericCommand):
         if " # 0x" in ops and not is_loongarch64():
             addr = ContextCodeCommand.RE_SUB_BRANCH_ADDR1.sub(r"\1", ops)
             ptr = to_unsigned_long(gdb.parse_and_eval(addr))
-            try:
-                if to_str:
-                    return "{:#x}".format(read_int_from_memory(ptr))
-                else:
-                    return read_int_from_memory(ptr)
-            except gdb.MemoryError:
+            value = read_int_from_memory(ptr, safe=True)
+            if value is None:
                 if to_str:
                     return "*{:#x}".format(ptr)
-                else:
-                    return None
+                return None
+            if to_str:
+                return "{:#x}".format(value)
+            return value
 
         # is there an evaluated immediate value?
         #   loongarch64: bnez $t1, -8 (0x7ffff8) # 0x120000868
@@ -1025,24 +1034,50 @@ class ContextCodeCommand(GenericCommand):
         if is_x86():
             if " PTR [" in ops or " ptr [" in ops:
                 addr = ContextCodeCommand.RE_SUB_BRANCH_ADDR3.sub(r"\2", ops)
-                for gr in runtime.current_arch.general_registers:
-                    addr = addr.replace(gr.replace("$", ""), gr)
+                addr = re.sub(r"\b([a-z][a-z0-9]*)\b", r"$\1", addr)
+                if not use_regs and "$" in addr: # e.g., [rip + 0x2fe2] by capstone is relative to the current rip
+                    return None
+                addr = addr.replace("$eiz", "0").replace("$riz", "0")
                 if is_x86_64():
-                    addr = addr.replace("$rip", "$rip+{:#x}".format(len(insn.opcodes)))
+                    addr = re.sub(r"\$(rip|eip)\b", r"($\1+{:#x})".format(len(insn.opcodes)), addr)
                 try:
                     ptr = to_unsigned_long(gdb.parse_and_eval(addr))
                 except gdb.error:
                     return None
-                try:
-                    if to_str:
-                        return "{:#x}".format(read_int_from_memory(ptr))
+                if is_x86_64() and re.search(r"\$e(?:ax|bx|cx|dx|si|di|sp|bp|ip)\b|\$r\d+d\b", addr):
+                    ptr &= 0xffffffff
+                if is_x86_16():
+                    # the real mode reads the near pointer at DS:offset (SS:offset with bp) and jumps to CS:pointer
+                    if "$bp" in addr:
+                        ptr = runtime.current_arch.real2phys("$ss", ptr & 0xffff)
                     else:
-                        return read_int_from_memory(ptr)
-                except gdb.MemoryError:
+                        ptr = runtime.current_arch.real2phys("$ds", ptr & 0xffff)
+                    value = read_int16_from_memory(ptr, safe=True)
+                    if value is not None:
+                        value = runtime.current_arch.real2phys("$cs", value)
+                else:
+                    value = read_int_from_memory(ptr, safe=True)
+                if value is None:
                     if to_str:
                         return "*{:#x}".format(ptr)
-                    else:
-                        return None
+                    return None
+                if to_str:
+                    return "{:#x}".format(value)
+                return value
+
+        # is there a memory reference by an absolute address?
+        #   x86 (default): jmp DWORD PTR ds:0x804c00c
+        if is_x86():
+            if " PTR ds:0x" in ops:
+                ptr = int(ContextCodeCommand.RE_SUB_BRANCH_ADDR8.sub(r"\1", ops), 16)
+                value = read_int_from_memory(ptr, safe=True)
+                if value is None:
+                    if to_str:
+                        return "*{:#x}".format(ptr)
+                    return None
+                if to_str:
+                    return "{:#x}".format(value)
+                return value
 
         # is there a segment relative?
         #   x64 (default): call ... PTR fs:0x10
@@ -1052,16 +1087,16 @@ class ContextCodeCommand(GenericCommand):
                 ofs = ContextCodeCommand.RE_SUB_BRANCH_ADDR4.sub(r"\2", ops)
                 ofs = to_unsigned_long(gdb.parse_and_eval(ofs))
                 fs = runtime.current_arch.get_fs()
-                try:
-                    if to_str:
-                        return "{:#x}".format(read_int_from_memory(fs + ofs))
-                    else:
-                        return read_int_from_memory(fs + ofs)
-                except gdb.MemoryError:
+                if fs is None:
+                    return None
+                value = read_int_from_memory(fs + ofs, safe=True)
+                if value is None:
                     if to_str:
                         return "*{:#x}".format(fs + ofs)
-                    else:
-                        return None
+                    return None
+                if to_str:
+                    return "{:#x}".format(value)
+                return value
 
         # is there a segment relative?
         #   x86 (default): call ... PTR gs:0x10
@@ -1071,16 +1106,16 @@ class ContextCodeCommand(GenericCommand):
                 ofs = ContextCodeCommand.RE_SUB_BRANCH_ADDR5.sub(r"\2", ops)
                 ofs = to_unsigned_long(gdb.parse_and_eval(ofs))
                 gs = runtime.current_arch.get_gs()
-                try:
-                    if to_str:
-                        return "{:#x}".format(read_int_from_memory(gs + ofs))
-                    else:
-                        return read_int_from_memory(gs + ofs)
-                except gdb.MemoryError:
+                if gs is None:
+                    return None
+                value = read_int_from_memory(gs + ofs, safe=True)
+                if value is None:
                     if to_str:
                         return "*{:#x}".format(gs + ofs)
-                    else:
-                        return None
+                    return None
+                if to_str:
+                    return "{:#x}".format(value)
+                return value
 
         # is there a relative immediate?
         #   microblaze:  brlid  r15, -136
@@ -1096,6 +1131,50 @@ class ContextCodeCommand(GenericCommand):
             except Exception:
                 pass
 
+        # is there a relative immediate?
+        #   RISCV (capstone): blt a0, a1, 6
+        #   RISCV (capstone): bgeu a4, a2, 0xa4
+        #   RISCV (capstone): jalr ra, ra, -0x2e8
+        # capstone shows the offset from pc (or a register) while gdb shows the target, so decode it from the opcode.
+        if is_riscv():
+            if runtime.current_arch.is_conditional_branch(insn) or insn.mnemonic in ["j", "jal", "jr", "jalr", "c.j", "c.jal"]:
+
+                def decode(pairs, sign_bit):
+                    # pairs are (the bit of the instruction, the bit of the offset)
+                    offset = 0
+                    for ibit, obit in pairs:
+                        offset |= ((code >> ibit) & 1) << obit
+                    if offset >> sign_bit:
+                        offset -= 1 << (sign_bit + 1)
+                    return offset
+
+                code = int.from_bytes(insn.opcodes, "little")
+                addr = None
+                if len(insn.opcodes) == 4 and (code & 0x7f) == 0x63: # B-type
+                    pairs = [(31, 12), (7, 11)] + [(25 + i, 5 + i) for i in range(6)] + [(8 + i, 1 + i) for i in range(4)]
+                    addr = insn.address + decode(pairs, 12)
+                elif len(insn.opcodes) == 4 and (code & 0x7f) == 0x6f: # J-type
+                    pairs = [(31, 20), (20, 11)] + [(21 + i, 1 + i) for i in range(10)] + [(12 + i, 12 + i) for i in range(8)]
+                    addr = insn.address + decode(pairs, 20)
+                elif len(insn.opcodes) == 4 and (code & 0x7f) == 0x67: # I-type (jalr)
+                    if not use_regs:
+                        return None
+                    base = get_register("$x{:d}".format((code >> 15) & 0x1f))
+                    if base is not None:
+                        addr = (base + decode([(20 + i, i) for i in range(12)], 11)) & ~1
+                elif len(insn.opcodes) == 2 and (code & 0b11) == 0b01 and (code >> 13) in [0b110, 0b111]: # CB (c.beqz, c.bnez)
+                    pairs = [(12, 8), (11, 4), (10, 3), (6, 7), (5, 6), (4, 2), (3, 1), (2, 5)]
+                    addr = insn.address + decode(pairs, 8)
+                elif len(insn.opcodes) == 2 and (code & 0b11) == 0b01 and (code >> 13) in [0b001, 0b101]: # CJ (c.jal, c.j)
+                    pairs = [(12, 11), (11, 4), (10, 9), (9, 8), (8, 10), (7, 6), (6, 7), (5, 3), (4, 2), (3, 1), (2, 5)]
+                    addr = insn.address + decode(pairs, 11)
+                if addr is not None:
+                    addr &= (1 << runtime.current_arch.bit_length) - 1
+                    if to_str:
+                        return "{:#x}".format(addr)
+                    else:
+                        return addr
+
         # is there a absolute immediate value (with segment)?
         #   x86_16:  ljmp   0xf000:0xe05b
         if is_x86_16() and ":0x" in ops:
@@ -1108,6 +1187,66 @@ class ContextCodeCommand(GenericCommand):
                 return "{:#x}".format(addr)
             else:
                 return addr
+
+        # is there an absolute immediate value (with segment) split by a comma?
+        #   x86_16 (capstone):  lcall  0x1234, 0x5678
+        #   x86_16 (AT&T):      lcall  $0x1234,$0x5678
+        if is_x86_16() and insn.mnemonic in ["lcall", "ljmp"] and len(insn.operands) == 2:
+            seg, val = [int(x.lstrip("$"), 16) for x in insn.operands]
+            addr = runtime.current_arch.real2phys(seg, val)
+            if to_str:
+                return "{:#x}".format(addr)
+            else:
+                return addr
+
+        # is there a memory reference by an evaluated address?
+        #   arm (default): ldr pc, [pc, #-4] @ 0x100a0
+        #   thumb (default): ldr.w pc, [pc, #4] @ (0x100c4 <f>)
+        if is_arm32() or is_arm32_cortex_m():
+            if insn.mnemonic.startswith("ldr") and ContextCodeCommand.RE_SUB_BRANCH_ADDR9.match(ops):
+                ptr = int(ContextCodeCommand.RE_SUB_BRANCH_ADDR9.sub(r"\1", ops), 16)
+                value = read_int_from_memory(ptr, safe=True)
+                if value is None:
+                    if to_str:
+                        return "*{:#x}".format(ptr)
+                    return None
+                if to_str:
+                    return "{:#x}".format(value)
+                return value
+
+        # is there a register in parentheses?
+        #   alpha:   jsr    ra,(t12),0x12000016c
+        # The last address is the hint for the branch prediction, not the target.
+        if is_alpha():
+            if insn.mnemonic in ["jsr", "jmp"]:
+                m = re.search(r"\((\w+)\)", ops)
+                if m:
+                    if not use_regs:
+                        return None
+                    addr = get_register(m.group(1))
+                    if addr is None:
+                        return None
+                    addr &= ~0b11
+                    if to_str:
+                        return "{:#x}".format(addr)
+                    else:
+                        return addr
+
+        # is there a register with an offset?
+        #   sparc:   jmp    %g1 + 8
+        #   sparc:   jmpl   %g1 + 8, %o7
+        if is_sparc():
+            if insn.mnemonic in ["jmp", "jmpl"]:
+                if not use_regs:
+                    return None
+                try:
+                    addr = to_unsigned_long(gdb.parse_and_eval(insn.operands[0].replace("%", "$")))
+                except gdb.error:
+                    return None
+                if to_str:
+                    return "{:#x}".format(addr)
+                else:
+                    return addr
 
         # is there a absolute immediate value?
         #   s390x:   bra    0x3ffdfc60
@@ -1123,15 +1262,40 @@ class ContextCodeCommand(GenericCommand):
 
         # is there register(s)?
         #   x86/x64: call   rax
+        #   x86/x64: notrack jmp rax
         #   s390x:   basr   %lr, %r1
         #   sh4:     jsr    @r1
         #   alpha:   jmp    (t0)
-        if insn.operands[-1].split():
-            maybe_reg = insn.operands[-1].split()[0]
+        #   m68k:    jsr    %a0@
+        #   arc:     jl     [r12]
+        if is_x86():
+            # gdb shows the prefix of `notrack jmp rax` and `bnd call rax` as the mnemonic
+            _, last_operand = X86.get_mnemonic_operands(insn)
+            last_operand = last_operand.split(",")[-1]
+        else:
+            last_operand = insn.operands[-1]
+        if last_operand.split():
+            maybe_reg = last_operand.split()[0]
             if len(maybe_reg) <= 5 and maybe_reg[0] == "(" and maybe_reg[-1] == ")":
                 maybe_reg = maybe_reg[1:-1]
-            ptr = get_register(maybe_reg)
+            elif is_m68k() and maybe_reg.endswith("@"):
+                maybe_reg = maybe_reg[:-1]
+            elif (is_arc32() or is_arc64()) and maybe_reg[0] == "[" and maybe_reg[-1] == "]":
+                maybe_reg = maybe_reg[1:-1]
+            if maybe_reg.lstrip("-").isdigit():
+                # e.g., the relative target of capstone, but get_register("6") returns $6 of the value history
+                ptr = None
+            else:
+                ptr = get_register(maybe_reg)
             if ptr is not None:
+                if not use_regs:
+                    return None
+                if is_x86_16():
+                    # the real mode jumps to CS:register
+                    ptr = runtime.current_arch.real2phys("$cs", ptr & 0xffff)
+                elif is_sh4() and insn.mnemonic in ["braf", "bsrf"]:
+                    # the target is relative to pc + 4
+                    ptr = (insn.address + 4 + ptr) & 0xffff_ffff
                 if to_str:
                     return "{:#x}".format(ptr)
                 else:
@@ -1139,8 +1303,11 @@ class ContextCodeCommand(GenericCommand):
 
         # bctr?
         #   ppc: bctr
-        if is_ppc32() or is_ppc64():
-            if insn.mnemonic == "bctr":
+        #   ppc: bctrl, beqctr, bnectr+
+        if is_ppc():
+            if insn.mnemonic.rstrip("+-").endswith(("ctr", "ctrl")):
+                if not use_regs:
+                    return None
                 addr = get_register("ctr")
                 if addr is None:
                     return None
@@ -1153,6 +1320,8 @@ class ContextCodeCommand(GenericCommand):
         #   loongarch64: jirl $ra, $ra, 0
         if is_loongarch64():
             if insn.mnemonic == "jirl":
+                if not use_regs:
+                    return None
                 if len(insn.operands) >= 3:
                     reg = insn.operands[1]
                     off = int(insn.operands[2], 0)
