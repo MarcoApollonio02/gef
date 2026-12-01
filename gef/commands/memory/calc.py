@@ -41,17 +41,17 @@ from gef.core.process import (
     get_pagesize_mask_low,
     is_qemu_system,
 )
-from gef.core.qemu import read_physmem
+from gef.core.qemu import QemuMonitor, read_physmem
 from gef.core.strings import String
 from gef.core.symbols import ModuleLoader
 from gef.core.utils import GefUtil, align, align_to_pagesize, slicer, xor
 
 
 @register_command
-class XorMemoryCommand(GenericCommand):
-    """The base command to xor a block of memory."""
+class XorCommand(GenericCommand):
+    """Apply XOR to memory or a file."""
 
-    _cmdline_ = "xor-memory"
+    _cmdline_ = "xor"
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
@@ -59,8 +59,8 @@ class XorMemoryCommand(GenericCommand):
         subparsers = parser.add_subparsers(title="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
-    subparsers.add_parser("display")
-    subparsers.add_parser("patch")
+    subparsers.add_parser("memory")
+    subparsers.add_parser("file")
     _syntax_ = parser.format_help()
 
     def __init__(self):
@@ -76,10 +76,10 @@ class XorMemoryCommand(GenericCommand):
 
 
 @register_command
-class XorMemoryDisplayCommand(GenericCommand, BufferingOutput):
-    """Display a block of memory by xor-ing each byte with specified key."""
+class XorMemoryCommand(GenericCommand, BufferingOutput):
+    """Display or patch a block of memory by applying XOR with a repeating key."""
 
-    _cmdline_ = "xor-memory display"
+    _cmdline_ = "xor memory"
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
@@ -87,13 +87,16 @@ class XorMemoryDisplayCommand(GenericCommand, BufferingOutput):
                         help="the address of data to xor.")
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
                         help="the size of data to xor.")
-    parser.add_argument("key", metavar="KEY", type=lambda x: bytes.fromhex(x),
-                        help="the data to xor as key.")
+    parser.add_argument("key", metavar="KEY", type=bytes.fromhex,
+                        help="the XOR key as hexadecimal bytes.")
+    parser.add_argument("--patch", action="store_true",
+                        help="write the result to memory and record it in patch history.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _example_ = [
         "{0:s} $sp 16 41414141",
+        "{0:s} $sp 16 41414141 --patch",
     ]
     _example_ = "\n".join(_example_).format(_cmdline_)
 
@@ -104,68 +107,99 @@ class XorMemoryDisplayCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     def do_invoke(self, args):
-        self.out = []
-
+        if args.size <= 0:
+            err("Invalid size")
+            return
+        if not args.key:
+            err("Empty key")
+            return
         start_addr = args.location
-        end_addr = args.location + args.size
-        try:
-            block = read_memory(start_addr, args.size)
-        except gdb.MemoryError:
+        end_addr = start_addr + args.size
+        block = read_memory(start_addr, args.size, safe=True)
+        if block is None:
             err("Failed to read memory")
             return
+        xored_block = xor(block, args.key[:len(block)])
+        if args.patch:
+            phys = ""
+            if QemuMonitor.get_current_mmu_mode() == "phys":
+                phys = "--phys "
+            info("Patching {:#x}-{:#x} with XOR key {!r}".format(start_addr, end_addr, args.key))
+            gdb.execute("patch hex {:s}{:#x} {:s}".format(phys, start_addr, xored_block.hex()))
+            return
 
-        self.info_add_out("Displaying XOR-ing {:#x}-{:#x} with {:s}".format(start_addr, end_addr, repr(args.key)))
-
+        self.out = []
+        self.info_add_out("Displaying XOR of {:#x}-{:#x} with {!r}".format(start_addr, end_addr, args.key))
         self.out.append(titlify("Original block"))
         self.out.append(hexdump(block, base=start_addr))
-
         self.out.append(titlify("XOR-ed block"))
-        xored_block = xor(block, args.key)
         self.out.append(hexdump(xored_block, base=start_addr))
-
         self.print_output(check_terminal_size=True)
         return
 
 
 
 @register_command
-class XorMemoryPatchCommand(GenericCommand):
-    """Patch a block of memory by xor-ing each byte with specified key."""
+class XorFileCommand(GenericCommand, BufferingOutput):
+    """Display or save the result of applying XOR to a file with a repeating key."""
 
-    _cmdline_ = "xor-memory patch"
+    _cmdline_ = "xor file"
     _category_ = "03-e. Memory - Calculation"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="the address of data to xor.")
-    parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
-                        help="the size of data to xor.")
-    parser.add_argument("key", metavar="KEY", type=lambda x: bytes.fromhex(x),
-                        help="the data to xor as key.")
+    parser.add_argument("filename", metavar="FILE", help="the file to XOR.")
+    parser.add_argument("key", metavar="KEY", type=bytes.fromhex, help="the XOR key as hexadecimal bytes.")
+    parser.add_argument("-o", "--output", metavar="OUTPUT", help="save the result to a new file.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
     _example_ = [
-        "{0:s} $sp 16 41414141",
+        "{0:s} /tmp/data.bin 41414141",
+        "{0:s} /tmp/data.bin 41414141 -o /tmp/xored.bin",
     ]
     _example_ = "\n".join(_example_).format(_cmdline_)
 
     def __init__(self):
-        super().__init__(complete=gdb.COMPLETE_LOCATION)
+        super().__init__(complete=gdb.COMPLETE_FILENAME)
         return
 
     @parse_args
-    @only_if_gdb_running
     def do_invoke(self, args):
-        start_addr = args.location
-        end_addr = args.location + args.size
-        try:
-            block = read_memory(start_addr, args.size)
-        except gdb.MemoryError:
-            err("Failed to read memory")
+        if not args.key:
+            err("Empty key")
             return
-        info("Patching XOR-ing {:#x}-{:#x} with '{:s}'".format(start_addr, end_addr, repr(args.key)))
-        xored_block = xor(block, args.key)
-        gdb.execute("patch hex {:#x} {:s}".format(start_addr, xored_block.hex()))
+        if os.path.exists(args.filename) and not os.path.isfile(args.filename):
+            err("Not a regular file: {!r}".format(args.filename))
+            return
+        try:
+            with open(args.filename, "rb") as f:
+                block = f.read()
+        except OSError as e:
+            err(str(e))
+            return
+        xored_block = xor(block, args.key[:len(block)])
+        if args.output is not None:
+            try:
+                f = open(args.output, "xb")
+            except OSError as e:
+                err(str(e))
+                return
+            try:
+                with f:
+                    f.write(xored_block)
+            except OSError as e:
+                os.unlink(args.output)
+                err(str(e))
+                return
+            info("Saved {:d} bytes to {!r}".format(len(xored_block), args.output))
+            return
+        self.out = []
+        self.info_add_out("Displaying XOR of {!r} ({:d} bytes) with {!r}".format(args.filename, len(block), args.key))
+        self.out.append(titlify("Original block"))
+        self.out.append(hexdump(block, show_symbol=False))
+        self.out.append(titlify("XOR-ed block"))
+        self.out.append(hexdump(xored_block, show_symbol=False))
+        self.print_output(check_terminal_size=True)
         return
 
 
