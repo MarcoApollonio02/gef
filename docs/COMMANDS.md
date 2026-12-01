@@ -42,8 +42,8 @@
 - [06-h. Qemu-system/KGDB Cooperation - Linux Allocator](#06-h-qemu-systemkgdb-cooperation---linux-allocator)
 - [06-i. Qemu-system/KGDB Cooperation - Linux Dynamic Inspection](#06-i-qemu-systemkgdb-cooperation---linux-dynamic-inspection)
 - [06-j. Qemu-system/KGDB Cooperation - TrustZone](#06-j-qemu-systemkgdb-cooperation---trustzone)
-- [06-k. Qemu-system/KGDB Cooperation - Other](#06-k-qemu-systemkgdb-cooperation---other)
-- [06-l. Qemu-system/KGDB Cooperation - SMM](#06-l-qemu-systemkgdb-cooperation---smm)
+- [06-k. Qemu-system/KGDB Cooperation - SMM](#06-k-qemu-systemkgdb-cooperation---smm)
+- [06-l. Qemu-system/KGDB Cooperation - Other](#06-l-qemu-systemkgdb-cooperation---other)
 - [07-a. Misc - Conversion](#07-a-misc---conversion)
 - [07-b. Misc - Search](#07-b-misc---search)
 - [07-c. Misc - Generation](#07-c-misc---generation)
@@ -15552,128 +15552,7 @@ xsm /16xw --off 0x11e3d0     # the offset from secure memory area
 xsm /16xw --virt 0x783ae3d0  # secure memory ASLR is supported
 ```
 
-# 06-k. Qemu-system/KGDB Cooperation - Other
-## kdiff
-
-Compare kernel information at two points in time.
-
-
-### Syntax
-
-```text
-usage: kdiff [-h] {save,list,diff,clear} ...
-
-options:
-  -h, --help            show this help message and exit
-
-command:
-  {save,list,diff,clear}
-    save                append a snapshot.
-    list                list saved snapshots.
-    diff                compare snapshots or a snapshot with current state.
-    clear               delete saved snapshots.
-```
-
-### Examples
-
-```gdb
-kdiff save                         # append a snapshot
-kdiff list                         # list saved snapshots
-kdiff diff 0 2                     # compare two saved snapshots
-kdiff diff 2                       # compare snapshot 2 with current state
-kdiff diff                         # compare the latest snapshot with current state
-kdiff clear 0 1                    # delete snapshots 0 and 1
-kdiff clear all                    # delete all snapshots
-kdiff save -t task -t syscall      # select targets
-kdiff save -c 'kops file_operations 0xffffffff81000000'
-```
-
-### Notes
-
-```text
-Snapshots are kept in /tmp/gef/kdiff-UID until `kdiff clear` removes them.
-Compare snapshots taken from the same kernel instance.
-Without -t, task/module/sysctl/irq/syscall and, on x86, IDT/GDT are compared.
-Use -c to include address-specific tables such as `kops file_operations ADDRESS`.
-```
-
-## ksearch-code-ptr
-
-Search the code pointer in kernel data area.
-
-
-### Syntax
-
-```text
-usage: ksearch-code-ptr [-h] [-d DEPTH] [-r MAX_RANGE] [-n] [-q]
-
-options:
-  -h, --help            show this help message and exit
-  -d, --depth DEPTH     depth of reference. (default: 1)
-  -r, --max-range MAX_RANGE
-                        allowable offset range for each reference. (default: 0)
-  -n, --no-pager        do not use the pager.
-  -q, --quiet           enable quiet mode.
-```
-
-## qemu-device-info
-
-Dump device information for qemu-escape.
-
-
-### Syntax
-
-```text
-usage: qemu-device-info [-h] [-d DEVICE | -l] [--qemu-binary QEMU_BINARY] [-N | -A] [-n]
-
-options:
-  -h, --help            show this help message and exit
-  -d, --device DEVICE   exact device name, id, or QOM path.
-  -l, --list            list active devices and owner-linked memory entries.
-  --qemu-binary QEMU_BINARY
-                        path to the qemu-system binary.
-  -N, --no-nm           do not show QEMU symbols from nm.
-  -A, --all-nm          show all symbols from nm.
-  -n, --no-pager        do not use the pager.
-```
-
-### Examples
-
-```gdb
-qemu-device-info -l                           # List devices and owner-linked entry counts
-qemu-device-info -d cydf-vga                  # Select exact device name
-qemu-device-info -d net0                      # Select exact device id
-qemu-device-info -d /machine/peripheral/net0  # Select exact QOM path
-qemu-device-info -d net0 -N                   # Skip nm symbols
-qemu-device-info -d net0 -A                   # Show all nm symbols
-```
-
-### Notes
-
-```text
-qemu-system must be running on the local host.
-Use `qemu-system-memory-region-dump` for more detailed physical memory-region information.
-```
-
-## uefi-ovmf-info
-
-Print UEFI OVMF info.
-
-
-### Syntax
-
-```text
-usage: uefi-ovmf-info [-h] [--start START] [--end END] [--pei-bits {32,64}] [--dxe-bits {32,64}]
-
-options:
-  -h, --help          show this help message and exit
-  --start START       physical search range start (inclusive).
-  --end END           physical search range end (exclusive).
-  --pei-bits {32,64}  override PEI table pointer width.
-  --dxe-bits {32,64}  override DXE table pointer width.
-```
-
-# 06-l. Qemu-system/KGDB Cooperation - SMM
+# 06-k. Qemu-system/KGDB Cooperation - SMM
 ## smm-dump
 
 Dump the detected SMRAM range to a file.
@@ -15768,6 +15647,128 @@ smm-status --quiet
 The QEMU monitor SMM flag is preferred.
 On older QEMU builds, the physical instruction address is compared with the detected SMRAM range.
 The preview uses the physical instruction address in SMRAM, or the detected SMRAM base.
+```
+
+# 06-l. Qemu-system/KGDB Cooperation - Other
+## kdiff
+
+Compare kernel information at two points in time.
+
+
+### Syntax
+
+```text
+usage: kdiff [-h] {save,list,diff,clear} ...
+
+options:
+  -h, --help            show this help message and exit
+
+command:
+  {save,list,diff,clear}
+    save                append a snapshot.
+    list                list saved snapshots.
+    diff                compare snapshots or a snapshot with current state.
+    clear               delete saved snapshots.
+```
+
+### Examples
+
+```gdb
+kdiff save                         # append a snapshot
+kdiff list                         # list saved snapshots
+kdiff diff 0 2                     # compare two saved snapshots
+kdiff diff 2                       # compare snapshot 2 with current state
+kdiff diff                         # compare the latest snapshot with current state
+kdiff clear 0 1                    # delete snapshots 0 and 1
+kdiff clear all                    # delete all snapshots
+kdiff save -t task -t syscall      # select targets
+kdiff save -c 'kops file_operations 0xffffffff81000000'
+```
+
+### Notes
+
+```text
+Snapshots are usually kept in /tmp/gef/kdiff-UID until `kdiff clear` or `gef reset-cache --hard` removes them.
+Compare snapshots taken from the same kernel instance.
+Without -t and -c, `save` takes task/module/sysctl/irq/syscall and, on x86, IDT/GDT.
+Without -t and -c, `diff` compares the commands in the snapshot.
+Use -c to include address-specific tables such as `kops file_operations ADDRESS`.
+```
+
+## ksearch-code-ptr
+
+Search for code pointers in the kernel data area.
+
+
+### Syntax
+
+```text
+usage: ksearch-code-ptr [-h] [-d DEPTH] [-r MAX_RANGE] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -d, --depth DEPTH     depth of reference. (default: 1)
+  -r, --max-range MAX_RANGE
+                        allowable offset range for each reference. (default: 0)
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           enable quiet mode.
+```
+
+## qemu-device-info
+
+Dump device information for qemu-escape.
+
+
+### Syntax
+
+```text
+usage: qemu-device-info [-h] [-d DEVICE | -l] [--qemu-binary QEMU_BINARY] [-N | -A] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  -d, --device DEVICE   exact device name, id, or QOM path.
+  -l, --list            list active devices and owner-linked memory entries.
+  --qemu-binary QEMU_BINARY
+                        path to the qemu-system binary.
+  -N, --no-nm           do not show QEMU symbols from nm.
+  -A, --all-nm          show all symbols from nm.
+  -n, --no-pager        do not use the pager.
+```
+
+### Examples
+
+```gdb
+qemu-device-info -l                           # List devices and owner-linked entry counts
+qemu-device-info -d cydf-vga                  # Select exact device name
+qemu-device-info -d net0                      # Select exact device id
+qemu-device-info -d /machine/peripheral/net0  # Select exact QOM path
+qemu-device-info -d net0 -N                   # Skip nm symbols
+qemu-device-info -d net0 -A                   # Show all nm symbols
+```
+
+### Notes
+
+```text
+qemu-system must be running on the local host.
+Use `qemu-system-memory-region-dump` for more detailed physical memory-region information.
+```
+
+## uefi-ovmf-info
+
+Print UEFI OVMF info.
+
+
+### Syntax
+
+```text
+usage: uefi-ovmf-info [-h] [--start START] [--end END] [--pei-bits {32,64}] [--dxe-bits {32,64}]
+
+options:
+  -h, --help          show this help message and exit
+  --start START       physical search range start (inclusive).
+  --end END           physical search range end (exclusive).
+  --pei-bits {32,64}  override PEI table pointer width.
+  --dxe-bits {32,64}  override DXE table pointer width.
 ```
 
 # 07-a. Misc - Conversion
