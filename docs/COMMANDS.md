@@ -13381,26 +13381,26 @@ Simplified timer structure (per-cpu):
 | ...                |    | entry       |    | entry       |
 | vectors[0]         |--->|   next      |--->|   next      |--->...
 | ...                |    |   pprev     |    |   pprev     |
-| vectors[512or576]  |    | expires     |    | expires     |
+| vectors[511or575]  |    | expires     |    | expires     |
 | ...                |    | function    |    | function    |
 +-timer_bases[1]-----+    | ...         |    | ...         |
 | ...                |    +-------------+    +-------------+
 | vectors[0]         |
 | ...                |
-| vectors[512or576]  |
+| vectors[511or575]  |
 | ...                |
 +-timer_bases[2]-----+ <-- v6.10~
 | ...                |
 +--------------------+
 
-Before v4.8, each cpu has one `tvec_base` (pointed by `tvec_bases` before v4.2) with 512 buckets
-(tv1 to tv5). They are `struct list_head` before v4.2, and `struct hlist_head` after.
+Before v4.8, each cpu has one `tvec_base` (pointed to by `tvec_bases` before v4.2) with 512 buckets
+(tv1 to tv5; 128 if CONFIG_BASE_SMALL=y). They are `struct list_head` before v4.2, and `struct hlist_head` after.
 
 Simplified hrtimer structure (per-cpu):
 
-+-hrtimer_cpu_bases--+
++-hrtimer_bases------+
 | ...                |
-| clock_bases[0]     |   +--->+-hrtimer-------+
+| clock_base[0]      |   +--->+-hrtimer-------+
 |   ...              |   |    | node          |
 |   clockid          |   |    |   node        |
 |   ...              |   |    |     color     |
@@ -13411,11 +13411,11 @@ Simplified hrtimer structure (per-cpu):
 |   get_time(~v6.17) |        |   expires     |
 |   ...              |        | ...           |
 | ...                |        | function      |
-| clock_bases[8]     |        | ...           |
+| clock_base[7]      |        | ...           |
 |   ...              |        +---------------+
 +--------------------+
 
-- Classic timers are sorted by `time_to_expired`, the signed difference from `jiffies` in unsigned long.
+- Classic timers are sorted by `time_to_expire`, the signed difference from `jiffies` in unsigned long.
 - hrtimers are sorted by `expires`, since they are listed in the order of the rbtree.
 - The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.
   They are verified by `timer_base.cpu` and `hrtimer_clock_base.cpu_base` and `index`.
@@ -13896,7 +13896,8 @@ Simplified workqueue structures (`==>` shows where each column comes from):
 - `--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.
   `delayed_work` is recognized by its `delayed_work_timer_fn` timer when available.
   It does not need the workqueue list, though `queue` is then unknown.
-- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.6).
+- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.9).
+  A running work that is queued again shows both states (e.g., `running+pending`).
 - `delayed` needs the `ktimer` layout; other states are listed without it.
 - The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.
 ```
