@@ -1,6 +1,8 @@
 """Supermalloc, dlmalloc, and Scudo heap dump commands."""
 
 import argparse
+import bisect
+import collections
 import functools
 import math
 import re
@@ -11,6 +13,7 @@ import gdb
 from gef.commands.base import (
     BufferingOutput,
     ContextManager,
+    Decorator,
     GenericCommand,
     exclude_specific_arch,
     exclude_specific_gdb_mode,
@@ -27,11 +30,13 @@ from gef.core.memory import (
     is_valid_addr,
     read_int16_from_memory,
     read_int32_from_memory,
+    read_int64_from_memory,
+    read_int8_from_memory,
     read_int_from_memory,
     read_memory,
     u64,
 )
-from gef.core.process import ProcessMap, get_pagesize, is_arm64, is_core_file, is_ppc64
+from gef.core.process import ProcessMap, get_pagesize, is_arm64, is_core_file, is_m68k, is_ppc64
 from gef.core.utils import GefUtil, align, slice_unpack
 
 @register_command
@@ -712,6 +717,1583 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
                     dump(addr)
             except gdb.error as exception:
                 self.err_add_out("Cannot read {:s}: {!s}".format(name, exception))
+        self.print_output()
+        return
+
+@register_command
+class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
+    """mozjemalloc (Firefox 58~) arena/bin/run/large/huge viewer."""
+
+    _cmdline_ = "mozjemalloc-heap-dump"
+    _category_ = "05-d. Heap - Other"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-a", "--arena", type=AddressUtil.parse_address, help="dump only the specified arena_t.")
+    parser.add_argument("-b", "--bin-index", type=int, help="dump only the specified bin (small size class).")
+    parser.add_argument("-x", "--address", type=AddressUtil.parse_address,
+                        help="show the arena, run, region and state of this address.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="quiet mode.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="also dump the state of each region and free runs.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}                    # dump the bins, large and huge allocations of all arenas",
+        "{0:s} -b 3 -v            # dump bin[3] of all arenas with the state of each region",
+        "{0:s} -x 0x7ffff7615480  # show which region the address belongs to",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "Simplified mozjemalloc structure:",
+        "",
+        "+-arena_t---------------------+       +-chunk (1MiB aligned)---------------------------+",
+        "| mBins[]                     |<------| arena_chunk_t                                  |",
+        "|  arena_bin_t                |       |  mArena                                        |",
+        "|   mCurrentRun (~Firefox133) |---+   |  mPageMap[] (bits of each page)                |",
+        "|   mNonFullRuns              |---+   |   small: run address | ALLOCATED               |",
+        "|   mSizeClass                |   |   |   large: size | LARGE | ALLOCATED (1st page)   |",
+        "|   mRunNumRegions            |   |   |   free : size (1st and last page)              |",
+        "|   mRunFirstRegionOffset     |   |   | run                                            |",
+        "| ...                         |   +-->|  arena_run_t                                   |",
+        "+-----------------------------+       |   mRunListElem (Firefox134~)                   |",
+        "                                      |   mBin, mNumFree, mRegionsMask[] (bit=1: free) |",
+        "                                      |  region[0], region[1], ...                     |",
+        "                                      | large allocation                               |",
+        "                                      | free pages                                     |",
+        "                                      +------------------------------------------------+",
+        "",
+        "+-huge (static)-+    +-extent_node_t-+",
+        "| mRoot         |--->| mLinkByAddr   |--> extent_node_t, ...",
+        "+---------------+    | mAddr         |--> huge allocation (chunks)",
+        "                     | mSize         |",
+        "                     | mArena        |",
+        "                     +---------------+",
+        "",
+        "* Firefox 58~133: mNonFullRuns is a tree of mPageMap[] entries in address order, and mCurrentRun is used first.",
+        "  Firefox 134~: mNonFullRuns is a list of arena_run_t, and its head is used first.",
+        "* Full runs are not linked from the bin. GEF finds them in the page map and displays them as `full run`.",
+        "* The region in a run is picked randomly since Firefox 78, so the next region is not predictable.",
+        "* GEF finds the chunks by scanning memory, so debug symbols are not needed.",
+        "  Arenas without chunks or huge allocations are not displayed.",
+        "* The page map, the page size and the layouts of arena_run_t and arena_bin_t are derived from memory.",
+        "* PHC may take its pages as a huge allocation; allocations of PHC in them are not displayed.",
+        "* Firefox 57 and older use other structures, and are not supported.",
+    ])
+
+    CHUNK_SIZE = 0x100000
+    RUN_MAGIC = 0x384adf93
+    # arena_t including mBins[] is smaller than this
+    ARENA_SCAN_SIZE = 0x2000
+
+    def read_words(self, addr, size):
+        data = read_memory(addr, size, safe=True)
+        if data is None:
+            return None
+        return slice_unpack(data, self.ptrsize)
+
+    @staticmethod
+    def is_next_size_class(prev, size):
+        # tiny (~Firefox 145), quantum (0x10), quantum-wide (0x100, Firefox 95~) and sub-page (power of 2) classes
+        if prev < 0x10:
+            return size == prev * 2
+        if prev < 0x200:
+            return size == prev + 0x10
+        if prev < 0x1000:
+            return size in (prev + 0x100, prev * 2)
+        return size == prev * 2 and size <= 0x8000
+
+    def find_bins(self, arena):
+        """Return (address of mBins[], sizeof(arena_bin_t), offsetof(arena_bin_t, mRunNumRegions), [mSizeClass])
+        of arena_t, or None if it is not an arena."""
+        if arena in self.bins_cache:
+            return self.bins_cache[arena]
+        self.bins_cache[arena] = None
+        section = ProcessMap.process_lookup_address(arena)
+        if arena % self.ptrsize or section is None or not section.is_writable():
+            return None
+        # the base allocator may map arenas in adjacent mappings
+        end = section.page_end
+        for m in ProcessMap.get_process_maps():
+            if m.page_start == end and m.is_readable():
+                end = m.page_end
+        data = read_memory(arena, min(self.ARENA_SCAN_SIZE, end - arena), safe=True)
+        if data is None:
+            return None
+        words = slice_unpack(data, self.ptrsize)
+
+        def is_bin(k, offset):
+            # mSizeClass is words[k], and arena_bin_t starts 2 pointers before it
+            pos = (k - 2) * self.ptrsize + offset
+            if k < 2 or pos + 12 > len(data):
+                return False
+            nregs, nelms, reg0 = slice_unpack(data[pos:pos + 12], 4)
+            return nregs and nelms == (nregs + 31) // 32 and (reg0 + nregs * words[k]) % 0x400 == 0
+
+        for i, value in enumerate(words):
+            if value != 0x10:
+                continue
+            for stride in range(2, 0x20):
+                if [words[i + stride * k] for k in range(1, 4) if i + stride * k < len(words)] != [0x20, 0x30, 0x40]:
+                    continue
+                # mSizeClass follows mCurrentRun and mNonFullRuns (~Firefox 133), or mNonFullRuns (Firefox 134~).
+                # mRunNumRegions, mRunNumRegionsMask and mRunFirstRegionOffset follow mSizeClass and mRunSize
+                # (~Firefox 109), or mSizeClass (Firefox 110~).
+                for offset in (self.ptrsize * 4, self.ptrsize * 3):
+                    if not all(is_bin(i + stride * k, offset) for k in range(4)):
+                        continue
+                    # tiny classes (sizeof(void*) ~ 8, ~Firefox 145) precede the quantum classes
+                    start = i
+                    while start >= stride and self.ptrsize <= words[start - stride] < 0x10:
+                        if not self.is_next_size_class(words[start - stride], words[start]):
+                            break
+                        if not is_bin(start - stride, offset):
+                            break
+                        start -= stride
+                    sizes = [words[start]]
+                    for k in range(start + stride, len(words), stride):
+                        if not self.is_next_size_class(sizes[-1], words[k]) or not is_bin(k, offset):
+                            break
+                        sizes.append(words[k])
+                    bins_addr = arena + (start - 2) * self.ptrsize
+                    self.bins_cache[arena] = (bins_addr, stride * self.ptrsize, offset, sizes)
+                    return self.bins_cache[arena]
+        return None
+
+    def read_bins(self, arena):
+        bins_addr, stride, offset, sizes = self.find_bins(arena)
+        data = read_memory(bins_addr, stride * len(sizes))
+        bins = []
+        for i, size in enumerate(sizes):
+            base = stride * i
+            first, second = slice_unpack(data[base:base + self.ptrsize * 2], self.ptrsize)
+            nregs, nelms, reg0 = slice_unpack(data[base + offset:base + offset + 12], 4)
+            bins.append({
+                "addr": bins_addr + base, "size": size, "nregs": nregs, "nelms": nelms, "reg0": reg0,
+                "run_size": reg0 + nregs * size, "first": first, "second": second
+            })
+        return bins
+
+    def scan_chunks(self):
+        chunks = []
+        for m in ProcessMap.get_process_maps():
+            # chunks are anonymous mappings, which may be named (e.g., [anon:...] or <explored> of the slow path)
+            if not m.is_writable() or m.path.startswith("/"):
+                continue
+            for chunk in range(m.page_start + (-m.page_start) % self.CHUNK_SIZE, m.page_end, self.CHUNK_SIZE):
+                arena = read_int_from_memory(chunk, safe=True)
+                if arena and self.find_bins(arena):
+                    chunks.append((chunk, arena))
+        return chunks
+
+    def decode_map(self, chunk, map_offset, page):
+        """Return [(page index, number of pages, bits)] of mPageMap[], or None if it is inconsistent.
+        arena_chunk_map_t is {link (2 pointers), bits}."""
+        npages = self.CHUNK_SIZE // page
+        words = self.read_words(chunk + map_offset, npages * self.ptrsize * 3)
+        if words is None:
+            return None
+        mapbits = words[2::3]
+        runs = []
+        i = 0
+        while i < npages:
+            bits = mapbits[i]
+            size = bits & ~(page - 1)
+            if bits & 0x3 == 0x1: # small run: every page has the run address
+                n = 1
+                while i + n < npages and mapbits[i + n] == bits:
+                    n += 1
+                if size != chunk + i * page:
+                    return None
+            elif bits & 0x3 == 0x3: # large run: the first page has the size, and the others have only flags
+                n = size // page
+                if n == 0 or any(x != 0x3 for x in mapbits[i + 1:i + n]):
+                    return None
+            elif size: # free run: the first and the last pages have the size
+                n = size // page
+                if i + n > npages or mapbits[i + n - 1] & ~(page - 1) != size:
+                    return None
+            else: # header or guard page
+                n = 1
+            if i + n > npages:
+                return None
+            runs.append((i, n, bits))
+            i += n
+        return runs
+
+    def find_map_layout(self):
+        """Return (offsetof(arena_chunk_t, mPageMap), page size) decoding the most small runs."""
+        # int, pointers and size_t are aligned to 2 bytes on m68k, so mPageMap follows the bools at +0x12 (134~)
+        if is_m68k():
+            step = 2
+        else:
+            step = self.ptrsize
+        best, best_count = None, 0
+        for page in (0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000, 0x10000):
+            for map_offset in range(self.ptrsize * 2, self.ptrsize * 9, step):
+                count = 0
+                for chunk, _ in self.chunks[:8]:
+                    runs = self.decode_map(chunk, map_offset, page)
+                    if runs is not None:
+                        count += sum(1 for _, _, bits in runs if bits & 0x3 == 0x1)
+                if count > best_count:
+                    best, best_count = (map_offset, page), count
+        return best
+
+    def make_run_layout(self, diag, has_list):
+        # arena_run_t: [mMagic, mNumFree (MOZ_DIAGNOSTIC_ASSERT_ENABLED)], [mRunListElem (Firefox 134~)],
+        #              mBin, mRegionsMinElement, [mNumFree], mRegionsMask[]
+        if diag:
+            offset = 8
+        else:
+            offset = 0
+        layout = {"diag": diag, "list": None}
+        if has_list:
+            layout["list"] = offset
+            offset += self.ptrsize * 2
+        layout["bin"] = align(offset, self.ptrsize)
+        minelm = layout["bin"] + self.ptrsize
+        if diag:
+            layout["nfree"] = 4
+        else:
+            layout["nfree"] = minelm + 4
+        if diag:
+            layout["mask"] = minelm + 4
+        else:
+            layout["mask"] = minelm + 8
+        return layout
+
+    def read_free_regions(self, addr, b):
+        words = slice_unpack(read_memory(addr, b["nelms"] * 4), 4)
+        return {i for i in range(b["nregs"]) if (words[i // 32] >> (i % 32)) & 1}
+
+    def read_run(self, arena, run, npages, layout):
+        """Return the record of the small run, or an error message."""
+        bins = self.arena_bins[arena]
+        if layout["diag"] and read_int32_from_memory(run, safe=True) != self.RUN_MAGIC:
+            return "run @ {:#x}: invalid mMagic".format(run)
+        bin_addr = read_int_from_memory(run + layout["bin"], safe=True)
+        index, remainder = divmod((bin_addr or 0) - bins[0]["addr"], self.bin_stride)
+        if remainder or not 0 <= index < len(bins):
+            return "run @ {:#x}: invalid mBin {:#x}".format(run, bin_addr or 0)
+        b = bins[index]
+        if b["run_size"] != npages * self.page:
+            return "run @ {:#x}: {:#x} pages for bin[{:d}]".format(run, npages, index)
+        try:
+            free = self.read_free_regions(run + layout["mask"], b)
+        except gdb.MemoryError:
+            return "run @ {:#x}: cannot read mRegionsMask".format(run)
+        return {
+            "run": run, "arena": arena, "index": index, "bin": b, "addr": run + b["reg0"],
+            "nfree": read_int32_from_memory(run + layout["nfree"]), "free": free
+        }
+
+    def find_run_layout(self, small_runs):
+        best, best_count = None, 0
+        for diag in (False, True):
+            for has_list in (False, True):
+                layout = self.make_run_layout(diag, has_list)
+                count = 0
+                for arena, run, npages in small_runs[:0x40]:
+                    record = self.read_run(arena, run, npages, layout)
+                    if isinstance(record, dict) and record["nfree"] == len(record["free"]):
+                        count += 1
+                if count > best_count:
+                    best, best_count = layout, count
+        return best
+
+    def map_element_to_run(self, node):
+        # mNonFullRuns (~Firefox 133) links the page map entry of the first page of each run
+        chunk = node & ~(self.CHUNK_SIZE - 1)
+        index, remainder = divmod(node - chunk - self.map_offset, self.ptrsize * 3)
+        if remainder or not 0 <= index < self.CHUNK_SIZE // self.page:
+            return None
+        return chunk + index * self.page
+
+    def walk_tree(self, root, link, is_valid):
+        """Return the nodes of RedBlackTree in order and an error message.
+        RedBlackTreeNode {mLeft, mRightAndColor} is at `link` of each node. The lowest bit of mRightAndColor is a color."""
+        nodes = []
+        seen = set()
+        stack = []
+        cur = root
+        while stack or cur:
+            while cur:
+                if cur in seen:
+                    return nodes, "{:#x} (loop detected)".format(cur)
+                seen.add(cur)
+                left = read_int_from_memory(cur + link, safe=True)
+                if left is None or not is_valid(cur):
+                    return nodes, "{:#x} (corrupted)".format(cur)
+                stack.append(cur)
+                cur = left
+            cur = stack.pop()
+            nodes.append(cur)
+            cur = read_int_from_memory(cur + link + self.ptrsize) & ~1
+        return nodes, None
+
+    def walk_list(self, head, is_valid):
+        # DoublyLinkedListElement is {mNext, mPrev}
+        nodes = []
+        cur = head
+        previous = 0
+        while cur:
+            if cur in nodes:
+                return nodes, "{:#x} (loop detected)".format(cur)
+            if not is_valid(cur):
+                return nodes, "{:#x} (corrupted)".format(cur)
+            if read_int_from_memory(cur + self.run_layout["list"] + self.ptrsize, safe=True) != previous:
+                return nodes, "{:#x} (corrupted mPrev)".format(cur)
+            nodes.append(cur)
+            previous = cur
+            cur = read_int_from_memory(cur + self.run_layout["list"])
+        return nodes, None
+
+    def link_runs(self, b, records):
+        """Set the kind of the runs of the bin, and return them in the order of use and an error message."""
+        by_run = {r["run"]: r for r in records}
+        for r in records:
+            if r["nfree"] == 0:
+                r["kind"] = "full run"
+            else:
+                r["kind"] = "unlinked run"
+        if self.run_layout["list"] is None:
+            def is_valid(node):
+                return self.map_element_to_run(node) in by_run
+
+            current = by_run.get(b["first"])
+            if current:
+                current["kind"] = "current run"
+            nodes, error = self.walk_tree(b["second"], 0, is_valid)
+            if b["first"] and current is None:
+                error = "mCurrentRun {:#x} (corrupted)".format(b["first"])
+            linked = [by_run[self.map_element_to_run(x)] for x in nodes]
+            if current:
+                linked = ([current]) + [r for r in linked if r is not current]
+            else:
+                linked = ([]) + [r for r in linked if r is not current]
+        else:
+            nodes, error = self.walk_list(b["first"], by_run.__contains__)
+            linked = [by_run[x] for x in nodes]
+        for r in linked:
+            if r["kind"] != "current run":
+                r["kind"] = "run"
+        others = sorted((r for r in records if r not in linked), key=lambda r: r["run"])
+        return linked + others, error
+
+    def is_extent_node(self, node):
+        # extent_node_t: mLinkBySize or mArenaId, mLinkByAddr, mAddr, mSize, mArena
+        if node % self.ptrsize == 0:
+            words = self.read_words(node, self.ptrsize * 7)
+        else:
+            words = None
+        if words is None:
+            return False
+        addr, size, arena = words[4:7]
+        return addr and addr % self.CHUNK_SIZE == 0 and size and size % self.page == 0 and self.find_bins(arena)
+
+    def find_huge(self):
+        """Return the address of `huge` and its extent_node_t, or (None, [])."""
+        maps = ProcessMap.get_process_maps()
+        anon = sorted((m.page_start, m.page_end) for m in maps if m.is_writable() and not m.path.startswith("/"))
+        starts = [start for start, _ in anon]
+        # .data and .bss of each module are the writable file mappings and the mappings that follow the module
+        # (.bss may have no file mapping before it, may hold the static TLS, may be named [anon:.bss] on Android,
+        # or may be merged with [heap] while ASLR is off)
+        regions = []
+        module_end = None
+        for m in maps:
+            # a mapping without a file belongs to the module only if it follows the module and is not too large
+            if not m.path.startswith("/") and m.page_start != module_end:
+                continue
+            if not m.path.startswith("/") and m.size >= 0x1000000:
+                continue
+            module_end = m.page_end
+            if not m.is_writable():
+                continue
+            if regions and regions[-1][1] == m.page_start:
+                regions[-1][1] = m.page_end
+            else:
+                regions.append([m.page_start, m.page_end])
+        best, best_distance = (None, []), None
+        for start, end in regions:
+            words = self.read_words(start, end - start)
+            if words is None:
+                continue
+            for k, value in enumerate(words):
+                index = bisect.bisect_right(starts, value) - 1
+                if index < 0 or value >= anon[index][1] or not self.is_extent_node(value):
+                    continue
+                # mLinkByAddr
+                nodes, error = self.walk_tree(value, self.ptrsize * 2, self.is_extent_node)
+                if error:
+                    continue
+                values = [self.read_words(node + self.ptrsize * 4, self.ptrsize * 3) for node in nodes]
+                if any(x[0] >= y[0] for x, y in zip(values, values[1:])):
+                    continue
+                # huge_allocated in the same module is the total of mSize. It rejects the free list of extent_node_t,
+                # whose stale links may still form a tree.
+                total = sum(x[1] for x in values)
+                distance = min((abs(i - k) for i, x in enumerate(words) if x == total), default=None)
+                if distance is not None and (best_distance is None or distance < best_distance):
+                    best = start + k * self.ptrsize, [(node,) + tuple(x) for node, x in zip(nodes, values)]
+                    best_distance = distance
+        return best
+
+    def initialize(self):
+        self.ptrsize = runtime.current_arch.ptrsize
+        self.bins_cache = {}
+        self.chunks = self.scan_chunks()
+        if not self.chunks:
+            err("Could not find any arena chunk")
+            return False
+        layout = self.find_map_layout()
+        if layout is None:
+            err("Could not decode the page map of the chunks")
+            return False
+        self.map_offset, self.page = layout
+
+        arena = self.chunks[0][1]
+        bins_addr, self.bin_stride, self.nregs_offset, _ = self.find_bins(arena)
+        self.bins_addr_offset = bins_addr - arena
+
+        self.arena_bins = {}
+        self.decoded = {}
+        small_runs = []
+        for chunk, arena in self.chunks:
+            if arena not in self.arena_bins:
+                self.arena_bins[arena] = self.read_bins(arena)
+            self.decoded[chunk] = self.decode_map(chunk, self.map_offset, self.page)
+            for i, n, bits in self.decoded[chunk] or []:
+                if bits & 0x3 == 0x1:
+                    small_runs.append((arena, chunk + i * self.page, n))
+        self.run_layout = self.find_run_layout(small_runs)
+        if self.run_layout is None:
+            err("Could not find the layout of arena_run_t")
+            return False
+        self.huge_addr, self.huge = self.find_huge()
+
+        if self.args.meta:
+            self.quiet_info("offsetof(arena_chunk_t, mPageMap): {:#x}".format(self.map_offset))
+            self.quiet_info("sizeof(arena_chunk_map_t): {:#x}".format(self.ptrsize * 3))
+            self.quiet_info("page size: {:#x}".format(self.page))
+            self.quiet_info("offsetof(arena_t, mBins): {:#x}".format(self.bins_addr_offset))
+            self.quiet_info("sizeof(arena_bin_t): {:#x}".format(self.bin_stride))
+            self.quiet_info("offsetof(arena_bin_t, mRunNumRegions): {:#x}".format(self.nregs_offset))
+            if self.run_layout["list"] is not None:
+                self.quiet_info("offsetof(arena_run_t, mRunListElem): {:#x}".format(self.run_layout["list"]))
+            for name, key in (("mBin", "bin"), ("mNumFree", "nfree"), ("mRegionsMask", "mask")):
+                self.quiet_info("offsetof(arena_run_t, {:s}): {:#x}".format(name, self.run_layout[key]))
+            if self.huge_addr is not None:
+                self.quiet_info("huge: {:#x}".format(self.huge_addr))
+        return True
+
+    def collect(self):
+        """Classify the runs of each arena by the page map."""
+        self.records = collections.defaultdict(lambda: collections.defaultdict(list))
+        self.large = collections.defaultdict(list)
+        self.free_runs = collections.defaultdict(list)
+        self.errors = collections.defaultdict(list)
+        for chunk, arena in self.chunks:
+            # the first word of a huge allocation may happen to point to an arena
+            if any(addr <= chunk < addr + size for _, addr, size, _ in self.huge):
+                continue
+            if self.decoded[chunk] is None:
+                self.errors[arena].append("Cannot decode the page map of the chunk {:#x}".format(chunk))
+                continue
+            for i, n, bits in self.decoded[chunk]:
+                addr = chunk + i * self.page
+                if bits & 0x3 == 0x1:
+                    record = self.read_run(arena, addr, n, self.run_layout)
+                    if isinstance(record, dict):
+                        self.records[arena][record["index"]].append(record)
+                    else:
+                        self.errors[arena].append(record)
+                elif bits & 0x3 == 0x3:
+                    self.large[arena].append((addr, n * self.page))
+                elif bits & ~(self.page - 1):
+                    self.free_runs[arena].append((addr, n * self.page))
+        self.ordered = collections.defaultdict(dict)
+        for arena, records in self.records.items():
+            for index, runs in records.items():
+                self.ordered[arena][index] = self.link_runs(self.arena_bins[arena][index], runs)
+        return
+
+    def region_state(self, record, i):
+        if i in record["free"]:
+            return "free"
+        return "used"
+
+    def dump_run(self, record):
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        used_address_color = Config.get("theme.heap_chunk_address_used")
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+
+        b = record["bin"]
+        msg = "    {:s} @ {:#x}: regions={:#x}-{:#x} nfree={:d}/{:d}".format(
+            record["kind"], record["run"], record["addr"], record["addr"] + b["nregs"] * b["size"],
+            len(record["free"]), b["nregs"],
+        )
+        if record["nfree"] != len(record["free"]):
+            msg += Color.colorify(" (mNumFree={:d} does not match the bitmap)".format(record["nfree"]), corrupted_msg_color)
+        if record["kind"] == "unlinked run":
+            msg += Color.colorify(" (not linked from the bin)", corrupted_msg_color)
+        self.out.append(msg)
+        if self.args.verbose:
+            for i in range(b["nregs"]):
+                addr = record["addr"] + b["size"] * i
+                state = self.region_state(record, i)
+                if state == "free":
+                    color = freed_address_color
+                else:
+                    color = used_address_color
+                self.out.append("        region[{:d}] {:s} {:s}".format(i, Color.colorify_hex(addr, color), state))
+        return
+
+    def dump_arena(self, arena):
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        used_address_color = Config.get("theme.heap_chunk_address_used")
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+
+        self.out.append(titlify("arena @ {:#x}".format(arena), color="bold", msg_color="bold"))
+        if self.args.verbose:
+            chunks = [chunk for chunk, x in self.chunks if x == arena]
+            self.out.append("chunks: {:s}".format(", ".join("{:#x}".format(x) for x in chunks)))
+        for msg in self.errors[arena]:
+            self.err_add_out(msg)
+        for index, (runs, error) in sorted(self.ordered[arena].items()):
+            if self.args.bin_index is not None and index != self.args.bin_index:
+                continue
+            b = self.arena_bins[arena][index]
+            self.out.append("bin[{:d}] @ {:#x} (size={:s}, run_size={:#x}, nregs={:d}):".format(
+                index, b["addr"], Color.colorify_hex(b["size"], chunk_size_color), b["run_size"], b["nregs"],
+            ))
+            for record in runs:
+                self.dump_run(record)
+            if error:
+                self.out.append("    -> {:s}".format(Color.colorify(error, corrupted_msg_color)))
+        if self.args.bin_index is not None:
+            return
+        for addr, size in sorted(self.large[arena]):
+            self.out.append("large @ {:s}: size={:s}".format(
+                Color.colorify_hex(addr, used_address_color), Color.colorify_hex(size, chunk_size_color),
+            ))
+        for node, addr, size, owner in self.huge:
+            if owner == arena:
+                self.out.append("huge @ {:s}: size={:s} (extent_node_t @ {:#x})".format(
+                    Color.colorify_hex(addr, used_address_color), Color.colorify_hex(size, chunk_size_color), node,
+                ))
+        if self.args.verbose:
+            for addr, size in sorted(self.free_runs[arena]):
+                self.out.append("free run @ {:s}: size={:s}".format(
+                    Color.colorify_hex(addr, freed_address_color), Color.colorify_hex(size, chunk_size_color),
+                ))
+        return
+
+    def locate_address(self, target):
+        for arena, ordered in sorted(self.ordered.items()):
+            for index, (runs, _) in sorted(ordered.items()):
+                for record in runs:
+                    b = record["bin"]
+                    if not record["run"] <= target < record["run"] + b["run_size"]:
+                        continue
+                    self.out.append("address:    {:#x}".format(target))
+                    self.out.append("arena:      {:#x}".format(arena))
+                    self.out.append("size class: bin[{:d}] (size={:#x})".format(index, b["size"]))
+                    self.out.append("run:        {:#x}-{:#x} ({:s})".format(
+                        record["run"], record["run"] + b["run_size"], record["kind"],
+                    ))
+                    region, offset = divmod(target - record["addr"], b["size"])
+                    if target < record["addr"]:
+                        self.out.append("region:     none (run header)")
+                        return
+                    self.out.append("region:     region[{:d}/{:d}] @ {:#x} (+{:#x})".format(
+                        region, b["nregs"], record["addr"] + b["size"] * region, offset,
+                    ))
+                    self.out.append("state:      {:s}".format(self.region_state(record, region)))
+                    return
+        for kind, table in (("large", self.large), ("free run", self.free_runs)):
+            for arena, entries in sorted(table.items()):
+                for addr, size in entries:
+                    if addr <= target < addr + size:
+                        self.out.append("address:    {:#x}".format(target))
+                        self.out.append("arena:      {:#x}".format(arena))
+                        self.out.append("{:11s} {:#x}-{:#x} (+{:#x})".format(kind + ":", addr, addr + size, target - addr))
+                        return
+        for node, addr, size, arena in self.huge:
+            if addr <= target < addr + size:
+                self.out.append("address:    {:#x}".format(target))
+                self.out.append("arena:      {:#x}".format(arena))
+                self.out.append("huge:       {:#x}-{:#x} (extent_node_t @ {:#x}, +{:#x})".format(
+                    addr, addr + size, node, target - addr,
+                ))
+                return
+        self.out.append("{:#x} is not found in any run, large or huge allocation".format(target))
+        return
+
+    @Decorator.parse_args
+    @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    def do_invoke(self, args):
+        if not self.initialize():
+            return
+        if args.meta:
+            return
+        if args.arena is not None and self.find_bins(args.arena) is None:
+            err("Not an arena_t: {:#x}".format(args.arena))
+            return
+        nbins = len(self.find_bins(self.chunks[0][1])[3])
+        if args.bin_index is not None and not 0 <= args.bin_index < nbins:
+            err("bin index must be 0 to {:d}".format(nbins - 1))
+            return
+
+        self.collect()
+        self.out = []
+        if args.address is not None:
+            self.locate_address(args.address)
+            self.print_output()
+            return
+
+        arenas = {arena for _, arena in self.chunks} | {arena for _, _, _, arena in self.huge}
+        self.quiet_info_add_out("found {:d} arena(s) and {:d} chunk(s), page size: {:#x}".format(
+            len(arenas), len(self.chunks), self.page,
+        ))
+        if self.huge_addr is None:
+            self.quiet_info_add_out("huge allocations are not found")
+        for arena in sorted(arenas):
+            if args.arena is not None and arena != args.arena:
+                continue
+            self.dump_arena(arena)
+        self.print_output()
+        return
+
+@register_command
+class BmallocHeapDumpCommand(GenericCommand, BufferingOutput):
+    """bmalloc (the old WebKit allocator, before it was replaced by mimalloc) heap viewer."""
+
+    _cmdline_ = "bmalloc-heap-dump"
+    _category_ = "05-d. Heap - Other"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-c", "--cache", type=AddressUtil.parse_address, help="use this address as the per-thread Cache.")
+    parser.add_argument("-a", "--all", action="store_true", help="dump the Cache of all threads.")
+    parser.add_argument("-l", "--log", action="store_true", help="also dump the deallocation log of each Cache.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="also dump empty free lists and the free line cache.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}         # dump the free lists of the heaps and the Cache of the current thread",
+        "{0:s} -a -l   # dump the Cache and deallocation log of all threads",
+        "{0:s} -v       # also dump empty lists and the per-size-class free line cache",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "Simplified bmalloc structure:",
+        "",
+        "+-Cache (per thread, per HeapKind)-+       +-Heap (per HeapKind)------------------+",
+        "| Deallocator                      |       | m_lineCache[sizeClass]               |-> SmallPage <-> ... (free lines)",
+        "|  m_heap                          |-----> | m_freePages[pageClass]               |-> Chunk <-> ... (free page spans)",
+        "|  m_objectLog[] (pending frees)   |       | m_chunkCache[pageClass]              |-> Chunk <-> ...",
+        "|  m_lineCache[sizeClass]          |       | m_largeAllocated (Map ptr->size)     |-> live large objects",
+        "| Allocator                        |       | m_largeFree (Vector<LargeRange>)     |-> free large ranges",
+        "|  m_bumpAllocators[sizeClass]     |       +--------------------------------------+",
+        "|   m_ptr, m_remaining, m_size     |",
+        "|  m_bumpRangeCaches[sizeClass]    |       +-Chunk (1MiB aligned)-----------------+",
+        "|   {begin, objectCount}           |       | m_refCount, m_freePages              |",
+        "|  m_heap                          |       | m_lines[chunkSize/256]               |",
+        "+----------------------------------+       | m_pages[chunkSize/4096] (SmallPage)  |",
+        "                                           +--------------------------------------+",
+        "",
+        "* Small objects (<=32KiB) are carved from the lines of chunks, and large ones from the large heap.",
+        "* Allocation takes m_remaining objects from m_ptr, then refills from m_bumpRangeCaches and the Heap.",
+        "* GEF finds the Cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.",
+        "* The offset of the Heap free lists depends on the C++ runtime, so it is derived from memory.",
+        "* bmalloc was replaced by mimalloc in 2026/01 (305908@main); this targets the layout before that.",
+        "* No architecture is excluded, as upstream. libpas is not covered.",
+    ])
+
+    CHUNK_SIZE = 0x100000
+    SMALL_PAGE_SIZE = 0x1000
+    SMALL_LINE_SIZE = 0x100 # noqa: F841
+    SIZE_CLASS_COUNT = 112
+    PAGE_CLASS_COUNT = 16
+    MASK_SIZE_CLASS_COUNT = 64
+    DEALLOCATOR_LOG_CAPACITY = 512
+    BUMP_RANGE_CACHE_CAPACITY = 3
+    NUM_HEAPS_MAX = 8
+    LIST_LOOP_MAX = 0x10000
+    HEAP_TABLE_SCAN = 0x2000
+    LINE_CACHE_MAX_OFFSET = 0x400
+
+    @classmethod
+    def object_size(cls, sc):
+        # Sizes.h: objectSize(sizeClass)
+        if sc < cls.MASK_SIZE_CLASS_COUNT:
+            return (sc + 1) * 8
+        base, offset = divmod(sc - cls.MASK_SIZE_CLASS_COUNT, 8)
+        return (512 << base) + (offset + 1) * (64 << base)
+
+    def read_words(self, addr, size):
+        data = read_memory(addr, size, safe=True)
+        if data is None:
+            return None
+        return slice_unpack(data, self.ptrsize)
+
+    def is_heap(self, heap):
+        if heap % self.ptrsize:
+            return False
+        if is_core_file():
+            # the maps of a core file are read-only, so its writable load sections are used instead
+            if ProcessMap.lookup_range(heap) is None:
+                return False
+        else:
+            section = ProcessMap.process_lookup_address(heap)
+            if section is None or not section.is_writable():
+                return False
+        kind = read_int32_from_memory(heap, safe=True)
+        return kind is not None and 0 <= kind < self.NUM_HEAPS_MAX
+
+    def is_cache(self, cache):
+        """A Cache begins with the Heap pointer (Deallocator::m_heap), repeats it in the Allocator, and ends
+        the Allocator with a pointer back to the Cache (Allocator::m_deallocator)."""
+        if cache <= 0 or cache % self.ptrsize:
+            return False
+        if read_int_from_memory(cache + self.c_alloc_dealloc, safe=True) != cache:
+            return False
+        heap = read_int_from_memory(cache, safe=True)
+        return heap is not None and heap == read_int_from_memory(cache + self.c_alloc_heap, safe=True) and self.is_heap(heap)
+
+    def find_cache_base(self, tls):
+        # the Cache is pthread_getspecific() data placed in the struct pthread, above (x86) or below (others) the TLS
+        lower = ProcessMap.lookup_range(tls - 1)
+        upper = ProcessMap.lookup_range(tls)
+        if lower:
+            lower_start, _ = lower
+            start = max(lower_start, tls - self.LIST_LOOP_MAX)
+        else:
+            start = tls
+        if upper:
+            _, upper_end = upper
+            end = min(upper_end, tls + self.LIST_LOOP_MAX)
+        else:
+            end = tls
+        # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+        words = slice_unpack(GefUtil.read_memory_padded(start, end - start), self.ptrsize)
+        candidates = []
+        for addr in sorted(range(start, end, self.ptrsize), key=lambda x: abs(x - tls)):
+            candidates.append(words[(addr - start) // self.ptrsize])
+        # glibc places the data of keys from 32 in the arrays pointed by struct pthread.specific[1:32],
+        # where specific[0] points to specific_1stblock[32] ({seq, data}) just before specific[]
+        for i, value in enumerate(words):
+            if value != start + self.ptrsize * (i - 64):
+                continue
+            for second in words[i + 1:i + 32]:
+                if not second:
+                    continue
+                data = read_memory(second, self.ptrsize * 64, safe=True)
+                if data is not None:
+                    candidates.extend(slice_unpack(data, self.ptrsize)[1::2])
+            break
+        for value in candidates:
+            if value and self.is_cache(value):
+                return value
+        return None
+
+    def get_cache_list(self):
+        if self.args.cache is not None:
+            base = self.args.cache
+            if not self.is_cache(base):
+                return None, "Not a Cache: {:#x}".format(base)
+            return [(gdb.selected_thread().num, base)], None
+        if self.args.all:
+            threads = None
+        else:
+            threads = [gdb.selected_thread()]
+        result = []
+        with ContextManager.threads(threads) as threads:
+            for thread in threads:
+                tls = runtime.current_arch.get_tls()
+                if tls:
+                    base = self.find_cache_base(tls)
+                else:
+                    base = None
+                if base is not None:
+                    result.append((thread.num, base))
+        if not result:
+            return None, "Could not find any Cache in the TLS"
+        return result, None
+
+    def locate_heap_tables(self, heap):
+        """Find offsetof(Heap, m_lineCache) as the start of the block of List sentinels, then the tables that
+        follow it. An empty List points its m_root (prev, next) to itself."""
+        total = self.SIZE_CLASS_COUNT + 2 * self.PAGE_CLASS_COUNT
+        words = self.read_words(heap, self.HEAP_TABLE_SCAN)
+        if words is None:
+            return None
+        # m_lineCache follows the condition_variable, so it is near the start; a later equal block would be
+        # the empty lineCache of the next Heap, so the search stops before it.
+        best_offs, best_count = [], 0
+        for off in range(2 * self.ptrsize, self.LINE_CACHE_MAX_OFFSET, self.ptrsize):
+            count = 0
+            for i in range(total):
+                node = heap + off + i * self.list_node
+                index = off // self.ptrsize + i * 2
+                if words[index] == node and words[index + 1] == node:
+                    count += 1
+            if count > best_count:
+                best_offs, best_count = [off], count
+            elif count == best_count:
+                best_offs.append(off)
+        if best_count < self.SIZE_CLASS_COUNT // 2:
+            return None
+        # a non-empty List at either end ties with the block shifted by a List, so m_largeAllocated just after the block
+        # tells the right one: m_tableMask + 1 is m_table.m_size, or both are 0 before the first rehash()
+        line = best_offs[0]
+        for off in best_offs:
+            base = heap + off + total * self.list_node
+            key_count = read_int32_from_memory(base, safe=True)
+            table_mask = read_int32_from_memory(base + 4, safe=True)
+            header = self.read_words(base + 8, 3 * self.ptrsize)
+            if key_count is None or table_mask is None or header is None:
+                continue
+            _, size, capacity = header
+            if size > capacity or key_count > size:
+                continue
+            if table_mask + 1 == size or table_mask == size == 0:
+                line = off
+                break
+        free_pages = line + self.SIZE_CLASS_COUNT * self.list_node
+        chunk_cache = free_pages + self.PAGE_CLASS_COUNT * self.list_node
+        large_allocated = chunk_cache + self.PAGE_CLASS_COUNT * self.list_node
+        large_free = large_allocated + self.map_size
+        return {
+            "line": line, "free_pages": free_pages, "chunk_cache": chunk_cache,
+            "large_allocated": large_allocated, "large_free": large_free
+        }
+
+    def walk_list(self, sentinel):
+        """Return the nodes of a circular List (its m_root is at `sentinel`) and an error message.
+        ListNode is {prev, next}; the list is empty when next points back to the sentinel."""
+        nodes = []
+        node = read_int_from_memory(sentinel + self.ptrsize, safe=True)
+        while node is not None and node != sentinel:
+            if node in nodes:
+                return nodes, "{:#x} (loop detected)".format(node)
+            if len(nodes) >= self.LIST_LOOP_MAX or not is_valid_addr(node):
+                return nodes, "{:#x} (corrupted)".format(node)
+            nodes.append(node)
+            node = read_int_from_memory(node + self.ptrsize, safe=True)
+        return nodes, None
+
+    def read_large_free(self, heap, tables):
+        header = self.read_words(heap + tables["large_free"], 3 * self.ptrsize)
+        ranges = []
+        if header is None:
+            return ranges
+        buf, size, capacity = header
+        # LargeRange has m_physicalEnd since 2021/07 (2.34~). Vector::reallocateBuffer() fills the pages of the buffer,
+        # so m_capacity * sizeof(LargeRange) is just below a multiple of the page size
+        large_range = self.large_range
+        for x in (self.large_range, self.old_large_range):
+            if align(capacity * x, get_pagesize()) < (capacity + 1) * x:
+                large_range = x
+                break
+        for i in range(min(size, self.LIST_LOOP_MAX)):
+            words = self.read_words(buf + i * large_range, 4 * self.ptrsize)
+            if words is None:
+                break
+            ranges.append((words[0], words[1], words[2], words[3]))
+        return ranges
+
+    def read_large_allocated(self, heap, tables):
+        # m_largeAllocated is {m_keyCount (4), m_tableMask (4), m_table (Vector of {key, value} buckets)}
+        base = heap + tables["large_allocated"]
+        key_count = read_int32_from_memory(base, safe=True) or 0
+        header = self.read_words(base + 8, 3 * self.ptrsize)
+        entries = []
+        if header is None:
+            return key_count, entries
+        buf, size, _ = header
+        for i in range(min(size, self.LIST_LOOP_MAX)):
+            pair = self.read_words(buf + i * 2 * self.ptrsize, 2 * self.ptrsize)
+            if pair and pair[0]:
+                entries.append((pair[0], pair[1]))
+        return key_count, entries
+
+    def read_bump_allocators(self, cache):
+        result = []
+        for i in range(self.SIZE_CLASS_COUNT):
+            base = cache + self.c_bumpallocs + i * self.bump_alloc
+            ptr = read_int_from_memory(base, safe=True)
+            size = read_int32_from_memory(base + self.ptrsize, safe=True) or 0
+            remaining = read_int32_from_memory(base + self.ptrsize + 4, safe=True) or 0
+            result.append((ptr, size, remaining))
+        return result
+
+    def read_bump_ranges(self, cache, index):
+        base = cache + self.c_bumpranges + index * self.bump_range_cache
+        size = read_int_from_memory(base)
+        ranges = []
+        for i in range(min(size, self.BUMP_RANGE_CACHE_CAPACITY)):
+            entry = base + self.ptrsize + i * self.bump_range
+            begin = read_int_from_memory(entry, safe=True)
+            count = read_int16_from_memory(entry + self.ptrsize)
+            ranges.append((begin, count))
+        return ranges
+
+    def dump_heap(self, heap, tables):
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        used_address_color = Config.get("theme.heap_chunk_address_used")
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+
+        kind = read_int32_from_memory(heap)
+        self.out.append(titlify("Heap @ {:#x} (kind {:d})".format(heap, kind), color="bold", msg_color="bold"))
+
+        key_count, allocated = self.read_large_allocated(heap, tables)
+        self.out.append("large allocated (m_largeAllocated, count={:#x}):".format(key_count))
+        for addr, size in sorted(allocated):
+            self.out.append("    {:s}: size={:s}".format(
+                Color.colorify_hex(addr, used_address_color), Color.colorify_hex(size, chunk_size_color),
+            ))
+
+        ranges = self.read_large_free(heap, tables)
+        self.out.append("large free (m_largeFree, count={:#x}):".format(len(ranges)))
+        for begin, size, start_phys, total_phys in sorted(ranges):
+            self.out.append("    {:s}-{:#x}: size={:s} (physical start={:#x}, total={:#x})".format(
+                Color.colorify_hex(begin, freed_address_color), begin + size,
+                Color.colorify_hex(size, chunk_size_color), start_phys, total_phys,
+            ))
+
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+        for name, key in (
+            ("free page spans (m_freePages)", "free_pages"),
+            ("cached chunks (m_chunkCache)", "chunk_cache")
+        ):
+            lines = []
+            for pc in range(self.PAGE_CLASS_COUNT):
+                sentinel = heap + tables[key] + pc * self.list_node
+                nodes, error = self.walk_list(sentinel)
+                if not nodes and not error and not self.args.verbose:
+                    continue
+                page_size = (pc + 1) * self.SMALL_PAGE_SIZE
+                chunks = " ".join(Color.colorify_hex(x, freed_address_color) for x in nodes)
+                lines.append("    pageClass[{:#x}] (pageSize={:#x}): {:s}".format(pc, page_size, chunks or "(empty)"))
+                if error:
+                    lines.append("        -> {:s}".format(Color.colorify(error, corrupted_msg_color)))
+            if lines:
+                self.out.append("{:s}:".format(name))
+                self.out.extend(lines)
+
+        if self.args.verbose:
+            self.out.append("free line cache (m_lineCache):")
+            for sc in range(self.SIZE_CLASS_COUNT):
+                sentinel = heap + tables["line"] + sc * self.list_node
+                nodes, error = self.walk_list(sentinel)
+                if not nodes and not error:
+                    continue
+                pages = " ".join(Color.colorify_hex(x, freed_address_color) for x in nodes)
+                self.out.append("    sizeClass[{:#x}] (size={:#x}): {:s}".format(sc, self.object_size(sc), pages))
+                if error:
+                    self.out.append("        -> {:s}".format(Color.colorify(error, Config.get("theme.heap_corrupted_msg"))))
+        return
+
+    def dump_cache(self, thread_num, cache):
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        used_address_color = Config.get("theme.heap_chunk_address_used")
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+
+        heap = read_int_from_memory(cache, safe=True)
+        self.out.append(titlify(
+            "Cache @ {:#x} (Thread Id {:d}, Heap {:#x})".format(cache, thread_num, heap), color="bold", msg_color="bold"
+        ))
+        bumps = self.read_bump_allocators(cache)
+        for sc, (ptr, size, remaining) in enumerate(bumps):
+            ranges = self.read_bump_ranges(cache, sc)
+            if not ptr and not ranges:
+                continue
+            msg = "    sizeClass[{:#x}] (size={:s}):".format(sc, Color.colorify_hex(size, chunk_size_color))
+            if ptr and remaining:
+                msg += " bump {:s} x{:#x}".format(Color.colorify_hex(ptr, used_address_color), remaining)
+            for begin, count in ranges:
+                msg += ", range {{{:s}, {:#x}}}".format(Color.colorify_hex(begin, used_address_color), count)
+            self.out.append(msg)
+
+        if self.args.verbose:
+            # the lines freed by Heap::deallocateSmallLine() are cached here until the Deallocator is scavenged
+            for sc in range(self.SIZE_CLASS_COUNT):
+                sentinel = cache + self.c_linecache + sc * self.list_node
+                nodes, error = self.walk_list(sentinel)
+                if not nodes and not error:
+                    continue
+                pages = " ".join(Color.colorify_hex(x, freed_address_color) for x in nodes)
+                size = self.object_size(sc)
+                self.out.append("    free line cache sizeClass[{:#x}] (size={:#x}): {:s}".format(sc, size, pages))
+                if error:
+                    self.out.append("        -> {:s}".format(Color.colorify(error, Config.get("theme.heap_corrupted_msg"))))
+
+        if self.args.log:
+            log_size = read_int_from_memory(cache + self.c_objlog_size)
+            self.out.append("    deallocation log (count={:#x}):".format(log_size))
+            entries = self.read_words(cache + self.c_objlog_buf, min(log_size, self.DEALLOCATOR_LOG_CAPACITY) * self.ptrsize)
+            for addr in entries or []:
+                self.out.append("        {:s}".format(Color.colorify_hex(addr, freed_address_color)))
+        return
+
+    def initialize(self):
+        self.ptrsize = runtime.current_arch.ptrsize
+        # pointers are aligned to 2 bytes on m68k, so BumpRange and LargeRange are not padded to 4 bytes
+        if is_m68k():
+            self.pointer_align = 2
+        else:
+            self.pointer_align = self.ptrsize
+        self.list_node = 2 * self.ptrsize
+        self.bump_alloc = self.ptrsize + 8
+        # BumpRange is {char* begin, unsigned short objectCount}
+        self.bump_range = align(self.ptrsize + 2, self.pointer_align)
+        self.bump_range_cache = self.ptrsize + self.BUMP_RANGE_CACHE_CAPACITY * self.bump_range
+        # LargeRange is {begin, size, startPhysicalSize, totalPhysicalSize, physicalEnd (2.34~), unsigned bitfields}
+        self.large_range = align(5 * self.ptrsize + 1, self.pointer_align)
+        self.old_large_range = align(4 * self.ptrsize + 1, self.pointer_align)
+        self.map_size = 8 + 3 * self.ptrsize
+        self.c_objlog_size = self.ptrsize
+        self.c_objlog_buf = 2 * self.ptrsize
+        self.c_linecache = (2 + self.DEALLOCATOR_LOG_CAPACITY) * self.ptrsize
+        dealloc_size = self.c_linecache + self.SIZE_CLASS_COUNT * self.list_node
+        self.c_bumpallocs = dealloc_size
+        self.c_bumpranges = dealloc_size + self.SIZE_CLASS_COUNT * self.bump_alloc
+        self.c_alloc_heap = self.c_bumpranges + self.SIZE_CLASS_COUNT * self.bump_range_cache
+        self.c_alloc_dealloc = self.c_alloc_heap + self.ptrsize
+        self.cache_size = self.c_alloc_dealloc + self.ptrsize
+        return True
+
+    @Decorator.parse_args
+    @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @Decorator.exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    def do_invoke(self, args):
+        self.initialize()
+        if args.meta:
+            self.quiet_info("sizeof(Cache): {:#x}".format(self.cache_size))
+            self.quiet_info("offsetof(Cache, m_bumpAllocators): {:#x}".format(self.c_bumpallocs))
+            self.quiet_info("offsetof(Cache, m_bumpRangeCaches): {:#x}".format(self.c_bumpranges))
+            self.quiet_info("sizeof(LargeRange): {:#x}".format(self.large_range))
+            return
+
+        cache_list, error = self.get_cache_list()
+        if cache_list is None:
+            err(error)
+            return
+
+        self.out = []
+        self.heaps = {}
+        self.caches = []
+        for thread_num, base in cache_list:
+            kinds = []
+            for k in range(self.NUM_HEAPS_MAX):
+                cache = base + k * self.cache_size
+                if not self.is_cache(cache):
+                    break
+                kinds.append(cache)
+                heap = read_int_from_memory(cache, safe=True)
+                if heap not in self.heaps:
+                    self.heaps[heap] = self.locate_heap_tables(heap)
+                    if self.heaps[heap] is None:
+                        self.err_add_out("Could not locate the free lists of the Heap at {:#x}".format(heap))
+            self.caches.append((thread_num, kinds))
+
+        for heap, tables in sorted(self.heaps.items()):
+            if tables is not None:
+                self.dump_heap(heap, tables)
+        for thread_num, kinds in self.caches:
+            for cache in kinds:
+                self.dump_cache(thread_num, cache)
+        self.print_output()
+        return
+
+@register_command
+class LibpasHeapDumpCommand(GenericCommand, BufferingOutput):
+    """libpas (the WebKit allocator, a.k.a. bmalloc/fastMalloc since 2.38) heap viewer."""
+
+    _cmdline_ = "libpas-heap-dump"
+    _category_ = "05-d. Heap - Other"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-c", "--cache", type=AddressUtil.parse_address, help="use this address as the thread_local_cache.")
+    parser.add_argument("-a", "--all", action="store_true", help="dump the thread_local_cache of all threads.")
+    parser.add_argument("-l", "--log", action="store_true", help="also dump the deallocation log of each cache.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="also dump empty size classes and fully used pages.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}        # dump the heaps and the thread_local_cache of the current thread",
+        "{0:s} -a -l  # dump the cache and deallocation log of all threads",
+        "{0:s} -v     # also dump empty size classes and fully allocated pages",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "Simplified libpas structure:",
+        "",
+        "+-thread_local_cache (per thread)--+     +-pas_heap (per heap)-----------------+",
+        "| deallocation_log[] (pending free)|     | segregated_heap                     |",
+        "| local_allocators[] (by index)    |     |   basic_size_directory_and_head     |--+",
+        "|   payload_end, remaining (bump)  |     | large_heap                          |  |",
+        "|   object_size, page_ish          |     |   free_heap (cartesian tree)        |--|-> free large ranges",
+        "+----------------------------------+     +-------------------------------------+  |",
+        "                                                                                  v",
+        "+-pas_segregated_page--------------+  +-pas_segregated_size_directory (size class)-+",
+        "| object_size                      |  | data.views[] -> exclusive_view -> page     |",
+        "| alloc_bits[] (1: used)           |<-| data.full_alloc_bits (1: valid object)     |",
+        "+----------------------------------+  | next_for_heap                              |--> ...",
+        "                                      +--------------------------------------------+",
+        "",
+        "* A free object of a size class is a bit set in full_alloc_bits but clear in the page alloc_bits.",
+        "* Large objects live in the large heap; its free ranges are kept in a cartesian tree.",
+        "* The local allocator bump region (payload_end-remaining .. payload_end) is memory not yet handed out.",
+        "* GEF finds the cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.",
+        "* The compact-pointer base and scale are derived from memory, so 2.50-2.54 and main all work.",
+        "* Only small segregated pages (header at the page boundary) are enumerated; medium and marge", # codespell:ignore
+        "  segregated pages, whose header lives in a page-header table, and bitfit pages are not.",
+        "* Supported on x86_64 and ARM64 only, as upstream (64-bit Linux uses libpas only on these).",
+    ])
+
+    PAGE_SIZE_SMALL = 0x4000
+    PAGE_SIZE_MEDIUM = 0x20000
+    VIEW_KIND_MASK = 7
+    WORD_BITS = 32
+    LIST_LIMIT = 0x40000
+    TLS_SEARCH_RANGE = 0x10000
+
+    def read_words(self, addr, size):
+        data = read_memory(addr, size, safe=True)
+        if data is None:
+            return None
+        return slice_unpack(data, 4)
+
+    def compact(self, value, overaligned=False):
+        value &= (1 << (self.ptrsize * 8)) - 1
+        if not value:
+            return 0
+        if overaligned:
+            return self.base + value * self.over
+        else:
+            return self.base + value * 8
+
+    def tagged(self, value):
+        # a tagged compact pointer stores the raw offset with the kind in the low 3 bits
+        offset = value & ~self.VIEW_KIND_MASK
+        if offset:
+            return self.base + offset
+        else:
+            return 0
+
+    def is_tlc(self, tlc):
+        """A thread_local_cache points to a node whose cache field points back to it."""
+        if tlc <= 0 or tlc % self.ptrsize:
+            return False
+        node = read_int_from_memory(tlc + self.c_node, safe=True)
+        if not node or not is_valid_addr(node):
+            return False
+        return read_int_from_memory(node + 24, safe=True) == tlc
+
+    def is_size_directory(self, d, index):
+        if not d or d % 4 or not is_valid_addr(d):
+            return False
+        heap = read_int_from_memory(d + 16, safe=True)
+        return read_int32_from_memory(d + 36, safe=True) == index and heap is not None and is_valid_addr(heap)
+
+    def find_tlc(self, tls):
+        lower = ProcessMap.lookup_range(tls - 1)
+        upper = ProcessMap.lookup_range(tls)
+        if lower:
+            lower_start, _ = lower
+            start = max(lower_start, tls - self.TLS_SEARCH_RANGE)
+        else:
+            start = tls
+        if upper:
+            _, upper_end = upper
+            end = min(upper_end, tls + self.TLS_SEARCH_RANGE)
+        else:
+            end = tls
+        # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+        words = slice_unpack(GefUtil.read_memory_padded(start, end - start), self.ptrsize)
+        for addr in sorted(range(start, end, self.ptrsize), key=lambda x: abs(x - tls)):
+            value = words[(addr - start) // self.ptrsize]
+            if value and self.is_tlc(value):
+                return value
+        return None
+
+    def each_allocator(self, tlc):
+        """Yield (index, allocator, size_directory) for each live local allocator of the cache."""
+        upper_bound = read_int32_from_memory(tlc + self.c_upper_bound, safe=True) or 0
+        for i in range(min(upper_bound, self.LIST_LIMIT)):
+            allocator = tlc + self.c_allocators + i * self.ptrsize
+            view = read_int_from_memory(allocator + self.a_view, safe=True)
+            if view is None:
+                continue
+            directory = view & ~self.VIEW_KIND_MASK
+            if self.is_size_directory(directory, i):
+                yield i, allocator, directory
+
+    def derive_layout(self, tlc):
+        """Derive the compact-heap base and the overaligned scale from the live local allocators."""
+        directories = [directory for _, _, directory in self.each_allocator(tlc)]
+        self.base = 0
+        self.over = 8
+        # the size index of a directory has its compact pointer in index_to_small_size_directory, and its allocator index
+        # in index_to_small_allocator_index, but the latter may be missing (a heap using only the cached index has no
+        # table, and the directories over 500 bytes are not in it), so all the directories are tried
+        for directory in directories:
+            heap = read_int_from_memory(directory + 16, safe=True)
+            alloc_table = read_int_from_memory(heap + 16, safe=True)
+            dir_table = read_int_from_memory(heap + 24, safe=True)
+            bound = read_int32_from_memory(heap + 44, safe=True) or 0
+            allocator_index = read_int32_from_memory(directory + 36, safe=True)
+            for i in range(min(bound, self.LIST_LIMIT)):
+                if read_int32_from_memory(alloc_table + i * 4, safe=True) == allocator_index:
+                    self.base = directory - (read_int32_from_memory(dir_table + i * 4, safe=True) or 0) * 8
+                    break
+            if self.base:
+                break
+        if not self.base:
+            return False
+        # an exclusive view of a directory points its 3-byte directory field back at it
+        for directory in directories:
+            for value in self.directory_views(directory):
+                view = self.tagged(value)
+                if not view or value & self.VIEW_KIND_MASK > 1:
+                    continue
+                back = (read_int_from_memory(view + 8, safe=True) or 0) & ((1 << 24) - 1)
+                for scale in (8, 16):
+                    if self.base + back * scale == directory:
+                        self.over = scale
+                        return True
+                break
+        return True
+
+    def directory_free_layout(self, directory, object_size):
+        """Return (full_alloc_bits, minalign_shift, word_count) of a size class, or None."""
+        data = self.compact(read_int32_from_memory(directory + self.sd_data, safe=True) or 0)
+        if not data:
+            return None
+        offset = (read_int32_from_memory(data + 9, safe=True) or 0) & ((1 << 32) - 1)
+        if offset < 8:
+            return None
+        full = self.base + offset
+        head = self.read_words(full, 16)
+        if head is None:
+            return None
+        value = 0
+        for i, word in enumerate(head):
+            value |= word << (self.WORD_BITS * i)
+        first = []
+        while value and len(first) < 2:
+            low = value & -value
+            first.append(low.bit_length() - 1)
+            value ^= low
+        shift = 4
+        if len(first) >= 2 and first[1] > first[0]:
+            align = object_size // (first[1] - first[0])
+            shift = max(align.bit_length() - 1, 4)
+        # only small pages keep their header (and alloc_bits) at the page boundary; medium and marge # codespell:ignore
+        # pages store it in a page-header table that cannot be located without symbols
+        if shift != 4:
+            return None
+        word_count = (self.PAGE_SIZE_SMALL >> shift) // self.WORD_BITS
+        return full, shift, word_count
+
+    def page_free_objects(self, boundary, full, shift, word_count):
+        valid = self.read_words(full, 4 * word_count)
+        used = self.read_words(boundary + self.p_alloc_bits, 4 * word_count)
+        if valid is None or used is None:
+            return None
+        frees = []
+        for wi in range(word_count):
+            free = valid[wi] & ~used[wi] & ((1 << self.WORD_BITS) - 1)
+            while free:
+                low = free & -free
+                bit = wi * self.WORD_BITS + low.bit_length() - 1
+                frees.append(boundary + (bit << shift))
+                free ^= low
+        return frees
+
+    def directory_views(self, directory):
+        """The first view is stored inline in the directory; the rest go into the data.views vector."""
+        views = []
+        first = read_int32_from_memory(directory, safe=True) or 0
+        if first:
+            views.append(first)
+        data = self.compact(read_int32_from_memory(directory + self.d_data, safe=True) or 0)
+        if data:
+            arr = self.compact(read_int32_from_memory(data + self.dd_views, safe=True) or 0)
+            size = read_int32_from_memory(data + self.dd_views + 4, safe=True) or 0
+            for k in range(min(size, self.LIST_LIMIT)):
+                value = read_int32_from_memory(arr + k * 4, safe=True)
+                if value is None:
+                    break
+                views.append(value)
+        return views
+
+    def dump_segregated_directory(self, directory):
+        freed_color = Config.get("theme.heap_chunk_address_freed")
+        size_color = Config.get("theme.heap_chunk_size")
+
+        object_size = (read_int32_from_memory(directory + 24, safe=True) or 0) & ((1 << 27) - 1)
+        layout = self.directory_free_layout(directory, object_size)
+        if layout is None:
+            return
+        full, shift, word_count = layout
+        lines = []
+        for k, value in enumerate(self.directory_views(directory)):
+            if value & self.VIEW_KIND_MASK > 1:  # only exclusive views (kind 0 or 1) own a page
+                continue
+            boundary = read_int_from_memory(self.tagged(value), safe=True)
+            if not boundary or not is_valid_addr(boundary) or boundary in self.active_pages:
+                continue
+            # the scavenger decommits the page of an empty view, which keeps page_boundary but clears is_owned
+            if not read_int8_from_memory(self.tagged(value) + 11, safe=True):
+                if self.args.verbose:
+                    colored_boundary = Color.colorify_hex(boundary, size_color)
+                    lines.append("    view[{:#x}] page @ {:s} (decommitted)".format(k, colored_boundary))
+                continue
+            frees = self.page_free_objects(boundary, full, shift, word_count)
+            if frees is None or (not frees and not self.args.verbose):
+                continue
+            lines.append("    view[{:#x}] page @ {:s} ({:d} free):".format(
+                k, Color.colorify_hex(boundary, size_color), len(frees)))
+            for addr in frees:
+                lines.append("        {:s}".format(Color.colorify_hex(addr, freed_color)))
+        if lines:
+            self.out.append(titlify("size class {:#x} (directory @ {:#x})".format(object_size, directory)))
+            self.out.extend(lines)
+        return
+
+    def walk_large_tree(self, root, ranges, seen, depth=0):
+        if not root or depth > 128 or root in seen:
+            return
+        seen.add(root)
+        left = self.compact((read_int_from_memory(root + 3, safe=True) or 0) & ((1 << 24) - 1), overaligned=True)
+        right = self.compact((read_int_from_memory(root + 6, safe=True) or 0) & ((1 << 24) - 1), overaligned=True)
+        self.walk_large_tree(left, ranges, seen, depth + 1)
+        begin = (read_int_from_memory(root + 16, safe=True) or 0) & ((1 << 48) - 1)
+        end = (read_int_from_memory(root + 24, safe=True) or 0) & ((1 << 48) - 1)
+        if begin and end > begin:
+            ranges.append((begin, end))
+        self.walk_large_tree(right, ranges, seen, depth + 1)
+        return
+
+    def dump_large_heap(self, heap):
+        freed_color = Config.get("theme.heap_chunk_address_freed")
+        size_color = Config.get("theme.heap_chunk_size")
+
+        if self.over == 16:
+            large = heap + 48
+        else:
+            large = heap + 72
+        root = self.compact((read_int_from_memory(large, safe=True) or 0) & ((1 << 24) - 1), overaligned=True)
+        ranges = []
+        self.walk_large_tree(root, ranges, set())
+        if not ranges:
+            return
+        self.out.append(titlify("large free ranges (heap @ {:#x})".format(heap)))
+        for begin, end in sorted(ranges):
+            self.out.append("    {:s}-{:#x} (size={:s})".format(
+                Color.colorify_hex(begin, freed_color), end, Color.colorify_hex(end - begin, size_color)))
+        return
+
+    def dump_heap(self, heap):
+        head = self.compact(read_int32_from_memory(heap + 32, safe=True) or 0)
+        seen = set()
+        directory = head
+        while directory and directory not in seen and len(seen) < self.LIST_LIMIT:
+            seen.add(directory)
+            self.dump_segregated_directory(directory)
+            directory = self.compact(read_int32_from_memory(directory + self.d_next, safe=True) or 0)
+        self.dump_large_heap(heap)
+        return
+
+    def page_boundary(self, page_ish, shift):
+        if shift <= 4:
+            page_size = self.PAGE_SIZE_SMALL
+        else:
+            page_size = self.PAGE_SIZE_MEDIUM
+        return page_ish & ~(page_size - 1)
+
+    def active_page_set(self, cache_list):
+        """The pages a local allocator is bump/free-bits allocating from are owned, not in a view vector."""
+        pages = {}
+        for _, tlc in cache_list:
+            for _, allocator, directory in self.each_allocator(tlc):
+                page_ish = read_int_from_memory(allocator + self.a_page_ish, safe=True) or 0
+                if not page_ish:
+                    continue
+                object_size = (read_int32_from_memory(directory + 24, safe=True) or 0) & ((1 << 27) - 1)
+                layout = self.directory_free_layout(directory, object_size)
+                if layout is None:
+                    continue
+                pages[self.page_boundary(page_ish, layout[1])] = (directory, layout)
+        return pages
+
+    def dump_cache(self, thread_num, tlc):
+        used_color = Config.get("theme.heap_chunk_address_used")
+        freed_color = Config.get("theme.heap_chunk_address_freed")
+
+        self.out.append(titlify(
+            "thread_local_cache @ {:#x} (Thread Id {:d})".format(tlc, thread_num), color="bold", msg_color="bold"
+        ))
+        for i, allocator, directory in self.each_allocator(tlc):
+            object_size = read_int32_from_memory(allocator + self.a_object_size, safe=True) or 0
+            remaining = read_int32_from_memory(allocator + self.a_remaining, safe=True) or 0
+            payload_end = read_int_from_memory(allocator + self.a_payload_end, safe=True) or 0
+            page_ish = read_int_from_memory(allocator + self.a_page_ish, safe=True) or 0
+            msg = "    size class {:#x} (index {:#x}):".format(object_size, i)
+            if remaining and object_size:
+                begin = payload_end - remaining
+                msg += " bump {:s}-{:#x} ({:#x} objects)".format(
+                    Color.colorify_hex(begin, used_color), payload_end, remaining // object_size)
+            frees = None
+            if page_ish:
+                layout = self.directory_free_layout(directory, object_size)
+                if layout is not None:
+                    full, shift, word_count = layout
+                    boundary = self.page_boundary(page_ish, shift)
+                    frees = self.page_free_objects(boundary, full, shift, word_count) or []
+                    # the free bits mode moves the free objects of the page to bits[] and current_word of the allocator,
+                    # and fills alloc_bits of the page (see record_page_objects() of pas_enumerate_segregated_heaps.c)
+                    current_offset = read_int32_from_memory(allocator + self.a_current_offset, safe=True) or 0
+                    end_offset = read_int32_from_memory(allocator + self.a_end_offset, safe=True) or 0
+                    valid = self.read_words(full, 4 * word_count)
+                    flags = read_int8_from_memory(allocator + 5, safe=True) or 0
+                    for wi in range(current_offset, min(end_offset, word_count // 2)):
+                        if wi == current_offset and flags & 0x40: # current_word_is_valid
+                            word = read_int64_from_memory(allocator + self.a_current_word, safe=True) or 0
+                            # use_reversed_current_word on ARM64
+                            if is_arm64():
+                                word = int("{:064b}".format(word)[::-1], 2)
+                        else:
+                            word = read_int64_from_memory(allocator + self.a_bits + wi * 8, safe=True) or 0
+                        if valid is not None:
+                            word &= valid[wi * 2] | valid[wi * 2 + 1] << self.WORD_BITS
+                        while word:
+                            low = word & -word
+                            bit = wi * 64 + low.bit_length() - 1
+                            frees.append(boundary + (bit << shift))
+                            word ^= low
+            if not remaining and not frees and not self.args.verbose:
+                continue
+            self.out.append(msg)
+            for addr in frees or []:
+                self.out.append("        {:s}".format(Color.colorify_hex(addr, freed_color)))
+
+        if self.args.log:
+            index = read_int32_from_memory(tlc + self.c_log_index, safe=True) or 0
+            self.out.append("    deallocation log (count={:#x}):".format(index))
+            data = read_memory(tlc, index * self.ptrsize, safe=True)
+            if data is not None:
+                for entry in slice_unpack(data, self.ptrsize):
+                    obj = entry & ((1 << 48) - 1)
+                    # an entry is cleared while the log is flushed
+                    if not obj:
+                        continue
+                    self.out.append("        {:s}".format(Color.colorify_hex(obj, freed_color)))
+        return
+
+    def collect_heaps(self, tlc):
+        heaps = []
+        for _, _, directory in self.each_allocator(tlc):
+            segregated = read_int_from_memory(directory + 16, safe=True)
+            if segregated:
+                parent = read_int_from_memory(segregated + 8, safe=True)
+            else:
+                parent = None
+            if parent and parent not in heaps and is_valid_addr(parent):
+                heaps.append(parent)
+        return heaps
+
+    def initialize(self):
+        self.ptrsize = runtime.current_arch.ptrsize
+        self.c_log_index = 800
+        self.c_node = 816
+        self.c_upper_bound = 852
+        self.c_allocators = 864
+        self.a_payload_end = 8
+        self.a_remaining = 16
+        self.a_object_size = 20
+        self.a_page_ish = 24
+        self.a_current_offset = 32
+        self.a_end_offset = 36
+        self.a_current_word = 40
+        self.a_view = 48
+        self.a_bits = 56
+        self.d_data = 4
+        self.d_next = 44
+        self.dd_views = 44
+        self.sd_data = 40
+        self.p_alloc_bits = 44
+        return True
+
+    def get_cache_list(self):
+        if self.args.cache is not None:
+            if not self.is_tlc(self.args.cache):
+                return None, "Not a thread_local_cache: {:#x}".format(self.args.cache)
+            return [(gdb.selected_thread().num, self.args.cache)], None
+        if self.args.all:
+            threads = None
+        else:
+            threads = [gdb.selected_thread()]
+        result = []
+        with ContextManager.threads(threads) as threads:
+            for thread in threads:
+                tls = runtime.current_arch.get_tls()
+                if tls:
+                    tlc = self.find_tlc(tls)
+                else:
+                    tlc = None
+                if tlc is not None:
+                    result.append((thread.num, tlc))
+        if not result:
+            return None, "Could not find any thread_local_cache in the TLS"
+        return result, None
+
+    @Decorator.parse_args
+    @Decorator.only_if_gdb_running
+    @Decorator.exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @Decorator.only_if_specific_arch(arch=("x86_64", "ARM64"))
+    def do_invoke(self, args):
+        self.initialize()
+        cache_list, error = self.get_cache_list()
+        if cache_list is None:
+            err(error)
+            return
+
+        if not self.derive_layout(cache_list[0][1]):
+            err("Could not derive the compact-heap base from the local allocators of the cache")
+            return
+
+        if args.meta:
+            self.quiet_info("base: {:#x}".format(self.base))
+            self.quiet_info("overaligned compact-pointer scale: {:d}".format(self.over))
+            return
+
+        self.out = []
+        self.active_pages = set(self.active_page_set(cache_list))
+        heaps = []
+        for _, tlc in cache_list:
+            for heap in self.collect_heaps(tlc):
+                if heap not in heaps:
+                    heaps.append(heap)
+        for heap in heaps:
+            self.dump_heap(heap)
+        for thread_num, tlc in cache_list:
+            self.dump_cache(thread_num, tlc)
         self.print_output()
         return
 @register_command

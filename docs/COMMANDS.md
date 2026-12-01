@@ -7813,6 +7813,62 @@ Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be 
 ```
 
 # 05-d. Heap - Other
+## bmalloc-heap-dump
+
+bmalloc (the old WebKit allocator, before it was replaced by mimalloc) heap viewer.
+
+
+### Syntax
+
+```text
+usage: bmalloc-heap-dump [-h] [-hh] [-c CACHE] [-a] [-l] [-n] [-v] [--meta]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -c, --cache CACHE   use this address as the per-thread Cache.
+  -a, --all           dump the Cache of all threads.
+  -l, --log           also dump the deallocation log of each Cache.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       also dump empty free lists and the free line cache.
+  --meta              display offset information.
+```
+
+### Examples
+
+```gdb
+bmalloc-heap-dump         # dump the free lists of the heaps and the Cache of the current thread
+bmalloc-heap-dump -a -l   # dump the Cache and deallocation log of all threads
+bmalloc-heap-dump -v       # also dump empty lists and the per-size-class free line cache
+```
+
+### Notes
+
+```text
+Simplified bmalloc structure:
+
++-Cache (per thread, per HeapKind)-+       +-Heap (per HeapKind)------------------+
+| Deallocator                      |       | m_lineCache[sizeClass]               |-> SmallPage <-> ... (free lines)
+|  m_heap                          |-----> | m_freePages[pageClass]               |-> Chunk <-> ... (free page spans)
+|  m_objectLog[] (pending frees)   |       | m_chunkCache[pageClass]              |-> Chunk <-> ...
+|  m_lineCache[sizeClass]          |       | m_largeAllocated (Map ptr->size)     |-> live large objects
+| Allocator                        |       | m_largeFree (Vector<LargeRange>)     |-> free large ranges
+|  m_bumpAllocators[sizeClass]     |       +--------------------------------------+
+|   m_ptr, m_remaining, m_size     |
+|  m_bumpRangeCaches[sizeClass]    |       +-Chunk (1MiB aligned)-----------------+
+|   {begin, objectCount}           |       | m_refCount, m_freePages              |
+|  m_heap                          |       | m_lines[chunkSize/256]               |
++----------------------------------+       | m_pages[chunkSize/4096] (SmallPage)  |
+                                           +--------------------------------------+
+
+* Small objects (<=32KiB) are carved from the lines of chunks, and large ones from the large heap.
+* Allocation takes m_remaining objects from m_ptr, then refills from m_bumpRangeCaches and the Heap.
+* GEF finds the Cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.
+* The offset of the Heap free lists depends on the C++ runtime, so it is derived from memory.
+* bmalloc was replaced by mimalloc in 2026/01 (305908@main); this targets the layout before that.
+* No architecture is excluded, as upstream. libpas is not covered.
+```
+
 ## dlmalloc-heap-dump
 
 dlmalloc heap free-list viewer.
@@ -8105,6 +8161,63 @@ Simplified jemalloc (v3.x/v4.x) structure:
 * v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.
 ```
 
+## libpas-heap-dump
+
+libpas (the WebKit allocator, a.k.a. bmalloc/fastMalloc since 2.38) heap viewer.
+
+
+### Syntax
+
+```text
+usage: libpas-heap-dump [-h] [-hh] [-c CACHE] [-a] [-l] [-n] [-v] [--meta]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -c, --cache CACHE   use this address as the thread_local_cache.
+  -a, --all           dump the thread_local_cache of all threads.
+  -l, --log           also dump the deallocation log of each cache.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       also dump empty size classes and fully used pages.
+  --meta              display offset information.
+```
+
+### Examples
+
+```gdb
+libpas-heap-dump        # dump the heaps and the thread_local_cache of the current thread
+libpas-heap-dump -a -l  # dump the cache and deallocation log of all threads
+libpas-heap-dump -v     # also dump empty size classes and fully allocated pages
+```
+
+### Notes
+
+```text
+Simplified libpas structure:
+
++-thread_local_cache (per thread)--+     +-pas_heap (per heap)-----------------+
+| deallocation_log[] (pending free)|     | segregated_heap                     |
+| local_allocators[] (by index)    |     |   basic_size_directory_and_head     |--+
+|   payload_end, remaining (bump)  |     | large_heap                          |  |
+|   object_size, page_ish          |     |   free_heap (cartesian tree)        |--|-> free large ranges
++----------------------------------+     +-------------------------------------+  |
+                                                                                  v
++-pas_segregated_page--------------+  +-pas_segregated_size_directory (size class)-+
+| object_size                      |  | data.views[] -> exclusive_view -> page     |
+| alloc_bits[] (1: used)           |<-| data.full_alloc_bits (1: valid object)     |
++----------------------------------+  | next_for_heap                              |--> ...
+                                      +--------------------------------------------+
+
+* A free object of a size class is a bit set in full_alloc_bits but clear in the page alloc_bits.
+* Large objects live in the large heap; its free ranges are kept in a cartesian tree.
+* The local allocator bump region (payload_end-remaining .. payload_end) is memory not yet handed out.
+* GEF finds the cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.
+* The compact-pointer base and scale are derived from memory, so 2.50-2.54 and main all work.
+* Only small segregated pages (header at the page boundary) are enumerated; medium and marge
+  segregated pages, whose header lives in a page-header table, and bitfit pages are not.
+* Supported on x86_64 and ARM64 only, as upstream (64-bit Linux uses libpas only on these).
+```
+
 ## mesh-heap-dump
 
 Mesh (as of October 2026) heap free-list viewer.
@@ -8238,6 +8351,77 @@ Simplified mimalloc structure:
 * Use -m with stripped binaries when automatic TLS detection is unavailable.
 * All size-class queues, including huge and full pages, are visited once per page owner.
 * --meta reports whether the layout comes from debug information or memory heuristics.
+```
+
+## mozjemalloc-heap-dump
+
+mozjemalloc (Firefox 58~) arena/bin/run/large/huge viewer.
+
+
+### Syntax
+
+```text
+usage: mozjemalloc-heap-dump [-h] [-hh] [-a ARENA] [-b BIN_INDEX] [-x ADDRESS] [-n] [-q] [-v] [--meta]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -a, --arena ARENA     dump only the specified arena_t.
+  -b, --bin-index BIN_INDEX
+                        dump only the specified bin (small size class).
+  -x, --address ADDRESS
+                        show the arena, run, region and state of this address.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           quiet mode.
+  -v, --verbose         also dump the state of each region and free runs.
+  --meta                display offset information.
+```
+
+### Examples
+
+```gdb
+mozjemalloc-heap-dump                    # dump the bins, large and huge allocations of all arenas
+mozjemalloc-heap-dump -b 3 -v            # dump bin[3] of all arenas with the state of each region
+mozjemalloc-heap-dump -x 0x7ffff7615480  # show which region the address belongs to
+```
+
+### Notes
+
+```text
+Simplified mozjemalloc structure:
+
++-arena_t---------------------+       +-chunk (1MiB aligned)---------------------------+
+| mBins[]                     |<------| arena_chunk_t                                  |
+|  arena_bin_t                |       |  mArena                                        |
+|   mCurrentRun (~Firefox133) |---+   |  mPageMap[] (bits of each page)                |
+|   mNonFullRuns              |---+   |   small: run address | ALLOCATED               |
+|   mSizeClass                |   |   |   large: size | LARGE | ALLOCATED (1st page)   |
+|   mRunNumRegions            |   |   |   free : size (1st and last page)              |
+|   mRunFirstRegionOffset     |   |   | run                                            |
+| ...                         |   +-->|  arena_run_t                                   |
++-----------------------------+       |   mRunListElem (Firefox134~)                   |
+                                      |   mBin, mNumFree, mRegionsMask[] (bit=1: free) |
+                                      |  region[0], region[1], ...                     |
+                                      | large allocation                               |
+                                      | free pages                                     |
+                                      +------------------------------------------------+
+
++-huge (static)-+    +-extent_node_t-+
+| mRoot         |--->| mLinkByAddr   |--> extent_node_t, ...
++---------------+    | mAddr         |--> huge allocation (chunks)
+                     | mSize         |
+                     | mArena        |
+                     +---------------+
+
+* Firefox 58~133: mNonFullRuns is a tree of mPageMap[] entries in address order, and mCurrentRun is used first.
+  Firefox 134~: mNonFullRuns is a list of arena_run_t, and its head is used first.
+* Full runs are not linked from the bin. GEF finds them in the page map and displays them as `full run`.
+* The region in a run is picked randomly since Firefox 78, so the next region is not predictable.
+* GEF finds the chunks by scanning memory, so debug symbols are not needed.
+  Arenas without chunks or huge allocations are not displayed.
+* The page map, the page size and the layouts of arena_run_t and arena_bin_t are derived from memory.
+* PHC may take its pages as a huge allocation; allocations of PHC in them are not displayed.
+* Firefox 57 and older use other structures, and are not supported.
 ```
 
 ## musl-heap-dump
