@@ -18,6 +18,7 @@ Gef.main()
 
 from gef.commands.heap import glibc
 from gef.core import runtime
+from gef.core import display
 
 
 @contextmanager
@@ -49,7 +50,10 @@ def command_instance(name):
 
 
 def snapshot(heap_base, top, value):
-    raw = value.to_bytes(runtime.current_arch.ptrsize, "little") * 2
+    ptrsize = runtime.current_arch.ptrsize
+    endian = glibc.Endian.endian_str()
+    raw_size = ptrsize * 2
+    raw = value.to_bytes(ptrsize, endian) + raw_size.to_bytes(ptrsize, endian)
     info = {
         "heap_base": heap_base,
         "dump_start": heap_base,
@@ -70,10 +74,31 @@ def test_snapshot_file_pair_and_format_validation():
     first = snapshot(0x1000, 0x1000, 1)
     second = snapshot(0x1000, 0x1000, 2)
     command.args = SimpleNamespace(full=True, extra=False, quiet=True, no_pager=True)
-    with patch.object(command, "compare") as compare, patch.object(command, "print_output"):
+    output = []
+    with patch.object(display, "gef_print", side_effect=lambda value, **_kwargs: output.append(str(value))):
+        command.compare_snapshots(first, "one", first, "same", False)
+    equal_lines = glibc.Color.remove_color(output.pop()).splitlines()
+    equal_data = [line for line in equal_lines if "|" in line]
+    assert equal_data and all(not line.startswith("+") for line in equal_data), equal_lines
+
+    with patch.object(display, "gef_print", side_effect=lambda value, **_kwargs: output.append(str(value))):
         command.compare_snapshots(first, "one", second, "two", False)
-    compare.assert_called_once()
+    different_lines = glibc.Color.remove_color(output.pop()).splitlines()
+    assert any(line.startswith("+") for line in different_lines if "|" in line), different_lines
     assert command.compare_ptrsize == runtime.current_arch.ptrsize
+
+    legacy_info = dict(first[1])
+    legacy_info.pop("ptrsize")
+    legacy_info.pop("endian")
+    with patch.object(display, "gef_print", side_effect=lambda value, **_kwargs: output.append(str(value))):
+        command.compare_snapshots((first[0], legacy_info), "legacy", first, "current", False)
+    assert output and "legacy" in glibc.Color.remove_color(output.pop())
+
+    corrupt_info = dict(first[1], chunks=[dict(first[1]["chunks"][0], size=0)])
+    with patch.object(display, "gef_print", side_effect=lambda value, **_kwargs: output.append(str(value))):
+        command.compare_snapshots((first[0], corrupt_info), "corrupt", first, "valid", False)
+    assert "zero-size chunk" in glibc.Color.remove_color(output.pop())
+
     bad = (first[0], dict(first[1], ptrsize=3))
     with captured_errors() as lines:
         command.compare_snapshots(first, "one", bad, "bad", False)
@@ -88,6 +113,8 @@ def test_snapshot_file_pair_and_format_validation():
 
 
 def test_tracer_breakpoint_cleanup_is_inferior_scoped():
+    command = command_instance("heap tracer")
+    command.output_filename = ""
     inferior = gdb.selected_inferior()
     state = {"allocated": [], "freed": [], "breakpoints": [], "action_index": 0}
     invalid = FakeBreakpoint(valid=False)
@@ -99,8 +126,33 @@ def test_tracer_breakpoint_cleanup_is_inferior_scoped():
         assert state["breakpoints"] == []
         assert invalid.deleted is False
         assert live.deleted is True
-        assert hasattr(glibc.GlibcHeapTracerCommand, "set_breakpoints")
-        assert hasattr(glibc.GlibcHeapTracerCommand, "on_new_objfile")
+
+        glibc.GlibcHeapTracerCommand.heap_states[inferior] = state
+        non_exec = SimpleNamespace(new_objfile=SimpleNamespace(
+            filename="/tmp/libnew.so",
+            progspace=SimpleNamespace(filename="/bin/sleep"),
+        ))
+        with patch.object(command, "set_breakpoints") as reconnect:
+            command.on_new_objfile(non_exec)
+        reconnect.assert_called_once_with(verbose=False)
+
+        exec_breakpoint = FakeBreakpoint()
+        state["breakpoints"].append(exec_breakpoint)
+        other_inferior = object()
+        glibc.GlibcHeapTracerCommand.heap_states[other_inferior] = {
+            "allocated": [], "freed": [], "breakpoints": [], "action_index": 0,
+        }
+        exec_event = SimpleNamespace(new_objfile=SimpleNamespace(
+            filename="/bin/sleep",
+            progspace=SimpleNamespace(filename="/bin/sleep"),
+        ))
+        running_thread = SimpleNamespace(is_running=lambda: True)
+        with patch.object(gdb, "selected_thread", return_value=running_thread):
+            command.on_new_objfile(exec_event)
+        assert inferior not in glibc.GlibcHeapTracerCommand.heap_states
+        assert other_inferior in glibc.GlibcHeapTracerCommand.heap_states
+        assert exec_breakpoint.deleted is True
+        glibc.GlibcHeapTracerCommand.heap_states.pop(other_inferior)
     finally:
         glibc.GlibcHeapTracerCommand.heap_states.pop(inferior, None)
 
