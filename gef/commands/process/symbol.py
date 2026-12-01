@@ -12,6 +12,7 @@ import gdb
 from gef.commands.base import (
     BufferingOutput,
     GenericCommand,
+    exclude_specific_arch,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
     parse_args,
@@ -19,7 +20,9 @@ from gef.commands.base import (
     require_arch_set,
 )
 from gef.core.address import AddressUtil
-from gef.core.color import gef_print, info, titlify
+from gef.core import runtime
+from gef.core.color import err, gef_print, info, titlify
+from gef.core.display import ProgressBar
 from gef.core.elf import Elf
 from gef.core.memory import (
     is_ascii_string,
@@ -48,37 +51,63 @@ class MagicCommand(GenericCommand):
         if not self.args.filter:
             return True
 
-        for filt in self.args.filter:
-            if filt in sym:
-                return True
-        return False
+        return any(filt in sym for filt in self.args.filter)
 
     def resolve_and_print(self, sym, base):
+
+        def is_in_base_object(address):
+            # the latter part of .bss (e.g., __free_hook) is in an anonymous region, which a core file does not have
+            section = ProcessMap.lookup_file_section(address)
+            if section is None:
+                return False
+            return section.path == base_section.path
+
         if not self.should_be_print(sym):
             return
 
         width = AddressUtil.get_format_address_width()
-        try:
-            addr = int(gdb.parse_and_eval(f"&{sym}"))
-        except gdb.error:
+        name = sym.lstrip("*")
+        addr = Symbol.resolve_address(name)
+        if addr is None:
             gef_print("{:45s} {:>{:d}s}".format(sym, "Not found", width))
             return
+        base_section = ProcessMap.lookup(base).section
+        # gdb may resolve the name to ld.so (e.g., malloc of glibc 2.31, and munmap with the DWARF of ld.so)
+        if base_section and not is_in_base_object(addr):
+            libc_addr = Symbol.resolve_libc_address(name, addr)
+            if libc_addr is not None:
+                addr = libc_addr
+        if sym.startswith("*"):
+            addr = read_int_from_memory(addr)
 
-        addr = ProcessMap.lookup_address(addr)
-        perm = addr.section.permission
-        if is_ascii_string(addr.value):
-            val = read_cstring_from_memory(addr.value)
-            gef_print("{:45s} {!s} [{!s}] (+{:#010x}) -> {:s}".format(
-                sym, addr, perm, addr.value - base, val,
-            ))
+        addr = ProcessMap.lookup(addr)
+        # a core file does not have the anonymous regions
+        if addr.section is None:
+            perm = "???"
         else:
-            val = ProcessMap.lookup_address(read_int_from_memory(addr.value))
-            val_sym = Symbol.get_symbol_string(val.value)
-            gef_print("{:45s} {!s} [{!s}] (+{:#010x}) -> {:s}{:s}".format(
-                sym, addr, perm, addr.value - base, val.long_fmt(), val_sym,
-            ))
-        return
+            perm = addr.section.permission
+        if base_section and not is_in_base_object(addr.value):
+            gef_print("{:45s} {!s} [{!s}] (different object)".format(sym, addr, perm))
+            return
 
+        # a variable narrower than a pointer needs its type (e.g., `static uint8_t global_max_fast` of glibc 2.37-2.42)
+        value = read_int_from_memory(addr.value)
+        try:
+            value_type = gdb.parse_and_eval(sym).type.strip_typedefs()
+        except gdb.error:
+            value_type = None
+        if value_type is not None and value_type.code == gdb.TYPE_CODE_INT and value_type.sizeof < runtime.current_arch.ptrsize:
+            value = int(gdb.Value(addr.value).cast(value_type.pointer()).dereference())
+        val = ProcessMap.lookup(value)
+        val_sym = Symbol.format(val.value)
+        if val_sym:
+            val_sym = " " + val_sym
+        else:
+            val_sym = ""
+        gef_print("{:45s} {!s} [{!s}] ({:+#011x}) -> {:s}{:s}".format(
+            sym, addr, perm, addr.value - base, val.long_fmt(), val_sym,
+        ))
+        return
     def resolve_and_print_fj(self, sym, base):
         self.resolve_and_print(sym, base)
 
@@ -88,21 +117,27 @@ class MagicCommand(GenericCommand):
         if not self.args.print_file_jumps:
             return
 
-        try:
-            vtable = int(gdb.parse_and_eval(f"&{sym}"))
-        except Exception:
+        vtable = Symbol.resolve_address(sym)
+        if vtable is None:
             return
 
-        gdb.execute("dereference {:#x} 22 --no-pager".format(vtable))
+        try:
+            jump_size = gdb.lookup_type("struct _IO_jump_t").sizeof
+        except gdb.error:
+            jump_size = runtime.current_arch.ptrsize * 21
+        gdb.execute("dereference {:#x} {:d} --no-pager".format(vtable, jump_size // runtime.current_arch.ptrsize))
         return
 
     def magic(self):
+        from gef.commands.process.base_address import LdBaseCommand
+
         codebase = ProcessMap.get_codebase()
         libc = ProcessMap.get_section_base_address_by_list(("libc-2.", "libc.so.6"))
-        ld = ProcessMap.get_section_base_address_by_list(("ld-2.", "ld-linux-", "ld-linux.so.2"))
-        if libc is None or ld is None:
-            gef_print("libc/ld not found")
+        if libc is None:
+            err("Could not find the libc")
             return
+        # ld.so of glibc 2.34 and later is named by its soname (e.g., ld.so.1 of MIPS, ld64.so.2 of PPC64)
+        ld = LdBaseCommand.get_ld_base()
 
         gef_print(titlify("Legend"))
         fmt = "{:45s} {:{:d}s} {:5s} (+{:10s}) -> {:{:d}s}"
@@ -155,6 +190,10 @@ class MagicCommand(GenericCommand):
                 self.resolve_and_print_fj("_IO_helper_jumps", libc)
                 self.resolve_and_print_fj("_IO_cookie_jumps", libc)
                 self.resolve_and_print_fj("_IO_obstack_jumps", libc)
+            elif Symbol.resolve_address("__io_vtables[IO_FILE_JUMPS]") is None:
+                # the indexes need DWARF, but the 2 are exported by the names
+                self.resolve_and_print_fj("_IO_file_jumps", libc)
+                self.resolve_and_print_fj("_IO_wfile_jumps", libc)
             else:
                 self.resolve_and_print_fj("__io_vtables[IO_STR_JUMPS]", libc)
                 self.resolve_and_print_fj("__io_vtables[IO_WSTR_JUMPS]", libc)
@@ -223,8 +262,9 @@ class MagicCommand(GenericCommand):
             self.resolve_and_print("__libc_argv", libc)
             self.resolve_and_print("__environ", libc)
             gef_print(titlify("Destructor"))
-            self.resolve_and_print("_rtld_global->_dl_rtld_lock_recursive", ld)
-            self.resolve_and_print("_rtld_global->_dl_rtld_unlock_recursive", ld)
+            if ld is not None:
+                self.resolve_and_print("_rtld_global->_dl_rtld_lock_recursive", ld)
+                self.resolve_and_print("_rtld_global->_dl_rtld_unlock_recursive", ld)
             self.resolve_and_print("error_print_progname", libc)
             gef_print(titlify("Unwind"))
             self.resolve_and_print("'DW.ref.__gxx_personality_v0'", codebase)
@@ -233,15 +273,17 @@ class MagicCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("wine", "kgdb"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         if is_qemu_system() or is_vmware():
             info("Redirect to kmagic")
-            gdb.execute("kmagic {:s}".format(" ".join(args.filter)))
+            gdb.execute("kmagic -- {:s}".format(" ".join(GefUtil.quote_gdb_argument(value) for value in args.filter)))
             return
 
         self.magic()
         return
+
 
 
 @register_command
@@ -284,9 +326,9 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
         SYMBOL_INFO_LINE_PATTERN = re.compile(r"^(\[ ?\d+\]) (.) (0x[0-9a-f]+) (.*)")
         SYMBOL_FILE_PATTERN = re.compile(r"^Object file (/.*):$")
         build_id_dict = self.get_build_ids()
+        types = [t.lower() for t in self.args.type]
 
-        tqdm = GefUtil.get_tqdm(not self.args.quiet)
-        for line in tqdm(ret.splitlines(), leave=False):
+        for line in ProgressBar(ret.splitlines(), disable=self.args.quiet):
             line = line.strip()
 
             # blank line
@@ -313,8 +355,8 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
             if r:
                 # type filtering
                 typ = r.group(2)
-                if self.args.type:
-                    if typ.lower() not in self.args.type:
+                if types:
+                    if typ.lower() not in types:
                         continue
 
                 # invalid address filtering
@@ -322,7 +364,7 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
                 if not is_valid_addr(addr):
                     self.out.append(line)
                     continue
-                addr = ProcessMap.lookup_address(addr)
+                addr = ProcessMap.lookup(addr)
 
                 index = r.group(1)
                 remain = r.group(4)
@@ -337,7 +379,8 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     def do_invoke(self, args):
-        if args.use_cache and hasattr(self, "cache") and self.cache:
+        cache_source = (gdb.selected_inferior().num, tuple(gdb.objfiles()))
+        if args.use_cache and getattr(self, "cache_source", None) == cache_source and self.cache:
             self.out = self.cache[::]
             self.print_output()
             return
@@ -346,4 +389,5 @@ class SymbolsCommand(GenericCommand, BufferingOutput):
         self.get_symbols()
         self.print_output()
         self.cache = self.out[::]
+        self.cache_source = cache_source
         return

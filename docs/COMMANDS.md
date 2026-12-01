@@ -2802,24 +2802,33 @@ Display a comprehensive layout of the virtual memory mapping.
 ### Syntax
 
 ```text
-usage: vmmap [-h] [--outer] [-n] [-q] [FILTER]
+usage: vmmap [-h] [--outer] [-n] [-q] [-w] [-x] [-A LINES_AFTER] [-B LINES_BEFORE] [-C CONTEXT] [--gaps] [FILTER]
 
 positional arguments:
-  FILTER          filter string.
+  FILTER                a part of the path, an address or an expression, or `binary` for the executable itself.
 
 options:
-  -h, --help      show this help message and exit
-  --outer         display qemu-user's memory map instead of emulated process's memory map.
-  -n, --no-pager  do not use the pager.
-  -q, --quiet     do not display register information.
+  -h, --help            show this help message and exit
+  --outer               display qemu-user's memory map instead of emulated process's memory map.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           do not display the offset from the filter address and register information.
+  -w, --writable        display writable maps only.
+  -x, --executable      display executable maps only.
+  -A, --lines-after LINES_AFTER
+                        show this many maps after each match.
+  -B, --lines-before LINES_BEFORE
+                        show this many maps before each match.
+  -C, --context CONTEXT
+                        show this many maps before and after each match.
+  --gaps                display unmapped gaps between maps.
 ```
 
 ### Examples
 
 ```gdb
 vmmap libc             # show only lines containing the string `libc`
-vmmap binary           # 'binary' means the area executable itself
-vmmap 0x555555577ab0   # show only lines included specified address
+vmmap binary           # 'binary' means the maps of the executable itself
+vmmap 0x555555577ab0   # show only the line that includes the specified address
 vmmap --outer          # show qemu-user memory map; only valid in qemu-user mode
 ```
 
@@ -2860,7 +2869,7 @@ Retrieve and display runtime information for the location(s) given as parameter.
 usage: xinfo [-h] [LOCATION ...]
 
 positional arguments:
-  LOCATION    the memory address to show the information. (default: current_arch.pc)
+  LOCATION    the memory address to show the information. (default: runtime.current_arch.pc)
 
 options:
   -h, --help  show this help message and exit

@@ -8,15 +8,19 @@ import argparse
 import hashlib
 import os
 import re
+import shlex
 import struct
 import subprocess
+import sys
 
 import gdb
 
 from gef.commands.base import (
     BufferingOutput,
     GenericCommand,
+    ContextManager,
     exclude_specific_gdb_mode,
+    exclude_specific_arch,
     only_if_gdb_running,
     only_if_gdb_target_local,
     parse_args,
@@ -25,7 +29,7 @@ from gef.commands.base import (
 )
 from gef.core import runtime
 from gef.core.address import AddressUtil, Endian
-from gef.core.color import Color, err, gef_print, ok, titlify
+from gef.core.color import Color, err, gef_print, ok, titlify, warn
 from gef.core.config import Config
 from gef.core.elf import Elf
 from gef.core.memory import hexdump, p32
@@ -48,52 +52,60 @@ class ProcInfoCommand(GenericCommand):
 
     def get_state_of(self, pid):
         try:
-            status = open("/proc/{:d}/status".format(pid), "r").read()
+            status = open("/proc/{:d}/status".format(pid), "r", errors="backslashreplace", newline="").read()
         except (FileNotFoundError, OSError):
             return {}
         res = {}
-        for line in status.splitlines():
+        for line in status.split("\n"):
+            if ":" not in line:
+                continue
             key, value = line.split(":", 1)
             res[key.strip()] = value.strip()
         return res
 
     def get_stat_of(self, pid):
         try:
-            stat = open("/proc/{:d}/stat".format(pid), "r").read()
+            stat = open("/proc/{:d}/stat".format(pid), "r", errors="backslashreplace", newline="").read()
         except (FileNotFoundError, OSError):
             return []
-        try:
-            name = re.search(r"\((.+)\)", stat).group(1)
-        except IndexError:
-            name = "???"
-        other = re.sub(r"\(.+\) ", "", stat).split()
+        lpos = stat.find("(")
+        rpos = stat.rfind(")")
+        name = stat[lpos + 1:rpos]
+        other = (stat[:lpos] + stat[rpos + 1:]).split()
         res = [int(other[0]), name, other[1]] + [int(x) for x in other[2:]]
         return res
 
     def get_cmdline_of(self, pid):
         try:
-            cmdline = open("/proc/{:d}/cmdline".format(pid), "r").read()
+            cmdline = open("/proc/{:d}/cmdline".format(pid), "rb").read()
         except (FileNotFoundError, OSError):
-            return ""
-        return cmdline.replace("\0", " ").strip()
+            return "[]"
+        if not cmdline:
+            return "[]"
+        args = cmdline.split(b"\0")
+        if args[-1] == b"":
+            args.pop()
+        # repr_os_path shows a raw byte 0xff as \xff, which differs from the literal "\xff" shown as \\xff
+        args = [String.repr_os_path(arg.decode("utf-8", "surrogateescape")) for arg in args]
+        return "[{:s}]".format(", ".join(args))
 
     def get_process_path_of(self, pid):
         try:
-            return os.readlink("/proc/{:d}/exe".format(pid))
+            return String.repr_os_path(os.readlink("/proc/{:d}/exe".format(pid)))
         except (FileNotFoundError, OSError):
-            return "Not found"
+            return repr("Not found")
 
     def get_process_cwd(self, pid):
         try:
-            return os.readlink("/proc/{:d}/cwd".format(pid))
+            return String.repr_os_path(os.readlink("/proc/{:d}/cwd".format(pid)))
         except (FileNotFoundError, OSError):
-            return "Not found"
+            return repr("Not found")
 
     def get_process_root(self, pid):
         try:
-            return os.readlink("/proc/{:d}/root".format(pid))
+            return String.repr_os_path(os.readlink("/proc/{:d}/root".format(pid)))
         except (FileNotFoundError, OSError):
-            return "Not found"
+            return repr("Not found")
 
     def get_thread_ids(self, pid):
         try:
@@ -103,19 +115,15 @@ class ProcInfoCommand(GenericCommand):
             return []
 
     def get_children_pids(self, pid):
-        try:
-            ps = GefUtil.which("ps")
-        except FileNotFoundError as e:
-            err("{}".format(e))
-            return []
-
-        # Trick: If there are no child processes, `ps` exit code will be non-zero,
-        # causing a subprocess.CalledProcessError exception to be raised.
-        cmd = [ps, "-o", "pid", "--ppid", str(pid), "--noheaders"]
-        try:
-            return [int(x) for x in GefUtil.gef_execute_external(cmd, as_list=True)]
-        except (subprocess.CalledProcessError, ValueError):
-            return []
+        # `ps --ppid` is not supported by some ps (e.g., busybox), so read the ppid of each process
+        children = []
+        for x in os.listdir("/proc"):
+            if not x.isdigit():
+                continue
+            proc_stat = self.get_stat_of(int(x))
+            if proc_stat and proc_stat[3] == pid:
+                children.append(int(x))
+        return sorted(children)
 
     def get_uid_map(self, pid):
         try:
@@ -132,41 +140,21 @@ class ProcInfoCommand(GenericCommand):
         return slicer([int(x) for x in gid_map.split()], 3)
 
     def get_tty_str(self, major, minor):
-        try:
-            devices = open("/proc/devices", "r").read()
-        except (FileNotFoundError, OSError):
-            return "Not found"
-        for line in devices.splitlines():
-            if not line or line.endswith(":"):
-                continue
-            n, name = line.strip().split()
-            if major == int(n):
-                if not name.startswith("/dev"):
-                    name = os.path.join("/dev", name)
-                break
-        else:
-            return "Not found"
 
         def get_major_minor(name):
-            devnum = os.stat(name).st_rdev
-            major = (devnum >> 8) & 0xff
-            minor = devnum & 0xff
-            return major, minor
+            try:
+                device = os.stat(name)
+            except OSError:
+                return None
+            if stat.S_ISCHR(device.st_mode):
+                return os.major(device.st_rdev), os.minor(device.st_rdev)
+            return None
 
-        if not os.path.exists(name):
-            return "Not found"
-
-        if os.path.islink(name):
-            return "Not found"
-
-        if os.path.isfile(name):
-            if get_major_minor(name) == (major, minor):
-                return name
-
-        if os.path.isdir(name):
-            for path in GefUtil.walk(name):
-                if get_major_minor(path) == (major, minor):
-                    return path
+        # /proc/devices has no minor, and the first name of a major may not exist
+        # (e.g., /dev/vc/0, tty and ttyS of major 4 for /dev/tty1 and /dev/ttyS0), so search /dev.
+        for path in GefUtil.walk("/dev"):
+            if get_major_minor(path) == (major, minor):
+                return path
         return "Not found"
 
     def show_info_proc(self):
@@ -178,19 +166,19 @@ class ProcInfoCommand(GenericCommand):
         cwd = self.get_process_cwd(pid)
         root = self.get_process_root(pid)
         gef_print("{:30s}  ->  {:d}".format("PID", pid))
-        gef_print("{:30s}  ->  {!r}".format("  Executable", executable))
-        gef_print("{:30s}  ->  {!r}".format("  Command Line", cmdline))
-        gef_print("{:30s}  ->  {!r}".format("  Current Working Directory", cwd))
-        gef_print("{:30s}  ->  {!r}".format("  Root Directory", root))
+        gef_print("{:30s}  ->  {:s}".format("  Executable", executable))
+        gef_print("{:30s}  ->  {:s}".format("  Command Line", cmdline))
+        gef_print("{:30s}  ->  {:s}".format("  Current Working Directory", cwd))
+        gef_print("{:30s}  ->  {:s}".format("  Root Directory", root))
         uids = re.sub(r"\s+", " : ", self.get_state_of(pid)["Uid"])
         gids = re.sub(r"\s+", " : ", self.get_state_of(pid)["Gid"])
         gef_print("{:30s}  ->  {:s}".format("  RUID:EUID:SavedUID:FSUID", uids))
         gef_print("{:30s}  ->  {:s}".format("  RGID:EGID:SavedGID:FSGID", gids))
-        seccomp_n = self.get_state_of(pid)["Seccomp"]
-        seccomp_s = {"0": "Disabled", "1": "Strict", "2": "CustomFilter"}[seccomp_n]
-        gef_print("{:30s}  ->  {:s} ({:s})".format("  Seccomp Mode", seccomp_n, seccomp_s))
+        seccomp_n = self.get_state_of(pid).get("Seccomp") # Linux 3.8+ with CONFIG_SECCOMP
+        if seccomp_n is not None:
+            seccomp_s = {"0": "Disabled", "1": "Strict", "2": "CustomFilter"}[seccomp_n]
+            gef_print("{:30s}  ->  {:s} ({:s})".format("  Seccomp Mode", seccomp_n, seccomp_s))
         return
-
     def show_info_proc_extra(self):
         gef_print(titlify("Process Information Additional"))
 
@@ -200,22 +188,22 @@ class ProcInfoCommand(GenericCommand):
         pgid_exec = self.get_process_path_of(pgid)
         pgid_cmdline = self.get_cmdline_of(pgid)
         gef_print("{:30s}  ->  {:d}".format("Process Group ID", pgid))
-        gef_print("{:30s}  ->  {!r}".format("  Executable", pgid_exec))
-        gef_print("{:30s}  ->  {!r}".format("  Command Line", pgid_cmdline))
+        gef_print("{:30s}  ->  {:s}".format("  Executable", pgid_exec))
+        gef_print("{:30s}  ->  {:s}".format("  Command Line", pgid_cmdline))
         sid = stat[5]
         sid_exec = self.get_process_path_of(sid)
         sid_cmdline = self.get_cmdline_of(sid)
         gef_print("{:30s}  ->  {:d}".format("Session ID", sid))
-        gef_print("{:30s}  ->  {!r}".format("  Executable", sid_exec))
-        gef_print("{:30s}  ->  {!r}".format("  Command Line", sid_cmdline))
+        gef_print("{:30s}  ->  {:s}".format("  Executable", sid_exec))
+        gef_print("{:30s}  ->  {:s}".format("  Command Line", sid_cmdline))
         tpgid = stat[7]
         tpgid_exec = self.get_process_path_of(tpgid)
         tpgid_cmdline = self.get_cmdline_of(tpgid)
         gef_print("{:30s}  ->  {:d}".format("TTY Process Group ID", tpgid))
-        gef_print("{:30s}  ->  {!r}".format("  Executable", tpgid_exec))
-        gef_print("{:30s}  ->  {!r}".format("  Command Line", tpgid_cmdline))
+        gef_print("{:30s}  ->  {:s}".format("  Executable", tpgid_exec))
+        gef_print("{:30s}  ->  {:s}".format("  Command Line", tpgid_cmdline))
         ttynr = stat[6]
-        major, minor = (ttynr >> 8) & 0xff, ((ttynr >> 20) << 8) | (ttynr & 0xff)
+        major, minor = (ttynr >> 8) & 0xfff, ((ttynr >> 20) << 8) | (ttynr & 0xff) # new_encode_dev()
         ttystr = self.get_tty_str(major, minor)
         gef_print("{:30s}  ->  {:d} ({!r})".format("  TTY Device Number", ttynr, ttystr))
         return
@@ -226,8 +214,8 @@ class ProcInfoCommand(GenericCommand):
         ppid_exec = self.get_process_path_of(ppid)
         ppid_cmdline = self.get_cmdline_of(ppid)
         gef_print("{:30s}  ->  {:d}".format("Parent PID", ppid))
-        gef_print("{:30s}  ->  {!r}".format("  Executable", ppid_exec))
-        gef_print("{:30s}  ->  {!r}".format("  Command Line", ppid_cmdline))
+        gef_print("{:30s}  ->  {:s}".format("  Executable", ppid_exec))
+        gef_print("{:30s}  ->  {:s}".format("  Command Line", ppid_cmdline))
         return
 
     def show_childs(self):
@@ -242,8 +230,8 @@ class ProcInfoCommand(GenericCommand):
             cpid_exec = self.get_process_path_of(cpid)
             cpid_cmdline = self.get_cmdline_of(cpid)
             gef_print("{:30s}  ->  {:d}".format("Child {:d} PID".format(i), cpid))
-            gef_print("{:30s}  ->  {!r}".format("  Executable", cpid_exec))
-            gef_print("{:30s}  ->  {!r}".format("  Command Line", cpid_cmdline))
+            gef_print("{:30s}  ->  {:s}".format("  Executable", cpid_exec))
+            gef_print("{:30s}  ->  {:s}".format("  Command Line", cpid_cmdline))
         return
 
     def show_info_thread(self):
@@ -274,23 +262,24 @@ class ProcInfoCommand(GenericCommand):
             m = "{:s} namespace separation".format(ns.upper())
             gef_print("{:30s}  ->  {!s}".format(m, sym1 != sym2))
 
-        gef_print(titlify("Pid Namespace Information"))
         state = self.get_state_of(pid)
-        if len(state["NSpid"].split()) > 1:
-            gef_print("{:30s}  ->  {:s}".format(
-                "Host PID  : Namespace PID", re.sub(r"\s+", " : ", state["NSpid"]),
-            ))
-            gef_print("{:30s}  ->  {:s}".format(
-                "Host PGID : Namespace PGID", re.sub(r"\s+", " : ", state["NSpgid"]),
-            ))
-            gef_print("{:30s}  ->  {:s}".format(
-                "Host SID  : Namespace SID", re.sub(r"\s+", " : ", state["NSsid"]),
-            ))
-            gef_print("{:30s}  ->  {:s}".format(
-                "Host TGID : Namespace TGID", re.sub(r"\s+", " : ", state["NStgid"]),
-            ))
-        else:
-            gef_print("{:30s}".format("No pid namespace"))
+        if "NSpid" in state: # Linux 4.1+ with CONFIG_PID_NS
+            gef_print(titlify("Pid Namespace Information"))
+            if len(state["NSpid"].split()) > 1:
+                gef_print("{:30s}  ->  {:s}".format(
+                    "Host PID  : Namespace PID", re.sub(r"\s+", " : ", state["NSpid"]),
+                ))
+                gef_print("{:30s}  ->  {:s}".format(
+                    "Host PGID : Namespace PGID", re.sub(r"\s+", " : ", state["NSpgid"]),
+                ))
+                gef_print("{:30s}  ->  {:s}".format(
+                    "Host SID  : Namespace SID", re.sub(r"\s+", " : ", state["NSsid"]),
+                ))
+                gef_print("{:30s}  ->  {:s}".format(
+                    "Host TGID : Namespace TGID", re.sub(r"\s+", " : ", state["NStgid"]),
+                ))
+            else:
+                gef_print("{:30s}".format("No pid namespace"))
 
         gef_print(titlify("User Namespace Information"))
         for u in self.get_uid_map(pid):
@@ -303,7 +292,7 @@ class ProcInfoCommand(GenericCommand):
             ))
         return
 
-    def get_state_string(self, proto, state):
+    def get_state_string(self, proto, state, flags="0"):
         if proto in ["tcp", "tcp6"]:
             dic = {
                 0x01: "ESTABLISHED",
@@ -322,16 +311,19 @@ class ProcInfoCommand(GenericCommand):
             }
         elif proto in ["udp", "udp6"]:
             dic = {
+                0x01: "ESTABLISHED",
                 0x07: "LISTEN",
             }
         elif proto in ["unix"]:
             dic = {
                 0x00: "FREE",
-                0x01: "LISTEN", # "UNCONNECTED"
+                0x01: "UNCONNECTED",
                 0x02: "CONNECTING",
                 0x03: "CONNECTED",
                 0x04: "DISCONNECTING",
             }
+            if int(state, 16) == 0x01 and int(flags, 16) & 0x10000:
+                return "LISTEN"
         else:
             return str(int(state, 16))
         return dic.get(int(state, 16), "???")
@@ -385,14 +377,18 @@ class ProcInfoCommand(GenericCommand):
         ip, port = addr.split(":")
 
         import socket
+        # the kernel prints each 32-bit word of the address in network byte order as a host-endian integer
         if len(ip) == 8: # ipv4
-            # 0100007F -> 127.0.0.1
-            ip = bytes.fromhex(ip)[::-1]
+            # 0100007F -> 127.0.0.1 (little endian host)
+            ip = bytes.fromhex(ip)
+            if sys.byteorder == "little":
+                ip = ip[::-1]
             ip = socket.inet_ntop(socket.AF_INET, ip)
         else: # ipv6
-            # 00000000000000000000000001000000 -> ::1
+            # 00000000000000000000000001000000 -> ::1 (little endian host)
             ip = bytes.fromhex(ip)
-            ip = b"".join([x[::-1] for x in slicer(ip, 4)])
+            if sys.byteorder == "little":
+                ip = b"".join([x[::-1] for x in slicer(ip, 4)])
             ip = socket.inet_ntop(socket.AF_INET6, ip)
             ip = "[{:s}]".format(ip)
 
@@ -404,17 +400,19 @@ class ProcInfoCommand(GenericCommand):
         real_proto = self.get_proto_string(int(port, 16))
         return ip, real_proto # str, str
 
-    def get_extra_info(self):
+    def get_extra_info(self, pid):
         # e.g., inode -> "[tcp]           127.0.0.1:34588 -> 127.0.0.1:5001 (ESTABLISHED)"
 
         # get all sockets
-        pid = Pid.get_pid()
         sockets = {}
         path = "/proc/{:d}/fd".format(pid)
         for fname in os.listdir(path):
-            fullpath = os.path.join(path, fname)
-            if os.path.islink(fullpath) and os.readlink(fullpath).startswith("socket:"):
-                inode = os.readlink(fullpath).replace("socket:", "")[1:-1]
+            try:
+                content = os.readlink(os.path.join(path, fname))
+            except (FileNotFoundError, OSError):
+                continue # closed by another running thread
+            if content.startswith("socket:"):
+                inode = content.replace("socket:", "")[1:-1]
                 sockets[int(inode)] = fname
         if not sockets:
             return sockets
@@ -423,8 +421,14 @@ class ProcInfoCommand(GenericCommand):
         protocols = ["tcp", "udp", "tcp6", "udp6", "unix", "raw", "raw6"]
         entries = {}
         for prot in protocols:
-            lines = open(f"/proc/{pid}/net/{prot}", "r").readlines()
-            entries[prot] = [x.split() for x in lines[1:]]
+            try:
+                lines = open(f"/proc/{pid}/net/{prot}", "r", errors="backslashreplace").readlines()
+            except (FileNotFoundError, OSError):
+                continue # e.g., ipv6.disable=1
+            if prot == "unix":
+                entries[prot] = [x.rstrip("\n").split(maxsplit=7) for x in lines[1:]]
+            else:
+                entries[prot] = [x.split() for x in lines[1:]]
 
         extra_info = {}
         for proto, proto_entries in entries.items():
@@ -433,8 +437,16 @@ class ProcInfoCommand(GenericCommand):
                 if proto in ["tcp", "tcp6", "udp", "udp6", "raw", "raw6"]:
                     _, local, remote, state, _, _, _, _, _, inode, *_ = proto_entry
                 elif proto == "unix":
-                    _, _, _, _, _, state, inode, *path = proto_entry
-                    path = path[0] if path else ""
+                    if (
+                        len(proto_entry) < 7 or not proto_entry[6].isdigit()
+                        or not re.fullmatch(r"[0-9a-fA-F]+:", proto_entry[0])
+                    ):
+                        continue
+                    _, _, _, flags, _, state, inode, *path = proto_entry
+                    if path:
+                        path = path[0]
+                    else:
+                        path = ""
 
                 # check if socket
                 inode = int(inode)
@@ -442,7 +454,10 @@ class ProcInfoCommand(GenericCommand):
                     continue
 
                 # get state
-                state = self.get_state_string(proto, state)
+                if proto == "unix":
+                    state = self.get_state_string(proto, state, flags)
+                else:
+                    state = self.get_state_string(proto, state, "0")
 
                 # make extra info
                 if proto in ["tcp", "tcp6", "udp", "udp6"]:
@@ -475,33 +490,40 @@ class ProcInfoCommand(GenericCommand):
     def show_fds(self):
         gef_print(titlify("File Descriptors"))
 
-        pid = Pid.get_pid()
-        path = "/proc/{:d}/fd".format(pid)
+        fd_owner = FileDescriptorsCommand.get_fd_owner(Pid.get_pid())
+        path = "/proc/{:d}/fd".format(fd_owner)
 
-        gef_print("{:30s}  ->  {:s}".format("Num of FD slots", self.get_state_of(pid)["FDSize"]))
-        items = os.listdir(path)
+        gef_print("{:30s}  ->  {:s}".format("Num of FD slots", self.get_state_of(fd_owner)["FDSize"]))
+        try:
+            items = os.listdir(path)
+        except OSError as e:
+            warn("Could not list file descriptors: {!s}".format(e))
+            return
         if not items:
             gef_print("No FD opened")
             return
 
-        extra_info = self.get_extra_info()
+        extra_info = self.get_extra_info(fd_owner)
 
         for fname in items:
             fullpath = os.path.join(path, fname)
-            if os.path.islink(fullpath):
+            try:
                 content = os.readlink(fullpath)
-                if content.startswith("socket:["):
-                    inode = int(content.replace("socket:", "")[1:-1])
-                    extra = extra_info.get(inode, "")
-                    gef_print("{:30s}  ->  {:s}  {:s}".format(fullpath, content, extra))
-                else:
-                    gef_print("{:30s}  ->  {:s}".format(fullpath, content))
+            except (FileNotFoundError, OSError):
+                continue # closed by another running thread
+            display = String.repr_os_path(content)
+            if content.startswith("socket:["):
+                inode = int(content.replace("socket:", "")[1:-1])
+                extra = extra_info.get(inode, "")
+                gef_print("{:30s}  ->  {:s}  {:s}".format(fullpath, display, extra))
+            else:
+                gef_print("{:30s}  ->  {:s}".format(fullpath, display))
         return
 
     @parse_args
     @only_if_gdb_running
     @only_if_gdb_target_local
-    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr"))
+    @exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "rr"))
     def do_invoke(self, args):
         self.show_info_proc()
         self.show_info_proc_extra()
@@ -511,6 +533,7 @@ class ProcInfoCommand(GenericCommand):
         self.show_info_proc_ns()
         self.show_fds()
         return
+
 
 
 @register_command
@@ -523,31 +546,50 @@ class FileDescriptorsCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     _syntax_ = parser.format_help()
 
+    @staticmethod
+    def get_fd_owner(pid):
+        """Return the ID whose /proc/ID/fd is the fd table of the selected thread."""
+        # the thread may have its own fd table (unshare(CLONE_FILES)), and that of the exited leader is empty
+        tid = Pid.get_tid()
+        if os.path.isdir("/proc/{:d}/task/{:d}".format(pid, tid)):
+            return tid
+        return pid # the TID is not that of the host
+
     def fd_dump(self):
         pid = Pid.get_pid()
         if not pid:
             err("Could not find the local pid")
             return
-        path = "/proc/{:d}/fd".format(pid)
+        path = "/proc/{:d}/fd".format(FileDescriptorsCommand.get_fd_owner(pid))
 
-        items = os.listdir(path)
+        try:
+            items = os.listdir(path)
+        except OSError as e:
+            warn("Could not list file descriptors: {!s}".format(e))
+            return
         if not items:
             err("No FD opened")
             return
 
         for fname in items:
             fullpath = os.path.join(path, fname)
-            if os.path.islink(fullpath):
-                gef_print("{:32s}  ->  {:s}".format(fullpath, os.readlink(fullpath)))
+            try:
+                content = os.readlink(fullpath)
+            except (FileNotFoundError, OSError):
+                continue # closed by another running thread
+            display = String.repr_os_path(content)
+            gef_print("{:32s}  ->  {:s}".format(fullpath, display))
         return
 
     @parse_args
     @only_if_gdb_running
-    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         self.fd_dump()
         return
+
 
 
 @register_command
@@ -566,16 +608,23 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         data = open(path, "rb").read()
         for line in sorted(data.split(b"\0")):
             if line:
-                line = String.bytes2str(line)
+                line = line.decode("utf-8", "backslashreplace")
+                if "=" not in line:
+                    self.out.append(line)
+                    continue
                 key, val = line.split("=", 1)
                 self.out.append("{:s}={:s}".format(Color.boldify(key), val))
         return
 
     def dump_cmdline(self, path):
         data = open(path, "rb").read()
-        for line in data.split(b"\0"):
-            if line:
-                self.out.append(String.bytes2str(line))
+        if not data:
+            return
+        if data.endswith(b"\0"):
+            data = data[:-1]
+        for i, line in enumerate(data.split(b"\0")):
+            # repr_os_path shows a raw byte 0xff as \xff, which differs from the literal "\xff" shown as \\xff
+            self.out.append("{:03d} {:s}".format(i, String.repr_os_path(line.decode("utf-8", "surrogateescape"))))
         return
 
     def dump_auxv(self, path):
@@ -585,11 +634,15 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
             typ = data[i]
             val = data[i + 1]
             self.out.append("{:#8x}: {:#x}".format(typ, val))
+            if typ == 0: # AT_NULL; the auxv of a compat task has pairs of 0 after it
+                break
         return
 
     def dump_syscall(self, path):
-        data = String.bytes2str(open(path, "rb").read())
-        self.out.append(data.strip())
+        data = open(path, "rb").read().decode("utf-8", "backslashreplace").strip()
+        self.out.append(data)
+        if data == "running":
+            return
 
         self.out.append("----- parsed -----")
 
@@ -618,13 +671,12 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
                     self.out.append("{:2d} {:s}: {:s}".format(i + 1, elem_name, elem))
             else: # argN, sp, pc
                 address = int(elem, 0)
-                sym = Symbol.get_symbol_string(address)
-                elem = "{!s}{:s}".format(ProcessMap.lookup_address(address), sym)
+                elem = Symbol.format(address, show_address=True)
                 self.out.append("{:2d} {:s}: {:s}".format(i + 1, elem_name, elem))
         return
 
     def dump_stat(self, path):
-        data = String.bytes2str(open(path, "rb").read())
+        data = open(path, "rb").read().decode("utf-8", "backslashreplace")
         self.out.append(data.strip())
 
         self.out.append("----- parsed -----")
@@ -637,7 +689,7 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
             "signal", "blocked", "sigignore", "sigcatch", "wchan", "nswap", "cnswap",
             "exit_signal", "processor", "rt_priority", "policy", "delayacct_blkio_ticks",
             "guest_time", "cguest_time", "start_data", "end_data", "start_brk",
-            "arg_start", "arg_end", "env_startr", "env_end", "exit_code",
+            "arg_start", "arg_end", "env_start", "env_end", "exit_code",
         ]
 
         max_width = max(len(x) for x in tag)
@@ -652,17 +704,16 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
                 elem_name = "???"
             elem_name = Color.boldify("{:{:d}s}".format(elem_name, max_width))
 
-            if i + 1 in [25, 26, 27, 28, 29, 30, 45, 46, 47, 48, 49, 50, 51]:
+            if i + 1 in [26, 27, 28, 29, 30, 45, 46, 47, 48, 49, 50, 51]:
                 address = int(elem)
-                sym = Symbol.get_symbol_string(address)
-                elem = "{!s}{:s}".format(ProcessMap.lookup_address(address), sym)
+                elem = Symbol.format(address, show_address=True)
             elif i + 1 in [23, 33, 34]:
                 elem = hex(int(elem))
             self.out.append("{:2d} {:s}: {:s}".format(i + 1, elem_name, elem))
         return
 
     def dump_statm(self, path):
-        data = String.bytes2str(open(path, "rb").read())
+        data = open(path, "rb").read().decode("utf-8", "backslashreplace")
         self.out.append(data.strip())
 
         self.out.append("----- parsed -----")
@@ -680,22 +731,11 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_status(self, path):
-        try:
-            column_command = GefUtil.which("column")
-        except FileNotFoundError as e:
-            self.out.append("{}".format(e))
-            return
-
-        ret = GefUtil.gef_execute_external([column_command, "-s:", "-t", path], as_list=True)
-        for line in ret:
-            r = line.split(maxsplit=1)
-            if len(r) == 2:
-                k, v = r[0], r[1]
-            else:
-                k, v = r[0], ""
-            k = k.strip() + ":"
-            v = v.replace("\t", "").strip()
-            self.out.append("{:30s} {:s}".format(k, v))
+        data = open(path, "rb").read().decode("utf-8", "backslashreplace")
+        for line in data.splitlines():
+            # split only at the first ":" (Name may contain it), and keep the fields split by tabs (e.g., Uid)
+            k, _, v = line.partition(":")
+            self.out.append("{:30s} {:s}".format(k.strip() + ":", v.strip().replace("\t", " ")))
         return
 
     def dump_rt_acct(self, path):
@@ -717,7 +757,8 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
             return
 
         ret = GefUtil.gef_execute_external([column_command, "-t", path], as_list=True)
-        self.out.extend(ret)
+        # gef_execute_external decodes byte by byte, but column keeps UTF-8 paths under a UTF-8 LC_ALL
+        self.out.extend(String.str2bytes(line).decode("utf-8", "backslashreplace") for line in ret)
         return
 
     def dump_raw(self, path):
@@ -730,10 +771,8 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         data = open(path, "rb").read()
         data = data.replace(b"tx_queue ", b"tx_queue:")
         data = data.replace(b" tr ", b" tr:")
-        tmp_fd, tmp_filename = GefUtil.mkstemp(prefix="proc-dump")
-        os.fdopen(tmp_fd, "wb").write(data)
-        ret = GefUtil.gef_execute_external([column_command, "-t", tmp_filename], as_list=True)
-        os.unlink(tmp_filename)
+        with ContextManager.temporary_file(data, prefix="proc-dump") as tmp_filename:
+            ret = GefUtil.gef_execute_external([column_command, "-t", tmp_filename], as_list=True)
         self.out.extend(ret)
         return
 
@@ -749,10 +788,8 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         data = re.sub(rb"\|\s*Receive", b"|Receive", data)
         data = re.sub(rb"\|\s*Transmit", b"|Transmit", data)
 
-        tmp_fd, tmp_filename = GefUtil.mkstemp(prefix="proc-dump")
-        os.fdopen(tmp_fd, "wb").write(data)
-        ret = GefUtil.gef_execute_external([column_command, "-t", tmp_filename], as_list=True)
-        os.unlink(tmp_filename)
+        with ContextManager.temporary_file(data, prefix="proc-dump") as tmp_filename:
+            ret = GefUtil.gef_execute_external([column_command, "-t", tmp_filename], as_list=True)
 
         wrong = ret[0].rfind("|")
         rright = ret[1].rfind("|")
@@ -769,13 +806,13 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_igmp(self, path):
-        fd = open(path, "rb")
-        for line in fd.readlines():
-            self.out.append(String.bytes2str(line.rstrip())) # no-lstrip
+        with open(path, "rb") as fd:
+            for line in fd.readlines():
+                self.out.append(line.rstrip().decode("utf-8", "backslashreplace")) # no-lstrip
         return
 
     def dump_netstat(self, path):
-        data = String.bytes2str(open(path, "rb").read())
+        data = open(path, "rb").read().decode("utf-8", "backslashreplace")
         table = [line.split() for line in data.splitlines()]
         for idx in range(0, len(table), 2):
             for i, (k, v) in enumerate(zip(*table[idx:idx + 2])):
@@ -797,97 +834,66 @@ class ProcDumpCommand(GenericCommand, BufferingOutput):
             return
 
         try:
-            for line in fd.readlines():
-                self.out.append(String.bytes2str(line).strip())
+            with fd:
+                for line in fd.readlines():
+                    self.out.append(line.decode("utf-8", "backslashreplace").strip())
         except OSError:
             self.out.append("{:s} Parse failed".format(Color.colorify("[!]", "bold red")))
         return
 
     def proc_dump(self):
         pid = Pid.get_pid()
+        if pid is None:
+            err("Could not find the local pid")
+            return
+        parsers = {
+            "environ": self.dump_environ, "cmdline": self.dump_cmdline,
+            "auxv": self.dump_auxv, "syscall": self.dump_syscall, "stat": self.dump_stat,
+            "statm": self.dump_statm, "net/rt_acct": self.dump_rt_acct, "status": self.dump_status,
+        }
+        parsers.update(dict.fromkeys(("mounts", "mountinfo", "mountstats", "net/unix", "net/protocols"), self.dump_mounts))
+        parsers.update(dict.fromkeys((
+            "net/raw", "net/tcp", "net/udp", "net/icmp", "net/raw6", "net/tcp6",
+            "net/udp6", "net/icmp6", "net/udplite", "net/udplite6"
+        ), self.dump_raw))
+        parsers["net/dev"] = self.dump_dev
+        parsers.update(dict.fromkeys(("net/igmp", "net/fib_trie", "net/wireless"), self.dump_igmp))
+        parsers.update(dict.fromkeys(("net/netstat", "net/snmp"), self.dump_netstat))
         for root, dirs, files in os.walk("/proc/{:d}/".format(pid)):
-            files = sorted(files)
+            files = sorted(files + [d for d in dirs if os.path.islink(os.path.join(root, d))])
 
             if "task" in dirs:
                 dirs.remove("task") # in-place change to skip /proc/<pid>/task/
 
             for f in files:
                 path = os.path.join(root, f)
+                relative = os.path.relpath(path, "/proc/{:d}".format(pid))
                 self.out.append(titlify(path))
 
-                if os.path.islink(path):
-                    self.out.append(Color.colorify("{:s} -> {:s}".format(path, os.readlink(path)), "blue"))
-                    continue
-
-                if f in ["pagemap", "mem"]:
-                    self.out.append("{:s} skipped".format(Color.colorify("[*]", "bold yellow"))) # too large
-                    continue
-
-                if f == "environ":
-                    self.dump_environ(path)
-                    continue
-
-                if f in ["cmdline", "context"]:
-                    self.dump_cmdline(path)
-                    continue
-
-                if f == "auxv":
-                    self.dump_auxv(path)
-                    continue
-
-                if f == "syscall":
-                    self.dump_syscall(path)
-                    continue
-
-                if f == "stat":
-                    self.dump_stat(path)
-                    continue
-
-                if f == "statm":
-                    self.dump_statm(path)
-                    continue
-
-                if f == "rt_acct":
-                    self.dump_rt_acct(path)
-                    continue
-
-                if f == "status":
-                    self.dump_status(path)
-                    continue
-
-                if f in ["mounts", "mountinfo", "mountstats", "unix", "protocols"]:
-                    self.dump_mounts(path)
-                    continue
-
-                if f in ["raw", "tcp", "udp", "icmp", "raw6", "tcp6", "udp6", "icmp6", "udplite", "udplite6"]:
-                    self.dump_raw(path)
-                    continue
-
-                if f == "dev":
-                    self.dump_dev(path)
-                    continue
-
-                if f in ["igmp", "fib_trie", "wireless"]:
-                    self.dump_igmp(path)
-                    continue
-
-                if f in ["netstat", "snmp"]:
-                    self.dump_netstat(path)
-                    continue
-
-                self.dump_default(path)
+                try:
+                    if os.path.islink(path):
+                        link = String.repr_os_path(os.readlink(path))
+                        self.out.append(Color.colorify("{:s} -> {:s}".format(path, link), "blue"))
+                    elif relative in ("pagemap", "mem"):
+                        self.out.append("{:s} skipped".format(Color.colorify("[*]", "bold yellow"))) # too large
+                    else:
+                        parsers.get(relative, self.dump_default)(path)
+                except (OSError, subprocess.CalledProcessError) as e:
+                    self.out.append("{:s} Failed to read: {!s}".format(Color.colorify("[!]", "bold red"), e))
         return
 
     @parse_args
     @only_if_gdb_running
     @only_if_gdb_target_local
-    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
+    @exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware"))
     @require_arch_set
     def do_invoke(self, args):
         self.out = []
         self.proc_dump()
+        self.out = [line.replace("\0", "\\x00") for line in self.out]
         self.print_output(check_terminal_size=True)
         return
+
 
 
 @register_command
@@ -905,14 +911,32 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
                         help="include kernel thread, socat, grep, gdb, sshd, bash, systemd, etc.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}",
         "{0:s} ./a.out",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    def get_processes(self):
-        output = GefUtil.gef_execute_external([GefUtil.which("ps"), "auxww"], as_list=True)
+    def get_processes(self, remote):
+        processes = []
+        if remote:
+            # It is a table of `pid user command cores` via qXfer:osdata.
+            try:
+                output = gdb.execute("info os processes", to_string=True).splitlines()
+            except gdb.error:
+                output = []
+            for line in output[1:]:
+                fields = line.split()
+                if len(fields) >= 4:
+                    processes.append({"pid": fields[0], "user": fields[1], "command": " ".join(fields[2:-1])})
+            if processes:
+                return processes
+            warn("Could not get the processes of the remote, so the local ones are shown")
+
+        # procps replaces non-ASCII characters with `?` in the C locale
+        env = os.environ.copy()
+        env["LC_ALL"] = "C.UTF-8"
+        output = subprocess.check_output([GefUtil.which("ps"), "auxww"], stderr=subprocess.STDOUT, env=env)
+        output = output.decode("utf-8", "backslashreplace").splitlines()
         names = [x.lower().replace("%", "") for x in output[0].split()]
 
         for line in output[1:]:
@@ -924,21 +948,40 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
                     t[name] = " ".join(fields[i:])
                 else:
                     t[name] = fields[i]
-            yield t
-        return
+            processes.append(t)
+        return processes
 
     @parse_args
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
-    @require_arch_set
     def do_invoke(self, args):
-        if args.pattern:
-            pattern = re.compile(args.pattern)
-        else:
-            pattern = re.compile("^.*$")
+        if args.attach is not None:
+            if args.attach <= 0:
+                err("Invalid PID")
+                return
+            try:
+                gdb.execute("attach {:d}".format(args.attach))
+            except gdb.error as e:
+                err("{}".format(e))
+            return
+
+        try:
+            pattern = re.compile(args.pattern or "^.*$")
+        except re.error as e:
+            err("Invalid regex: {!s}".format(e))
+            return
+
+        # `attach` passes the PID to the remote (e.g., vAttach of gdbserver --multi even before any process),
+        # so list the processes there.
+        connection = getattr(gdb.selected_inferior(), "connection", None) # GDB 11+
+        remote = is_remote_debug() or (connection is not None and connection.type == "extended-remote")
+        try:
+            processes = self.get_processes(remote)
+        except (FileNotFoundError, subprocess.CalledProcessError) as e:
+            err("{}".format(e))
+            return
 
         self.out = []
-        for process in self.get_processes():
-            pid = int(process["pid"])
+        for process in processes:
             command = process["command"]
             process["user"] = process["user"].ljust(8)
 
@@ -947,6 +990,16 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
 
             if not args.verbose:
                 if command.startswith("[") and command.endswith("]"): # kernel thread
+                    if remote:
+                        continue # the local procfs is of another process
+                    try:
+                        with open("/proc/{:s}/cmdline".format(process["pid"]), "rb") as fd:
+                            if not fd.read(1):
+                                continue
+                    except OSError:
+                        pass
+                # an interactive shell from a terminal or su
+                if command == "bash":
                     continue
 
                 skip_list = [
@@ -957,6 +1010,8 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
                     "gdb-multiarch",
                     "-bash",
                     "sshd:",
+                    "sshd-session:", # OpenSSH 9.8~
+                    "sshd-auth:", # OpenSSH 10.0~
                     "ssh-agent ",
                     # VMware tools
                     "vmhgfs-fuse",
@@ -970,28 +1025,29 @@ class ProcessSearchCommand(GenericCommand, BufferingOutput):
                     "gdm-session-worker",
                     "cupsd ",
                     "cups-browsed ",
-                    # common path
-                    ("/bin/", "/usr/bin/"),
-                    ("/sbin/", "/usr/sbin/"),
-                    ("/lib/", "/usr/lib/"),
-                    "/usr/libexec/",
-                    "/snap/",
-                    "/var/lib/pcp/pmdas",
                 ]
+                # The kernel replaces argv[0] of a shebang script with the interpreter, and binfmt_misc prepends
+                # the emulator (e.g., /usr/bin/qemu-aarch64), so a pattern also searches the commands under them.
+                if not args.pattern:
+                    skip_list.extend([
+                        # common path
+                        ("/bin/", "/usr/bin/"),
+                        ("/sbin/", "/usr/sbin/"),
+                        ("/lib/", "/usr/lib/"),
+                        "/usr/libexec/",
+                        "/snap/",
+                        "/var/lib/pcp/pmdas",
+                    ])
                 if any(command.startswith(x) for x in skip_list):
                     continue
 
-            if args.attach:
-                if args.attach == pid:
-                    ok("Attaching to process='{:s}' pid={:d}".format(process["command"], pid))
-                    gdb.execute("attach {:d}".format(pid))
-                    return
-
-            line = [process[i] for i in ("pid", "user", "cpu", "mem", "tty", "command")]
+            # busybox ps has no %CPU, %MEM and TTY, nor does `info os processes`
+            line = [process.get(i, "") for i in ("pid", "user", "cpu", "mem", "tty", "command")]
             self.out.append("\t".join(line))
 
         self.print_output()
         return
+
 
 
 @register_command
@@ -1012,14 +1068,13 @@ class ElfInfoCommand(GenericCommand):
     parser.add_argument("-v", "--verbose", action="store_true", help="dump the content of each section.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                    # parse binary itself",
         "{0:s} -f /bin/ls         # parse binary",
         "{0:s} -f /bin/ls -r      # parse remote binary",
         "{0:s} -a 0x555555554000  # parse memory",
         "{0:s} -e -f /bin/ls      # show `readelf -a FILE | less`",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self, *args, **kwargs):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
@@ -1066,7 +1121,7 @@ class ElfInfoCommand(GenericCommand):
         Elf.ET_NONE : "No file type (ET_NONE)",
         Elf.ET_REL  : "Relocatable (ET_REL)",
         Elf.ET_EXEC : "Executable (ET_EXEC)",
-        Elf.ET_DYN  : "Shared (ET_DYN)",
+        Elf.ET_DYN  : "Dynamic (ET_DYN)",
         Elf.ET_CORE : "Core (ET_CORE)",
     }
 
@@ -1079,7 +1134,7 @@ class ElfInfoCommand(GenericCommand):
         Elf.EM_88K                   : "Motorola m88k family",
         Elf.EM_IAMCU                 : "Intel MCU",
         Elf.EM_860                   : "Intel 80860",
-        Elf.EM_MIPS                  : "MIPS R3000 big-endian",
+        Elf.EM_MIPS                  : "MIPS R3000",
         Elf.EM_S370                  : "IBM System/370 Processor",
         Elf.EM_MIPS_RS3_LE           : "MIPS RS3000 Little-endian",
         Elf.EM_PARISC                : "Hewlett-Packard PA-RISC",
@@ -1216,7 +1271,7 @@ class ElfInfoCommand(GenericCommand):
         Elf.EM_AARCH64               : "ARM 64-bit architecture (AARCH64)",
         184                          : "Reserved for future ARM use",
         Elf.EM_AVR32                 : "Atmel Corporation 32-bit microprocessor family",
-        Elf.EM_STM8                  : "STMicroeletronics STM8 8-bit microcontroller",
+        Elf.EM_STM8                  : "STMicroelectronics STM8 8-bit microcontroller",
         Elf.EM_TILE64                : "Tilera TILE64 multicore architecture family",
         Elf.EM_TILEPRO               : "Tilera TILEPro multicore architecture family",
         Elf.EM_MICROBLAZE            : "Xilinx MicroBlaze 32-bit RISC soft processor core",
@@ -1295,7 +1350,7 @@ class ElfInfoCommand(GenericCommand):
         Elf.EM_PPC_UNOFFICIAL        : "Cygnus PowerPC (unofficial)",
         Elf.EM_ALPHA_UNOFFICIAL      : "Digital Alpha (unofficial)",
         Elf.EM_M32R_UNOFFICIAL       : "Cygnus M32R (unofficial)",
-        Elf.EM_V850_UNOFFICIAL       : "Cygnus V859 (unofficial)",
+        Elf.EM_V850_UNOFFICIAL       : "Cygnus V850 (unofficial)",
         Elf.EM_S390_OLD              : "IBM S/390 (obsolete)",
         Elf.EM_XTENSA_UNOFFICIAL     : "Old Xtensa (unofficial)",
         Elf.EM_XSTORMY_UNOFFICIAL    : "xstormy16 (unofficial)",
@@ -1323,11 +1378,11 @@ class ElfInfoCommand(GenericCommand):
         Elf.Phdr.PT_SHLIB         : "SHLIB",
         Elf.Phdr.PT_PHDR          : "PHDR",
         Elf.Phdr.PT_TLS           : "TLS",
-        Elf.Phdr.PT_GNU_EH_FRAME  : "GNU_EH_FLAME",
+        Elf.Phdr.PT_GNU_EH_FRAME  : "GNU_EH_FRAME",
         Elf.Phdr.PT_GNU_STACK     : "GNU_STACK",
         Elf.Phdr.PT_GNU_RELRO     : "GNU_RELRO",
         Elf.Phdr.PT_GNU_PROPERTY  : "GNU_PROPERTY",
-        Elf.Phdr.PT_GNU_SFRAME    : "SFRAME",
+        Elf.Phdr.PT_GNU_SFRAME    : "GNU_SFRAME",
         Elf.Phdr.PT_SUNWBSS       : "SUNWBSS",
         Elf.Phdr.PT_SUNWSTACK     : "SUNWSTACK",
     }
@@ -1379,6 +1434,7 @@ class ElfInfoCommand(GenericCommand):
         Elf.Shdr.SHT_LLVM_OFFLOADING          : "LLVM_OFFLOADING",
         Elf.Shdr.SHT_LLVM_LTO                 : "LLVM_LTO",
         Elf.Shdr.SHT_ANDROID_RELR             : "ANDROID_RELR",
+        Elf.Shdr.SHT_GNU_SFRAME               : "GNU_SFRAME",
         Elf.Shdr.SHT_GNU_ATTRIBUTES           : "GNU_ATTRIBUTES",
         Elf.Shdr.SHT_GNU_HASH                 : "GNU_HASH",
         Elf.Shdr.SHT_GNU_LIBLIST              : "GNU_LIBLIST",
@@ -1401,25 +1457,22 @@ class ElfInfoCommand(GenericCommand):
             filename = "{:#x}".format(elf.addr)
 
         magic_hex = " ".join(slicer(struct.pack(">I", elf.e_magic).hex(), 2))
-        if Endian.is_big_endian():
-            magic_str = repr(p32(elf.e_magic).decode())
-        else:
-            magic_str = repr(p32(elf.e_magic).decode()[::-1])
+        magic_str = repr(struct.pack(">I", elf.e_magic).decode())
         data = [
             ("Magic", "{:s} ({:s})".format(magic_hex, magic_str)),
-            ("Class", "{:#x} - {:s}".format(elf.e_class, self.classes[elf.e_class])),
-            ("Endianness", "{:#x} - {:s}".format(elf.e_endianness, self.endianness[elf.e_endianness])),
-            ("ELF Version", "{:#x} - {:s}".format(elf.e_eiversion, self.versions[elf.e_eiversion])),
-            ("OS ABI", "{:#x} - {:s}".format(elf.e_osabi, self.osabis[elf.e_osabi])),
+            ("Class", "{:#x} - {:s}".format(elf.e_class, self.classes.get(elf.e_class, "Unknown"))),
+            ("Endianness", "{:#x} - {:s}".format(elf.e_endianness, self.endianness.get(elf.e_endianness, "Unknown"))),
+            ("ELF Version", "{:#x} - {:s}".format(elf.e_eiversion, self.versions.get(elf.e_eiversion, "Unknown"))),
+            ("OS ABI", "{:#x} - {:s}".format(elf.e_osabi, self.osabis.get(elf.e_osabi, "Unknown"))),
             ("ABI Version", "{:#x}".format(elf.e_abiversion)),
-            ("Type", "{:#x} - {:s}".format(elf.e_type, self.types[elf.e_type])),
+            ("Type", "{:#x} - {:s}".format(elf.e_type, self.types.get(elf.e_type, "Unknown"))),
             ("Machine", "{:#x} - {:s}".format(elf.e_machine, self.machines.get(elf.e_machine, "Unknown"))),
-            ("Version", "{:#x} - {:s}".format(elf.e_version, self.versions[elf.e_version])),
-            ("Entry point", "{:s}".format(AddressUtil.format_address(elf.e_entry))),
-            ("Program Header Table", "{:s}".format(AddressUtil.format_address(elf.e_phoff))),
+            ("Version", "{:#x} - {:s}".format(elf.e_version, self.versions.get(elf.e_version, "Unknown"))),
+            ("Entry point", "{:s}".format(AddressUtil.format_address(elf.e_entry, memalign_size=elf.get_bits() // 8))),
+            ("Program Header Table", "{:s}".format(AddressUtil.format_address(elf.e_phoff, memalign_size=elf.get_bits() // 8))),
             ("Program Header Entry Size", "{0:d} ({0:#x})".format(elf.e_phentsize)),
             ("Number of Program Headers", "{:d}".format(elf.e_phnum)),
-            ("Section Header Table", "{:s}".format(AddressUtil.format_address(elf.e_shoff))),
+            ("Section Header Table", "{:s}".format(AddressUtil.format_address(elf.e_shoff, memalign_size=elf.get_bits() // 8))),
             ("Section Header Entry Size", "{0:d} ({0:#x})".format(elf.e_shentsize)),
             ("Number of Section Headers", "{:d}".format(elf.e_shnum)),
             ("ELF Header Size", "{0:d} ({0:#x})".format(elf.e_ehsize)),
@@ -1439,6 +1492,16 @@ class ElfInfoCommand(GenericCommand):
         return
 
     def phdr_info(self, elf):
+        if elf.e_phnum == 0:
+            # e.g., a relocatable object
+            self.out.append("There are no program headers in this file.")
+            return
+        if not elf.phdrs:
+            if elf.addr is None:
+                self.out.append("Could not read (out of the file)")
+            else:
+                self.out.append("Not loaded")
+            return
         name_width = max([len(self.ptype.get(p.p_type, "UNKNOWN")) for p in elf.phdrs])
 
         fmt = "[{:>2s}] {:{:d}s} {:>12s} {:>12s} {:>12s} {:>12s} {:>12s} {:5s} {:>8s}"
@@ -1450,7 +1513,8 @@ class ElfInfoCommand(GenericCommand):
 
         for i, p in enumerate(elf.phdrs):
             p_type = self.ptype.get(p.p_type, "UNKNOWN")
-            p_flags = self.pflags.get(p.p_flags, "???")
+            access_flags = Elf.Phdr.PF_R | Elf.Phdr.PF_W | Elf.Phdr.PF_X
+            p_flags = self.pflags.get(p.p_flags & access_flags, "???")
             fmt = "[{:2d}] {:{:d}s} {:#12x} {:#12x} {:#12x} {:#12x} {:#12x} {:5s} {:#8x}"
             args = [
                 i, p_type, name_width, p.p_offset, p.p_vaddr,
@@ -1460,8 +1524,15 @@ class ElfInfoCommand(GenericCommand):
         return
 
     def shdr_info(self, elf):
+        if elf.e_shnum == 0:
+            # e.g., sstrip, UPX and core
+            self.out.append("There are no sections in this file.")
+            return
         if not elf.shdrs:
-            self.out.append("Not loaded")
+            if elf.addr is None:
+                self.out.append("Could not read (out of the file or broken)")
+            else:
+                self.out.append("Not loaded")
             return
 
         name_width = max([len(s.sh_name) for s in elf.shdrs])
@@ -1506,20 +1577,23 @@ class ElfInfoCommand(GenericCommand):
             self.out.append(fmt.format(*args))
 
             if self.args.verbose:
-                if s.sh_size > 0x1000: # heuristic value
+                if s.sh_type == Elf.Shdr.SHT_NOBITS:
+                    self.out.append("Skip because this section has no file content (NOBITS)")
+                elif s.sh_size > 0x1000: # heuristic value
                     self.out.append("Skip because too large ({:#x} > 0x1000)".format(s.sh_size))
+                elif elf.filename is None:
+                    self.out.append("Skip because it is parsed from memory")
+                elif s.sh_offset + s.sh_size > os.path.getsize(elf.filename):
+                    self.out.append("Skip because it is out of the file ({:#x} > EOF)".format(s.sh_offset + s.sh_size))
                 else:
-                    fd = open(elf.filename, "rb")
-                    fd.seek(s.sh_offset, 0)
-                    section_data = fd.read(s.sh_size)
+                    with open(elf.filename, "rb") as fd:
+                        fd.seek(s.sh_offset, 0)
+                        section_data = fd.read(s.sh_size)
                     self.out.append(hexdump(section_data, show_symbol=False, base=s.sh_offset))
         return
 
     @parse_args
     def do_invoke(self, args):
-        local_filepath = None
-        remote_filepath = None
-        tmp_filepath = None
         self.out = []
 
         # memory parse pattern
@@ -1530,87 +1604,50 @@ class ElfInfoCommand(GenericCommand):
                 err("Memory read error")
                 return
 
-            if elf is None or not elf.is_valid():
+            if elf is None or not elf.is_valid() or elf.e_class not in (Elf.ELF_32_BITS, Elf.ELF_64_BITS):
                 err("Failed to parse ELF")
             else:
                 self.elf_info(elf)
                 gef_print("\n".join(self.out), less=not args.no_pager)
             return
 
-        # file parse pattern
-        if args.remote:
-            if not is_remote_debug():
-                err("-r option is allowed only remote debug")
-                return
-            if is_qemu_system():
-                err("-r option is unsupported under qemu-system")
+        with ContextManager.local_elf(
+            args.file, remote=args.remote, prefix=self._cmdline_
+        ) as (local_filepath, remote_filepath):
+            if local_filepath is None:
                 return
 
-            if args.file:
-                remote_filepath = args.file # if specified, assume it is remote
-            elif gdb.current_progspace().filename:
-                f = gdb.current_progspace().filename
-                if f.startswith("target:"): # gdbserver
-                    f = f[7:]
-                remote_filepath = f
-            elif Pid.get_pid(remote=True):
-                remote_filepath = "/proc/{:d}/exe".format(Pid.get_pid(remote=True))
-            else:
-                err("File name could not be determined")
+            # readelf pattern
+            if args.use_readelf:
+                try:
+                    readelf = GefUtil.which(Config.get("gef.readelf_command"))
+                except FileNotFoundError:
+                    err("Could not find readelf")
+                    return
+                try:
+                    less = GefUtil.which("less")
+                except FileNotFoundError:
+                    less = False
+                if args.no_pager or not less:
+                    GefUtil.os_system("LANG=C {:s} -a --wide {:s}".format(
+                        shlex.quote(readelf), shlex.quote(local_filepath),
+                    ))
+                else:
+                    GefUtil.os_system("LANG=C {:s} -a --wide {:s} | {:s}".format(
+                        shlex.quote(readelf), shlex.quote(local_filepath), shlex.quote(less),
+                    ))
                 return
 
-            data = Path.read_remote_file(remote_filepath, as_byte=True) # qemu-user is failed here, it is ok
-            if not data:
-                err("Failed to read remote filepath")
-                return
-            tmp_fd, tmp_filepath = GefUtil.mkstemp(prefix="elf-info", suffix=".elf")
-            os.fdopen(tmp_fd, "wb").write(data)
-            local_filepath = tmp_filepath
-            del data
-
-        elif args.file:
-            local_filepath = args.file
-
-        elif args.file is None:
-            if is_qemu_system():
-                err("Argument-less calls are unsupported under qemu-system")
-                return
-            local_filepath = Path.get_filepath()
-
-        if local_filepath is None:
-            err("File name could not be determined")
-            return
-
-        # readelf pattern
-        if args.use_readelf:
+            # self parse pattern
             try:
-                readelf = GefUtil.which(Config.get_gef_setting("gef.readelf_command"))
-            except FileNotFoundError:
-                err("Could not find readelf")
-                return
-            try:
-                less = GefUtil.which("less")
-            except FileNotFoundError:
-                less = False
-            if args.no_pager or not less:
-                os.system("LANG=C {!r} -a --wide {!r}".format(readelf, local_filepath))
+                elf = Elf(local_filepath)
+            except Exception:
+                elf = None
+            if elf is None or not elf.is_valid() or elf.e_class not in (Elf.ELF_32_BITS, Elf.ELF_64_BITS):
+                err("Failed to parse ELF")
             else:
-                os.system("LANG=C {!r} -a --wide {!r} | {!r}".format(readelf, local_filepath, less))
-            if tmp_filepath and os.path.exists(tmp_filepath):
-                os.unlink(tmp_filepath)
-            return
-
-        # self parse pattern
-        elf = Elf.get_elf(local_filepath)
-        if elf is None or not elf.is_valid():
-            err("Failed to parse ELF")
-        else:
-            data = open(local_filepath, "rb").read()
-            self.out.append("size: {:d} bytes, sha1: {:s}".format(len(data), hashlib.sha1(data).hexdigest()))
-            self.elf_info(elf, remote_filepath)
-            gef_print("\n".join(self.out), less=not args.no_pager)
-
-        if tmp_filepath and os.path.exists(tmp_filepath):
-            os.unlink(tmp_filepath)
+                data = open(local_filepath, "rb").read()
+                self.out.append("size: {:d} bytes, sha1: {:s}".format(len(data), hashlib.sha1(data).hexdigest()))
+                self.elf_info(elf, remote_filepath)
+                gef_print("\n".join(self.out), less=not args.no_pager)
         return
-
