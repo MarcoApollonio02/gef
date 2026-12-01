@@ -98,10 +98,26 @@ def test_walkers_report_malformed_structures_and_bound_offset_searches():
         runtime.current_arch = original_arch
 
 
+def test_walk_list_rejects_negative_dump_sizes():
+    errors = []
+    args = SimpleNamespace(
+        address=0x1000,
+        next_offset=0,
+        dump_bytes_before=-1,
+        dump_bytes_after=0,
+    )
+    command = SimpleNamespace()
+    with patch.object(advanced, "err", side_effect=errors.append):
+        unwrap(advanced.KernelWalkListCommand.do_invoke)(command, args)
+    assert errors == ["Dump size must be >= 0"]
+    assert not hasattr(command, "out")
+
+
 def run_checks():
     test_config_delegates_bounded_reads_to_core()
     test_sysctl_exact_filters_track_each_requested_name()
     test_walkers_report_malformed_structures_and_bound_offset_searches()
+    test_walk_list_rejects_negative_dump_sizes()
 
 
 try:
