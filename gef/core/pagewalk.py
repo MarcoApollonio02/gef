@@ -19,6 +19,7 @@ import gdb
 import itertools
 import math
 import re
+import struct
 import sys
 
 from gef.core import runtime
@@ -27,11 +28,12 @@ from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, info, titlify, warn
 from gef.core.config import Config
 from gef.core.display import BufferingOutput, ProgressBar
+from gef.core.exec import ExecAsm
 from gef.core.memory import (MemoryCache, is_ascii_string, is_valid_addr, is_valid_addr_addr, p32, p64,
                              read_cstring_from_memory, read_int32_from_memory, read_int64_from_memory,
                              read_int8_from_memory, read_int_from_memory, read_memory, u32)
 from gef.core.process import (get_pagesize, is_32bit, is_64bit, is_arm32, is_arm64, is_in_kernel, is_in_secure, is_in_smm,
-                              is_kgdb, is_loongarch64, is_mips, is_ppc, is_qemu_system, is_riscv, is_s390x,
+                              is_kgdb, is_loongarch64, is_mips, is_mips32, is_mips64, is_ppc, is_qemu_system, is_riscv, is_s390x,
                               is_sparc32, is_support_secure_world, is_riscv32, is_riscv64, is_vmware, is_x86,
                               is_x86_16, is_x86_32, is_x86_64)
 from gef.core.registers import get_register
@@ -9330,7 +9332,10 @@ class PageTableRiscv(PageTable):
 
         if "U" in flag_info:
             flags.append("USER/" + perm)
-            flags.append("KERN/" + (perm[:2] + "-" if self.sstatus_sum else "---"))
+            if self.sstatus_sum:
+                flags.append("KERN/" + (perm[:2] + "-"))
+            else:
+                flags.append("KERN/" + "---")
         else:
             flags.append("KERN/" + perm)
 
@@ -9348,6 +9353,10 @@ class PageTableRiscv(PageTable):
 
     def pagewalk_L5(self):
         self.quiet_add_out(titlify("Level 5 Entry"))
+
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         L5E = []
         PTE = []
         COUNT = 0
@@ -9358,9 +9367,11 @@ class PageTableRiscv(PageTable):
             self.bits["L1_BITS"],
             self.bits["OFFSET"],
         ])
+        entry_size = self.bits["ENTRY_SIZE"]
+        ppn_unit = get_pagesize()
         for va_base, table_base, parent_flags in self.TABLES:
-            entries = self.read_memory(table_base, 2 ** self.bits["L5_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
+            entries = self.read_memory(table_base, 2 ** self.bits["L5_BITS"] * entry_size)
+            entries = slice_unpack(entries, entry_size)
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -9375,7 +9386,7 @@ class PageTableRiscv(PageTable):
                 new_va = va_base + (sign_ext | (i << bit_shift))
                 new_va_end = new_va + (1 << bit_shift)
 
-                if self.is_invalid_entry(entry, 5, table_base + i * self.bits["ENTRY_SIZE"], new_va, bit_shift):
+                if self.is_invalid_entry(entry, 5, table_base + i * entry_size, new_va, bit_shift):
                     continue
 
                 # calc ppn
@@ -9383,30 +9394,30 @@ class PageTableRiscv(PageTable):
 
                 # calc flags
                 flags = parent_flags.copy()
-                if ((entry >> 1) & 1) == 1:
+                if is_bit_set(entry, 1):
                     flags.append("R")
-                if ((entry >> 2) & 1) == 1:
+                if is_bit_set(entry, 2):
                     flags.append("W")
-                if ((entry >> 3) & 1) == 1:
+                if is_bit_set(entry, 3):
                     flags.append("X")
-                if ((entry >> 4) & 1) == 1:
+                if is_bit_set(entry, 4):
                     flags.append("U")
-                if ((entry >> 5) & 1) == 1:
+                if is_bit_set(entry, 5):
                     flags.append("G")
-                if ((entry >> 6) & 1) == 1:
+                if is_bit_set(entry, 6):
                     flags.append("A")
-                if ((entry >> 7) & 1) == 1:
+                if is_bit_set(entry, 7):
                     flags.append("D")
 
                 if ((entry >> 1) & 0b111) == 0:
                     # calc next table
-                    next_level_entry = ppn * get_pagesize()
+                    next_level_entry = ppn * ppn_unit
                     L5E.append([new_va, next_level_entry, flags])
                     entry_type = "TABLE"
                 else:
                     # make entry
                     virt_addr = new_va
-                    phys_addr = ppn * get_pagesize()
+                    phys_addr = ppn * ppn_unit
                     page_size = 256 * 1024 * 1024 * 1024 * 1024
                     page_count = 1
                     PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
@@ -9416,7 +9427,7 @@ class PageTableRiscv(PageTable):
                 if self.args.print_each_level:
                     if self.is_not_trace_target(new_va, new_va_end):
                         continue
-                    addr = table_base + i * self.bits["ENTRY_SIZE"]
+                    addr = table_base + i * entry_size
                     fmt = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}"
                     line = fmt.format(addr, entry, new_va, new_va_end, entry_type, " ".join(flags))
                     if self.is_not_filter_target(line):
@@ -9435,6 +9446,10 @@ class PageTableRiscv(PageTable):
 
     def pagewalk_L4(self):
         self.quiet_add_out(titlify("Level 4 Entry"))
+
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         L4E = []
         PTE = []
         COUNT = 0
@@ -9444,9 +9459,11 @@ class PageTableRiscv(PageTable):
             self.bits["L1_BITS"],
             self.bits["OFFSET"],
         ])
+        entry_size = self.bits["ENTRY_SIZE"]
+        ppn_unit = get_pagesize()
         for va_base, table_base, parent_flags in self.TABLES:
-            entries = self.read_memory(table_base, 2 ** self.bits["L4_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
+            entries = self.read_memory(table_base, 2 ** self.bits["L4_BITS"] * entry_size)
+            entries = slice_unpack(entries, entry_size)
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -9465,7 +9482,7 @@ class PageTableRiscv(PageTable):
                     new_va = va_base + (sign_ext | (i << bit_shift))
                     new_va_end = new_va + (1 << bit_shift)
 
-                if self.is_invalid_entry(entry, 4, table_base + i * self.bits["ENTRY_SIZE"], new_va, bit_shift):
+                if self.is_invalid_entry(entry, 4, table_base + i * entry_size, new_va, bit_shift):
                     continue
 
                 # calc ppn
@@ -9473,30 +9490,30 @@ class PageTableRiscv(PageTable):
 
                 # calc flags
                 flags = parent_flags.copy()
-                if ((entry >> 1) & 1) == 1:
+                if is_bit_set(entry, 1):
                     flags.append("R")
-                if ((entry >> 2) & 1) == 1:
+                if is_bit_set(entry, 2):
                     flags.append("W")
-                if ((entry >> 3) & 1) == 1:
+                if is_bit_set(entry, 3):
                     flags.append("X")
-                if ((entry >> 4) & 1) == 1:
+                if is_bit_set(entry, 4):
                     flags.append("U")
-                if ((entry >> 5) & 1) == 1:
+                if is_bit_set(entry, 5):
                     flags.append("G")
-                if ((entry >> 6) & 1) == 1:
+                if is_bit_set(entry, 6):
                     flags.append("A")
-                if ((entry >> 7) & 1) == 1:
+                if is_bit_set(entry, 7):
                     flags.append("D")
 
                 if ((entry >> 1) & 0b111) == 0:
                     # calc next table
-                    next_level_entry = ppn * get_pagesize()
+                    next_level_entry = ppn * ppn_unit
                     L4E.append([new_va, next_level_entry, flags])
                     entry_type = "TABLE"
                 else:
                     # make entry
                     virt_addr = new_va
-                    phys_addr = ppn * get_pagesize()
+                    phys_addr = ppn * ppn_unit
                     page_size = 512 * 1024 * 1024 * 1024
                     page_count = 1
                     PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
@@ -9506,7 +9523,7 @@ class PageTableRiscv(PageTable):
                 if self.args.print_each_level:
                     if self.is_not_trace_target(new_va, new_va_end):
                         continue
-                    addr = table_base + i * self.bits["ENTRY_SIZE"]
+                    addr = table_base + i * entry_size
                     fmt = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}"
                     line = fmt.format(addr, entry, new_va, new_va_end, entry_type, " ".join(flags))
                     if self.is_not_filter_target(line):
@@ -9525,6 +9542,10 @@ class PageTableRiscv(PageTable):
 
     def pagewalk_L3(self):
         self.quiet_add_out(titlify("Level 3 Entry"))
+
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         L3E = []
         PTE = []
         COUNT = 0
@@ -9533,9 +9554,11 @@ class PageTableRiscv(PageTable):
             self.bits["L1_BITS"],
             self.bits["OFFSET"],
         ])
+        entry_size = self.bits["ENTRY_SIZE"]
+        ppn_unit = get_pagesize()
         for va_base, table_base, parent_flags in self.TABLES:
-            entries = self.read_memory(table_base, 2 ** self.bits["L3_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
+            entries = self.read_memory(table_base, 2 ** self.bits["L3_BITS"] * entry_size)
+            entries = slice_unpack(entries, entry_size)
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -9554,7 +9577,7 @@ class PageTableRiscv(PageTable):
                     new_va = va_base + (sign_ext | (i << bit_shift))
                     new_va_end = new_va + (1 << bit_shift)
 
-                if self.is_invalid_entry(entry, 3, table_base + i * self.bits["ENTRY_SIZE"], new_va, bit_shift):
+                if self.is_invalid_entry(entry, 3, table_base + i * entry_size, new_va, bit_shift):
                     continue
 
                 # calc ppn
@@ -9562,30 +9585,30 @@ class PageTableRiscv(PageTable):
 
                 # calc flags
                 flags = parent_flags.copy()
-                if ((entry >> 1) & 1) == 1:
+                if is_bit_set(entry, 1):
                     flags.append("R")
-                if ((entry >> 2) & 1) == 1:
+                if is_bit_set(entry, 2):
                     flags.append("W")
-                if ((entry >> 3) & 1) == 1:
+                if is_bit_set(entry, 3):
                     flags.append("X")
-                if ((entry >> 4) & 1) == 1:
+                if is_bit_set(entry, 4):
                     flags.append("U")
-                if ((entry >> 5) & 1) == 1:
+                if is_bit_set(entry, 5):
                     flags.append("G")
-                if ((entry >> 6) & 1) == 1:
+                if is_bit_set(entry, 6):
                     flags.append("A")
-                if ((entry >> 7) & 1) == 1:
+                if is_bit_set(entry, 7):
                     flags.append("D")
 
                 if ((entry >> 1) & 0b111) == 0:
                     # calc next table
-                    next_level_entry = ppn * get_pagesize()
+                    next_level_entry = ppn * ppn_unit
                     L3E.append([new_va, next_level_entry, flags])
                     entry_type = "TABLE"
                 else:
                     # make entry
                     virt_addr = new_va
-                    phys_addr = ppn * get_pagesize()
+                    phys_addr = ppn * ppn_unit
                     page_size = 1 * 1024 * 1024 * 1024
                     page_count = 1
                     PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
@@ -9595,7 +9618,7 @@ class PageTableRiscv(PageTable):
                 if self.args.print_each_level:
                     if self.is_not_trace_target(new_va, new_va_end):
                         continue
-                    addr = table_base + i * self.bits["ENTRY_SIZE"]
+                    addr = table_base + i * entry_size
                     fmt = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}"
                     line = fmt.format(addr, entry, new_va, new_va_end, entry_type, " ".join(flags))
                     if self.is_not_filter_target(line):
@@ -9614,6 +9637,10 @@ class PageTableRiscv(PageTable):
 
     def pagewalk_L2(self):
         self.quiet_add_out(titlify("Level 2 Entry"))
+
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         L2E = []
         PTE = []
         COUNT = 0
@@ -9621,9 +9648,15 @@ class PageTableRiscv(PageTable):
             self.bits["L1_BITS"],
             self.bits["OFFSET"],
         ])
+        entry_size = self.bits["ENTRY_SIZE"]
+        ppn_unit = get_pagesize()
+        if is_riscv64():
+            ppn_mask = 0xfff_ffff_ffff # 44 bit
+        else:
+            ppn_mask = 0x3f_ffff # 22 bit
         for va_base, table_base, parent_flags in self.TABLES:
-            entries = self.read_memory(table_base, 2 ** self.bits["L2_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
+            entries = self.read_memory(table_base, 2 ** self.bits["L2_BITS"] * entry_size)
+            entries = slice_unpack(entries, entry_size)
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -9634,41 +9667,38 @@ class PageTableRiscv(PageTable):
                 new_va = va_base + (i << bit_shift)
                 new_va_end = new_va + (1 << bit_shift)
 
-                if self.is_invalid_entry(entry, 2, table_base + i * self.bits["ENTRY_SIZE"], new_va, bit_shift):
+                if self.is_invalid_entry(entry, 2, table_base + i * entry_size, new_va, bit_shift):
                     continue
 
                 # calc ppn
-                if is_riscv64():
-                    ppn = (entry >> 10) & 0xfff_ffff_ffff # 44 bit
-                else:
-                    ppn = (entry >> 10) & 0x3f_ffff # 22 bit
+                ppn = (entry >> 10) & ppn_mask
 
                 # calc flags
                 flags = parent_flags.copy()
-                if ((entry >> 1) & 1) == 1:
+                if is_bit_set(entry, 1):
                     flags.append("R")
-                if ((entry >> 2) & 1) == 1:
+                if is_bit_set(entry, 2):
                     flags.append("W")
-                if ((entry >> 3) & 1) == 1:
+                if is_bit_set(entry, 3):
                     flags.append("X")
-                if ((entry >> 4) & 1) == 1:
+                if is_bit_set(entry, 4):
                     flags.append("U")
-                if ((entry >> 5) & 1) == 1:
+                if is_bit_set(entry, 5):
                     flags.append("G")
-                if ((entry >> 6) & 1) == 1:
+                if is_bit_set(entry, 6):
                     flags.append("A")
-                if ((entry >> 7) & 1) == 1:
+                if is_bit_set(entry, 7):
                     flags.append("D")
 
                 if ((entry >> 1) & 0b111) == 0:
                     # calc next table
-                    next_level_entry = ppn * get_pagesize()
+                    next_level_entry = ppn * ppn_unit
                     L2E.append([new_va, next_level_entry, flags])
                     entry_type = "TABLE"
                 else:
                     # make entry
                     virt_addr = new_va
-                    phys_addr = ppn * get_pagesize()
+                    phys_addr = ppn * ppn_unit
                     page_size = 1 << bit_shift # 2MB (Sv39/48/57) or 4MB (Sv32)
                     page_count = 1
                     PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
@@ -9678,7 +9708,7 @@ class PageTableRiscv(PageTable):
                 if self.args.print_each_level:
                     if self.is_not_trace_target(new_va, new_va_end):
                         continue
-                    addr = table_base + i * self.bits["ENTRY_SIZE"]
+                    addr = table_base + i * entry_size
                     fmt = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}"
                     line = fmt.format(addr, entry, new_va, new_va_end, entry_type, " ".join(flags))
                     if self.is_not_filter_target(line):
@@ -9697,12 +9727,22 @@ class PageTableRiscv(PageTable):
 
     def pagewalk_L1(self):
         self.quiet_add_out(titlify("Level 1 Entry"))
+
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         PTE = []
         COUNT = 0
         bit_shift = self.bits["OFFSET"]
+        entry_size = self.bits["ENTRY_SIZE"]
+        ppn_unit = get_pagesize()
+        if is_riscv64():
+            ppn_mask = 0xfff_ffff_ffff # 44 bit
+        else:
+            ppn_mask = 0x3f_ffff # 22 bit
         for va_base, table_base, parent_flags in self.TABLES:
-            entries = self.read_memory(table_base, 2 ** self.bits["L1_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
+            entries = self.read_memory(table_base, 2 ** self.bits["L1_BITS"] * entry_size)
+            entries = slice_unpack(entries, entry_size)
             COUNT += len(entries)
             for i, entry in enumerate(entries):
                 # valid flag
@@ -9713,35 +9753,37 @@ class PageTableRiscv(PageTable):
                 new_va = va_base + (i << bit_shift)
                 new_va_end = new_va + (1 << bit_shift)
 
-                if self.is_invalid_entry(entry, 1, table_base + i * self.bits["ENTRY_SIZE"], new_va, bit_shift):
+                if self.is_invalid_entry(entry, 1, table_base + i * entry_size, new_va, bit_shift):
                     continue
 
                 # calc ppn
-                if is_riscv64():
-                    ppn = (entry >> 10) & 0xfff_ffff_ffff # 44 bit
-                else:
-                    ppn = (entry >> 10) & 0x3f_ffff # 22 bit
+                ppn = (entry >> 10) & ppn_mask
+                # Svnapot: a NAPOT PTE (N=1) replaces the low bits of PPN up to its lowest set bit (e.g., 0b1000 for 64KB),
+                # which are taken from VA (see pte_mknapot and pte_pfn of Linux)
+                if is_riscv64() and is_bit_set(entry, 63) and ppn:
+                    napot_mask = ((ppn & -ppn) << 1) - 1
+                    ppn = (ppn & ~napot_mask) | ((new_va >> 12) & napot_mask)
 
                 # calc flags
                 flags = parent_flags.copy()
-                if ((entry >> 1) & 1) == 1:
+                if is_bit_set(entry, 1):
                     flags.append("R")
-                if ((entry >> 2) & 1) == 1:
+                if is_bit_set(entry, 2):
                     flags.append("W")
-                if ((entry >> 3) & 1) == 1:
+                if is_bit_set(entry, 3):
                     flags.append("X")
-                if ((entry >> 4) & 1) == 1:
+                if is_bit_set(entry, 4):
                     flags.append("U")
-                if ((entry >> 5) & 1) == 1:
+                if is_bit_set(entry, 5):
                     flags.append("G")
-                if ((entry >> 6) & 1) == 1:
+                if is_bit_set(entry, 6):
                     flags.append("A")
-                if ((entry >> 7) & 1) == 1:
+                if is_bit_set(entry, 7):
                     flags.append("D")
 
                 # make entry
                 virt_addr = new_va
-                phys_addr = ppn * get_pagesize()
+                phys_addr = ppn * ppn_unit
                 page_size = 4 * 1024
                 page_count = 1
                 PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
@@ -9751,7 +9793,7 @@ class PageTableRiscv(PageTable):
                 if self.args.print_each_level:
                     if self.is_not_trace_target(new_va, new_va_end):
                         continue
-                    addr = table_base + i * self.bits["ENTRY_SIZE"]
+                    addr = table_base + i * entry_size
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
                         addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
                     )
@@ -9774,7 +9816,10 @@ class PageTableRiscv(PageTable):
 
     def pagewalk(self, args):
         self.prepare_pagewalk(args)
-        satp = get_register("satp")
+        if self.args.user_specified_satp is not None:
+            satp = self.args.user_specified_satp
+        else:
+            satp = get_register("satp")
         if satp is None:
             self.err_add_out("Failed to read $satp")
             return
@@ -9870,6 +9915,1777 @@ class PageTableRiscv(PageTable):
                     self.merge_mappings()
 
         self.flags_strings_cache = {}
+        self.save_mapping_cache()
+        self.make_out(self.mappings)
+        return
+
+class PageTableMips(PageTable):
+    """Dump Linux page tables for mips32/64.
+    MIPS has no architected page table, and the only definition of the layout is the TLB refill handler generated at boot.
+    Other OSes are not recognized, so only the unmapped segments are shown for them."""
+
+    mapping_cache_fields = ("mappings",)
+    levels = None
+
+    def kseg0_base(self):
+        return 0xffff_ffff_8000_0000 & ((1 << (runtime.current_arch.ptrsize * 8)) - 1)
+
+    def read_cp0(self, insn):
+        ret = ExecAsm([insn.to_bytes(4, "little")]).exec_code(check_complete=True)
+        if ret is None:
+            return None
+        return ret["reg"][runtime.current_arch.all_registers[(insn >> 16) & 0x1f]]
+
+    def run_refill_handler(self, code, ebase, start, find_swapper=False):
+        """Follow the handler from start. k1 holds the table pointer, k0 holds the table index and then the PTE.
+        If find_swapper, return k1 after the first taken branch. Otherwise, set the layout and return True.
+        Return None for an instruction that the handlers generated by Linux do not use on this path."""
+
+        def sign_extend32(value):
+            value &= 0xffff_ffff
+            if value & 0x8000_0000:
+                value |= 0xffff_ffff_0000_0000
+            return value & reg_mask
+
+        k0, k1 = 26, 27
+        reg_mask = (1 << (runtime.current_arch.ptrsize * 8)) - 1
+        regs = dict.fromkeys(range(32))
+        regs[0] = 0
+        levels = []
+        index_shift = index_mask = None
+        pte_shift = huge_mask = 0
+        has_rixi = False
+        pc = start
+        delayed = None
+        for _ in range(len(code)):
+            position = (pc - ebase) // 4
+            if not 0 <= position < len(code):
+                return None
+            insn = code[position]
+            op = insn >> 26
+            rs = (insn >> 21) & 0x1f
+            rt = (insn >> 16) & 0x1f
+            rd = (insn >> 11) & 0x1f
+            sa = (insn >> 6) & 0x1f
+            funct = insn & 0x3f
+            imm = insn & 0xffff
+            simm = u2i(imm, 16)
+            branch = None
+
+            if op == 0x10 and rs in (0, 1): # (d)mfc0
+                if rt == k0 and rd == 8: # BadVAddr
+                    regs[k0], index_shift, index_mask = "va", 0, None
+                elif rt == k0 and rd in (4, 20): # Context, XContext
+                    regs[k0], index_shift, index_mask = "ctx", 0, None
+                else:
+                    regs[rt] = self.read_cp0(insn)
+                    if regs[rt] is None:
+                        return None
+
+            elif op == 0x10 and rs in (4, 5) and rt == k0 and rd == 2: # (d)mtc0 k0, EntryLo0
+                upper = [level for level in levels if level[0] == "va"]
+                if regs[k0] != "pte" or len(upper) != len(levels) - 1 or not upper or levels[-1][0] != "ctx":
+                    return None
+                if self.pgd is None or pte_shift < 5:
+                    return None
+                entry_log2 = {4: 2, 8: 3}[runtime.current_arch.ptrsize]
+                self.levels = []
+                for _, shift, mask in upper:
+                    if mask is None:
+                        self.levels.append((shift + entry_log2, 1 << (32 - shift - entry_log2)))
+                    else:
+                        self.levels.append((shift + entry_log2, (mask >> entry_log2) + 1))
+                # build_adjust_context(): the shift of Context depends on PAGE_SHIFT and the size of pte_t
+                self.page_shift = levels[-1][1] + entry_log2 + 9
+                self.levels.append((self.page_shift, 1 << (self.levels[-1][0] - self.page_shift)))
+                self.global_shift = pte_shift
+                self.huge_mask = huge_mask
+                self.has_rixi = has_rixi
+                return True
+
+            elif op == 0 and funct in (0x00, 0x02, 0x38, 0x3a, 0x3c, 0x3e): # sll, srl/rotr, dsll, dsrl/drotr, dsll32, dsrl32
+                if rd != 0: # otherwise nop, ehb
+                    if rd not in (k0, k1):
+                        return None
+                    amount = sa
+                    if funct in (0x3c, 0x3e):
+                        amount += 32
+                    left = funct in (0x00, 0x38, 0x3c)
+                    rotate = not left and rs == 1
+                    src = regs[rt]
+                    if src in ("va", "ctx") and rd == k0:
+                        if left:
+                            index_shift -= amount
+                        else:
+                            index_shift += amount
+                    elif src in ("va", "ctx"):
+                        regs[rd] = None # the check of the high bits of the address
+                    elif src == "pte":
+                        pte_shift += amount
+                        has_rixi = has_rixi or rotate
+                    elif isinstance(src, int):
+                        width = 64
+                        if funct in (0x00, 0x02):
+                            width = 32
+                        value = src & ((1 << width) - 1)
+                        if left:
+                            value <<= amount
+                        elif rotate:
+                            value = (value >> amount) | (value << (width - amount))
+                        else:
+                            value >>= amount
+                        regs[rd] = value & ((1 << width) - 1)
+                        if width == 32:
+                            regs[rd] = sign_extend32(regs[rd])
+                    else:
+                        return None
+
+            elif op == 0 and funct in (0x21, 0x2d) and rd in (k0, k1): # addu, daddu
+                if isinstance(regs[rs], int) and isinstance(regs[rt], int):
+                    regs[rd] = (regs[rs] + regs[rt]) & reg_mask
+                    if funct == 0x21:
+                        regs[rd] = sign_extend32(regs[rd])
+                elif rd == k1 and regs[k0] in ("va", "ctx"):
+                    if isinstance(regs[k1], int):
+                        self.pgd = regs[k1]
+                    elif regs[k1] != "next":
+                        return None
+                    levels.append((regs[k0], index_shift, index_mask))
+                    regs[k1] = "slot"
+                else:
+                    return None
+
+            elif op == 0x0c and rt in (k0, k1): # andi
+                src = regs[rs]
+                if src in ("va", "ctx"):
+                    index_mask = imm
+                elif src == "pte": # build_is_huge_pte()
+                    huge_mask = imm
+                    regs[rt] = None
+                elif isinstance(src, int):
+                    regs[rt] = src & imm
+                else:
+                    return None
+
+            elif op == 0x0d and rt in (k0, k1) and isinstance(regs[rs], int): # ori
+                regs[rt] = regs[rs] | imm
+
+            elif op == 0x0f and rt in (k0, k1): # lui
+                regs[rt] = sign_extend32(imm << 16)
+
+            elif op in (0x09, 0x19) and rt in (k0, k1) and isinstance(regs[rs], int): # addiu, daddiu
+                regs[rt] = (regs[rs] + simm) & reg_mask
+                if op == 0x09:
+                    regs[rt] = sign_extend32(regs[rt])
+
+            elif op == 0x1f and funct == 0x07 and rt in (k0, k1) and isinstance(regs[rt], int): # dins
+                field = ((1 << (rd - sa + 1)) - 1) << sa
+                regs[rt] = (regs[rt] & ~field) | ((regs[rs] << sa) & field)
+
+            elif op in (0x23, 0x37) and rt in (k0, k1): # lw, ld
+                if isinstance(regs[rs], int): # pgd_current[]
+                    regs[rt] = read_int_from_memory((regs[rs] + simm) & reg_mask)
+                elif regs[rs] != "slot":
+                    return None
+                elif rt == k0 and simm == 0:
+                    regs[k0] = "pte"
+                    pte_shift = 0
+                elif rt == k1 and simm == 0:
+                    regs[k1] = "next"
+                elif rt == k1 and simm == runtime.current_arch.ptrsize and regs[k0] == "pte":
+                    regs[k1] = None
+                else:
+                    return None # pte_t of mips32 with 64-bit physical address
+
+            elif op in (0x04, 0x05) or (op == 0x01 and rt in (0, 1)): # beq, bne, bltz, bgez
+                target = (pc + 4 + (simm << 2)) & reg_mask
+                if op == 0x04 and rs == 0 and rt == 0: # b
+                    branch = target
+                elif op == 0x01 and rt == 0 and rs == k0: # bltz k0: a kernel address
+                    if find_swapper:
+                        branch = target
+                    else:
+                        self.vmalloc_path = target
+                elif op == 0x05 and rs == k1 and regs[k1] is None and not find_swapper: # bnez k1: out of xuseg
+                    self.vmalloc_path = target
+
+            else:
+                return None
+
+            if delayed is not None:
+                if find_swapper:
+                    return regs[k1]
+                pc = delayed
+            else:
+                pc = (pc + 4) & reg_mask
+            delayed = branch
+        return None
+
+    def parse_refill_handler(self):
+        """Must be called in virtual memory mode, unlike pagewalk()."""
+        self.pgd = self.swapper_pgd = self.vmalloc_path = None
+        self.kseg0_cca = None
+        # $pc and $sr are restored to the innermost frame, so do not read them from an outer frame selected by `up`
+        gdb.newest_frame().select()
+        pc = runtime.current_arch.pc
+        sr = get_register("$sr")
+        try:
+            is_after_wait = u32(read_memory(pc - 4, 4)) == 0x4200_0020
+        except gdb.MemoryError:
+            is_after_wait = False
+
+        # gdb cannot access kseg0 in user mode, and cannot write to $pc if its page is not in the TLB at the moment.
+        # So work at the unused cache error vector with Status.EXL, which means kernel mode, no interrupts, and EPC left as is.
+        # Setting only Status.CU0 hangs qemu-system at (d)mfc0.
+        gdb.execute("set $pc = {:#x}".format(self.kseg0_base() + 0x100), to_string=True)
+        try:
+            # A CPU halted by `wait` needs an enabled interrupt to wake up.
+            if is_after_wait:
+                ExecAsm([runtime.current_arch.nop_insn]).exec_code()
+            gdb.execute("set $sr = {:#x}".format(sr | 0b10), to_string=True)
+            return self.parse_refill_handler_in_kernel_mode()
+        finally:
+            gdb.newest_frame().select()
+            gdb.execute("set $pc = {:#x}".format(pc), to_string=True)
+            gdb.execute("set $sr = {:#x}".format(sr), to_string=True)
+
+    def parse_refill_handler_in_kernel_mode(self):
+        config0 = self.read_cp0(0x401a_8000) # mfc0 k0, $16, 0
+        if config0 is None:
+            return False
+        self.kseg0_cca = config0 & 0b111
+
+        # qemu-system-mips64 can run a MIPS32 CPU, which raises an exception at dmfc0.
+        if is_mips64() and ((config0 >> 13) & 0b11) == 0:
+            return False
+
+        # EBase exists since Release 2
+        ebase = self.kseg0_base()
+        if (config0 >> 10) & 0b111:
+            if is_mips64():
+                ebase = self.read_cp0(0x403a_7801) # dmfc0 k0, $15, 1
+            else:
+                ebase = self.read_cp0(0x401a_7801) # mfc0 k0, $15, 1
+            if ebase is None:
+                return False
+            ebase &= ~0xfff
+        self.ebase = ebase
+
+        try:
+            code = slice_unpack(read_memory(ebase, 0x200), 4)
+        except gdb.MemoryError:
+            return False
+
+        vector = ebase
+        if is_mips64():
+            vector += 0x80
+        if not self.run_refill_handler(code, ebase, vector):
+            return False
+        if self.vmalloc_path is not None:
+            self.swapper_pgd = self.run_refill_handler(code, ebase, self.vmalloc_path, find_swapper=True)
+            if self.swapper_pgd is None:
+                self.levels = None
+                return False
+        return True
+
+    def to_phys(self, vaddr):
+        """Page-table pointers are unmapped kernel addresses."""
+        kseg0 = self.kseg0_base()
+        if kseg0 <= vaddr < kseg0 + 0x4000_0000:
+            return vaddr & 0x1fff_ffff
+        if is_mips64() and vaddr >> 62 == 0b10: # xkphys
+            self.xkphys.add(vaddr >> 59)
+            return vaddr & ((1 << 59) - 1)
+        return None
+
+    def offset_to_va(self, offset, in_swapper):
+        if not in_swapper:
+            return offset
+        # On mips64, kernel addresses use only their low bits as the index: xkseg for vmalloc,
+        # and the last 4GB of the table for modules and fixmap in the compatibility segments.
+        shift, count = self.levels[0]
+        if offset >= (count << shift) - (1 << 32):
+            return 0xffff_ffff_0000_0000 | (offset & 0xffff_ffff)
+        return 0xc000_0000_0000_0000 | offset
+
+    def walk_table(self, level, table, offset, in_swapper):
+        """Return the number of mappings under the table.
+        Unused entries link to the same invalid_*_table, so an empty table is read only once."""
+        if table in self.empty_tables:
+            return 0
+        shift, count = self.levels[level]
+        is_last = level == len(self.levels) - 1
+        is_huge_level = level == len(self.levels) - 2
+        size = 1 << shift
+        found = 0
+        entries = slice_unpack(self.read_memory(table, count * runtime.current_arch.ptrsize), runtime.current_arch.ptrsize)
+        for i, entry in enumerate(entries):
+            if entry == 0:
+                continue
+            # pgd_alloc() copies the kernel part of swapper_pg_dir beyond TASK_SIZE64. They are shown as kernel addresses.
+            if level == 0 and not in_swapper and i < len(self.swapper_entries) and entry == self.swapper_entries[i]:
+                continue
+            new_offset = offset + (i << shift)
+            # kseg0 and kseg1 never reach the refill handler
+            if is_mips32() and 0x8000_0000 <= new_offset < 0xc000_0000:
+                continue
+            new_va = self.offset_to_va(new_offset, in_swapper)
+            addr = table + i * runtime.current_arch.ptrsize
+
+            if is_last or (is_huge_level and entry & self.huge_mask):
+                if (entry & 1) == 0: # _PAGE_PRESENT
+                    continue
+                self.leaves.append((new_va, entry, size, in_swapper))
+                found += 1
+                if size >= 0x10_0000:
+                    entry_type = "{:d}MB-PAGE".format(size >> 20)
+                else:
+                    entry_type = "{:d}KB-PAGE".format(size >> 10)
+                is_leaf = True
+            else:
+                next_table = self.to_phys(entry)
+                if next_table is None:
+                    continue
+                below = self.walk_table(level + 1, next_table, new_offset, in_swapper)
+                if below == 0:
+                    continue
+                found += below
+                entry_type = "TABLE"
+                is_leaf = False
+
+            self.level_counts[level] += 1
+            if self.args.print_each_level:
+                self.level_lines[level].append((addr, entry, new_va, new_va + size, entry_type, is_leaf, in_swapper))
+        if found == 0:
+            self.empty_tables.add(table)
+        return found
+
+    def detect_pte_layout(self):
+        """The software bits are not in the refill handler, and their positions depend on the kernel config:
+            CCC D V G RI XI [S H] M A W P     CONFIG_CPU_HAS_RIXI (RI and XI are unused if the CPU does not have them)
+            CCC D V G [S H] M A W R P         otherwise
+        """
+        g = self.global_shift
+        self.write_shift = 1
+        self.read_shift = g - 1
+        self.read_inverted = True
+        if self.has_rixi:
+            return
+
+        # D is set only with M
+        dirty = [pte for _, pte, _, _ in self.leaves if (pte >> (g + 2)) & 1]
+        if dirty and all((pte >> 4) & 1 for pte in dirty):
+            self.write_shift = 2
+            self.read_shift = 1
+            # Bit 1 was _PAGE_READ on old kernels and is _PAGE_NO_READ now. V is set only on readable pages.
+            self.read_inverted = not any((pte >> (g + 1)) & 1 and (pte >> 1) & 1 for _, pte, _, _ in self.leaves)
+        return
+
+    def format_flags(self, pte, in_swapper, va):
+        g = self.global_shift
+        low_bits = pte & ((1 << (g + 6)) - 1)
+        is_user = not in_swapper and (is_mips64() or va < 0x8000_0000)
+        is_huge = (pte & self.huge_mask) != 0
+        flag_info_key = (low_bits, is_user, is_huge)
+        x = self.flags_strings_cache.get(flag_info_key, None)
+        if x is not None:
+            return x
+
+        readable = ((pte >> self.read_shift) & 1) != self.read_inverted
+        executable = readable
+        if self.has_rixi:
+            executable = ((pte >> (g - 2)) & 1) == 0
+        perm = ""
+        perm += ["-", "R"][readable]
+        perm += ["-", "W"][(pte >> self.write_shift) & 1]
+        perm += ["-", "X"][executable]
+
+        flags = []
+        if is_user:
+            flags.append("USER/" + perm)
+        flags.append("KERN/" + perm)
+        if not self.args.simple:
+            if (pte >> (self.write_shift + 1)) & 1:
+                flags.append("ACCESSED")
+            if (pte >> (self.write_shift + 2)) & 1:
+                flags.append("MODIFIED")
+            if (pte >> (g + 1)) & 1:
+                flags.append("VALID")
+            if (pte >> (g + 2)) & 1:
+                flags.append("DIRTY")
+            if (pte >> g) & 1:
+                flags.append("GLOBAL")
+            if is_huge:
+                flags.append("HUGE")
+            flags.append("CCA={:d}".format((pte >> (g + 3)) & 0b111))
+
+        flag_string = " ".join(flags)
+        self.flags_strings_cache[flag_info_key] = flag_string
+        return flag_string
+
+    def add_unmapped_segments(self):
+        def make_entry(vaddr, size, cca):
+            flags = "KERN/RWX UNMAPPED"
+            if not self.args.simple and cca is not None:
+                flags += " CCA={:d}".format(cca)
+            return PageTable.Entry(vaddr, 0, size, 1, flags)
+
+        kseg0 = self.kseg0_base()
+        self.PTE.append(make_entry(kseg0, 0x2000_0000, self.kseg0_cca))
+        self.PTE.append(make_entry(kseg0 + 0x2000_0000, 0x2000_0000, 2))
+        # All CCAs are aliases, so only those used by the kernel are shown.
+        for top in sorted(self.xkphys):
+            self.PTE.append(make_entry(top << 59, 1 << 59, top & 0b111))
+        return
+
+    def pagewalk(self, args):
+        self.prepare_pagewalk(args)
+        self.PTE = []
+        self.xkphys = set()
+        self.flags_strings_cache = {}
+
+        if self.levels is None:
+            self.warn_add_out("Unsupported TLB refill handler (not Linux, or not initialized yet)")
+            self.add_unmapped_segments()
+            self.mappings = self.PTE
+            self.merge_mappings()
+            self.make_out(self.mappings)
+            return
+
+        self.quiet_info_add_out("TLB refill handler base: {:#x}".format(self.ebase))
+        if self.args.user_specified_pgd is not None:
+            pgd_phys = self.args.user_specified_pgd
+            self.quiet_info_add_out("PGD (phys): {:#x}".format(pgd_phys))
+        else:
+            pgd_phys = self.to_phys(self.pgd)
+            self.quiet_info_add_out("PGD: {:#x}".format(self.pgd))
+        if self.swapper_pgd is not None:
+            self.quiet_info_add_out("swapper_pg_dir: {:#x}".format(self.swapper_pgd))
+        self.quiet_info_add_out("Page size: {:#x}, Levels: {:d}".format(1 << self.page_shift, len(self.levels)))
+        if pgd_phys is None:
+            self.err_add_out("Unexpected PGD address")
+            return
+
+        if not self.use_cached_mapping("mappings", pgd=pgd_phys):
+            self.mappings = None
+            self.leaves = []
+            self.empty_tables = set()
+            self.level_counts = [0] * len(self.levels)
+            self.level_lines = [[] for _ in self.levels]
+
+            swapper_phys = None
+            if self.swapper_pgd is not None:
+                swapper_phys = self.to_phys(self.swapper_pgd)
+            # On mips64, user addresses use the current PGD and kernel addresses use swapper_pg_dir.
+            self.swapper_entries = []
+            if swapper_phys is not None:
+                size = self.levels[0][1] * runtime.current_arch.ptrsize
+                self.swapper_entries = slice_unpack(self.read_memory(swapper_phys, size), runtime.current_arch.ptrsize)
+            if pgd_phys != swapper_phys:
+                self.walk_table(0, pgd_phys, 0, False)
+            if swapper_phys is not None:
+                self.walk_table(0, swapper_phys, 0, True)
+
+            self.detect_pte_layout()
+            for level, lines in enumerate(self.level_lines):
+                self.quiet_add_out(titlify("Level {:d} Entry".format(len(self.levels) - level)))
+                for addr, entry, va, va_end, entry_type, is_leaf, in_swapper in lines:
+                    if self.is_not_trace_target(va, va_end):
+                        continue
+                    flags = ""
+                    if is_leaf:
+                        flags = self.format_flags(entry, in_swapper, va)
+                    fmt = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}"
+                    line = fmt.format(addr, entry, va, va_end, entry_type, flags).rstrip()
+                    if self.is_not_filter_target(line):
+                        continue
+                    self.out.append(line)
+                if self.args.print_each_level:
+                    self.out.append(titlify(""))
+                self.quiet_info_add_out("L{:d} Entry ({:#x}): {:d}".format(
+                    len(self.levels) - level, 1 << self.levels[level][0], self.level_counts[level],
+                ))
+
+            for va, pte, size, in_swapper in self.leaves:
+                paddr = (pte >> (self.global_shift + 6)) << 12
+                self.PTE.append(PageTable.Entry(va, paddr, size, 1, self.format_flags(pte, in_swapper, va)))
+            self.add_unmapped_segments()
+
+            self.quiet_add_out(titlify("Total"))
+            self.quiet_info_add_out("PT Entry (Total): {:d}".format(len(self.PTE)))
+            self.mappings = self.PTE
+            self.merge_mappings()
+
+        self.flags_strings_cache = {}
+        self.save_mapping_cache()
+        self.make_out(self.mappings)
+        return
+
+class PageTablePpc(PageTable):
+    """Dump pagetable for ppc32/64.
+    The MMU differs by CPU family, and registers tell which one it is rather than the architecture of gdb,
+    because qemu-system-ppc64 can also run 32-bit CPUs.
+    - Book3S 64-bit (POWER): radix tree with process table, or hash table with SLB.
+      The hash table of pseries is outside the guest, so Linux page tables are used instead.
+    - Book3S 32-bit (G3, G4): BAT and hash table.
+    - Book E (e500, 44x): TLB. It has no architected page table, so Linux page tables are also used if they are found,
+      whose layout is read from the data TLB error handler.
+    """
+
+    mapping_cache_fields = ("mappings",)
+
+    LINEAR_BASE = 0xc000_0000_0000_0000
+    RPN_MASK = 0x001f_ffff_ffff_f000 # _PAGE_PA_MAX is 53
+    NLB_MASK = 0x001f_ffff_ffff_ff00
+
+    def read_be64(self, paddr, count=1):
+        """Page tables and process tables are always big-endian."""
+        return struct.unpack(">{:d}Q".format(count), self.read_memory(paddr, count * 8))
+
+    def in_ram(self, paddr):
+        return any(start <= paddr < end for start, end in self.ram_ranges)
+
+    def read_tlb_dump(self):
+        return self.execute_monitor("info tlb")
+
+    def format_flags_book3s64(self, pte):
+        flag_info_key = pte & 0x1bf
+        x = self.flags_strings_cache.get(flag_info_key, None)
+        if x is not None:
+            return x
+
+        perm = ""
+        perm += ["-", "R"][(pte >> 2) & 1]
+        perm += ["-", "W"][(pte >> 1) & 1]
+        perm += ["-", "X"][pte & 1]
+
+        flags = []
+        if (pte >> 3) & 1: # privileged
+            flags.append("KERN/" + perm)
+        else:
+            kern_perm = ""
+            kern_perm += ["-", "R"][perm[0] == "R" and not self.kern_deny_read]
+            kern_perm += ["-", "W"][perm[1] == "W" and not self.kern_deny_write]
+            kern_perm += ["-", "X"][perm[2] == "X" and not self.kern_deny_exec]
+            flags.append("USER/" + perm)
+            flags.append("KERN/" + kern_perm)
+
+        if not self.args.simple:
+            if (pte >> 8) & 1:
+                flags.append("ACCESSED")
+            if (pte >> 7) & 1:
+                flags.append("DIRTY")
+            attr = ["", "SAO", "NON-IDEMPOTENT", "TOLERANT"][(pte >> 4) & 0b11]
+            if attr:
+                flags.append(attr)
+
+        flag_string = " ".join(flags)
+        self.flags_strings_cache[flag_info_key] = flag_string
+        return flag_string
+
+    def walk_book3s64(self, table, bits, shift, va, level, layout=None):
+        """Each of 1 << bits entries of the table maps 1 << shift bytes.
+        layout is the size of the following tables, which radix has in NLS of each entry instead."""
+        try:
+            entries = self.read_be64(table, 1 << bits)
+        except gdb.MemoryError:
+            return
+        for i, entry in enumerate(entries):
+            new_va = va | (i << shift)
+            size = 1 << shift
+            addr = table + i * 8
+            if (entry >> 62) & 1: # leaf
+                if entry >> 63: # hash uses V only at the leaves, radix uses it at all levels
+                    paddr = entry & self.RPN_MASK & ~(size - 1)
+                    self.add_leaf(level, addr, entry, new_va, paddr, size, self.format_flags_book3s64(entry))
+                continue
+            if layout is None:
+                if entry >> 63 == 0:
+                    continue
+                next_bits = entry & 0x1f
+                next_layout = None
+            else:
+                if entry == 0 or not layout:
+                    continue
+                next_bits = layout[0]
+                next_layout = layout[1:]
+            next_shift = shift - next_bits
+            if next_bits < 5 or next_shift < 12:
+                continue
+            self.add_level_line(level, addr, entry, new_va, new_va + size, "TABLE")
+            self.walk_book3s64(entry & self.NLB_MASK, next_bits, next_shift, new_va, level - 1, next_layout)
+        return
+
+    def parse_process_table_entry(self, entry):
+        """Return (root table, log2 entries of the root table, the shift of the root table) or None."""
+        rts = (((entry >> 61) & 0b11) << 3) | ((entry >> 5) & 0b111)
+        rpds = entry & 0x1f
+        root = entry & self.NLB_MASK
+        if rts != 52 - 31 or rpds < 5 or root & ((8 << rpds) - 1) or not self.in_ram(root):
+            return None
+        return root, rpds, 52 - rpds
+
+    def translate_radix(self, entry, va):
+        parsed = self.parse_process_table_entry(entry)
+        if parsed is None:
+            return None
+        table, bits, shift = parsed
+        while True:
+            try:
+                pde, = self.read_be64(table + ((va >> shift) & ((1 << bits) - 1)) * 8)
+            except gdb.MemoryError:
+                return None
+            if pde >> 63 == 0:
+                return None
+            if (pde >> 62) & 1:
+                size = 1 << shift
+                return (pde & self.RPN_MASK & ~(size - 1)) | (va & (size - 1))
+            table = pde & self.NLB_MASK
+            bits = pde & 0x1f
+            shift -= bits
+            if bits < 5 or shift < 12:
+                return None
+
+    def find_process_table(self):
+        """The partition table has it, but on pseries it is held by the hypervisor and the guest cannot read it.
+        Linux aligns the process table to its size of 1MB or more, and the entry of PID 0 maps the PACA.
+        Linux allocates it from the top of the memory, so look from there."""
+        ptcr = get_register("$ptcr")
+        if ptcr:
+            lpid = 0
+            if ((get_register("$msr") >> 60) & 1) == 0: # HV
+                lpid = get_register("$lpidr")
+            _, prtb = self.read_be64((ptcr & self.RPN_MASK) + lpid * 16, 2)
+            return prtb & self.RPN_MASK
+
+        paca = get_register("$sprg1")
+        for start, end in reversed(self.ram_ranges):
+            for base in reversed(range(start, end, 0x10_0000)):
+                entry0, entry1 = self.read_be64(base, 2)
+                if entry1 != 0 or self.parse_process_table_entry(entry0) is None:
+                    continue
+                if paca >> 60 != 0xc or self.translate_radix(entry0, paca) == paca & 0x0fff_ffff_ffff_ffff:
+                    return base
+        return None
+
+    def pagewalk_radix(self):
+        pid = get_register("$pidr")
+        # key 0 of AMR and IAMR for the access of the kernel to the pages of the user
+        self.kern_deny_write = get_register("$amr") >> 63
+        self.kern_deny_read = (get_register("$amr") >> 62) & 1
+        self.kern_deny_exec = (get_register("$iamr") >> 62) & 1
+
+        prtb = self.find_process_table()
+        if prtb is None:
+            self.err_add_out("Could not find the process table")
+            self.mappings = None
+            return
+        self.quiet_info_add_out("MMU: Radix, Process table: {:#x}, PID: {:d}".format(prtb, pid))
+
+        pgd = self.args.user_specified_pgd
+        if self.use_cached_mapping("mappings", prtb=prtb, pid=pid, pgd=pgd or 0):
+            return
+
+        # If PID is 0, quadrant 0 is an alias of the kernel.
+        targets = [(0, self.LINEAR_BASE)]
+        if pid != 0 and pgd is None:
+            targets.append((pid, 0))
+        for target_pid, base in targets:
+            entry, = self.read_be64(prtb + target_pid * 16)
+            parsed = self.parse_process_table_entry(entry)
+            if parsed is None:
+                self.warn_add_out("Invalid process table entry for PID {:d}: {:#x}".format(target_pid, entry))
+                continue
+            root, bits, shift = parsed
+            self.quiet_info_add_out("PID {:d}: root table {:#x}".format(target_pid, root))
+            self.walk_book3s64(root, bits, shift, base, 4)
+            # Linux gives the same size of the root table to all the entries, and the one of PID 0 is always valid
+            # (a kernel thread keeps PIDR of the previous mm, whose entry is cleared once it exits)
+            if target_pid == 0 and pgd is not None:
+                self.quiet_info_add_out("PGD: {:#x}".format(pgd))
+                self.walk_book3s64(pgd, bits, shift, 0, 4)
+        self.finish_pagewalk()
+        return
+
+    def linear_to_phys(self, vaddr):
+        if vaddr >> 60 != 0xc:
+            return None
+        paddr = vaddr & 0x0fff_ffff_ffff_ffff
+        if not self.in_ram(paddr):
+            return None
+        return paddr
+
+    def find_hash_leaf(self, table, bits, layout, level=0):
+        """Follow the first entry of each level down to a PTE and return it, or None if it is not a page table.
+        Other data can look like a single table, so all levels are needed."""
+        leaf = None
+        try:
+            entries = self.read_be64(table, 1 << bits)
+        except gdb.MemoryError:
+            return None
+        for entry in entries:
+            if entry == 0:
+                continue
+            if (entry >> 62) & 1:
+                if level == 0:
+                    return None
+                if leaf is None and entry >> 63:
+                    leaf = entry
+                continue
+            if not layout or entry & 0xff or not self.in_ram(entry & self.NLB_MASK):
+                return None
+            if leaf is None:
+                leaf = self.find_hash_leaf(entry & self.NLB_MASK, layout[0], layout[1:], level + 1)
+                if leaf is None:
+                    return None
+        return leaf
+
+    def read_members(self, paddr, size):
+        """Read the members of a kernel structure, which may be at the end of the memory."""
+        for start, end in self.ram_ranges:
+            if start <= paddr < end:
+                size = min(size, end - paddr)
+        return slice_unpack(self.read_memory(paddr, size), 8)
+
+    def find_current_task(self, paca):
+        """paca->__current is followed by paca->kstack, which is in the stack of the task."""
+        members = self.read_members(paca, 0x1000)
+        for current, kstack in zip(members, members[1:]):
+            task = self.linear_to_phys(current)
+            if task is None or self.linear_to_phys(kstack) is None:
+                continue
+            for stack in self.read_members(task, 0x200):
+                if self.linear_to_phys(stack) is not None and stack & 0x3fff == 0 and stack <= kstack < stack + 0x1_0000:
+                    return task
+        return None
+
+    def find_active_mm_pgd(self, task, bits, layout):
+        """task->mm is followed by task->active_mm, and mm is NULL if the task is a kernel thread."""
+        members = self.read_members(task, 0x2000)
+        for mm, active_mm in zip(members, members[1:]):
+            mm_phys = self.linear_to_phys(active_mm)
+            if mm_phys is None or mm not in (0, active_mm) or task <= mm_phys < task + 0x2000:
+                continue
+            for pgd in self.read_members(mm_phys, 0x100):
+                pgd_phys = self.linear_to_phys(pgd)
+                if pgd_phys is not None and pgd_phys & 0x7ff == 0 and self.find_hash_leaf(pgd_phys, bits, layout) is not None:
+                    return pgd_phys
+        return None
+
+    def find_swapper_pg_dir(self, paca, page_shift, bits, layout):
+        """swapper_pg_dir is in the bss of the kernel image, which is just below the PACA, and maps privileged pages."""
+        for table in reversed(range(0, min(paca, 0x1000_0000), 1 << page_shift)):
+            leaf = self.find_hash_leaf(table, bits, layout)
+            if leaf is not None and (leaf >> 3) & 1:
+                return table
+        return None
+
+    def pagewalk_hash(self):
+        self.kern_deny_write = self.kern_deny_read = self.kern_deny_exec = 0
+
+        slb = []
+        for esid, vsid in re.findall(r"(?m)^\d+\s+(0x[0-9a-f]+)\s+(0x[0-9a-f]+)", self.read_tlb_dump()):
+            if int(esid, 16) & 0x800_0000: # V
+                slb.append((int(esid, 16) & ~0xfff_ffff, int(vsid, 16)))
+        self.quiet_info_add_out("MMU: Hash")
+
+        # vmalloc is at 0xd000000000000000 until v5.0
+        kernel_base = self.LINEAR_BASE
+        if any(esid >> 60 == 0xd for esid, _ in slb):
+            kernel_base = 0xd000_0000_0000_0000
+
+        page_shift = 12
+        for esid, vsid in slb:
+            # The linear map and vmemmap have their own page sizes.
+            if esid >> 60 in (0xc, 0xf) and esid >> 48 not in (0xc008, 0xc009, 0xc00a, 0xc00b):
+                continue
+            if (vsid & 0x110) == 0x110: # L=1, LP=01
+                page_shift = 16
+        layout = (9, 7, 9) # the sizes of the tables below PGD
+        bits = 9
+        if page_shift == 16:
+            layout = (10, 10, 8)
+            bits = 8
+        shift = page_shift + sum(layout)
+
+        self.quiet_info_add_out("Page size: {:#x}".format(1 << page_shift))
+        paca = self.linear_to_phys(get_register("$sprg1"))
+        if paca is None:
+            self.warn_add_out("Could not find the PACA (not Linux, or not initialized yet)")
+            self.mappings = None
+            return
+
+        pgd = self.args.user_specified_pgd
+        if pgd is None:
+            task = self.find_current_task(paca)
+            if task is not None:
+                pgd = self.find_active_mm_pgd(task, bits, layout)
+        swapper = self.find_swapper_pg_dir(paca, page_shift, bits, layout)
+        if pgd is None:
+            self.warn_add_out("Could not find the PGD of the current task")
+        if swapper is None:
+            self.warn_add_out("Could not find swapper_pg_dir")
+
+        if self.use_cached_mapping("mappings", pgd=pgd or 0, swapper=swapper or 0):
+            return
+
+        if pgd is not None and pgd != swapper:
+            self.quiet_info_add_out("PGD: {:#x}".format(pgd))
+            self.walk_book3s64(pgd, bits, shift, 0, 4, layout)
+        if swapper is not None:
+            self.quiet_info_add_out("swapper_pg_dir: {:#x}".format(swapper))
+            self.walk_book3s64(swapper, bits, shift, kernel_base, 4, layout)
+
+        # The linear map is bolted to the hash table without page tables.
+        for start, end in self.ram_ranges:
+            self.PTE.append(PageTable.Entry(self.LINEAR_BASE + start, start, end - start, 1, "KERN/??? LINEAR"))
+        self.finish_pagewalk()
+
+        pc = runtime.current_arch.pc
+        if pc >> 60 == 0 and not any(entry.vaddr <= pc < entry.vaddr + entry.total_size for entry in self.PTE):
+            self.warn_add_out("$pc is not found in the page tables (unsupported layout?)")
+        return
+
+    def run_move_from(self, insns):
+        """Run the instructions like `mfspr r0, X`, each with its own target register, and return the values."""
+        codes = []
+        for i, insn in enumerate(insns):
+            codes.append((insn | ((i + 3) << 21)).to_bytes(4, "little"))
+        ret = ExecAsm(codes, step=len(codes)).exec_code(check_complete=True)
+        if ret is None:
+            return None
+        return [ret["reg"]["$r{:d}".format(i + 3)] for i in range(len(insns))]
+
+    def read_book3s32_registers(self):
+        """Segment registers are not in the registers of gdb, and BAT registers are always 0 in them.
+        Must be called in virtual memory mode, unlike pagewalk().
+        These instructions are privileged, so MSR.PR is cleared while running them."""
+        self.segment_registers = None
+        self.bat_registers = {}
+        if get_register("$ibat0u") is None:
+            return
+        msr = get_register("$msr")
+        is_user = (msr >> 14) & 1
+        if is_user:
+            gdb.execute("set $msr = {:#x}".format(msr & ~(1 << 14)), to_string=True)
+        try:
+            self.segment_registers = self.run_move_from([0x7c00_04a6 | (i << 16) for i in range(16)]) # mfsr
+            # IBATn at 528, DBATn at 536, and IBATn at 560, DBATn at 568 if n >= 4
+            for kind, low, high in (("i", 528, 560), ("d", 536, 568)):
+                sprs = {}
+                for i in range(8):
+                    if get_register("${:s}bat{:d}u".format(kind, i)) is None:
+                        break
+                    if i < 4:
+                        sprs[i] = low + i * 2
+                    else:
+                        sprs[i] = high + (i - 4) * 2
+                insns = []
+                for spr in sprs.values():
+                    for n in (spr, spr + 1):
+                        insns.append(0x7c00_02a6 | ((n & 0x1f) << 16) | ((n >> 5) << 11)) # mfspr
+                values = self.run_move_from(insns)
+                if values is not None:
+                    for position, i in enumerate(sprs):
+                        self.bat_registers[(kind, i)] = values[position * 2:position * 2 + 2]
+        finally:
+            if is_user:
+                gdb.execute("set $msr = {:#x}".format(msr), to_string=True)
+        return
+
+    def format_flags_book3s32(self, user_perm, kern_perm, extra):
+        flags = []
+        if user_perm != "---":
+            flags.append("USER/" + user_perm)
+        flags.append("KERN/" + kern_perm)
+        if not self.args.simple:
+            flags += extra
+        return " ".join(flags)
+
+    def add_bat_entries(self):
+        bats = {}
+        for (kind, _), (upper, lower) in self.bat_registers.items():
+            vs, vp = (upper >> 1) & 1, upper & 1
+            if not vs and not vp:
+                continue
+            block = (upper >> 2) & 0x7ff
+            va = upper & 0xfffe_0000 & ~(block << 17)
+            pa = lower & 0xfffe_0000 & ~(block << 17)
+            size = (block + 1) << 17
+            pp = lower & 0b11
+            perm = set()
+            if pp:
+                perm.add("R")
+                if kind == "d" and pp == 2:
+                    perm.add("W")
+                if kind == "i":
+                    perm.add("X")
+            bat = bats.setdefault((va, pa, size), {"user": set(), "kern": set(), "wimg": 0})
+            if vs:
+                bat["kern"] |= perm
+            if vp:
+                bat["user"] |= perm
+            bat["wimg"] |= (lower >> 3) & 0xf
+
+        def to_str(perm):
+            return "".join(c if c in perm else "-" for c in "RWX")
+
+        for (va, pa, size), bat in sorted(bats.items()):
+            extra = ["BAT", "WIMG={:04b}".format(bat["wimg"])]
+            flags = self.format_flags_book3s32(to_str(bat["user"]), to_str(bat["kern"]), extra)
+            self.PTE.append(PageTable.Entry(va, pa, size, 1, flags))
+        return
+
+    def walk_book3s32_htab(self, htab, groups):
+        def perm_of(key, pp, can_execute):
+            if key == 0:
+                perm = ["RW", "RW", "RW", "R-"][pp]
+            else:
+                perm = ["--", "R-", "RW", "R-"][pp]
+            if can_execute and perm[0] == "R":
+                return perm + "X"
+            return perm + "-"
+
+        segments = {}
+        for i, sr in enumerate(self.segment_registers):
+            if sr >> 31 == 0: # T
+                segments.setdefault(sr & 0xff_ffff, []).append((i, sr))
+
+        words = struct.unpack(">{:d}I".format(groups * 16), self.read_memory(htab, groups * 64))
+        for i in range(0, len(words), 2):
+            word0, word1 = words[i], words[i + 1]
+            if word0 >> 31 == 0: # V
+                continue
+            vsid = (word0 >> 7) & 0xff_ffff
+            if vsid not in segments: # another process
+                continue
+            group = i // 16
+            if (word0 >> 6) & 1: # H
+                group = ~group & (groups - 1)
+            page_index = ((word0 & 0x3f) << 10) | ((group ^ vsid) & 0x3ff)
+            pp = word1 & 0b11
+            wimg = (word1 >> 3) & 0xf
+            extra = []
+            if (word1 >> 8) & 1:
+                extra.append("ACCESSED")
+            if (word1 >> 7) & 1:
+                extra.append("DIRTY")
+            extra.append("WIMG={:04b}".format(wimg))
+            for segment, sr in segments[vsid]:
+                can_execute = ((sr >> 28) & 1) == 0 and (wimg & 1) == 0 # N, G
+                kern_perm = perm_of((sr >> 30) & 1, pp, can_execute)
+                user_perm = perm_of((sr >> 29) & 1, pp, can_execute)
+                flags = self.format_flags_book3s32(user_perm, kern_perm, extra)
+                va = (segment << 28) | (page_index << 12)
+                self.add_leaf(1, htab + i * 4, (word0 << 32) | word1, va, word1 & 0xffff_f000, 0x1000, flags)
+        return
+
+    def walk_book3s32_pgd(self, pgd):
+        """Walk the 2-level page tables of Linux, which the hash table caches (the 64-bit PTE is unsupported).
+        Linux clears Kp of the segments of the user since v5.2. Before it, Kp is set on all of them,
+        and _PAGE_USER tells the user instead, whose bit is _PAGE_READ since v6.9."""
+        user_segments = [i for i, sr in enumerate(self.segment_registers) if (sr >> 29) & 1 == 0] # Kp
+        no_exec_segments = [i for i, sr in enumerate(self.segment_registers) if (sr >> 28) & 1] # N
+        try:
+            pgd_entries = struct.unpack(">1024I", self.read_memory(pgd, 0x1000))
+        except gdb.MemoryError:
+            return
+        leaves = []
+        for i, pde in enumerate(pgd_entries):
+            # a PGD entry is the physical address of the PTE table
+            if pde == 0 or pde & 0xfff or not self.in_ram(pde):
+                continue
+            va = i << 22
+            self.add_level_line(2, pgd + i * 4, pde, va, va + 0x40_0000, "TABLE")
+            try:
+                ptes = struct.unpack(">1024I", self.read_memory(pde, 0x1000))
+            except gdb.MemoryError:
+                continue
+            for j, pte in enumerate(ptes):
+                if pte & 1 == 0: # _PAGE_PRESENT
+                    continue
+                leaves.append((pde + j * 4, pte, va | (j << 12)))
+
+        # _PAGE_EXEC (0x200) is unused before v5.4, where the segment (SR.N) and the guarded page (WIMG.G) decide it
+        has_exec_bit = any(pte & 0x200 for _, pte, _ in leaves)
+        for addr, pte, page_va in leaves:
+            if user_segments:
+                is_user = page_va >> 28 in user_segments
+            else:
+                is_user = (pte >> 2) & 1 # _PAGE_USER
+            if has_exec_bit:
+                executable = (pte >> 9) & 1 # _PAGE_EXEC
+            else:
+                executable = page_va >> 28 not in no_exec_segments and not pte & 0x8
+            kern_perm = "R" + ["-", "W"][(pte >> 10) & 1] + ["-", "X"][executable] # _PAGE_RW
+            # hash_page requires _PAGE_USER (_PAGE_READ since v6.9) for an address of the user, which PROT_NONE does not have
+            if user_segments and is_user and not (pte >> 2) & 1:
+                kern_perm = "---"
+            user_perm = "---"
+            if is_user:
+                user_perm = kern_perm
+            extra = []
+            if pte & 0x100:
+                extra.append("ACCESSED")
+            if pte & 0x80:
+                extra.append("DIRTY")
+            extra.append("WIMG={:04b}".format((pte >> 3) & 0xf))
+            flags = self.format_flags_book3s32(user_perm, kern_perm, extra)
+            self.add_leaf(1, addr, pte, page_va, pte & 0xffff_f000, 0x1000, flags)
+        return
+
+    def pagewalk_book3s32(self):
+        if self.segment_registers is None:
+            self.err_add_out("Could not read segment registers")
+            self.mappings = None
+            return
+        sdr1 = get_register("$sdr1")
+        htab = sdr1 & 0xffff_0000
+        groups = ((sdr1 & 0x1ff) + 1) << 10
+        self.quiet_info_add_out("MMU: Book3S 32-bit, SDR1: {:#x} (HTAB: {:#x}, Size: {:#x})".format(sdr1, htab, groups * 64))
+        for i, sr in enumerate(self.segment_registers):
+            self.quiet_info_add_out("SR{:<2d}: {:#010x}".format(i, sr))
+
+        pgd = self.args.user_specified_pgd
+        srs = " ".join("{:x}".format(sr) for sr in self.segment_registers)
+        if self.use_cached_mapping("mappings", sdr1=sdr1, sr=srs, pgd=pgd or 0):
+            return
+
+        self.add_bat_entries()
+        if pgd is not None:
+            self.quiet_info_add_out("PGD: {:#x}".format(pgd))
+            self.walk_book3s32_pgd(pgd)
+        elif htab:
+            self.walk_book3s32_htab(htab, groups)
+        self.finish_pagewalk()
+        return
+
+    def parse_booke_tlb(self):
+        """Return valid TLB entries of the current address space as a list of dict."""
+        units = {"K": 10, "M": 20, "G": 30, "T": 40}
+        pids = [0]
+        for name in ("$pid", "$pid1", "$pid2"):
+            value = get_register(name)
+            if value is not None:
+                pids.append(value)
+        address_space = (get_register("$msr") >> 4) & 1 # DS
+
+        def make_entry(va, pa, size, tid):
+            size = int(size[:-1]) << units[size[-1].upper()]
+            return {"va": int(va, 16), "pa": int(pa, 16), "size": size, "tid": int(tid)}
+
+        tlb = []
+        output = self.read_tlb_dump()
+        # e500: 0x00000000c0000000 0x0000000000000000  64M 0     0  SRWX U--- --M-- U----
+        for va, pa, size, tid, ts, sv, us, attr in re.findall(
+            r"(?m)^(0x\w+) (0x\w+) +(\d+[KMGT]) (\d+) +(\d) +S(...) U(...) (.....) ", output,
+        ):
+            if int(tid) in pids and int(ts) == address_space:
+                entry = make_entry(va, pa, size, tid)
+                entry.update(kern=sv, user=us, attr=attr)
+                tlb.append(entry)
+        # 44x: 0x00000000c0000000 0x0000000000000000 256M 0     0000007e 00000000
+        for va, pa, size, tid, prot, _ in re.findall(
+            r"(?m)^(0x\w+) (0x\w+) +(\d+[kMG]) (\d+) +([0-9a-f]{8}) ([0-9a-f]{8})\r?$", output,
+        ):
+            if int(tid) in pids:
+                entry = make_entry(va, pa, size, tid)
+                # PAGE_READ, PAGE_WRITE, PAGE_EXEC: the high nibble is for the kernel, the low nibble is for the user
+                prot = int(prot, 16)
+                entry.update(
+                    kern="".join(c if (prot >> (4 + i)) & 1 else "-" for i, c in enumerate("RWX")),
+                    user="".join(c if (prot >> i) & 1 else "-" for i, c in enumerate("RWX")),
+                    attr="",
+                )
+                tlb.append(entry)
+        return tlb
+
+    def booke_to_phys(self, vaddr):
+        """Page tables hold virtual addresses, and the kernel maps them with bolted TLB entries."""
+        for entry in self.tlb:
+            if entry["va"] <= vaddr < entry["va"] + entry["size"]:
+                return entry["pa"] + vaddr - entry["va"]
+        return None
+
+    def parse_booke_tlb_handler(self):
+        """Read the layout of Linux page tables from the code of the data TLB error handler, like:
+            lis     r11, PAGE_OFFSET@h
+            cmplw   cr5, r13, r11
+            blt     cr5, 3f
+            lis     r11, swapper_pg_dir@h
+            ori     r11, r11, swapper_pg_dir@l
+            ...
+        3:  mfspr   r11, SPRN_SPRG_THREAD
+            lwz     r11, PGDIR(r11)
+        4:  rlwinm  r12, r13, 14, 18, 28    # the offset in PGD
+            ...
+            rlwimi  r12, r13, 23, 20, 28    # the offset in PTE table
+        Return a dict, or None if the code is not like this."""
+        vector = (get_register("$ivpr") & 0xffff_0000) | (get_register("$ivor13") & 0xfff0)
+        paddr = self.booke_to_phys(vector)
+        if paddr is None:
+            return None
+        try:
+            words = struct.unpack(">64I", self.read_memory(paddr, 0x100))
+        except gdb.MemoryError:
+            return None
+
+        lis = {}
+        info_dict = {}
+        thread_reg = None
+        for insn in words:
+            op = insn >> 26
+            rt = (insn >> 21) & 0x1f
+            ra = (insn >> 16) & 0x1f
+            imm = insn & 0xffff
+            if op == 15 and ra == 0: # lis
+                lis[rt] = imm << 16
+            elif op == 31 and ((insn >> 1) & 0x3ff) == 32 and (insn >> 11) & 0x1f in lis: # cmplw
+                info_dict.setdefault("page_offset", lis[(insn >> 11) & 0x1f])
+            elif op == 24 and rt == ra and rt in lis and "page_offset" in info_dict: # ori
+                info_dict.setdefault("swapper", lis[rt] | imm)
+            elif op == 14 and ra == 0: # li
+                info_dict.setdefault("required_bits", imm)
+            elif op == 31 and ((insn >> 1) & 0x3ff) == 339: # mfspr
+                if ((insn >> 16) & 0x1f) | (((insn >> 11) & 0x1f) << 5) in (259, 275): # SPRG3
+                    thread_reg = rt
+            elif op == 32 and rt == ra and rt == thread_reg: # lwz
+                info_dict.setdefault("pgdir_offset", imm)
+            elif op in (20, 21): # rlwimi, rlwinm
+                shift = (insn >> 11) & 0x1f
+                mask_begin = (insn >> 6) & 0x1f
+                mask_end = (insn >> 1) & 0x1f
+                # A single bit is the permission to check. Only an index has a width.
+                if shift and mask_end in (28, 29) and mask_begin < mask_end:
+                    entry_size = 1 << (31 - mask_end)
+                    target = 32 - shift + {4: 2, 8: 3}[entry_size]
+                    if "pgdir_shift" not in info_dict:
+                        info_dict["pgdir_shift"] = target
+                        info_dict["pgd_entry_size"] = entry_size
+                    elif "page_shift" not in info_dict:
+                        info_dict["page_shift"] = target
+                        info_dict["pte_entry_size"] = entry_size
+                        break
+        for key in ("page_offset", "swapper", "pgdir_offset", "page_shift"):
+            if key not in info_dict:
+                return None
+        if info_dict["swapper"] < info_dict["page_offset"]:
+            return None
+        return info_dict
+
+    def format_flags_booke(self, pte, va):
+        """The format of PTE depends on the CPU and the version of the kernel."""
+        is_user_range = va < self.handler["page_offset"]
+        flag_info_key = (pte & 0xff_ffff, is_user_range)
+        x = self.flags_strings_cache.get(flag_info_key, None)
+        if x is not None:
+            return x
+
+        def to_perm(r, w, e):
+            return ["-", "R"][bool(r)] + ["-", "W"][bool(w)] + ["-", "X"][bool(e)]
+
+        if not self.is_e500:
+            if self.handler.get("required_bits", 0) & 0x40: # the position of _PAGE_ACCESSED since _PAGE_READ was added
+                kern = to_perm(pte & 8, pte & 2, pte & 4)
+                user = "---"
+                if is_user_range:
+                    user = kern
+                accessed = pte & 0x40
+            else:
+                kern = to_perm(1, pte & 2, pte & 4)
+                user = "---"
+                if pte & 0x40:
+                    user = kern
+                accessed = pte & 8
+            dirty = pte & 0x10
+            attr = (pte >> 7) & 0x1f
+        elif self.handler["pte_entry_size"] == 8:
+            kern = to_perm(pte & 4, pte & 0x10, pte & 0x40)
+            user = to_perm(pte & 8, pte & 0x20, pte & 0x80)
+            accessed = pte & 0x4_0000
+            dirty = pte & 0x1000
+            attr = (pte >> 19) & 0x1f
+        else:
+            kern = to_perm(1, pte & 4, pte & 0x10)
+            user = "---"
+            if pte & 2:
+                user = kern
+            accessed = pte & 0x20
+            dirty = pte & 8
+            attr = (pte >> 6) & 0x1f
+
+        flags = []
+        if user != "---":
+            flags.append("USER/" + user)
+        flags.append("KERN/" + kern)
+        if not self.args.simple:
+            if accessed:
+                flags.append("ACCESSED")
+            if dirty:
+                flags.append("DIRTY")
+            flags.append("WIMGE={:05b}".format(attr))
+
+        flag_string = " ".join(flags)
+        self.flags_strings_cache[flag_info_key] = flag_string
+        return flag_string
+
+    def walk_booke(self, pgd_paddr, start, end):
+        handler = self.handler
+        shift = handler["pgdir_shift"]
+        pgd_size = handler["pgd_entry_size"]
+        pte_size = handler["pte_entry_size"]
+        page_size = 1 << handler["page_shift"]
+        pte_count = 1 << (shift - handler["page_shift"])
+        is_bap = self.is_e500 and pte_size == 8
+        for i in range(start, end):
+            addr = pgd_paddr + i * pgd_size
+            entry = int.from_bytes(self.read_memory(addr, pgd_size), "big")
+            if entry & 0xffff_ffff == 0:
+                continue
+            va = i << shift
+            if is_bap and entry & 0xf00: # huge page
+                self.add_booke_leaf(2, addr, entry, va)
+                continue
+            table = self.booke_to_phys(entry & 0xffff_f800)
+            if table is None:
+                continue
+            self.add_level_line(2, addr, entry, va, va + (1 << shift), "TABLE")
+            data = self.read_memory(table, pte_count * pte_size)
+            for j in range(pte_count):
+                pte = int.from_bytes(data[j * pte_size:(j + 1) * pte_size], "big")
+                if pte & 1:
+                    self.add_booke_leaf(1, table + j * pte_size, pte, va + j * page_size)
+        return
+
+    def add_booke_leaf(self, level, addr, pte, va):
+        handler = self.handler
+        page_shift = handler["page_shift"]
+        size = 1 << page_shift
+        rpn_shift = page_shift
+        if self.is_e500 and handler["pte_entry_size"] == 8:
+            rpn_shift = 24
+            tsize = (pte >> 8) & 0xf
+            # 6.6 and before have 2^n KB (_PAGE_PSIZE_4K is 0x200) and later 4^n KB (_PAGE_TSIZE_4K is 0x100).
+            # Almost all PTEs are 4KB, so the first one tells the encoding.
+            if self.e500_tsize_4k is None:
+                self.e500_tsize_4k = tsize
+            if self.e500_tsize_4k == 2:
+                size = 1 << (tsize + 10)
+            else:
+                size = 1 << (tsize * 2 + 10)
+        # All PTEs of a huge page are the same
+        if va & (size - 1):
+            return
+        paddr = (pte >> rpn_shift) << page_shift
+        self.add_leaf(level, addr, pte, va, paddr, size, self.format_flags_booke(pte, va))
+        return
+
+    def pagewalk_booke(self):
+        self.is_e500 = get_register("$mas0") is not None
+        self.e500_tsize_4k = None
+        pgd = self.args.user_specified_pgd
+        self.tlb = self.parse_booke_tlb()
+        self.handler = self.parse_booke_tlb_handler()
+        self.quiet_info_add_out("MMU: Book E, PID: {:#x}, TLB entries: {:d}".format(get_register("$pid"), len(self.tlb)))
+        if self.handler is None:
+            self.warn_add_out("The data TLB error handler is unsupported, so only the TLB is shown (not Linux?)")
+        elif self.use_cached_mapping("mappings", pid=get_register("$pid"), sprg3=get_register("$sprg3"), pgd=pgd or 0):
+            return
+
+        if self.handler is not None:
+            shift = self.handler["pgdir_shift"]
+            split = self.handler["page_offset"] >> shift
+            swapper = self.booke_to_phys(self.handler["swapper"])
+            pgdir = pgd
+            thread = self.booke_to_phys(get_register("$sprg3"))
+            if pgd is None and thread is not None:
+                pgdir, = struct.unpack(">I", self.read_memory(thread + self.handler["pgdir_offset"], 4))
+                pgd = self.booke_to_phys(pgdir)
+            self.quiet_info_add_out("swapper_pg_dir: {:#x}, Page size: {:#x}".format(
+                self.handler["swapper"], 1 << self.handler["page_shift"],
+            ))
+            if pgd is not None and pgd != swapper:
+                self.quiet_info_add_out("PGD: {:#x}".format(pgdir))
+                self.walk_booke(pgd, 0, split)
+            if swapper is not None:
+                self.walk_booke(swapper, split, 1 << (32 - shift))
+
+        # The kernel maps the lowmem with bolted TLB entries without page tables
+        for entry in self.tlb:
+            if any(leaf.contains_virtual(entry["va"]) for leaf in self.PTE):
+                continue
+            flags = []
+            if entry["user"] != "---":
+                flags.append("USER/" + entry["user"])
+            flags.append("KERN/" + entry["kern"])
+            flags.append("TLB")
+            if not self.args.simple and entry["attr"]:
+                flags.append("WIMGE={:s}".format(entry["attr"]))
+            self.PTE.append(PageTable.Entry(entry["va"], entry["pa"], entry["size"], 1, " ".join(flags)))
+        self.finish_pagewalk()
+        return
+
+    def pagewalk(self, args):
+        self.prepare_pagewalk(args)
+        self.PTE = []
+        self.level_lines = {}
+        self.level_counts = {}
+        self.flags_strings_cache = {}
+        regions = QemuMonitor.get_mtree_regions("memory")
+        self.ram_ranges = [(start, end) for start, end, attr, _ in regions if attr.endswith("ram")]
+
+        if get_register("$ibat0u") is not None:
+            self.pagewalk_book3s32()
+        elif get_register("$mas0") is not None or get_register("$mmucr") is not None:
+            self.pagewalk_booke()
+        elif get_register("$ptcr") is not None and (get_register("$lpcr") >> 20) & 1: # HR
+            self.pagewalk_radix()
+        elif get_register("$sprg1") is not None and runtime.current_arch.ptrsize == 8:
+            self.pagewalk_hash()
+        else:
+            self.err_add_out("Unsupported MMU")
+            return
+
+        self.flags_strings_cache = {}
+        self.save_mapping_cache()
+        self.make_out(self.mappings)
+        return
+
+class PageTableS390x(PageTable):
+    """Dump pagetable for s390x.
+    An entry does not tell whether it is for the user or for the kernel, but each address space has its own tables.
+    Linux runs in the home space (CR13), and the user runs in the primary space (CR1).
+    While running in the kernel, the tables of the user may be only in the lowcore, so all of them are walked.
+    """
+
+    mapping_cache_fields = ("mappings",)
+
+    # Level 5-3 are region tables, level 2 is a segment table, and level 1 is a page table.
+    SHIFTS = {5: 53, 4: 42, 3: 31, 2: 20, 1: 12}
+
+    def read_be64(self, paddr, count):
+        return struct.unpack(">{:d}Q".format(count), self.read_memory(paddr, count * 8))
+
+    def real_to_absolute(self, real):
+        """A PTE has a real address, whose first two pages are swapped with those at the prefix."""
+        if real < 0x2000:
+            return real + self.prefix
+        if self.prefix <= real < self.prefix + 0x2000:
+            return real - self.prefix
+        return real
+
+    def find_user_asce(self, home):
+        """In the lowcore of Linux, user_asce follows kernel_asce, whose offset depends on the version."""
+        members = self.read_be64(self.prefix + 0x300, 32)
+        for kernel_asce, user_asce in zip(members, members[1:]):
+            if kernel_asce == home:
+                return user_asce
+        return None
+
+    def format_flags(self, protect, noexec):
+        perm = "R"
+        perm += ["W", "-"][protect]
+        perm += ["X", "-"][noexec]
+        if self.is_secondary:
+            return "USER/{:s} KERN/--- SECONDARY".format(perm)
+        if self.is_user:
+            return "USER/{:s} KERN/---".format(perm)
+        return "KERN/{:s}".format(perm)
+
+    def walk(self, table, level, first, last, va, protect):
+        """Walk the entries from `first` to `last` of the table."""
+        try:
+            entries = self.read_be64(table + first * 8, last - first + 1)
+        except gdb.MemoryError:
+            return
+        shift = self.SHIFTS[level]
+        size = 1 << shift
+        for i, entry in enumerate(entries, first):
+            addr = table + i * 8
+            new_va = va | (i << shift)
+            new_protect = (entry >> 9) & 1
+            noexec = self.iep & (entry >> 8) & 1
+
+            if level == 1:
+                if entry & 0xc00: # invalid, or bit 52 which must be 0
+                    continue
+                flags = self.format_flags(protect | new_protect, noexec)
+                self.add_leaf(level, addr, entry, new_va, self.real_to_absolute(entry & ~0xfff), size, flags)
+                continue
+
+            if entry & 0x20 or (entry >> 2) & 0b11 != level - 2: # I, TT
+                continue
+            if level > 2 and not self.edat1: # P of region tables needs EDAT-1
+                new_protect = 0
+            new_protect |= protect
+            if self.edat1 and level <= 3 and entry & 0x400: # FC
+                flags = self.format_flags(new_protect, noexec)
+                self.add_leaf(level, addr, entry, new_va, entry & ~(size - 1), size, flags)
+                continue
+
+            self.add_level_line(level, addr, entry, new_va, new_va + size, "TABLE")
+            if level == 2:
+                self.walk(entry & ~0x7ff, 1, 0, 255, new_va, new_protect)
+            else:
+                # TF and TL tell the part of the table that exists, in units of 4KB
+                next_first = ((entry >> 6) & 0b11) << 9
+                next_last = ((entry & 0b11) << 9) | 0x1ff
+                self.walk(entry & ~0xfff, level - 1, next_first, next_last, new_va, new_protect)
+        return
+
+    def pagewalk_space(self, asce):
+        self.PTE = []
+        self.level_lines = {}
+        self.level_counts = {}
+        self.mappings = []
+        if asce & 0x20: # R
+            self.quiet_info_add_out("Real space designation (the virtual address is used as the real address)")
+            return
+        # DT is 0 for a segment table, and 1-3 for a region table.
+        self.walk(asce & ~0xfff, ((asce >> 2) & 0b11) + 2, 0, ((asce & 0b11) << 9) | 0x1ff, 0, 0)
+        self.finish_pagewalk()
+        return
+
+    def pagewalk(self, args):
+        self.prepare_pagewalk(args)
+        pswm = get_register("$pswm")
+        cr0 = get_register("$cr0")
+        cr1 = get_register("$cr1")
+        cr7 = get_register("$cr7")
+        cr13 = get_register("$cr13")
+        self.prefix = get_register("$prefix")
+        if None in (pswm, cr0, cr1, cr7, cr13, self.prefix):
+            self.err_add_out("Failed to read the control registers")
+            return
+        self.edat1 = (cr0 >> 23) & 1
+        self.iep = (cr0 >> 20) & 1
+        self.quiet_info_add_out("pswm: {:#018x}, cr0: {:#018x}, prefix: {:#x}".format(pswm, cr0, self.prefix))
+
+        if self.args.user_specified_asce is not None:
+            # only the specified space is walked, since the home space maps all the memory by 4KB without EDAT (TCG)
+            user_asce = self.args.user_specified_asce
+            candidates = (("Specified", user_asce),)
+        else:
+            user_asce = self.find_user_asce(cr13)
+            candidates = (("Home", cr13), ("Primary", cr1), ("Secondary", cr7), ("user_asce", user_asce))
+        spaces = {}
+        for name, asce in candidates:
+            if asce:
+                spaces.setdefault(asce, []).append(name)
+
+        if not self.use_cached_mapping("mappings", cr1=cr1, cr7=cr7, cr13=cr13, user_asce=user_asce or 0):
+            mappings = []
+            for asce, names in spaces.items():
+                self.quiet_add_out(titlify("{:s}: {:#x}".format(", ".join(names), asce)))
+                self.is_user = asce != cr13
+                # It is not visible from the primary space. Old Linux keeps a page for vdso at VA 0 here.
+                self.is_secondary = names == ["Secondary"]
+                self.pagewalk_space(asce)
+                # The address spaces overlap, so the pages of each are merged separately.
+                mappings += self.mappings
+            self.mappings = sorted(mappings)
+
+        self.save_mapping_cache()
+        self.make_out(self.mappings)
+        return
+
+class PageTableLoongarch(PageTable):
+    """Dump pagetable for loongarch64.
+    The gdbstub does not have CSRs, so they are read from the monitor.
+    PWCL and PWCH tell the layout of the tables. PGDL is for the lower half of the addresses, and PGDH is for the upper half.
+    The entries of the directories have no valid bit. Linux links the unused ones to the same invalid_*_table.
+    Only the bits that the CPU uses are looked at, so what depends on the OS is not shown.
+    """
+
+    mapping_cache_fields = ("mappings",)
+
+    PA_MASK = 0xffff_ffff_ffff
+    VA_SIGN_BIT = 47 # VALEN - 1
+    MAT_NAMES = {0: "SUC", 1: "CC", 2: "WUC"}
+
+    def parse_csrs(self, output):
+        names = "CRMD|ASID|PGDL|PGDH|PWCL|PWCH|DMW[0-3]"
+        return {name: int(value, 16) for name, value in re.findall(r"\b({:s})\s+([0-9a-f]+)\b".format(names), output)}
+
+    def parse_layout(self, pwcl, pwch):
+        """Return (shift, width) of the levels in use, from the top to the page table."""
+        levels = [
+            ((pwch >> 12) & 0x3f, (pwch >> 18) & 0x3f), # Dir4
+            (pwch & 0x3f, (pwch >> 6) & 0x3f), # Dir3
+            ((pwcl >> 20) & 0x1f, (pwcl >> 25) & 0x1f), # Dir2
+            ((pwcl >> 10) & 0x1f, (pwcl >> 15) & 0x1f), # Dir1
+            (pwcl & 0x1f, (pwcl >> 5) & 0x1f), # PT
+        ]
+        return [(shift, width) for shift, width in levels if width]
+
+    def format_access(self, perm, plv_mask):
+        """USER is PLV3 and KERN is PLV0. Linux uses only them."""
+        flags = []
+        if plv_mask & 0b1000:
+            flags.append("USER/" + perm)
+        elif plv_mask & 0b0100:
+            flags.append("PLV2/" + perm)
+        elif plv_mask & 0b0010:
+            flags.append("PLV1/" + perm)
+        if plv_mask & 0b0001:
+            flags.append("KERN/" + perm)
+        else:
+            flags.append("KERN/---")
+        return flags
+
+    def format_mat(self, mat):
+        return "MAT={:s}".format(self.MAT_NAMES.get(mat, str(mat)))
+
+    def format_flags(self, entry, is_huge):
+        perm = ""
+        perm += ["R", "-"][(entry >> 61) & 1] # NR
+        perm += ["-", "W"][(entry >> self.write_shift) & 1]
+        perm += ["X", "-"][(entry >> 62) & 1] # NX
+        plv = (entry >> 2) & 0b11
+        if entry >> 63: # RPLV
+            plv_mask = 1 << plv
+        else:
+            plv_mask = (2 << plv) - 1
+        flags = self.format_access(perm, plv_mask)
+        if not self.args.simple:
+            # Without the hardware page table walker, V and D are what P and W are with it.
+            if self.hptw and entry & 0b01:
+                flags.append("ACCESSED")
+            if self.hptw and entry & 0b10:
+                flags.append("DIRTY")
+            if (is_huge and (entry >> 12) & 1) or (not is_huge and (entry >> 6) & 1):
+                flags.append("GLOBAL")
+            if is_huge:
+                flags.append("HUGE")
+            flags.append(self.format_mat((entry >> 4) & 0b11))
+        return " ".join(flags)
+
+    def is_aliased_table(self, entries, level):
+        """The KASAN shadow maps the same page with all the entries of the tables, which makes millions of pages.
+        Only the pages are compared, because the unused entries of the directories also link to the same table."""
+        if len(set(entries)) != 1 or not (level == 1 or entries[0] & 0x40):
+            return False
+        return (entries[0] >> self.present_shift) & 1 == 1
+
+    def walk(self, table, depth, first, last, va):
+        """Return the number of the pages under the entries from `first` to `last` of the table.
+        An empty table is read only once, because the unused entries link to the same table."""
+        if (table, depth) in self.empty_tables:
+            return 0
+        shift, _ = self.levels[depth]
+        size = 1 << shift
+        level = len(self.levels) - depth
+        va_start = va | (first << shift)
+        va_end = (va | (last << shift)) + size
+        is_traced = any(va_start <= address < va_end for address in self.args.trace)
+        if table in self.aliased_tables and not is_traced:
+            self.aliased_count += 1
+            return 0
+        try:
+            data = self.read_memory(table + first * 8, (last - first + 1) * 8)
+        except gdb.MemoryError:
+            return 0
+        entries = struct.unpack("<{:d}Q".format(last - first + 1), data)
+        if not self.args.include_aliased_pages and not is_traced and self.is_aliased_table(entries, level):
+            self.aliased_tables.add(table)
+            self.aliased_count += 1
+            return 0
+        aliased_count = self.aliased_count
+        found = 0
+        for i, entry in enumerate(entries, first):
+            new_va = va | (i << shift)
+            addr = table + i * 8
+            if level == 1 or entry & 0x40: # HUGE, which is G at the last level
+                if (entry >> self.present_shift) & 1:
+                    flags = self.format_flags(entry, level > 1)
+                    self.add_leaf(level, addr, entry, new_va, entry & self.PA_MASK & ~(size - 1), size, flags)
+                    found += 1
+            elif entry:
+                # The CPU does not clear the low bits, and a small table is not always page-aligned.
+                _, width = self.levels[depth + 1]
+                below = self.walk(entry & self.PA_MASK, depth + 1, 0, (1 << width) - 1, new_va)
+                if below:
+                    self.add_level_line(level, addr, entry, new_va, new_va + size, "TABLE")
+                    found += below
+        # the range of the top level is partial, and the aliased tables below may be traced
+        if depth and found == 0 and aliased_count == self.aliased_count:
+            self.empty_tables.add((table, depth))
+        return found
+
+    def pagewalk_tables(self, pgdl, pgdh):
+        if not self.levels:
+            return
+        shift, width = self.levels[0]
+        count = 1 << width
+        half = 1 << self.VA_SIGN_BIT
+        if pgdl & self.PA_MASK:
+            self.walk(pgdl & self.PA_MASK & ~0xfff, 0, 0, min(count, half >> shift) - 1, 0)
+        if pgdh & self.PA_MASK:
+            # A table wider than the addresses is indexed with the sign-extended bits. A narrower one ignores the bits above it.
+            top = max(shift + width, self.VA_SIGN_BIT)
+            va = ((1 << 64) - 1) & (-1 << top)
+            self.walk(pgdh & self.PA_MASK & ~0xfff, 0, ((1 << top) - half) >> shift, count - 1, va)
+        return
+
+    def add_direct_mapping_windows(self, csrs):
+        for i in range(4):
+            dmw = csrs["DMW{:d}".format(i)]
+            if dmw & 0b1111 == 0:
+                continue
+            flags = self.format_access("RWX", dmw & 0b1111)
+            flags.append("DMW{:d}".format(i))
+            if not self.args.simple:
+                flags.append(self.format_mat((dmw >> 4) & 0b11))
+            self.PTE.append(PageTable.Entry(dmw & (0xf << 60), 0, self.PA_MASK + 1, 1, " ".join(flags)))
+        return
+
+    def pagewalk(self, args):
+        self.prepare_pagewalk(args)
+        csrs = self.parse_csrs(self.execute_monitor("info registers"))
+        if len(csrs) != 10:
+            self.err_add_out("Failed to read the CSRs")
+            return
+        crmd, pgdl, pgdh, pwcl, pwch = (csrs[name] for name in ("CRMD", "PGDL", "PGDH", "PWCL", "PWCH"))
+        if self.args.user_specified_pgdl is not None:
+            pgdl = self.args.user_specified_pgdl
+        self.quiet_info_add_out("CRMD: {:#x}, ASID: {:#x}, PWCL: {:#x}, PWCH: {:#x}".format(crmd, csrs["ASID"], pwcl, pwch))
+        self.quiet_info_add_out("PGDL: {:#x}, PGDH: {:#x}".format(pgdl, pgdh))
+        if crmd & 0b1_1000 == 0b0_1000: # DA and not PG
+            self.quiet_info_add_out("Direct address translation mode (the virtual address is used as the physical address)")
+            self.make_out([])
+            return
+
+        self.levels = self.parse_layout(pwcl, pwch)
+        self.quiet_info_add_out("Page size: {:#x}, Levels: {:d}".format(1 << (pwcl & 0x1f), len(self.levels)))
+        self.hptw = (pwch >> 24) & 1
+        self.present_shift = 0 # V
+        self.write_shift = 1 # D
+        if self.hptw:
+            self.present_shift = 7 # P
+            self.write_shift = 8 # W
+
+        if not self.use_cached_mapping("mappings", pgdl=pgdl, pgdh=pgdh, pwcl=pwcl, pwch=pwch):
+            self.PTE = []
+            self.level_lines = {}
+            self.level_counts = {}
+            self.empty_tables = set()
+            self.aliased_tables = set()
+            self.aliased_count = 0
+            self.pagewalk_tables(pgdl, pgdh)
+            self.add_direct_mapping_windows(csrs)
+            self.quiet_info_add_out("Aliased tables (skipped): {:d}".format(len(self.aliased_tables)))
+            self.finish_pagewalk()
+
+        self.save_mapping_cache()
+        self.make_out(self.mappings)
+        return
+
+class PageTableSparc32(PageTable):
+    """Dump pagetable for sparc32 (SPARC Reference MMU).
+    The gdbstub does not have the MMU registers, so they are read with `lda` on the guest.
+    `monitor info tlb` also shows them, but it sets R of all the PTEs of the context while it shows the mappings.
+    Only the tables of the current context are walked.
+    """
+
+    mapping_cache_fields = ("mappings",)
+
+    # Level 4 is the entry of the context table, and level 3-1 are the tables of 256, 64 and 64 entries.
+    SHIFTS = {4: 32, 3: 24, 2: 18, 1: 12}
+    COUNTS = {3: 256, 2: 64, 1: 64}
+    # (user, supervisor) for each ACC
+    PERMS = [
+        ("R--", "R--"), ("RW-", "RW-"), ("R-X", "R-X"), ("RWX", "RWX"),
+        ("--X", "--X"), ("R--", "RW-"), ("---", "R-X"), ("---", "RWX"),
+    ]
+
+    def read_mmu_registers(self):
+        """Read the control, the context table pointer and the context registers at 0x000, 0x100 and 0x200 of ASI 4.
+        Must be called in virtual memory mode, unlike pagewalk().
+        `lda` is privileged, so PSR.S is set while running it. PSR.ET is cleared not to take an interrupt,
+        whose handler would take the user mode for the kernel mode."""
+        self.mmu_registers = None
+        psr = get_register("$psr")
+        gdb.execute("set $psr = {:#x}".format((psr | 0x80) & ~0x20), to_string=True)
+        try:
+            insns = [
+                0xc480_0080, # lda [%g0] 4, %g2
+                0x8210_2100, # mov 0x100, %g1
+                0xc680_4080, # lda [%g1] 4, %g3
+                0x8210_2200, # mov 0x200, %g1
+                0xc880_4080, # lda [%g1] 4, %g4
+            ]
+            ret = ExecAsm([insn.to_bytes(4, "little") for insn in insns], step=len(insns)).exec_code(check_complete=True)
+        finally:
+            gdb.execute("set $psr = {:#x}".format(psr), to_string=True)
+        if ret is not None:
+            self.mmu_registers = [ret["reg"][name] for name in ("$g2", "$g3", "$g4")]
+        return
+
+    def format_flags(self, pte):
+        user, kern = self.PERMS[(pte >> 2) & 0b111]
+        flags = []
+        if user != "---":
+            flags.append("USER/" + user)
+        flags.append("KERN/" + kern)
+        if not self.args.simple:
+            if pte & 0x20:
+                flags.append("ACCESSED")
+            if pte & 0x40:
+                flags.append("DIRTY")
+            if pte & 0x80:
+                flags.append("CACHEABLE")
+        return " ".join(flags)
+
+    def walk_entry(self, level, addr, entry, va):
+        size = 1 << self.SHIFTS[level]
+        if entry & 0b11 == 2: # PTE
+            paddr = ((entry >> 8) << 12) & ~(size - 1)
+            self.add_leaf(level, addr, entry, va, paddr, size, self.format_flags(entry))
+        elif entry & 0b11 == 1 and level > 1: # PTD # codespell:ignore
+            self.add_level_line(level, addr, entry, va, va + size, "TABLE")
+            table = (entry & ~0b11) << 4
+            count = self.COUNTS[level - 1]
+            try:
+                entries = struct.unpack(">{:d}I".format(count), self.read_memory(table, count * 4))
+            except gdb.MemoryError:
+                return
+            for i, sub_entry in enumerate(entries):
+                self.walk_entry(level - 1, table + i * 4, sub_entry, va | (i << self.SHIFTS[level - 1]))
+        return
+
+    def pagewalk(self, args):
+        self.prepare_pagewalk(args)
+        if self.mmu_registers is None:
+            self.err_add_out("Failed to read the MMU registers")
+            return
+        control, pointer, context = self.mmu_registers
+        root = (pointer & ~0b11) << 4
+        self.quiet_info_add_out("Control: {:#x}, Context table: {:#x}, Context: {:d}".format(control, root, context))
+        if control & 1 == 0: # E
+            self.quiet_info_add_out("MMU is disabled (the virtual address is used as the physical address)")
+            self.make_out([])
+            return
+
+        pgd = self.args.user_specified_pgd
+        if pgd is not None:
+            self.quiet_info_add_out("PGD: {:#x}".format(pgd))
+
+        if not self.use_cached_mapping("mappings", root=root, context=context, pgd=pgd or 0):
+            self.PTE = []
+            self.level_lines = {}
+            self.level_counts = {}
+            addr = root + context * 4
+            try:
+                if pgd is not None:
+                    # the PTD that a context table entry would have
+                    entry = (pgd >> 4) | 1
+                else:
+                    entry, = struct.unpack(">I", self.read_memory(addr, 4))
+                self.walk_entry(4, addr, entry, 0)
+            except gdb.MemoryError:
+                self.err_add_out("Failed to read the context table")
+            self.finish_pagewalk()
+
         self.save_mapping_cache()
         self.make_out(self.mappings)
         return
