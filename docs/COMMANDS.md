@@ -8055,6 +8055,64 @@ Simplified jemalloc (v3.x/v4.x) structure:
 * v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.
 ```
 
+## mesh-heap-dump
+
+Mesh (as of October 2026) heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: mesh-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --heap HEAP         use specific address for ThreadLocalHeap.
+  -a, --all           dump ThreadLocalHeap of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists and free objects of empty miniheaps.
+```
+
+### Notes
+
+```text
+Simplified Mesh structure:
+
++-ThreadLocalHeap--------------+
+| _shuffleVector[cl]           |    +-MiniHeap----+
+|   _start[i]                  |    | _span       |---> span (objects of the size class)
+|   _maxCount                  |    | _freelist   |---> MiniHeap <-> MiniHeap <-> ... (by MiniHeapID)
+|   _off                       |    | _current    |
+|   _objectSize                |    | _flags      |
+|   _attachedMiniheaps[i]      |--->| _nextMeshed |
+|   _list[_off:_maxCount]      |    | _bitmap     | (bit 0: free and not in _list)
+|     {i, bit}                 |    +-------------+
+| _current                     |
+| _global                      |--+
+| _next, _prev                 |  |
++------------------------------+  |
+                                  v
++-GlobalHeap-------------------------+
+| _arenaBegin                        |
+| _mhAllocator._arena                |---> MiniHeap[0], MiniHeap[1], ... (indexed by MiniHeapID)
+| _clean[span_class]                 |---> Span, Span, ... (free spans)
+| _dirty[span_class]                 |---> Span, Span, ... (free spans not yet returned to the OS)
+| _emptyFreelist[cl]                 |---> MiniHeap <-> MiniHeap <-> ... (no object is used)
+| _partialFreelist[cl]               |---> MiniHeap <-> MiniHeap <-> ... (partly used, less than 80% since 158afda)
+| _pendingPartialHead[cl]            |---> MiniHeap --> MiniHeap --> ... (by _pendingNext, 2025/12-)
+| _fullList[cl]                      |---> MiniHeap <-> MiniHeap <-> ... (no object is free, -2024/07)
++------------------------------------+
+
+* The ThreadLocalHeap is resolved from `_threadLocalHeap`, or found by scanning the TLS without symbols.
+* Allocation pops `_list[_off]` and the object is `_start[i] + bit * _objectSize`.
+* When `_list` is exhausted, the free bits of the attached miniheaps are moved to `_list`.
+* Supported versions are Mesh 07b83f6 (2020/03/11) - d2bed33 (2024/07/06) with 4KB pages,
+  and cb40600 (2025/12/01) - fa1542b (2026/10/21) with 4KB or 16KB pages. Mesh does not support 32-bit.
+* `_fullList` (-2024/07) is displayed only with `-v`.
+* Since 158afda (after cb40600), a detached miniheap 80% or more used is on no list, so it is not displayed.
+```
+
 ## mimalloc-heap-dump
 
 mimalloc heap free-list viewer.
@@ -8553,6 +8611,136 @@ Simplified SSMalloc structure:
 * `lheap_t.background[size_cls]` is a doubly linked list of non-full dchunks.
 * `dchunk_t.free_head` is locally freed objects.
 * Allocation from a `dchunk_t` pops `free_head` first; if it is empty, allocation advances `free_mem`.
+```
+
+## streamflow-heap-dump
+
+StreamFlow heap free-list viewer (x64/x86/PPC64 only).
+
+
+### Syntax
+
+```text
+usage: streamflow-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --heap HEAP         use specific address for local_heap.
+  -a, --all           dump local_heap of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified StreamFlow structure:
+
++-local_heap[cl] (TLS)-----------+
+| active_pageblocks (head, tail) |-------->pageblock <-> pageblock <-> ...
++--------------------------------+
++-local_inactive_pageblocks[i]---+
+| queue, count (TLS)             |-------->pageblock --> pageblock --> ... (completely free)
++--------------------------------+
++-global_partial_pageblocks[cl]--+
+| queue.both.top, count          |-------->pageblock --> pageblock --> ... (left by exited threads)
++--------------------------------+
++-superpage_list-----------------+
+| head, tail                     |-------->superpage <-> superpage <-> ...
++--------------------------------+
+
++-pageblock (0x1000 aligned)-+         +-object-+   +-object-+
+| sph                        |    +--->| next   |-->| next   |-->0
+| next, prev                 |    |    +--------+   +--------+
+| freed                      |----+ (1-based object index)
+| unallocated                |-------->[unused objects]
+| owning_heap                |
+| object_size                |         +-object-+   +-object-+
+| num_free_objects           |    +--->| next   |-->| next   |-->0
+| mem_pool_size              |    |    +--------+   +--------+
+| owning_thread              |    |
+| garbage_head (next, count) |----+ (freed by other threads)
+| mem_pool                   |
++----------------------------+
+| objects                    |
++----------------------------+
+
++-superpage (0x400 aligned)-+         +-chunk-+   +-chunk-+
+| page_pool                 |    +--->| next  |-->| next  |-->NULL
+| next, prev                |    |    | prev  |<--| prev  |
+| buddy[order].free_list    |----+    +-------+   +-------+
+| largest_free_order        |
++---------------------------+
+
+* `local_heap` and `local_inactive_pageblocks` are resolved from symbols, else from the static TLS (or `--heap`).
+* Without symbols, `global_partial_pageblocks` is found only when it holds a pageblock.
+* Allocation pops `freed` of the first pageblock, then advances `unallocated`.
+* `garbage_head` is moved to `freed` when no free object is left. Full pageblocks of exited threads are not listed.
+* Objects larger than 0x40c0 bytes come from the buddy system of superpages, or mmap if larger than a superpage.
+* The HEADERS build prepends a sizeof(void*) header to each object, and malloc() returns the address after it.
+* `queue.both.top` keeps only 46 bits, so StreamFlow itself truncates pageblocks above 0x400000000000.
+* Supported architectures are x86, x86_64 and PPC64, as upstream.
+```
+
+## tbbmalloc-heap-dump
+
+oneTBB scalable allocator (tbbmalloc) free-list viewer.
+
+
+### Syntax
+
+```text
+usage: tbbmalloc-heap-dump [-h] [-hh] [--tls TLS] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --tls TLS           use specific address for TLSData.
+  -a, --all           dump TLSData of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified tbbmalloc structure:
+
++-TLSData------------+       +-Block (16KiB aligned)-+         +-object-+   +-object-+
+| next, prev         |       | publicFreeList        |-------->| next   |-->| next   |-->NULL or 0x1
+| memPool            |       | nextPrivatizable      |         +--------+   +--------+
+| bin[i]             |       | poolPtr               |
+|   activeBlk        |------>+-----------------------+
+|   mailbox          |--+    | next, previous        |<------->Block <-> Block <-> ...
+| freeSlabBlocks     |  |    | bumpPtr               |         +-object-+   +-object-+
+|   head             |  |    | freeList              |-------->| next   |-->| next   |-->NULL
+| lloc               |  |    | tlsPtr, ownerTid      |         +--------+   +--------+
+|   head             |  |    | allocatedCount        |
++--------------------+  |    | objectSize, isFull    |
+                        |    +-----------------------+
+                        |    | objects               |
+                        |    +-----------------------+
+                        +--->Block --> Block --> ... (blocks that have publicFreeList)
+
++-MemoryPool (default pool)-----------------+
+| next, prev                                |
+| extMemPool.backend.freeLargeBlockBins[i]  |-->FreeBlock <-> FreeBlock <-> ...
+| extMemPool.backend.freeSlabAlignedBins[i] |-->FreeBlock <-> FreeBlock <-> ...
+| extMemPool.loc.hugeCache.bin[i].first     |-->LargeMemoryBlock <-> LargeMemoryBlock <-> ...
+| extMemPool.loc.largeCache.bin[i].first    |-->LargeMemoryBlock <-> LargeMemoryBlock <-> ...
+| extMemPool.allLocalCaches.head            |-->TLSData <-> TLSData <-> ...
+| extMemPool.orphanedBlocks.bins[i].top     |-->Block --> Block --> ... (blocks of exited threads)
+| bootStrapBlocks.bootStrapObjectList       |-->TLSData --> TLSData --> ... (freed TLSData)
++-------------------------------------------+
+
+* TLSData is found by scanning the TLS, symbols are not used. Use `--tls` if the scan rejects a corrupted one.
+* Allocation pops `freeList` of the active block, moves `bumpPtr` down, then tries the previous blocks.
+* Next, a block in `mailbox` takes its `publicFreeList`, then an orphaned block or a free slab block is used.
+* `publicFreeList` holds objects freed by other threads. 0x1 terminates the list of an orphaned block.
+* Freed large objects are cached in `lloc` first, then in `loc` (except the first one of each size).
+* Empty bins of `loc` and the backend are not displayed even with `-v`.
+* Supported versions are TBB 4.4.6 (4.4.1 on 32-bit) - oneTBB 2023.1.0 and the master (2026/10).
 ```
 
 ## tcmalloc-heap-dump
