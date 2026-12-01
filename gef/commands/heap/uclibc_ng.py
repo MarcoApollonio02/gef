@@ -2,6 +2,7 @@
 
 import argparse
 import datetime
+import itertools
 import json
 import math
 import os
@@ -19,12 +20,14 @@ from gef.core.address import AddressUtil, Endian
 from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, info, titlify, warn
 from gef.core.config import Config
+from gef.core.display import ProgressBar
 from gef.core.elf import Elf
 from gef.core.heap import uClibcNgHeap
 from gef.core.memory import hexdump, is_valid_addr, read_int32_from_memory, read_int_from_memory, read_memory
 from gef.core.process import (
-    Path, ProcessMap, is_32bit, is_64bit, is_alive, is_kgdb, is_qemu_system,
-    is_vmware, is_wine, is_x86, is_x86_32, is_x86_64,
+    Path, ProcessMap, get_pagesize, get_pagesize_mask_high, is_32bit, is_64bit,
+    is_alive, is_kgdb, is_qemu_system, is_vmware, is_wine, is_x86, is_x86_32,
+    is_x86_64,
 )
 from gef.core.symbols import Symbol
 from gef.core.utils import GefUtil, align, slicer, slice_unpack
@@ -841,6 +844,199 @@ class UclibcNgVisualHeapCommand(UclibcNgHeapDumpCommand, BufferingOutput):
         has_bins_info = False
 
         base_bins_info = ", ".join(self.bins_dict_for_address.get(chunk.chunk_base_address, []))
+        decode_fd = self.args.safe_linking_decode and "fastbins" in base_bins_info
+
+        out_tmp = []
+        # Group rows to display rows with the same value together.
+        for (_, blk), blks in itertools.groupby(enumerate(data), key=group_key):
+            repeat_count = len(list(blks))
+            dascii = GefUtil.bytes_to_ascii(blk)
+            if len(blk) < runtime.current_arch.ptrsize * 2:
+                offset1 = addr - chunk.chunk_base_address
+                offset2 = addr - malloc_state.heap_base
+                raw = " ".join("{:02x}".format(x) for x in blk)
+                out_tmp.append("{:#x}|{:+#08x}|{:+#08x}: {:s} | {:s} |".format(
+                    addr, offset1, offset2, raw, dascii,
+                ))
+                break
+            d1, d2 = unpack(blk[:runtime.current_arch.ptrsize]), unpack(blk[runtime.current_arch.ptrsize:])
+
+            if self.args.full or repeat_count < group_line_threshold:
+                # non-collapsed line
+                for _ in range(repeat_count):
+                    bins_info = self.get_bins_info(malloc_state, addr)
+                    if bins_info:
+                        bins_info = " <-  {:s}".format(", ".join(bins_info))
+                        has_bins_info = True
+                    else:
+                        bins_info = ""
+
+                    fd = d1
+                    if decode_fd and chunk.address == addr:
+                        fd ^= addr >> uClibcNgHeap.get_page_shift()
+
+                    offset1 = addr - chunk.chunk_base_address
+                    offset2 = addr - malloc_state.heap_base
+                    out_tmp.append("{:#x}|{:+#08x}|{:+#08x}: {:#0{:d}x} {:#0{:d}x} | {:s} | {:s}".format(
+                        addr, offset1, offset2, fd, width, d2, width, dascii, bins_info,
+                    ).rstrip())
+                    addr += runtime.current_arch.ptrsize * 2
+            else:
+                # collapsed line
+                bins_info = self.get_bins_info(malloc_state, addr)
+                if bins_info:
+                    bins_info = " <-  {:s}".format(", ".join(bins_info))
+                    has_bins_info = True
+                else:
+                    bins_info = ""
+
+                offset1 = addr - chunk.chunk_base_address
+                offset2 = addr - malloc_state.heap_base
+                out_tmp.append("{:#x}|{:+#08x}|{:+#08x}: {:#0{:d}x} {:#0{:d}x} | {:s} | {:s}".format(
+                    addr, offset1, offset2, d1, width, d2, width, dascii, bins_info,
+                ).rstrip())
+                addr += runtime.current_arch.ptrsize * 2 * repeat_count
+                out_tmp.append("* {:#d} lines, {:#x} bytes".format(
+                    repeat_count - 1, (repeat_count - 1) * runtime.current_arch.ptrsize * 2,
+                ))
+
+        # coloring
+        if self.args.dark_color and not has_bins_info:
+            color_func = self.dark_colors[idx % len(self.dark_colors)]
+        else:
+            color_func = self.normal_colors[idx % len(self.normal_colors)]
+        self.out.append("\n".join(map(color_func, out_tmp)))
+
+        # corrupted case
+        if len(chunk.data) > display_end:
+            self.out.append(Color.boldify("..."))
+        return
+
+    def generate_visual_heap(self, malloc_state, dump_start, max_count):
+        sect = ProcessMap.process_lookup_address(dump_start)
+        if sect:
+            end = sect.page_end
+            for mapping in sorted(ProcessMap.get_process_maps(), key=lambda m: m.page_start):
+                if mapping.page_start == end and mapping.is_readable():
+                    end = mapping.page_end
+        else:
+            # If qemu-user 8.1 or higher, the process_lookup_address to obtain the section list uses
+            # info proc mappings internally.
+            # This is fast, but does not return an accurate list in some cases.
+            # For example, sparc64 may not include the heap area.
+            # So it detects the end of the page from malloc_state.top.
+            try:
+                end = malloc_state.top + uClibcNgHeap.uClibcChunk(malloc_state.top, from_base=True).size
+            except gdb.MemoryError:
+                self.out.append("Unreadable top chunk @ {:#x}".format(malloc_state.top))
+                return
+
+        pbar = ProgressBar(total=end - dump_start)
+
+        addr = dump_start
+        i = 0
+
+        while addr < end:
+            chunk = uClibcNgHeap.uClibcChunk(addr, from_base=True)
+            msg = None
+            size = 0
+            try:
+                if end - addr < runtime.current_arch.ptrsize * 2:
+                    msg = "incomplete chunk header"
+                else:
+                    size = chunk.size
+                    if self.is_fencepost(addr):
+                        # the fenceposts are drawn as one chunk of 2 rows
+                        chunk.data = read_memory(addr, runtime.current_arch.ptrsize * 4)
+                        self.generate_visual_chunk(malloc_state, chunk, i)
+                        self.info_add_out("End of a segment at the fenceposts ({:#x}); top ({:#x}) is in another one".format(
+                            addr, malloc_state.top,
+                        ))
+                        self.info_add_out("Give its first chunk as LOCATION to walk it")
+                        break
+                    if size < runtime.current_arch.ptrsize * 4 or size % (runtime.current_arch.ptrsize * 2):
+                        msg = "invalid chunk size"
+                    elif addr != malloc_state.top and addr + size > malloc_state.top:
+                        msg = "addr + chunk.size > malloc_state.top"
+                    elif addr + size > end:
+                        msg = "addr + chunk.size > sect.page_end"
+
+                if msg:
+                    self.out.append("{} Corrupted ({})".format(Color.colorify("[!]", "bold red"), msg))
+                    readable_end = min(end, malloc_state.top + runtime.current_arch.ptrsize * 4)
+                    if sect is None:
+                        readable_end = min(readable_end, (addr & get_pagesize_mask_high()) + get_pagesize())
+                    chunk.data = read_memory(addr, max(readable_end - addr, 0))
+                else:
+                    if addr == malloc_state.top:
+                        read_size = min(size, runtime.current_arch.ptrsize * 4)
+                    else:
+                        read_size = size
+                    chunk.data = read_memory(addr, read_size)
+            except gdb.MemoryError:
+                self.out.append("Unreadable chunk @ {:#x}".format(addr))
+                break
+
+            self.generate_visual_chunk(malloc_state, chunk, i)
+            if msg or addr == malloc_state.top:
+                break
+            addr += size
+            i += 1
+            pbar.update(size)
+
+            if max_count and max_count <= i:
+                break
+
+        pbar.close()
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    def do_invoke(self, args):
+        if args.max_count is not None and args.max_count <= 0:
+            err("Invalid maximum count")
+            return
+        try:
+            malloc_state = self.read_malloc_state(args.malloc_state)
+        except gdb.MemoryError:
+            err("Could not read malloc_state")
+            return
+        if malloc_state is None:
+            err("Could not find malloc_state")
+            return
+
+        if not self.check_heap_base(malloc_state):
+            return
+
+        self.init_bins_info(malloc_state)
+
+        if args.location is None:
+            dump_start = malloc_state.heap_base
+        else:
+            dump_start = args.location
+            if not is_valid_addr(dump_start):
+                err("Invalid heap start: {:#x}".format(dump_start))
+                return
+
+        self.out = []
+        Cache.reset_gef_caches(all=True)
+        chunk = uClibcNgHeap.uClibcChunk(dump_start, from_base=True)
+        if malloc_state.heap_base <= dump_start <= malloc_state.top:
+            self.generate_visual_heap(malloc_state, dump_start, args.max_count)
+        elif chunk.has_m_bit():
+            # an mmapped chunk is outside the heap and alone
+            chunk.data = read_memory(dump_start, chunk.size, safe=True)
+            if chunk.data is None:
+                err("Unreadable chunk @ {:#x}".format(dump_start))
+                return
+            self.generate_visual_chunk(malloc_state, chunk, 0)
+        else:
+            err("Invalid heap start: {:#x}".format(dump_start))
+            return
+        self.print_output()
+        return
 
 @register_command
 class UclibcNgTopCommand(UclibcNgHeapDumpCommand):
