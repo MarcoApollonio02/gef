@@ -71,6 +71,7 @@ def test_unknown_branch_and_late_bound_architecture():
             "theme.context_code_past": "",
             "theme.context_code_future": "",
             "theme.context_title_line": "",
+            "theme.context_title_message": "",
             "context_code.use_capstone": False,
             "context_code.peek_conditional_branch": True,
         }
