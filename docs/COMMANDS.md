@@ -6679,13 +6679,13 @@ The base command to get information about the Glibc heap structure.
 ### Syntax
 
 ```text
-usage: heap [-h] {arena,arenas,bins,bins-simple,chunk,chunks,top,try-free,try-malloc,try-realloc,try-calloc,tcache-index-helper,find-fake-fast,extract-heap-addr,calc-protected-fd,visual-heap,dump-image,tracer,parse,snapshot,snapshot-compare} ...
+usage: heap [-h] {arena,arenas,bins,bins-simple,chunk,chunks,top,try-free,try-malloc,try-realloc,try-calloc,tcache-index-helper,find-fake-fast,extract-heap-addr,calc-protected-fd,visual-heap,dump-image,tracer,parse,snapshot,snapshot-compare,timeline} ...
 
 options:
   -h, --help            show this help message and exit
 
 command:
-  {arena,arenas,bins,bins-simple,chunk,chunks,top,try-free,try-malloc,try-realloc,try-calloc,tcache-index-helper,find-fake-fast,extract-heap-addr,calc-protected-fd,visual-heap,dump-image,tracer,parse,snapshot,snapshot-compare}
+  {arena,arenas,bins,bins-simple,chunk,chunks,top,try-free,try-malloc,try-realloc,try-calloc,tcache-index-helper,find-fake-fast,extract-heap-addr,calc-protected-fd,visual-heap,dump-image,tracer,parse,snapshot,snapshot-compare,timeline}
 ```
 
 ### Notes
@@ -6696,8 +6696,9 @@ Supports up to glibc 2.43.
 - 2.19+: malloc_state.next_free is handled.
 - 2.23+: malloc_state.attached_threads is handled.
 - 2.24+: GEF treats malloc_par.max_total_mem as absent (always None).
+- 2.24+: MALLOC_ALIGNMENT changes for ppc32/mipsn32/riscv32 affect NFASTBINS and bin-size tables.
 - 2.26: tcache is introduced.
-- 2.26+: MALLOC_ALIGNMENT changes for x86_32/riscv32/ppc32 affect NFASTBINS and bin-size tables.
+- 2.26+: MALLOC_ALIGNMENT changes for x86_32 affect NFASTBINS and bin-size tables.
 - 2.27+: malloc_state layout handling changes (have_fastchunks/fastbins offsets).
 - 2.30: tcache_perthread_struct.counts element size changes 1->2 bytes.
 - 2.32: Safe-Linking (pointer mangling) for tcache/fastbins fd is supported.
@@ -6914,8 +6915,9 @@ heap bins-simple -a 1 -v
 
 ```text
 The meaning of the tcache expression:
-  e.g.; 0x80 [6] (1): 0x55555557e480
-    0x80: size; [6]: tcache index; (1): tcache_perthread_struct.count[i]
+  e.g.: 0x70 [5] (7/7): 0x55555557e480
+    0x70: size; [5]: tcache index;
+    (7/7): tcache_perthread_struct.counts[i] / TCACHE_FILL_COUNT (2.42+: TCACHE_FILL_COUNT - num_slots[i])
 ```
 
 ## heap calc-protected-fd
@@ -7011,7 +7013,8 @@ about the annotation:
   - "largebins[idx=98,sz=0x1000-0x1200][8/8]"
     - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
-    - 8/ : a position in the free-list. largebins are FIFO, so the last chunk will be used first.
+    - 8/ : a position in the free-list. largebins are sorted in descending order of size,
+           and malloc takes the smallest chunk that fits (the second one if there are several of the size).
     -  /8: parsed free-list length including corrupted chunks.
 ```
 
@@ -7046,8 +7049,10 @@ options:
 [4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
 In both cases, the color is determined by whether the chunk's position from the beginning
 is odd-numbered or even-numbered.
+[4mCorrupted chunks[0m are displayed in [31mred[0m.
 
-The `convert` command limits height to 32000px; output may shrink based on heap size.
+The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
+and then resized to the terminal; small chunks may disappear.
 ```
 
 ## heap extract-heap-addr
@@ -7141,7 +7146,8 @@ about the annotation:
   - "largebins[idx=98,sz=0x1000-0x1200][8/8]"
     - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
-    - 8/ : a position in the free-list. largebins are FIFO, so the last chunk will be used first.
+    - 8/ : a position in the free-list. largebins are sorted in descending order of size,
+           and malloc takes the smallest chunk that fits (the second one if there are several of the size).
     -  /8: parsed free-list length including corrupted chunks.
 ```
 
