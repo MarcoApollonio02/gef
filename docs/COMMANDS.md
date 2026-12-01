@@ -8223,6 +8223,94 @@ Simplified musl legacy malloc structure:
   fake->next is head and fake->prev is tail, and a chunk in a bin links to it at both ends of the list.
 ```
 
+## rpmalloc-heap-dump
+
+rpmalloc heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: rpmalloc-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --heap HEAP         use specific address for heap_t.
+  -a, --all           dump heap_t of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified rpmalloc v1.4.x structure:
+
++-heap_t(_memory_thread_heap)-+         +-block-+   +-block-+
+| owner_thread                |    +--->| next  |-->| next  |-->NULL
+| size_class[cl]              |    |    +-------+   +-------+
+|   free_list                 |----+
+|   partial_span              |-------->span_t <-> span_t <-> ...
+|   cache                     |-------->span_t (free span)
+| span_cache.span[]           |-------->span_t, span_t, ... (free spans)
+| span_free_deferred          |-------->span_t --> span_t --> ... (freed by other threads)
+| span_reserve                |-------->span_t (mapped but unused spans)
+| span_large_cache[i].span[]  |-------->span_t, span_t, ... (free spans of i+2 spans)
++-----------------------------+
+
++-span_t (64KiB aligned)-+         +-block-+   +-block-+
+| free_list              |-------->| next  |-->| next  |-->NULL
+| block_count            |         +-------+   +-------+
+| size_class             |
+| free_list_limit        |         +-block-+   +-block-+
+| used_count             |    +--->| next  |-->| next  |-->NULL
+| free_list_deferred     |----+    +-------+   +-------+
+| list_size              |
+| block_size             |
+| span_count             |
+| heap, next, prev       |
++------------------------+
+| blocks                 |
++------------------------+
+
+Simplified rpmalloc v2.0.x structure:
+
++-heap_t(global_thread_heap)-+         +-block-+   +-block-+
+| owner_thread               |    +--->| next  |-->| next  |-->NULL
+| local_free[cl]             |----+    +-------+   +-------+
+| page_available[cl]         |-------->page_t <-> page_t <-> ...
+| page_free[type]            |-------->page_t --> page_t --> ... (free pages)
+| thread_free[type]          |-------->block --> block --> ... (freed by other threads)
+| span_partial[type]         |-------->span_t (has uninitialized pages)
+| span_used[type]            |-------->span_t --> span_t --> ...
++----------------------------+
+
++-span_t (256MiB aligned)-+    +-page_t------------+         +-block-+   +-block-+
+| page_t (page 0)         |    | size_class        |    +--->| next  |-->| next  |-->NULL
+| heap                    |    | block_size        |    |    +-------+   +-------+
+| page_address_mask       |    | block_count       |    |
+| page_initialized        |    | block_initialized |    |    +-block-+   +-block-+
+| page_count              |    | block_used        |    | +->| next  |-->| next  |-->NULL
+| page_size               |    | local_free_count  |    | |  +-------+   +-------+
+| next                    |    | local_free        |----+ |
++-------------------------+    | heap, next, prev  |      |
+| page 1                  |    | thread_free       |------+ (block index | count << 32)
+| ...                     |    +-------------------+
++-------------------------+    | blocks            |
+                               +-------------------+
+
+* The heap is resolved from `global_thread_heap` (v2) or `_memory_thread_heap` (v1) if symbols are available.
+* Without symbols, the TLS near the thread pointer is scanned for a heap_t owned by the thread.
+* `--heap` can be used when the scan rejects a corrupted heap_t.
+* Heaps of exited threads are not reachable from any thread and are not displayed.
+* v1: allocation pops `size_class[cl].free_list`, then takes the free list of the first partial span.
+* v1: `free_list_deferred` holds blocks freed by other threads, and `list_size` is its length.
+* v2: allocation pops `local_free[cl]`, then takes `local_free` of the first available page.
+* v2: blocks freed by other threads go to `thread_free` of the page, or of the heap if the page is full.
+* Supported versions are v1.4.1-v1.4.5 and v2.0.0-v2.0.1 with the default build configuration.
+```
+
 ## scalloc-heap-dump
 
 scalloc heap free-list viewer.
@@ -8287,6 +8375,71 @@ Simplified scalloc structure:
 * Pointers must fit in 48 bits (with bit 47 sign-extended on 64-bit targets).
 * Upstream scalloc targets x86-64; other architectures require a compatible allocator port.
 * Layouts use debug types when available, otherwise the upstream field order and target pointer size.
+```
+
+## sfmalloc-heap-dump
+
+SFMalloc heap free-list viewer (x64 only).
+
+
+### Syntax
+
+```text
+usage: sfmalloc-heap-dump [-h] [-hh] [--tlh TLH] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --tlh TLH           use specific address for l_tlh.
+  -a, --all           dump l_tlh of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified SFMalloc structure:
+
++-tlh_t(l_tlh)-------------+         +-block-+   +-block-+
+| blk_list[cl]             |    +--->| next  |-->| next  |-->NULL
+|   free_blk_list          |----+    +-------+   +-------+
+|   ptr_to_unused          |-------->[unused blocks]
+|   cnt_free, cnt_unused   |
+|   pbh_list               |-------->pbh_t <-> pbh_t <-> ...
+| free_pb_list[pages-1]    |-------->pbh_t <-> pbh_t <-> ... (free page blocks)
+| sp_list                  |-------->sph_t <-> sph_t <-> ...
+| hazard_ptr               |
+| pb_cache.block[way].data |-------->page block --> page block --> NULL
+| thread_id                |
++--------------------------+
+
++-superpage------------------------------------------+
+| page 0     : sph_t | pbh_t[1] | ... | pbh_t[63]    |
+| page 1..63 : page blocks (pbh_t[i] covers page i~) |
++----------------------------------------------------+
+
++-sph_t--------------+       +-pbh_t--------------+        +-block-+   +-block-+
+| next, prev         |       | next, prev         |   +--->| next  |-->| next  |-->NULL
+| start_page         |       | start_page, length |   |    +-------+   +-------+
+| omark.owner_id     |       | index, sizeclass   |   |
+| remote_pb_list     |--+    | status             |   |    +-block-+   +-block-+
++--------------------+  |    | free_list          |---+ +->| next  |-->| next  |-->NULL
+                        |    | unallocated        |     |  +-------+   +-------+
+                        |    | remote_list.head   |-----+ (block index)
+                        |    +--------------------+
+                        |
+                        +--->page block --> page block --> NULL
+
+* `l_tlh` is resolved from symbols; without them, the static TLS below the thread pointer is scanned.
+* `--tlh` can be used when the scan rejects a corrupted `l_tlh`.
+* Superpages of exited threads are not reachable from any `l_tlh` and are not displayed.
+* Allocation pops `free_blk_list` first, then advances `ptr_to_unused`, then refills from `pbh_list`.
+* `remote_list` holds blocks freed by other threads; its head is a block index in the page block.
+* `free_pb_list[i]` holds free page blocks of i+1 pages.
+* `pb_cache` keeps up to two freed page blocks for each page count (larger than 0x8000 bytes).
+* Page blocks freed by other threads are linked to `remote_pb_list` of the owner's superpage.
+* Offsets follow the upstream x86_64 build with the default sf_malloc_ctrl.h.
 ```
 
 ## snmalloc-heap-dump
@@ -8517,6 +8670,57 @@ Simplified TLSF structure:
 * Allocated chunks are not linked from `matrix[][]`, so this command dumps free chunks only.
 * `lock` (v2.3~) and `used_size`/`max_size` (v2.4.2~) are build options. v2.3.x always has `used_size` only.
 * `area_head` exists since v2.4. v2.2.x is 32-bit only and aligns chunks to 4 bytes.
+```
+
+## zig-heap-dump
+
+Zig GeneralPurposeAllocator/DebugAllocator heap dumper.
+
+
+### Syntax
+
+```text
+usage: zig-heap-dump [-h] [-hh] [--allocator ALLOCATOR] [-b BUCKET] [-i SIZE_CLASS] [-H] [-d] [-n] [-v]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --allocator ALLOCATOR
+                        the allocator object, pointer, or address (GDB expression).
+  -b, --bucket BUCKET   dump only the specified bucket address (repeatable).
+  -i, --size-class SIZE_CLASS
+                        dump only the specified size class index.
+  -H, --force-heuristic
+                        find allocators without debug symbols.
+  -d, --dump            with per-object state and hexdump.
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         display object states, empty size classes, and retained entries.
+```
+
+### Notes
+
+```text
+Simplified Zig heap structure:
+
++-allocator-----------+      +-BucketHeader--+
+| buckets[size_class] |----->| links / page  |
+| large_allocations   |--+   | counts        |
++---------------------+  |   +---------------+
+                         |   | used bits     |
+                         |   +---------------+
+                         v
+                   +-HashMap------+
+                   | bytes.ptr    |----> large object
+                   | bytes.len    |
+                   +--------------+
+
+* Allocators are found from debug types, or by validating vtables, buckets, bitmaps, and allocation tables.
+* --allocator overrides detection with a concrete allocator object, pointer, or address (not mem.Allocator).
+* 0.11 uses circular lists, 0.12-0.13 use treaps, and 0.14 or later uses linked buckets.
+* Freed slots are recorded in the bitmap, not in a free list. Slots never allocated are omitted.
+* Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.
+* Fully freed, unlinked buckets in 0.14 or later cannot be enumerated, even with retain_metadata.
+* ArenaAllocator, FixedBufferAllocator, page_allocator, and smp_allocator are unsupported.
 ```
 
 # 06-a. Qemu-system/KGDB Cooperation - Memory Map
