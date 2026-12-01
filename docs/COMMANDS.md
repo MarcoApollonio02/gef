@@ -2201,14 +2201,15 @@ angr -f 0x400607 -a 0x400613 -s $rdi 30 -t ? -s $rdx 20 -t Az  # sym0:[0x00-0xff
 ### Notes
 
 ```text
-If there is a stack canary check, angr may fail to find the solution.
-This occurs when execution begins inside a function but terminates outside of it.
+If the symbolic memory overwrites the stack canary, angr may fail to find the solution.
+(The TLS of the process is given to angr, so the canary stored before the start matches.)
 To avoid it, you need to replace these instructions (e.g., `sub rdx, fs:28h; jnz loc_XXX`) with `nop`s.
 Please patch memory or make other appropriate modifications before running the `angr` command.
 
 The -H option is designed to handle this issue automatically.
 But it assumes that there is a `ret` after `call __stack_chk_fail@plt`.
 Note that it will fail if there is a `ret` before `call __stack_chk_fail@plt`.
+It also fails on i386 PIE, which calls it from `__stack_chk_fail_local` without a `ret` after it.
 ```
 
 ## future-calls
@@ -2220,18 +2221,19 @@ Display future function calls from the current function.
 ### Syntax
 
 ```text
-usage: future-calls [-h] [-d DEPTH] [-b NB_INSN] [-N NB_NODE] [-n] [--debug] [ADDRESS]
+usage: future-calls [-h] [-d DEPTH] [-b NB_INSN] [-N NB_NODE] [-a] [-n] [--debug] [ADDRESS]
 
 positional arguments:
   ADDRESS               the address to start from. (default: current_arch.pc)
 
 options:
   -h, --help            show this help message and exit
-  -d, --depth DEPTH     maximum call depth to descend into. (default: 3)
+  -d, --depth DEPTH     maximum call depth to descend into. (default: unlimited)
   -b, --nb-insn NB_INSN
                         maximum number of instructions to emulate. (default: 2048)
   -N, --nb-node NB_NODE
                         maximum number of call tree nodes to collect. (default: 256)
+  -a, --args            show the guessed arguments (up to 6) and return values.
   -n, --no-pager        do not use the pager.
   --debug               show the faulting instruction for Unicorn errors.
 ```
@@ -2243,6 +2245,7 @@ future-calls                         # display future calls from $pc
 future-calls -d 4                    # descend into callees up to depth 4
 future-calls -b 4096                 # emulate up to 4096 instructions
 future-calls -N 1024                 # collect up to 1024 tree nodes
+future-calls -a                      # show the guessed arguments and return values
 future-calls -n                      # do not use the pager
 future-calls --debug                 # show Unicorn fault details
 ```
@@ -2253,6 +2256,13 @@ future-calls --debug                 # show Unicorn fault details
 This command is a best-effort concrete preview based on Unicorn emulation.
 Only x86, x86-64, ARM32, and ARM64 are supported.
 A loop is cut only when the registers and written memory repeat; other loops run until --nb-insn.
+The left column is the address of each call or ret instruction.
+-a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
+A call tagged [not run: ...] or [failed: ...] is skipped by restoring the registers to those before the call,
+so its return value and memory writes are lost, and the path after it is a guess.
+Only mmap, munmap and brk are emulated among syscalls; a call that issues another syscall fails at it.
+unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
+The AVX2 instructions used by the glibc string functions are emulated in gef.
 ```
 
 ## unicorn-emulate
@@ -2278,10 +2288,10 @@ options:
                         the number of instructions from `FROM_LOCATION`.
   -i, --only-insns      show only instructions (no registers, memories, etc).
   -v, --verbose         displays the register values for each executed instruction.
-  -S, --add-sse         initialization and display XMM registers (x64/x86 only).
+  -S, --add-sse         initialize and display XMM registers (x64/x86 only).
   -A, --avoid-avx-neon-opt-func
                         patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
-  -E, --emulate-mmap    [FOR DEVELOPER] used internally in gef, please don't use it.
+  -E, --emulate-mmap    emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).
   -q, --quiet           quiet execution.
 ```
 
@@ -2301,7 +2311,8 @@ Memory is mapped on demand from the inferior, so Linux kernel emulation is suppo
 Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.
 Big endian is not supported.
 unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/brk emulation)
-unicorn does not support some instructions. (e.g., xsavec, xrstor, vpbroadcastb, vldr, etc.)
+unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
+The AVX2 instructions used by the glibc string functions are emulated in gef.
 unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
 see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
 ```
@@ -2330,10 +2341,10 @@ options:
   -s, --skip-emulation, --save
                         do not run, just save the script.
   -v, --verbose         displays the register values for each executed instruction.
-  -S, --add-sse         initialization and display XMM registers (x64/x86 only).
+  -S, --add-sse         initialize and display XMM registers (x64/x86 only).
   -A, --avoid-avx-neon-opt-func
                         patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
-  -E, --emulate-mmap    [FOR DEVELOPER] used internally in gef, please don't use it.
+  -E, --emulate-mmap    emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).
   -q, --quiet           quiet execution.
 ```
 
@@ -2348,7 +2359,7 @@ unicorn-emulate-script -t 0x805678a4 -s    # from $pc to specified address with 
 ### Notes
 
 ```text
-unicorn does not support emulating syscall.
+unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/brk emulation)
 unicorn does not support some instructions. (e.g., xsavec, xrstor, vpbroadcastb, vldr, etc.)
 unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
 see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
