@@ -14,7 +14,6 @@ from gef.core.address import AddressUtil, Endian, Permission
 from gef.core.cache import Cache
 from gef.core.color import Color, err, titlify
 from gef.core.config import Config
-from gef.core.kernel import KernelSlub
 from gef.core.memory import (
     hexdump,
     is_valid_addr,
@@ -30,22 +29,15 @@ from gef.core.process import (
     ProcessMap,
     get_pagesize,
     is_arc32,
-    is_arm,
     is_cris,
     is_core_file,
     is_csky,
-    is_loongarch64,
     is_m68k,
     is_microblaze,
-    is_mips,
     is_nios2,
     is_or1k,
-    is_ppc,
     is_ppc64,
-    is_riscv,
-    is_s390x,
     is_sh4,
-    is_sparc32,
     is_x86,
     is_x86_32,
     is_x86_64,
@@ -53,44 +45,6 @@ from gef.core.process import (
 from gef.core.utils import GefUtil, align, slice_unpack
 
 
-class SlabDumpCommandMixin:
-    """The common part of the slab allocator dump commands (slub-dump, slub-tiny-dump, slab-dump and slob-dump)."""
-
-    def dump_names(self, parsed_caches, address_color=None):
-        """Append the cache list of --list/--list-no-sort to self.out. The kmem_cache address is colored by
-        `address_color` if specified."""
-        name_width = max((len(k["name"]) for k in parsed_caches[1:]), default=4)
-
-        if not self.args.quiet:
-            fmt = "{:<18s} {:<18s} {:" + str(name_width) + "s} {:20s}"
-            legend = ["Object Size", "Chunk Size", "Name", "kmem_cache"]
-            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
-
-        if self.args.list_no_sort:
-            target_caches = parsed_caches[1:]
-        else:
-            target_caches = sorted(parsed_caches[1:], key=lambda x: (x["object_size"], x["size"], x["name"]))
-
-        for kmem_cache in target_caches:
-            objsz = "{0:d} ({0:#x})".format(kmem_cache["object_size"])
-            chunksz = "{0:d} ({0:#x})".format(kmem_cache["size"])
-            chunk_name = kmem_cache["name"]
-            if address_color is None:
-                address = "{:#x}".format(kmem_cache["address"])
-            else:
-                address = Color.colorify_hex(kmem_cache["address"], address_color)
-            self.out.append("{:18s} {:18s} {:{:d}s} {:s}".format(objsz, chunksz, chunk_name, name_width, address))
-        return
-
-    # for slub-dump and slub-tiny-dump
-    @Cache.cache_this_session
-    def warmup_page2virt(self):
-        if is_x86() or is_arm() or is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
-            args = self.args # backup
-            KernelSlub.warmup_page2virt()
-            # self.args will be overwritten. this is workaround.
-            self.args = args # revert
-        return
 
 @register_command
 class ZigHeapDumpCommand(GenericCommand, BufferingOutput):

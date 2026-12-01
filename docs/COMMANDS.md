@@ -13592,7 +13592,7 @@ Resolves which buddy block an address belongs to.
 ### Syntax
 
 ```text
-usage: buddy-contains [-h] [-p] [-L] [-Q] [-M] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-q] ADDRESS
+usage: buddy-contains [-h] [-p] [-L] [-Q] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-q] ADDRESS
 
 positional arguments:
   ADDRESS               target address.
@@ -13600,11 +13600,10 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -p, --page            interpret ADDRESS as a `struct page` address instead of a virtual address.
-  -L, --skip-free-list  do not walk the free lists use struct page metadata only. pcp free pages and zone/mtype/cpu cannot be reported in this mode.
-  -Q, --skip-phys       skip virt -> phys translation.
-  -M, --use-physmap     use physmap for virt -> phys translation (x64/arm64 only).
+  -L, --skip-free-list  do not walk the free lists; use struct page metadata only. pcp free pages and zone/mtype/cpu cannot be reported in this mode.
+  -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
-                        use specify value; linux: 3, android: 4 (2023~).
+                        use the specified value; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -q, --quiet           show result only.
@@ -13626,22 +13625,24 @@ Given an address, resolves which buddy allocator block contains it.
 A free block of order N is described by its head page only, page->private holds the
 order and PG_buddy is set on the head, while the tail pages carry neither. So a page
 that was merged into a higher order block cannot be identified from its own struct
+page. -L checks the head page at the position aligned to each order instead.
 
 Two modes:
   default: walk the free lists like buddy-dump and locate the block.
-  -L     : read struct page flags only but cannot report pcp free pages.
+  -L     : read PG_buddy (page_type or _mapcount) and page->private of struct page only,
+           but cannot report pcp free pages.
 ```
 
 ## buddy-dump
 
-Dump the zone of the page allocator (buddy allocator) free-list.
+Dump the free lists of the zones of the page allocator (buddy allocator).
 
 - Alias: `zone-dump`, `pcplist`
 
 ### Syntax
 
 ```text
-usage: buddy-dump [-h] [-hh] [-z {DMA,DMA32,Normal,HighMem,Movable,Device}] [-o ORDER_FILTER] [-m MTYPE_FILTER] [-p PCP_INDEX_FILTER] [-P] [-F] [--cpu CPU] [-s] [-S] [-Q] [-M] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-c N] [-v] [-vv] [-n] [-q]
+usage: buddy-dump [-h] [-hh] [-z {DMA,DMA32,Normal,HighMem,Movable,Device}] [-o ORDER_FILTER] [-m MTYPE_FILTER] [-p PCP_INDEX_FILTER] [-P] [-F] [--cpu CPU] [-s] [-S] [-Q] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-c N] [-v] [-vv] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -13657,12 +13658,11 @@ options:
   -P, --only-pcp        dump only per-cpu pages.
   -F, --skip-pcp        skip dumping per-cpu pages (dump only free_area).
   --cpu CPU             filter by specific cpu for per-cpu pages.
-  -s, --sort            sort by page address instead of link list order of each size. overrides -c to 0.
+  -s, --sort            sort by page address instead of linked list order of each list. overrides -c to 0.
   -S, --sort-verbose    enable --sort and add used area. filtered areas are treated as used. overrides -c to 0.
-  -Q, --skip-phys       skip virt -> phys translation.
-  -M, --use-physmap     use physmap for virt -> phys translation to speed up (when KGDB mode, x64/arm64 only).
+  -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
-                        use specify value; linux: 3, android: 4 (2023~).
+                        use the specified value; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -c, --count N         max entries to read per list (default: 5, 0=unlimited). -s/-S/-v/-vv override this to 0.
@@ -13704,7 +13704,7 @@ Simplified buddy allocator structure:
   |   |  ...                               | |        |   +-lists[0]-------+ |    | flags    |
   |   |  name                              | |        |   | next           |----->| lru.next |->...
   |   |  ...                               | |        |   | prev           | |    | lru.prev |
-  |   |  free_area[MAX_ORDER]              | |        |   +-lists[1]-------+ |    | ...      |
+  |   |  free_area[NR_PAGE_ORDERS]         | |        |   +-lists[1]-------+ |    | ...      |
   |   |    +-free_area[0]----------------+ | |        |   | ...            | |    +----------+
   |   |    | free_list[MIGRATE_TYPES]    | | |        |   +----------------+ |
   |   |    |   +-free_list[0]----------+ | | |        +----------------------+
@@ -13742,7 +13742,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   -s, --sort-by-size  sort by object size.
-  -m, --merged-only   show only merged caches grouped by physical cache.
+  -m, --merged-only   show only merged caches grouped by physical cache. with names, the groups of the matched caches are shown even if not merged.
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
@@ -13770,7 +13770,7 @@ positional arguments:
 
 options:
   -h, --help     show this help message and exit
-  -v, --verbose  also list caches merged into the same physical cache.
+  -v, --verbose  check the caches merged into the same physical cache for any cache (by default, only for a well-known cache outside KGDB).
   -r, --rescan   do not use cache in underlying commands.
   -q, --quiet    suppress progress messages, show result only.
 ```
@@ -13788,8 +13788,7 @@ Unified resolver combining kvmmap/virt2page/pageinfo/slab-contains/buddy-contain
 The type candidate is inferred from the slab cache name, so `Confidence` is reported honestly:
 mergeable caches (kmalloc-*) and unaligned addresses lower it. SLUB may merge dedicated caches,
 so use -v to list the caches sharing the same physical kmem_cache via kmem-cache-alias.
-GEF's pageinfo-based page classification currently supports v4.18 and later;
-slab object resolution works on older kernels too.
+A page is classified as `pageinfo` decodes it, and a page table page is told on v4.18 and later (PG_table).
 ```
 
 ## slab-contains
@@ -13857,18 +13856,18 @@ options:
   -l, --list            list all slab cache names.
   -L, --list-no-sort    list all slab cache names without sort.
   --meta                display offset information.
-  --cpu CPU             filter by specific cpu.
+  --cpu CPU             filter array_cache by specific cpu.
   -R, --reverse-walk    reverse order walk for slab_caches->list_head.
   -s, --simple          skip displaying layout and freelist.
   --skip-partial        skip displaying slabs_partial.
   --skip-full           skip displaying slabs_full.
   --skip-free           skip displaying slabs_free.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -13878,7 +13877,7 @@ options:
 
 ```gdb
 slab-dump kmalloc-256          # dump kmalloc-256 from all cpus
-slab-dump kmalloc-256 --cpu 1  # dump kmalloc-256 from cpu 1
+slab-dump kmalloc-256 --cpu 1  # dump kmalloc-256 with only the array_cache of cpu 1
 slab-dump --list               # list slab cache names
 ```
 
@@ -13907,7 +13906,9 @@ Simplified SLAB structure:
     +------------------+  |       | slabs_partial   |------+     | freelist  |    | freelist  |
                           |       | slabs_full      |----->...   | s_mem     |-+  | s_mem     |-+
       +-------------------+       | slabs_free      |----->...   | active    | |  | active    | |
-      |                           +-----------------+            +-----------+ |  +-----------+ |
+      |                           | shared          |-----+      +-----------+ |  +-----------+ |
+      |                           | alien (NUMA)    |--+  +->array_cache       |                |
+      |                           +-----------------+  +---->alien_cache[]     |                |
       v                                                                        |                |
     +-array_cache--------+                                         +-----------+    +-----------+
     | avail              |                                         |                |
@@ -13923,6 +13924,7 @@ Simplified SLAB structure:
 * `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.
   The structure name used for SLAB has been changed to `struct slab`.
 * Chunks in array_cache are marked as in-use, even though they are actually reusable.
+  It includes the shared array_cache and the alien array_caches (for the other nodes) of each node.
 * SLAB was removed in kernel 6.8.
 ```
 
@@ -13959,8 +13961,8 @@ options:
 ### Examples
 
 ```gdb
-slob-dump kmalloc-256  # dump kmalloc-256 kmem_cache and all freelists
-slob-dump --list       # list slob cache names
+slob-dump -v task_struct  # dump task_struct kmem_cache and all freelists
+slob-dump --list          # list slob cache names
 ```
 
 ### Notes
@@ -13986,9 +13988,9 @@ Simplified SLOB structure:
    +------------------+                      +-------------+
    small : size < 0x100                      |
    medium: 0x100 <= size < 0x400             |   +-chunk-----+   +-chunk-----+
-   large : 0x400 <= size < 0x1000            +-->| units     |-->| -offset   |-->...
+   large : 0x400 <= size < PAGE_SIZE         +-->| units     |-->| -offset   |-->...
 * size is only judged when first inserted,       | offset    |   +-----------+
-  so divided remainder is stay on.               +-----------+   (when units=1, stored negative offset)
+  so the divided remainder stays on that list.   +-----------+   (when units=1, stored negative offset)
 
 * `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.
   The structure name used for SLOB has been changed to `struct slab`.
@@ -14026,12 +14028,12 @@ options:
   --only-partial        kernel < 7.0: dump only partial pages. kernel >= 7.0: ignored.
   --only-node           kernel < 7.0: dump only node pages. kernel >= 7.0: ignored.
   --skip-sheaf          skip dumping cpu_sheaves / slab_sheaf path (6.18+).
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --slub-debug-y        assumes `CONFIG_SLUB_DEBUG=y` and dumps kmem_cache_node->full slabs.
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
@@ -14100,7 +14102,7 @@ Simplified SLUB structure:
   |  | | page/slab      |---->+-page/slab(active)--+         +-chunk---+  +-chunk---+
   |  | | partial        |--+  | freelist           |----+    | ^       |  | ^       |
   |  | +----------------+  |  |                    |    |    | |offset |  | |offset |
-  |  |                     |  +------------------ -+    |    | v       |  | v       |
+  |  |                     |  +--------------------+    |    | v       |  | v       |
   |  |                     |                            +--->| next    |->| next    |->NULL
   |  |                     |                                 +---------+  +---------+
   |  |                     |
@@ -14143,11 +14145,12 @@ Simplified SLUB structure:
 * If all chunks in certain page (or slab) are in use, they will not be displayed by this command.
   This is because they cannot be reached by parsing from `slab_caches`.
   So use `slab-contains` (if you know the address) or `kvmmap` (if you want to see all slabs even if it takes time).
-* `slab_sheaf`/`barn` introduced in 6.18 is not used by default, but used by setting it when calling `kmem_cache_create`.
+* `slab_sheaf`/`barn` was introduced in 6.18. In 6.18 and 6.19, it is not used by default, but used by setting it when calling `kmem_cache_create`.
   `slab_sheaf.objects[]` is a stack that grows downwards and caches freed addresses.
-* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.
-  In kernel >= 7.0, this command dumps `cpu_sheaves` and node slabs by default.
   The top of the stack is represented by `slab_sheaf.size`.
+* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.
+  In kernel >= 7.0, `slab_sheaf`/`barn` is used by most caches,
+  and this command dumps `cpu_sheaves` and node slabs by default.
 * `--partial`, `--node`, `--only-partial`, and `--only-node` affect only kernel < 7.0.
 * To see the CONFIG_SLAB_VIRTUAL ASCII diagram, execute `slub-dump --help-for-slab-virtual`.
 ```
@@ -14173,12 +14176,12 @@ options:
   --meta                display offset information.
   -R, --reverse-walk    reverse order walk for slab_caches->list_head.
   -s, --simple          skip displaying layout and freelist.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -14264,6 +14267,7 @@ vmalloc-dump -q
 
 ```text
 Simplified vmalloc structure:
+
                                        +-vmap_area--+
                                        | va_start   |
                                        | va_end     |
