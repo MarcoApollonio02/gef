@@ -50,21 +50,7 @@ def unwrap(func):
 
 undo = []
 try:
-    # Compatibility bridge for the D2/D3 watch families delegates to canonical helpers.
     sentinel = object()
-    patch(dynamic.Kernel, "get_return_address", staticmethod(lambda: 0x1234), undo)
-    patch(dynamic.Kernel, "get_ith_parameter", staticmethod(lambda index: ("arg", index + 10)), undo)
-    patch(dynamic.KernelAllocTracer, "get_task", staticmethod(lambda: (0xAA, "task")), undo)
-    patch(dynamic.KernelAllocTracer, "virt2name_and_size", staticmethod(lambda addr: ("cache", addr)), undo)
-    patch(dynamic.KernelAllocTracer, "get_kmalloc_kfree_syms", staticmethod(lambda: sentinel), undo)
-    patch(dynamic.KernelAllocTracerOutput, "print_backtrace", staticmethod(lambda enabled: enabled), undo)
-    assert dynamic.KmallocTracerCommand.get_return_address() == 0x1234
-    assert dynamic.KmallocTracerCommand.get_ith_parameter(2) == 12
-    assert dynamic.KmallocTracerCommand.get_task() == (0xAA, "task")
-    assert dynamic.KmallocTracerCommand.virt2name_and_size(7) == ("cache", 7)
-    assert dynamic.KmallocTracerCommand.get_kmalloc_kfree_syms() is sentinel
-    assert dynamic.KmallocTracerCommand.print_backtrace(True) is True
-
     # Disabled cleanup is owner-filtered: only the disabled owned matching class is deleted.
     def fake_init(self, enabled):
         self.enabled = enabled
@@ -79,7 +65,7 @@ try:
     other = SimpleNamespace(enabled=False, deleted=False)
     other.delete = lambda: setattr(other, "deleted", True)
     patch(dynamic.GefUtil, "get_owned_breakpoints", staticmethod(lambda owner: [disabled, enabled, other]), undo)
-    dynamic.KmallocTracerCommand.clear_disabled_breakpoints("KmallocRetBreakpoint", owner=sentinel)
+    dynamic.KernelAllocTracer.clear_disabled_breakpoints("KmallocRetBreakpoint", owner=sentinel)
     assert disabled.deleted
     assert not enabled.deleted
     assert not other.deleted

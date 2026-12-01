@@ -641,37 +641,6 @@ class KmallocTracerCommand(GenericCommand):
         "This command requires CONFIG_RANDSTRUCT=n.",
     ])
 
-    # Temporary compatibility façade for the not-yet-ported kuaf-watch and
-    # kpage-watch families. Tasks 18D2/D3 move those callers to the canonical
-    # helpers directly and can remove this bridge.
-    @staticmethod
-    def get_return_address():
-        return Kernel.get_return_address()
-
-    @staticmethod
-    def get_ith_parameter(index):
-        return Kernel.get_ith_parameter(index)[1]
-
-    @staticmethod
-    def get_task():
-        return KernelAllocTracer.get_task()
-
-    @staticmethod
-    def clear_disabled_breakpoints(name, force=False, owner=None):
-        return KernelAllocTracer.clear_disabled_breakpoints(name, force=force, owner=owner)
-
-    @staticmethod
-    def virt2name_and_size(address):
-        return KernelAllocTracer.virt2name_and_size(address)
-
-    @staticmethod
-    def print_backtrace(enabled):
-        return KernelAllocTracerOutput.print_backtrace(enabled)
-
-    @staticmethod
-    def get_kmalloc_kfree_syms():
-        return KernelAllocTracer.get_kmalloc_kfree_syms()
-
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system",))
@@ -2832,24 +2801,25 @@ class KernelTraceCommand(GenericCommand):
 
 
 
-class KuafWatchAllocBreakpoint(gdb.Breakpoint):
+class KuafWatchAllocBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at an allocator entry for kuaf-watch."""
-
-    def __init__(self, loc, sym, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
-        self.watcher = watcher
-        self.enabled = False
-        return
 
     def stop(self):
         Cache.reset_gef_caches()
+        # fast return if nested break (e.g., krealloc -> __kmalloc_track_caller before v6.1)
+        task_addr, task_name = KernelAllocTracer.get_task()
+        if GefUtil.is_nested_call(self.watcher, ["KuafWatchAllocRetBreakpoint"], task_addr):
+            return False
         # Capture the caller and execution context before the function can schedule.
         try:
-            ret_addr = KmallocTracerCommand.get_return_address()
+            ret_addr = Kernel.get_return_address()
         except gdb.error:
             return False
-        KuafWatchAllocRetBreakpoint(ret_addr, self.sym, ret_addr, self.watcher)
+        # krealloc returns the old object if the new size fits in it
+        old = None
+        if self.sym in ("__krealloc", "krealloc", "krealloc_noprof", "krealloc_node_align_noprof"):
+            old = Kernel.get_ith_parameter(0)[1]
+        KuafWatchAllocRetBreakpoint(ret_addr, self.sym, ret_addr, task_addr, old, self.watcher)
         return False
 
 
@@ -2857,66 +2827,125 @@ class KuafWatchAllocBreakpoint(gdb.Breakpoint):
 class KuafWatchAllocRetBreakpoint(gdb.Breakpoint):
     """Create a breakpoint at an allocator return for kuaf-watch."""
 
-    def __init__(self, loc, sym, caller_pc, watcher):
+    def __init__(self, loc, sym, caller_pc, task_addr, old, watcher):
         super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
         self.sym = sym
         self.caller_pc = caller_pc
+        self.task_addr = task_addr
+        self.old = old
         self.watcher = watcher
-        task_addr, task_name = KmallocTracerCommand.get_task()
         self.call_context = Kernel.get_call_context(task_addr)
-        KmallocTracerCommand.clear_disabled_breakpoints("KuafWatchAllocRetBreakpoint", owner=self.watcher)
+        KernelAllocTracer.clear_disabled_breakpoints("KuafWatchAllocRetBreakpoint", owner=self.watcher)
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        task_addr, task_name = KmallocTracerCommand.get_task()
+        task_addr, task_name = KernelAllocTracer.get_task()
         if self.call_context != Kernel.get_call_context(task_addr, at_return=True):
             return False
         allocated = AddressUtil.parse_address(runtime.current_arch.return_register)
         self.enabled = False
+        if self.watcher.reset_tag(allocated) == self.watcher.reset_tag(self.old):
+            return False
         return self.watcher.handle_alloc(allocated, self.sym, self.caller_pc)
 
 
+class KuafWatchBulkAllocBreakpoint(KernelWatchBreakpoint):
+    """Create a breakpoint at kmem_cache_alloc_bulk for kuaf-watch."""
 
-class KuafWatchFreeBreakpoint(gdb.Breakpoint):
+    def stop(self):
+        Cache.reset_gef_caches()
+        task_addr, task_name = KernelAllocTracer.get_task()
+        # (struct kmem_cache *s, gfp_t flags, size_t size, void **p)
+        size = Kernel.get_ith_parameter(2)[1]
+        objects = Kernel.get_ith_parameter(3)[1]
+        if size == 0 or objects == 0:
+            return False
+        try:
+            ret_addr = Kernel.get_return_address()
+        except gdb.error:
+            return False
+        KuafWatchBulkAllocRetBreakpoint(ret_addr, self.sym, ret_addr, task_addr, size, objects, self.watcher)
+        return False
+
+
+class KuafWatchBulkAllocRetBreakpoint(gdb.Breakpoint):
+    """Create a breakpoint at kmem_cache_alloc_bulk return for kuaf-watch."""
+
+    def __init__(self, loc, sym, caller_pc, task_addr, size, objects, watcher):
+        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
+        self.sym = sym
+        self.caller_pc = caller_pc
+        self.task_addr = task_addr
+        self.size = size
+        self.objects = objects
+        self.watcher = watcher
+        self.call_context = Kernel.get_call_context(task_addr)
+        KernelAllocTracer.clear_disabled_breakpoints("KuafWatchBulkAllocRetBreakpoint", owner=self.watcher)
+        return
+
+    def stop(self):
+        Cache.reset_gef_caches()
+        task_addr, task_name = KernelAllocTracer.get_task()
+        if self.call_context != Kernel.get_call_context(task_addr, at_return=True):
+            return False
+        self.enabled = False
+        # bool (v7.2~) or the number of the objects, which is 0 on failure (the objects are freed)
+        if Kernel.version() >= "7.2":
+            ret = AddressUtil.parse_address(runtime.current_arch.return_register) & 0xff
+        else:
+            ret = AddressUtil.parse_address(runtime.current_arch.return_register) & 0xffff_ffff
+        if ret == 0:
+            return False
+        stop = False
+        ptrsize = runtime.current_arch.ptrsize
+        try:
+            # Keep remote reads bounded while still handling every object in the batch.
+            for index in range(0, self.size, 256):
+                count = min(self.size - index, 256)
+                data = read_memory(self.objects + index * ptrsize, count * ptrsize)
+                for allocated in slice_unpack(data, ptrsize):
+                    if allocated == 0:
+                        continue
+                    if self.watcher.cache_name is None and self.watcher.reset_tag(allocated) not in self.watcher.watched:
+                        continue
+                    stop |= self.watcher.handle_alloc(allocated, self.sym, self.caller_pc)
+        except (gdb.error, OverflowError, ValueError):
+            pass
+        return stop
+
+
+
+class KuafWatchFreeBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at kfree for kuaf-watch."""
 
-    def __init__(self, loc, sym, index_of_addr_arg, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
+    def __init__(self, loc, sym, index_of_addr_arg, watcher, tag="FREE"):
+        super().__init__(loc, sym, watcher)
         self.index_of_addr_arg = index_of_addr_arg
-        self.watcher = watcher
-        self.enabled = False
+        self.tag = tag
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        to_free = KmallocTracerCommand.get_ith_parameter(self.index_of_addr_arg)
+        to_free = Kernel.get_ith_parameter(self.index_of_addr_arg)[1]
         if to_free == 0:
             return False
-        caller_pc = KmallocTracerCommand.get_return_address()
-        return self.watcher.handle_free(to_free, self.sym, caller_pc)
+        caller_pc = Kernel.get_return_address()
+        return self.watcher.handle_free(to_free, self.sym, caller_pc, self.tag)
 
 
 
-class KuafWatchBulkFreeBreakpoint(gdb.Breakpoint):
+class KuafWatchBulkFreeBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at kmem_cache_free_bulk for kuaf-watch."""
-
-    def __init__(self, loc, sym, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
-        self.watcher = watcher
-        self.enabled = False
-        return
 
     def stop(self):
         Cache.reset_gef_caches()
-        size = KmallocTracerCommand.get_ith_parameter(1)
-        objects = KmallocTracerCommand.get_ith_parameter(2)
+        size = Kernel.get_ith_parameter(1)[1]
+        objects = Kernel.get_ith_parameter(2)[1]
         if size == 0 or objects == 0:
             return False
 
-        caller_pc = KmallocTracerCommand.get_return_address()
+        caller_pc = Kernel.get_return_address()
         stop = False
         ptrsize = runtime.current_arch.ptrsize
         try:
@@ -2929,7 +2958,7 @@ class KuafWatchBulkFreeBreakpoint(gdb.Breakpoint):
                         continue
                     # In object mode avoid the comparatively expensive slab lookup for
                     # unrelated entries. Cache mode intentionally resolves every entry.
-                    if self.watcher.cache_name is None and to_free not in self.watcher.watched:
+                    if self.watcher.cache_name is None and self.watcher.reset_tag(to_free) not in self.watcher.watched:
                         continue
                     stop |= self.watcher.handle_free(to_free, self.sym, caller_pc)
         except (gdb.error, OverflowError, ValueError):
@@ -2970,52 +2999,26 @@ class KuafWatchCommand(GenericCommand):
     ]
     _note_ = "\n".join(_note_)
 
-    def resolve_offsets(self):
-        self.offset_pid = None
-        ret = gdb.execute("ktask --no-pager --meta", to_string=True)
-        r = re.search(r"offsetof\(task_struct, pid\): (0x\S+)", ret)
-        if r:
-            self.offset_pid = int(r.group(1), 16)
-        return
-
-    def get_task_info(self):
-        cpu = KernelPerCpu.get_cpu_index(gdb.selected_thread())
-        task_addr, comm = KmallocTracerCommand.get_task()
-        pid = None
-        if task_addr and self.offset_pid is not None:
-            pid = read_int32_from_memory(task_addr + self.offset_pid)
-        return task_addr, comm, pid, cpu
+    @staticmethod
+    def reset_tag(addr):
+        # the tag of ARM64 KASAN (SW_TAGS, HW_TAGS) in bits 56-63 changes on each allocation, as kasan_reset_tag()
+        if is_arm64() and addr:
+            return addr | (0xff << 56)
+        return addr
 
     def lookup_cache(self, addr):
-        ret = KmallocTracerCommand.virt2name_and_size(addr)
+        ret = KernelAllocTracer.virt2name_and_size(addr)
         if ret:
             return ret[0]
         return None
 
-    def resolve_object(self, addr):
-        """Resolve (object_base, cache_name, object_size, state) for a slab address, or None."""
-        out = Color.remove_color(gdb.execute("slab-contains {:#x}".format(addr), to_string=True))
-        m = re.search(r"^name: (\S+)\s+object_size: (\S+)", out, re.M)
-        if not m:
-            return None
-        name, object_size = m.group(1), int(m.group(2), 0)
-        m = re.search(r"^object_base: (0x\S+)", out, re.M)
-        if not m:
-            return None
-        base = int(m.group(1), 16)
-        m = re.search(r"^status: (freed|in-use)", out, re.M)
-        state = None
-        if m:
-            if m.group(1) == "freed":
-                state = "freed"
-            else:
-                state = "allocated"
-        return base, name, object_size, state
-
     def emit_event(self, tag, addr, cache, caller_pc, api):
-        _task_addr, _comm, pid, cpu = self.get_task_info()
-        caller = Symbol.format(caller_pc, bracket="", missing="?" if caller_pc is None else "{:#x}".format(caller_pc))
-        if tag == "FREE":
+        _task_addr, _comm, pid, cpu = KernelAllocTracer.get_task_info(self.offset_pid)
+        if caller_pc is None:
+            caller = Symbol.format(caller_pc, bracket="", missing="?")
+        else:
+            caller = Symbol.format(caller_pc, bracket="", missing="{:#x}".format(caller_pc))
+        if tag in ("FREE", "RCU"):
             theme = "theme.heap_chunk_address_freed"
         else:
             theme = "theme.heap_chunk_address_used"
@@ -3026,14 +3029,17 @@ class KuafWatchCommand(GenericCommand):
             pid_s = "?"
         else:
             pid_s = "{:d}".format(pid)
-        gef_print("        caller={:s}  pid={:s} cpu={:s}  api={:s}".format(
-            caller, pid_s, "?" if cpu is None else str(cpu), api,
-        ))
+        if cpu is not None:
+            cpu_s = str(cpu)
+        else:
+            cpu_s = "?"
+        gef_print("        caller={:s}  pid={:s} cpu={:s}  api={:s}".format(caller, pid_s, cpu_s, api))
         if self.backtrace:
-            KmallocTracerCommand.print_backtrace(True)
+            KernelAllocTracerOutput.print_backtrace(True)
         return
 
     def handle_alloc(self, allocated, sym, caller_pc):
+        allocated = self.reset_tag(allocated)
         if self.cache_name is None:
             if allocated not in self.watched:
                 return False
@@ -3044,10 +3050,14 @@ class KuafWatchCommand(GenericCommand):
                 return False
         reuse = allocated in self.freed_slots
         self.freed_slots.discard(allocated)
-        self.emit_event("ALLOC", allocated, cache, caller_pc, sym)
+        if reuse:
+            self.emit_event("REUSE", allocated, cache, caller_pc, sym)
+        else:
+            self.emit_event("ALLOC", allocated, cache, caller_pc, sym)
         return self.stop_on_reuse and reuse
 
-    def handle_free(self, to_free, sym, caller_pc):
+    def handle_free(self, to_free, sym, caller_pc, tag="FREE"):
+        to_free = self.reset_tag(to_free)
         if self.cache_name is None:
             if to_free not in self.watched:
                 return False
@@ -3057,18 +3067,24 @@ class KuafWatchCommand(GenericCommand):
             if cache != self.cache_name:
                 return False
         self.freed_slots.add(to_free)
-        self.emit_event("FREE", to_free, cache, caller_pc, sym)
+        self.emit_event(tag, to_free, cache, caller_pc, sym)
         return False
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system",))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel
     @only_if_kvm_disabled
     def do_invoke(self, args):
         if args.cache is None and not args.address:
             err("Specify an ADDRESS or --cache CACHE")
+            return
+        if args.cache is not None and args.address:
+            err("Specify either ADDRESS or --cache CACHE")
             return
 
         kversion = Kernel.version()
@@ -3085,7 +3101,7 @@ class KuafWatchCommand(GenericCommand):
             return
 
         info("Wait for memory scan")
-        self.resolve_offsets()
+        self.offset_pid = KernelAllocTracer.get_offset_pid()
         self.stop_on_reuse = args.stop_on_reuse
         self.backtrace = args.backtrace
         self.watched = {}
@@ -3093,11 +3109,24 @@ class KuafWatchCommand(GenericCommand):
 
         if args.cache is not None:
             self.cache_name = args.cache
+            _, kmem_caches = Kernel.get_slab_caches([args.cache])
+            # a merged cache shares the kmem_cache (and its name) with another one (e.g., cred_jar of SLUB)
+            if kmem_caches is not None and not kmem_caches:
+                groups = Kernel.kmem_cache_alias().get_alias_groups()
+                # the aliases are unknown, e.g., SLAB, or SLUB before v3.14
+                if groups is None:
+                    err("The cache `{:s}` was not found (or merged into another one)".format(args.cache))
+                    return
+                if args.cache not in groups or not groups[args.cache]["slab_cache_name"]:
+                    err("The cache `{:s}` was not found".format(args.cache))
+                    return
+                self.cache_name = groups[args.cache]["slab_cache_name"]
+                info("{:s} is merged into {:s}".format(args.cache, self.cache_name))
             info("Watching cache: {:s}".format(Color.colorify(self.cache_name, Config.get("theme.heap_chunk_label"))))
         else:
             self.cache_name = None
             for address in args.address:
-                resolved = self.resolve_object(address)
+                resolved = KernelAllocTracer.resolve_slab_object(self.reset_tag(address))
                 if resolved is None:
                     err("{:#x} is not a slab object".format(address))
                     continue
@@ -3120,20 +3149,36 @@ class KuafWatchCommand(GenericCommand):
 
         try:
             # set breakpoints (reuse kmalloc-tracer's allocator symbol tables)
-            kmalloc_syms, kfree_syms = KmallocTracerCommand.get_kmalloc_kfree_syms()
+            kmalloc_syms, kfree_syms = KernelAllocTracer.get_kmalloc_kfree_syms()
             # Dedicated caches (task_struct, cred, filp, ...) - the usual UAF targets - are
             # released with kmem_cache_free, not kfree, so track it as well (ptr is arg 1).
             kfree_syms = kfree_syms + [["kmem_cache_free", 1]]
+            # v6.18~: kfree_rcu() of a cache with sheaves puts the object into a sheaf, and it goes back to the cache
+            # without kfree or kmem_cache_free (the other objects are freed by kmem_cache_free_bulk later).
+            # The objects are also allocated from a prefilled sheaf.
+            if kversion >= "6.18":
+                kfree_syms = kfree_syms + [["kvfree_call_rcu", 1]]
+                kmalloc_syms = kmalloc_syms + [["kmem_cache_alloc_from_sheaf_noprof", -1]]
             breakpoints = []
             for sym, _index_of_size_arg in kmalloc_syms:
                 func_addr = Ksym.get_addr(sym)
                 if func_addr:
                     gef_print(sym + ": ", end="")
                     breakpoints.append(KuafWatchAllocBreakpoint(func_addr, sym, self))
-            for sym, index_of_addr_arg in kfree_syms:
+            for sym in ("kmem_cache_alloc_bulk", "kmem_cache_alloc_bulk_noprof"):
                 func_addr = Ksym.get_addr(sym)
                 if func_addr:
                     gef_print(sym + ": ", end="")
+                    breakpoints.append(KuafWatchBulkAllocBreakpoint(func_addr, sym, self))
+            for sym, index_of_addr_arg in kfree_syms:
+                func_addr = Ksym.get_addr(sym)
+                if not func_addr:
+                    continue
+                gef_print(sym + ": ", end="")
+                # RCU requests leave the object accessible until the grace period ends.
+                if sym in ("kvfree_call_rcu", "kfree_call_rcu_nolock"):
+                    breakpoints.append(KuafWatchFreeBreakpoint(func_addr, sym, index_of_addr_arg, self, tag="RCU"))
+                else:
                     breakpoints.append(KuafWatchFreeBreakpoint(func_addr, sym, index_of_addr_arg, self))
             bulk_free_sym = "kmem_cache_free_bulk"
             func_addr = Ksym.get_addr(bulk_free_sym)
