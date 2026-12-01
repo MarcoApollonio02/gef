@@ -68,8 +68,8 @@ GEF_VENV_PYTHON_VERSION="$("${GEF_VENV_PATH}/bin/python" -c 'import sys; print("
 [ "${GEF_VENV_PYTHON_VERSION}" = "${GDB_PYTHON_VERSION}" ] || fail "${GEF_VENV_PATH} uses Python ${GEF_VENV_PYTHON_VERSION}, but GDB uses Python ${GDB_PYTHON_VERSION}. Recreate the environment."
 
 echo "[+] pip3"
-uv pip install "filebytes @ git+https://github.com/sashs/filebytes.git" # for Ubuntu 26.04
-uv pip install setuptools crccheck unicorn capstone ropper keystone-engine tqdm magika codext angr pillow pyzbar cffi gmpy2
+uv pip install --python "${GEF_VENV_PATH}" "filebytes @ git+https://github.com/sashs/filebytes.git" # for Ubuntu 26.04
+uv pip install --python "${GEF_VENV_PATH}" setuptools crccheck unicorn capstone ropper keystone-engine tqdm magika codext angr pillow pyzbar cffi gmpy2
 
 # The GEF installer installs `seccomp-tools` if neither `ceccomp` nor `seccomp-tools` is found.
 # I recomend `ceccomp`, but its build is not simple. Install it manually if needed.

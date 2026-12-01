@@ -17,6 +17,11 @@ def _archive(path):
             tar.addfile(info, io.BytesIO(data))
 
 
+def _executable(path, body):
+    path.write_text("#!/bin/sh\n" + body)
+    path.chmod(0o755)
+
+
 def test_minimal_installer_supports_opt_in_paths_and_modular_archive(tmp_path):
     archive = tmp_path / "source.tar.gz"
     _archive(archive)
@@ -56,3 +61,50 @@ def test_minimal_installer_rejects_relative_install_directory(tmp_path):
     )
     assert result.returncode != 0
     assert "must be an absolute path" in result.stdout
+
+
+def test_uv_installer_targets_custom_named_environment_for_every_install(tmp_path):
+    archive = tmp_path / "source.tar.gz"
+    _archive(archive)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    uv_log = tmp_path / "uv.log"
+    _executable(bindir / "id", "echo 0\n")
+    _executable(bindir / "apt-get", "exit 0\n")
+    _executable(bindir / "gem", "exit 0\n")
+    _executable(bindir / "uname", "echo aarch64\n")
+    _executable(bindir / "gdb-multiarch", "echo 3.11\n")
+    _executable(
+        bindir / "wget",
+        'eval "out=\\${$#}"\ncp "$GEF_TEST_ARCHIVE" "$out"\n',
+    )
+    _executable(
+        bindir / "uv",
+        'echo "$*" >> "$GEF_TEST_UV_LOG"\n'
+        'if [ "$1" = venv ]; then\n'
+        '  eval "venv=\\${$#}"\n'
+        '  mkdir -p "$venv/bin"\n'
+        '  printf \'#!/bin/sh\\necho 3.11\\n\' > "$venv/bin/python"\n'
+        '  chmod +x "$venv/bin/python"\n'
+        'fi\n',
+    )
+    install = tmp_path / "custom-install"
+    env = os.environ.copy()
+    env.update({
+        "PATH": str(bindir) + os.pathsep + env["PATH"],
+        "GEF_TEST_ARCHIVE": str(archive),
+        "GEF_TEST_UV_LOG": str(uv_log),
+        "GEF_INSTALL_DIR": str(install),
+        "GEF_GDBINIT_PATH": str(tmp_path / "gdbinit"),
+    })
+
+    result = subprocess.run(
+        ["sh", "install-uv.sh"], env=env, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+
+    assert result.returncode == 0, result.stdout
+    installs = [line for line in uv_log.read_text().splitlines() if line.startswith("pip install")]
+    assert len(installs) == 2
+    expected = "--python {:s}".format(str(install / ".venv-gef"))
+    assert all(expected in invocation for invocation in installs)
