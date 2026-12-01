@@ -15303,7 +15303,7 @@ options:
 ### Examples
 
 ```gdb
-optee-bget-dump 0x2a408
+optee-bget-dump -m 0x2a408
 ```
 
 ### Notes
@@ -15478,13 +15478,13 @@ options:
 
 ```text
 Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` currently linked to it.
-- A context is added to this list the first time its TA is successfully loaded.
-  (that is: after `ldelf` has relocated the ELF and handed the entry point back to the OP-TEE core)
-- A TA that has never been loaded will therefore not appear here.
-- For normal user TAs the entry is removed automatically when the last session is closed and the context is freed,
-  so terminated TAs usually vanish from the list.
-- `TA_FLAG_SINGLE_INSTANCE`, `TA_FLAG_INSTANCE_KEEP_ALIVE`, early-TAs and pseudo-TAs stay linked once they
-  have been created because the core keeps them resident.
+- A context is added to this list when its TA starts to be loaded, before `ldelf` runs,
+  and it is removed if the load fails. A TA still being loaded by `ldelf` has no flags (`none`) yet.
+- A TA that has never been opened will therefore not appear here.
+- The entry is removed when the last session is closed and the context is freed,
+  so terminated TAs usually vanish from the list. Early TAs follow the same rule.
+- Only a TA with both `TA_FLAG_SINGLE_INSTANCE` and `TA_FLAG_INSTANCE_KEEP_ALIVE` (e.g., most pseudo-TAs)
+  stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.
 - ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),
   not a cumulative load count.
 ```
