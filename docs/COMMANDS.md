@@ -77,7 +77,7 @@ options:
 ### Notes
 
 ```text
-If "on" or "off" is specified, that operation takes precedence.
+Use "on" or "off" alone; they cannot be combined with pane names.
 `context XXX YYY` invokes the `context-XXX` command and then the `context-YYY` command, in that order.
 There are various configuration options that modify the behavior of context. You can list them with gef config context.
 ```
@@ -116,7 +116,7 @@ options:
 
 ## context-extra
 
-Context internal command to display extra information or execute command.
+Context internal command to display extra information or execute user commands.
 
 
 ### Syntax
@@ -165,7 +165,7 @@ options:
 
 ## context-mem-watch
 
-Context internal command to display watching memory.
+Context internal command to display the watched memory.
 
 - Alias: `context-mem_watch`
 
@@ -278,10 +278,10 @@ Dereference recursively from an address and display information.
 ### Syntax
 
 ```text
-usage: dereference [-h] [-a] [-A] [-P PERM] [-z] [-Z] [-m MASK [VALUE ...]] [-M MASK [VALUE ...]] [-t IDX TAG] [-T TAG_OFFSET] [-r] [-f] [-u] [-i INTERVAL] [-d DEPTH] [-D DEPTH_NB_LINES] [-p] [-l] [-s] [-S] [-q] [-Q] [-n] [LOCATION] [NB_LINES]
+usage: dereference [-h] [-a] [-A] [-P PERM] [-z] [-Z] [-m MASK [VALUE ...]] [-M MASK [VALUE ...]] [-t IDX TAG] [-T TAG_OFFSET] [-v] [-r] [-f] [-u] [-i INTERVAL] [-d DEPTH] [-D DEPTH_NB_LINES] [-p] [-l] [-s] [-S] [-q] [-Q] [-n] [LOCATION] [NB_LINES]
 
 positional arguments:
-  LOCATION              the memory address to dump. (default: current_arch.sp)
+  LOCATION              the memory address to dump. (default: runtime.current_arch.sp)
   NB_LINES              the count of lines.
 
 options:
@@ -297,17 +297,18 @@ options:
                         display only mask non-hits.
   -t, --tag IDX TAG     display with tags.
   -T, --tag-offset TAG_OFFSET
-                        the slide offset of all tag positions.
+                        the index offset for manual tags.
+  -v, --variables       tag the addresses of arguments and local variables in the selected frame.
   -r, --reverse         display in reverse order line by line.
   -f, --frame-split     display with frame split lines (heuristics).
   -u, --uniq            display with uniq.
   -i, --interval INTERVAL
-                        the line number of the interval for showing.
-  -d, --depth DEPTH     depth of recursive. (default: 1)
+                        the interval of the lines to display.
+  -d, --depth DEPTH     depth of recursion. (default: 1)
   -D, --depth-nb-lines DEPTH_NB_LINES
-                        NB_LINES when recursive. (default: 4)
-  -p, --phys            treat LOCATION as a physical address. (qemu-system only)
-  -l, --list-head       display if LIST_HEAD or not.
+                        NB_LINES of each recursion. (default: 4)
+  -p, --phys            treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
+  -l, --list-head       tag the elements that look like list_head.
   -s, --slab-contains   display slab_cache name if available.
   -S, --slab-contains-unaligned
                         display slab_cache name (allow unaligned) if available.
@@ -322,19 +323,22 @@ options:
 dereference                         # dereference $sp 64
 dereference $sp 20                  # specify location and number of elements to display
 dereference $sp -20                 # display memory backwards
-dereference --reverse $sp 20        # display reverse order
+dereference --reverse $sp 20        # display in reverse order
 dereference --depth 2 $sp 20        # display recursively if valid aligned address
-dereference --is-addr $sp 20        # display elements which is valid address
-dereference --slab-contains $sp 20  # with slab-contains result (available under qemu-system)
+dereference --is-addr $sp 20        # display elements which are valid addresses
+dereference --slab-contains $sp 20  # with slab-contains result (available under qemu-system, vmware and kgdb)
 dereference --tag 0 next $sp 20     # with tags
+dereference -v $sp 20               # with variable tags
 ```
 
 ### Notes
 
 ```text
 Use blacklist feature if reading the address causes process crash.
-e.g., `gef config dereference.blacklist "[ [0xffffffffc9000000, 0xffffffffc9001000], ]"
+e.g., `gef config dereference.blacklist "[ [0xffffffffc9000000, 0xffffffffc9001000], ]"`
 then `gef save`.
+The memory cache reads the whole 4KB block around an address, so specify page aligned ranges,
+or use `gef config gef.disable_memory_cache True`.
 ```
 
 ## registers
@@ -349,7 +353,7 @@ Display many or all register values from current architecture.
 usage: registers [-h] [-s] [REGISTERS ...]
 
 positional arguments:
-  REGISTERS     An array of registers. (default: current_arch.all_registers)
+  REGISTERS     an array of registers. (default: current_arch.all_registers, with $fs_base/$gs_base of x86 and $cs:$ip etc. of x86_16)
 
 options:
   -h, --help    show this help message and exit
@@ -374,7 +378,7 @@ Get the syscall name and arguments based on the register values in the current s
 usage: syscall-args [-h] [SYSCALL_NUM]
 
 positional arguments:
-  SYSCALL_NUM  syscall number to search.
+  SYSCALL_NUM  syscall number or name to use instead of the syscall number register.
 
 options:
   -h, --help   show this help message and exit
@@ -6710,8 +6714,8 @@ options:
 ### Notes
 
 ```text
-[4mIn-use chunks[0m are displayed alternately in [38;2;125;125;125mdark gray[0m and [38;2;212;217;223mlight gray[0m.
-[4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
+In-use chunks are displayed alternately in dark gray and light gray.
+Freed chunks are displayed alternately in muted red and muted yellow.
 In both cases, the color is determined by whether the chunk's position from the beginning
 is odd-numbered or even-numbered.
 
