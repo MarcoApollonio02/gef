@@ -35,6 +35,7 @@ from gef.core.color import Color, err, gef_print, info, titlify, warn
 from gef.core.config import Config
 from gef.core.elf import Elf
 from gef.core.exec import ExecAsm, ExecSyscall
+from gef.core.kernel import KernelIoUring
 from gef.core.memory import (
     hexdump,
     is_valid_addr,
@@ -56,6 +57,7 @@ from gef.core.process import (
     is_32bit,
     is_64bit,
     is_alpha,
+    is_arc32,
     is_arm32,
     is_arm64,
     is_mips32,
@@ -67,11 +69,19 @@ from gef.core.process import (
     get_pagesize,
     is_alive,
     is_core_file,
+    is_container_attach,
+    is_cris,
+    is_csky,
+    is_hppa32,
+    is_m68k,
+    is_microblaze,
+    is_or1k,
     is_qemu_system,
     is_remote_debug,
     is_riscv32,
     is_riscv64,
     is_s390x,
+    is_sh4,
     is_sparc32,
     is_sparc32plus,
     is_sparc64,
@@ -80,6 +90,7 @@ from gef.core.process import (
     is_xtensa,
 )
 from gef.core.symbols import Symbol
+from gef.core.strings import String
 from gef.core.syscall import Syscall
 from gef.core.types import GlibcHeap
 from gef.core.utils import (GefUtil, align, align_to_pagesize, byteswap, get_libc_version, slice_unpack,
@@ -100,14 +111,13 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x55555556b2a0",
         "{0:s} '&object'",
         "{0:s} '(Base2 *)&object' -c 8",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Uses the Itanium C++ ABI with pointer-sized virtual function entries (Linux GCC/Clang).",
         "No debug information is required; RTTI is decoded from target memory.",
         "Stripped functions are shown by address; class names are recovered from RTTI.",
@@ -115,8 +125,7 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
         "RTTI supplies inheritance and secondary tables, including virtual base offsets.",
         "Without RTTI, only the specified subobject's table is displayed.",
         "Function enumeration stops at non-code entries or --count; the ABI stores no table length.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def read_vtable(self, address):
         vptr = read_int_from_memory(address)
@@ -132,7 +141,8 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
         vptr = read_int_from_memory(address)
         nameptr = read_int_from_memory(address + self.ptrsize)
         if nameptr:
-            name = read_cstring_from_memory(nameptr, max_length=0x1000, safe=True)
+            # GCC 10 and later accept UTF-8 identifiers
+            name = read_cstring_from_memory(nameptr, max_length=0x1000, safe=True, allow_non_ascii=True)
         else:
             name = None
         if not vptr or not name or name.endswith("[...]"):
@@ -160,7 +170,9 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
 
         if self.cppfilt:
             try:
-                result = GefUtil.gef_execute_external([self.cppfilt, "_ZTS" + name.lstrip("*")]).strip()
+                result = GefUtil.gef_execute_external([self.cppfilt, "_ZTS" + name.lstrip("*")])
+                # gef_execute_external decodes byte by byte, but c++filt keeps the UTF-8 identifiers
+                result = String.str2bytes(result).decode("utf-8", "backslashreplace").strip()
                 if result.startswith("typeinfo name for "):
                     name = result[len("typeinfo name for "):]
             except (OSError, subprocess.CalledProcessError):
@@ -202,12 +214,19 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
             flags.append("diamond")
         details = ", ".join(filter(None, (attributes, ", ".join(flags))))
         if depth:
-            tree = prefix + ("\u2514\u2500\u2500 " if last else "\u251c\u2500\u2500 ")
+            if last:
+                tree = prefix + "└── "
+            else:
+                tree = prefix + "├── "
         else:
             tree = ""
+        mapped_address = ProcessMap.lookup(address)
+        if details:
+            detail_text = " [" + details + "]"
+        else:
+            detail_text = ""
         self.out.append("  {!s} {:s}{:s} (offset {:+d}){:s}".format(
-            ProcessMap.lookup(address), tree, record["name"], address - root["top"],
-            " [" + details + "]" if details else "",
+            mapped_address, tree, record["name"], address - root["top"], detail_text,
         ))
         key = (rtti, address)
         if key in seen:
@@ -225,7 +244,7 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
             if last:
                 prefix += "    "
             else:
-                prefix += "\u2502   "
+                prefix += "│   "
         for i, (base, offset, flags) in enumerate(record["bases"]):
             if flags & 2:
                 attributes = "public"
@@ -244,8 +263,9 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
                 base_address = address + displacement
             else:
                 base_address = address + offset
-            self.dump_inheritance(base, base_address, root, tables, seen, depth + 1, attributes,
-                                  prefix, i == len(record["bases"]) - 1)
+            self.dump_inheritance(
+                base, base_address, root, tables, seen, depth + 1, attributes, prefix, i == len(record["bases"]) - 1
+            )
         return
 
     def is_function(self, address):
@@ -253,22 +273,44 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
             return False
         if is_arm32():
             address &= ~1
+        if is_hppa32() and address < get_pagesize():
+            return False # the gateway page mapped at address 0 has no virtual function
+        for zone in ProcessMap.get_info_files():
+            # .rodata may be in the executable segment with .text (e.g., ppc32, m68k and sh4 static binaries)
+            if zone.zone_start <= address < zone.zone_end and zone.name.startswith(".rodata"):
+                return False
+        if self.code_ranges is not None:
+            return any(start <= address < end for start, end in self.code_ranges)
         return ProcessMap.lookup(address).is_in_text_segment()
 
     def dump_functions(self, table, count):
         table_symbol = Symbol.lookup_gdb(table["vptr"])
+        # gdb may name another symbol at the same address, e.g. the TLS section start in a static MIPS binary.
+        # The SH4 one is like `ZTV7Derived`, since gdb strips its leading underscore.
+        if table_symbol and not table_symbol[0].startswith(("vtable for ", "_ZTV", "ZTV")):
+            table_symbol = None
         for i in range(count):
             slot = table["vptr"] + i * self.ptrsize
-            slot_symbol = Symbol.lookup_gdb(slot)
-            if table_symbol and slot_symbol and slot_symbol[0] != table_symbol[0]:
-                break
+            if table_symbol:
+                slot_symbol = Symbol.lookup_gdb(slot)
+                if slot_symbol is None: # past the end of the symbol of the table
+                    break
+                if slot_symbol[0] != table_symbol[0]:
+                    break
             function = read_int_from_memory(slot, safe=True)
             if function is None:
                 self.warn_add_out("Unreadable vtable entry at {:#x}".format(slot))
                 break
             if function == 0:
                 next_entry = read_int_from_memory(slot + self.ptrsize, safe=True)
-                if next_entry and not self.is_function(next_entry):
+                # vcall offsets of a secondary table, or the offset-to-top 0 and RTTI 0 of the next table
+                if next_entry == 0:
+                    break
+                if next_entry is not None:
+                    # the offset-to-top after a vcall offset 0, or RTTI after the offset-to-top 0 of the next table
+                    if not self.is_function(next_entry):
+                        break
+                    # RTTI may be in an executable segment (e.g., .rodata of a static ppc32 binary without sections)
                     try:
                         self.read_typeinfo(next_entry)
                     except (gdb.error, ValueError, OverflowError):
@@ -287,7 +329,7 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @require_arch_set
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "MIPS32", "MIPS64", "MIPSN32", "RISCV32", "RISCV64"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.count <= 0:
             err("--count must be positive")
@@ -296,8 +338,11 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
         self.ptrsize = AddressUtil.get_memory_alignment()
         self.typeinfos = {}
         self.out = []
+        self.code_ranges = None
+        if is_core_file():
+            self.code_ranges = ProcessMap.get_core_code_ranges()
         try:
-            self.cppfilt = GefUtil.which(Config.get_gef_setting("gef.cppfilt_command"))
+            self.cppfilt = GefUtil.which(Config.get("gef.cppfilt_command"))
         except FileNotFoundError:
             self.cppfilt = None
 
@@ -331,12 +376,15 @@ class CppVtableCommand(GenericCommand, BufferingOutput):
 
         for address, entry in tables.items():
             self.out.append("")
-            self.out.append("{:10s} {!s} (offset {:+d})".format("Subobject:", ProcessMap.lookup(address), address - table["top"]))
+            self.out.append(
+                "{:10s} {!s} (offset {:+d})".format("Subobject:", ProcessMap.lookup(address), address - table["top"])
+            )
             self.out.append("{:10s} {:s}".format("vptr:", Symbol.format(entry["vptr"], show_address=True)))
             self.out.append("{:10s} {:s}".format("RTTI:", Symbol.format(entry["rtti"], show_address=True)))
             self.out.append("offset-to-top: {:d}".format(entry["offset_to_top"]))
             self.dump_functions(entry, args.count)
 
+        self.warn_add_out("Function entries are inferred; adjacent table data may appear as functions")
         self.print_output(check_terminal_size=True)
         return
 
@@ -358,13 +406,12 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                                      # dump mmapped rings and search IORING_SETUP_NO_MMAP rings",
         "{0:s} -r 0x7ffff7fb2000 -s 0x7ffff7fb1000  # dump IORING_SETUP_NO_MMAP rings at the specified address",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "The layout of the rings is recognized from their metadata, not from the kernel version.",
         "  Linux v5.1-v5.3: IORING_OFF_SQ_RING and IORING_OFF_CQ_RING map struct io_sq_ring and struct io_cq_ring.",
         "  Linux v5.4-    : both offsets map the same struct io_rings (IORING_FEAT_SINGLE_MMAP).",
@@ -372,8 +419,7 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         "Then, on x86/ARM/AArch64, they are copied to a temporary mapping in the inferior if the mapping is readable.",
         "The rings set up with IORING_SETUP_NO_MMAP (Linux v6.5-) are in user memory, not in an io_uring mapping.",
         "They are searched in writable memory. Their SQEs are guessed from the liburing layout, or specify --sqes.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     IORING_OFF_SQ_RING = 0x0000_0000
     IORING_OFF_CQ_RING = 0x0800_0000
@@ -407,7 +453,10 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         # ptrace cannot read VM_PFNMAP, so copy them in the inferior.
         # Never do it for an unreadable mapping; the inferior would receive SIGSEGV.
         if pending and self.get_copy_codes(pending) and not is_core_file():
-            data = self.read_by_inferior(pending)
+            try:
+                data = self.read_by_inferior(pending)
+            except gdb.error:
+                data = None # e.g., the code cannot be written at an unreadable pc
             if data is not None:
                 pos = 0
                 for entry in pending:
@@ -430,13 +479,21 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
             return codes
 
         def arm32_mov_imm(rd, value, thumb):
-            # movw rd, #imm16; movt rd, #imm16
+            # ARMv6 and older have neither movw/movt nor Thumb-2, so build the value byte by byte
             codes = []
-            for arm_base, thumb_base, imm in [(0xe300_0000, 0xf240, value & 0xffff), (0xe340_0000, 0xf2c0, value >> 16)]:
-                if thumb:
-                    codes.append(struct.pack("<HH", thumb_base | (imm >> 11 & 1) << 10 | imm >> 12, (imm >> 8 & 7) << 12 | rd << 8 | imm & 0xff))
-                else:
-                    codes.append(struct.pack("<I", arm_base | (imm >> 12) << 16 | rd << 12 | imm & 0xfff))
+            if thumb:
+                # movs rd, #imm8; lsls rd, rd, #8; adds rd, #imm8; ...
+                codes.append(struct.pack("<H", 0x2000 | rd << 8 | value >> 24))
+                for shift in [16, 8, 0]:
+                    codes.append(struct.pack("<H", 0x0200 | rd << 3 | rd))
+                    codes.append(struct.pack("<H", 0x3000 | rd << 8 | value >> shift & 0xff))
+            else:
+                # mov rd, #imm8; orr rd, rd, #imm8, ror #24; orr rd, rd, #imm8, ror #16; orr rd, rd, #imm8, ror #8
+                codes.append(struct.pack("<I", 0xe3a0_0000 | rd << 12 | value & 0xff))
+                for i in range(1, 4):
+                    rotate = 16 - i * 4
+                    imm = value >> i * 8 & 0xff
+                    codes.append(struct.pack("<I", 0xe380_0000 | rd << 16 | rd << 12 | rotate << 8 | imm))
             return codes
 
         if Endian.is_big_endian():
@@ -471,10 +528,10 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
                 codes += arm32_mov_imm(1, entry.page_start, thumb)
                 codes += arm32_mov_imm(2, entry.size, thumb)
                 if thumb:
-                    codes += [b"\x51\xf8\x04\x3b"] # ldr.w r3, [r1], #4
-                    codes += [b"\x40\xf8\x04\x3b"] # str.w r3, [r0], #4
+                    codes += [b"\x08\xc9"] # ldmia r1!, {r3}
+                    codes += [b"\x08\xc0"] # stmia r0!, {r3}
                     codes += [b"\x04\x3a"] # subs r2, #4
-                    codes += [b"\xf9\xd1"] # bne.n <ldr.w>
+                    codes += [b"\xfb\xd1"] # bne.n <ldmia>
                 else:
                     codes += [b"\x04\x30\x91\xe4"] # ldr r3, [r1], #4
                     codes += [b"\x04\x30\x80\xe4"] # str r3, [r0], #4
@@ -578,7 +635,10 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
     def sq_array_offset(self, layout, cqe32, cacheline):
         # rings_size() in the kernel doubles the whole struct io_rings, not only cqes[], for IORING_SETUP_CQE32
         size = align(layout["cacheline"] * 4 + 0x20, cacheline) + layout["cq_entries"] * 0x10
-        return align(size * 2 if cqe32 else size, cacheline)
+        if cqe32:
+            return align(size * 2, cacheline)
+        else:
+            return align(size, cacheline)
 
     def rings_size(self, layout):
         # the cache line size is unknown, so assume the largest one
@@ -596,15 +656,18 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
             for cacheline in self.SMP_CACHE_BYTES:
                 pos = self.sq_array_offset(layout, cqe32, cacheline)
                 if data[pos:pos + n * 4] == identity:
-                    return pos, 0x20 if cqe32 else 0x10
+                    if cqe32:
+                        return pos, 0x20
+                    else:
+                        return pos, 0x10
         return None, None
 
     def guess_sqes(self, maps, rings, layout):
         """liburing puts the SQEs just before the rings in the same memory, so validate it by the contents."""
-        from gef.commands.kernel.advanced import KernelIoUringCommand
         entry = self.find_map(maps, rings)
         if entry is None or layout["sq_tail"] == 0:
             return None, None
+        candidates = []
         for sqe_size in [0x40, 0x80]: # IORING_SETUP_SQE128
             size = align_to_pagesize(layout["sq_entries"] * sqe_size)
             addr = rings - size
@@ -614,12 +677,23 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
             if not data or not any(data):
                 continue
             sqes = [data[i:i + sqe_size] for i in range(0, layout["sq_entries"] * sqe_size, sqe_size)]
-            if all(sqe[0] < len(KernelIoUringCommand.OPCODES) and sqe[1] < 0x80 for sqe in sqes): # opcode, IOSQE_*
+            if all(sqe[0] < len(KernelIoUring.OPCODES) and sqe[1] < 0x80 for sqe in sqes): # opcode, IOSQE_*
+                candidates.append((addr, size, data))
+        if not candidates:
+            return None, None
+        if len(candidates) == 2:
+            # SQE128 also passes as 0x40 bytes from its middle once the latter half is used, since the second 0x40 bytes
+            # of an SQE are usually 0. Then its former half is in use, which is out of the SQEs of 0x40 bytes.
+            addr, size, data = candidates[1]
+            seconds = b"".join(data[i + 0x40:i + 0x80] for i in range(0, size, 0x80))
+            if any(data[:size - candidates[0][1]]) and not any(seconds):
                 return addr, size
-        return None, None
+        addr, size, _ = candidates[0]
+        return addr, size
 
     def dump(self, title, addr, data, lines=()):
         from gef.commands.memory.view import HexdumpCommand
+
         if data is None:
             self.out.append(titlify("{:s}: {:#x}".format(title, addr)))
             self.out.append(Color.redify("Failed to read memory"))
@@ -641,9 +715,10 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         lines = []
         if base in [self.IORING_OFF_SQ_RING, self.IORING_OFF_CQ_RING]:
             is_sq = base == self.IORING_OFF_SQ_RING
-            layout = None
             if data is not None and delta == 0:
                 layout = self.parse_rings(data) or self.parse_split_ring(data, is_sq)
+            else:
+                layout = None
             if layout:
                 name = layout["name"]
                 lines = layout["lines"]
@@ -656,11 +731,13 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
                 name += " (IORING_OFF_SQ_RING"
             else:
                 name += " (IORING_OFF_CQ_RING"
-            if not layout and delta == 0:
+            if not layout and delta == 0 and data is not None: # not recognized only if it is read
                 name += ", unknown layout"
-                lines = ["struct {:s} on Linux v5.1-v5.3, struct io_rings on Linux v5.4-".format(
-                    "io_sq_ring" if is_sq else "io_cq_ring",
-                )]
+                if is_sq:
+                    struct_name = "io_sq_ring"
+                else:
+                    struct_name = "io_cq_ring"
+                lines = ["struct {:s} on Linux v5.1-v5.3, struct io_rings on Linux v5.4-".format(struct_name)]
         elif base == self.IORING_OFF_SQES:
             name = "struct io_uring_sqe[] (IORING_OFF_SQES"
         elif base == self.IORING_OFF_PBUF_RING:
@@ -690,13 +767,28 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
         return None
 
     def read_user(self, maps, addr, size):
-        entry = self.find_map(maps, addr)
-        if entry:
-            size = min(size, entry.page_end - addr)
-        try:
-            return read_memory(addr, size)
-        except (gdb.error, OverflowError):
-            return None
+        data = bytearray()
+        while size:
+            entry = self.find_map(maps, addr)
+            if entry is None:
+                if data:
+                    break
+                length = size
+            else:
+                if not entry.is_readable():
+                    break
+                length = min(size, entry.page_end - addr)
+            try:
+                data.extend(read_memory(addr, length))
+            except (gdb.error, OverflowError):
+                if not data:
+                    return None
+                break
+            addr += length
+            size -= length
+        if not data:
+            return None # the first address is unreadable
+        return bytes(data)
 
     def scan_rings(self, maps):
         found = []
@@ -759,6 +851,8 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
                     data = data[:align(pos + layout["sq_entries"] * 4, page_size)]
                     lines.append("sq_array: +{:#x}, so the size of CQE is {:d} bytes".format(pos, cqe_size))
                 self.dump("struct io_rings (IORING_SETUP_NO_MMAP, {:s})".format(how), rings, data, lines)
+            elif data is None: # not recognized only if it is read
+                self.dump("struct io_rings (IORING_SETUP_NO_MMAP, {:s})".format(how), rings, data)
             else:
                 self.dump("unknown (struct io_rings is not recognized)", rings, data)
 
@@ -791,6 +885,7 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         # get map entry
@@ -832,9 +927,9 @@ class IouringDumpCommand(GenericCommand, BufferingOutput):
             self.print_output(check_terminal_size=True)
         if len(fds) > nr_rings:
             fds = ", ".join(str(fd) for fd in fds)
-            info("io_uring fd ({:s}) is opened, but some rings are not found".format(fds))
-            if skipped:
-                info("{:d} large regions were not searched; try `{:s} --rings ADDRESS`".format(skipped, self._cmdline_))
+            info("io_uring fds ({:s}) exceed identified rings; duplicate fds or unmapped rings may exist".format(fds))
+        if skipped:
+            info("{:d} large regions were not searched; try `{:s} --rings ADDRESS`".format(skipped, self._cmdline_))
         return
 
 
@@ -855,15 +950,14 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                  # parse loaded binary",
         "{0:s} -r               # parse remote binary",
         "{0:s} -f /usr/bin/apt  # parse specified binary",
         "{0:s} -x               # with hexdump",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Simplified DWARF exception structure:",
         "",
         "[OLD IMPLEMENTATION]",
@@ -871,14 +965,14 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
         "+-----------------------+      +-->+----------------+",
         "| ...                   |      |   | p_type         |",
         "| frame_hdr_cache_head  |---+  |   | p_flags        |",
-        "+-frame_hdr_cache_entry-+<--+  |   | p_offset       |",
+        "+frame_hdr_cache_element+<--+  |   | p_offset       |",
         "| pc_low                |      |   | p_vaddr        |----+",
         "| pc_high               |      |   | p_paddr        |    |",
         "| load_base             |      |   | p_filesz       |    |",
         "| p_eh_frame_hdr        |------+   | p_memsz        |    |",
         "| p_dynamic             |          | p_align        |    |         [NEW IMPLEMENTATION]",
-        "| link                  |---+      +----------------+    |          _dlfo_main@ld.so rodata area",
-        "+-frame_hdr_cache_entry-+<--+                            |          _dlfo_nodelete_mappings@ld.so rodata area",
+        "| link                  |---+      +----------------+    |          _dlfo_main@ld.so relro area",
+        "+frame_hdr_cache_element+<--+                            |          _dlfo_nodelete_mappings[]@heap (pointer in relro)",
         "| pc_low                |                                |         +-------------+",
         "| pc_high               |                                |         | map_start   |",
         "| load_base             |                                |         | map_end     |",
@@ -886,8 +980,8 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
         "| p_dynamic             |                                |<--------| eh_frame    |",
         "| link                  |                                |         | (eh_dbase)  |",
         "+-----------------------+                                |         | (eh_count)  |",
-        "The frame_hdr_cache_head and frame_hdr_cache_entry are   |         +-------------+",
-        "initialized the first time they are called.              |",
+        "The frame_hdr_cache_head and frame_hdr_cache[] are       |         +-------------+",
+        "initialized the first time they are used.                |",
         "                                                         |",
         "                           +-----------------------------+",
         "                           |",
@@ -922,2133 +1016,25 @@ class DwarfExceptionHandlerInfoCommand(GenericCommand, BufferingOutput):
         "                                  | ...                   |   |",
         "                                  +-----------------------+   |",
         "                                                              +----> personality_routine(=__gxx_personality_v0@libstdc++.so)",
-    ]
-    _note_ = "\n".join(_note_)
-
-    class ErrorEntry:
-        def __init__(self, *args):
-            self.tag = "error"
-            assert len(args) == 2
-            self.msg1 = args[0]
-            self.msg2 = args[1]
-            return
-
-        def __str__(self):
-            msg = "[!] {:s}\n{:s}".format(self.msg1, self.msg2)
-            return msg
-
-    class SeparatorEntry:
-        def __init__(self, *args):
-            self.tag = "separator"
-            assert 2 <= len(args) <= 3
-            self.pos = args[0]
-            self.name = args[1]
-            if len(args) == 3 and args[2] is not None:
-                self.extra = args[2]
-            else:
-                self.extra = ""
-            return
-
-        def __str__(self):
-            if self.extra:
-                extra_s = "  |  {:s}".format(self.extra)
-            else:
-                extra_s = ""
-            msg = "[{:#06x}] {:4s}{:s}".format(self.pos, self.name, extra_s)
-            msg = titlify(msg, color="red", msg_color="red")
-            return msg
-
-    class DataEntry:
-        def __init__(self, *args):
-            self.tag = "data"
-            assert 3 <= len(args) <= 5
-            self.pos = args[0]
-            self.raw_data = args[1]
-            self.name = args[2]
-            if len(args) >= 4 and args[3] is not None:
-                self.value = args[3]
-            else:
-                self.value = ""
-            if len(args) == 5 and args[4] is not None:
-                self.extra = args[4]
-            else:
-                self.extra = ""
-            return
-
-        def __str__(self):
-            pos_s = "[{:#08x}|+{:#06x}]".format(self.sec.offset + self.pos, self.pos)
-
-            if self.raw_data is None:
-                raw_data_s = ""
-            elif isinstance(self.raw_data, int):
-                raw_data_s = "{:02x}".format(self.raw_data)
-            elif isinstance(self.raw_data, bytes):
-                raw_data_s = " ".join(["{:02x}".format(x) for x in self.raw_data])
-            else:
-                raise
-
-            if isinstance(self.value, str):
-                value_s = self.value
-            elif isinstance(self.value, int):
-                value_s = "{:#018x}".format(self.value)
-            elif isinstance(self.value, list):
-                value_s = " ".join(["{:#018x}".format(x) for x in self.value])
-            else:
-                raise
-
-            if self.extra:
-                extra_s = "  |  {:s}".format(self.extra)
-            else:
-                extra_s = ""
-
-            if self.value is not None:
-                msg = "{:s} {:<23s} {:<30s}: {:<18s}{:s}".format(
-                    pos_s, raw_data_s, self.name, value_s, extra_s,
-                )
-            else:
-                msg = "{:s} {:<23s} {:<50s}{:s}".format(
-                    pos_s, raw_data_s, self.name, extra_s,
-                )
-            return msg
-
-        def add_sec(self, sec):
-            self.sec = sec
-            return
-
-    def format_entry(self, sec, entries):
-        out = []
-        out.append(titlify(sec.name))
-
-        # hexdump
-        if self.args.hexdump:
-            out.append(hexdump(sec.data, show_symbol=False, base=sec.offset))
-
-        # print details
-        fmt = "[{:<8}|+{:<6}] {:<23s} {:<30s}: {:<18s}  |  {:s}"
-        legend = ["FileOff", "Offset", "Raw bytes", "Name", "Value", "Extra Information"]
-        out.append(GefUtil.make_legend(fmt.format(*legend)))
-
-        # print each entries
-        for entry in entries:
-            if entry.tag == "data":
-                entry.add_sec(sec)
-            out.append(str(entry))
-        return out
-
-    def get_uleb128(self, data, pos):
-        acc = 0
-        i = 0
-        while True:
-            if i == 10:
-                return pos, 0xffff_ffff_ffff_ffff
-            pos, b = self.read_1ubyte(data, pos)
-            acc |= (b & 0x7f) << (i * 7)
-            if (b & 0x80) == 0:
-                return pos, acc
-            i += 1
-
-    def get_sleb128(self, data, pos):
-        orig_pos = pos
-        pos, acc = self.get_uleb128(data, pos)
-        length = pos - orig_pos
-        sleb_sign_mask = 1 << (length * 7 - 1)
-        if (acc & sleb_sign_mask) == 0:
-            return pos, acc
-        else:
-            sleb_value_mask = sleb_sign_mask - 1
-            sleb_value = acc & sleb_value_mask
-            bit_len = len("{:b}".format(sleb_value))
-            real_sign_mask = 1 << bit_len
-            real_value_mask = real_sign_mask - 1
-            return pos, -1 * (((~sleb_value) & real_value_mask) + 1)
-
-    def read_1ubyte(self, data, pos):
-        acc = data[pos]
-        return pos + 1, acc
-
-    def read_1sbyte(self, data, pos):
-        pB = lambda a: struct.pack("<B", a & 0xff)
-        ub = lambda a: struct.unpack("<b", a)[0]
-        u2i = lambda a: ub(pB(a))
-        acc = data[pos]
-        return pos + 1, u2i(acc)
-
-    def read_2ubyte(self, data, pos):
-        acc = (data[pos + 1] << 8) | data[pos]
-        return pos + 2, acc
-
-    def read_2sbyte(self, data, pos):
-        pH = lambda a: struct.pack("<H", a & 0xffff)
-        uh = lambda a: struct.unpack("<h", a)[0]
-        u2i = lambda a: uh(pH(a))
-        acc = (data[pos + 1] << 8) | data[pos]
-        return pos + 2, u2i(acc)
-
-    def read_4ubyte(self, data, pos):
-        acc = (data[pos + 3] << 24) | (data[pos + 2] << 16)
-        acc |= (data[pos + 1] << 8) | data[pos]
-        return pos + 4, acc
-
-    def read_4sbyte(self, data, pos):
-        pI = lambda a: struct.pack("<I", a & 0xffff_ffff)
-        ui = lambda a: struct.unpack("<i", a)[0]
-        u2i = lambda a: ui(pI(a))
-        acc = (data[pos + 3] << 24) | (data[pos + 2] << 16)
-        acc |= (data[pos + 1] << 8) | data[pos]
-        return pos + 4, u2i(acc)
-
-    def read_8ubyte(self, data, pos):
-        acc = (data[pos + 7] << 56) | (data[pos + 6] << 48)
-        acc |= (data[pos + 5] << 40) | (data[pos + 4] << 32)
-        acc |= (data[pos + 3] << 24) | (data[pos + 2] << 16)
-        acc |= (data[pos + 1] << 8) | data[pos]
-        return pos + 8, acc
-
-    def read_8sbyte(self, data, pos):
-        pQ = lambda a: struct.pack("<Q", a & 0xffff_ffff_ffff_ffff)
-        uq = lambda a: struct.unpack("<q", a)[0]
-        u2i = lambda a: uq(pQ(a))
-        acc = (data[pos + 7] << 56) | (data[pos + 6] << 48)
-        acc |= (data[pos + 5] << 40) | (data[pos + 4] << 32)
-        acc |= (data[pos + 3] << 24) | (data[pos + 2] << 16)
-        acc |= (data[pos + 1] << 8) | data[pos]
-        return pos + 8, u2i(acc)
-
-    # FDE data encoding
-    DW_EH_PE_ptr      = 0x00
-    DW_EH_PE_uleb128  = 0x01
-    DW_EH_PE_udata2   = 0x02
-    DW_EH_PE_udata4   = 0x03
-    DW_EH_PE_udata8   = 0x04
-    DW_EH_PE_signed   = 0x08 # noqa: F841
-    DW_EH_PE_sleb128  = 0x09
-    DW_EH_PE_sdata2   = 0x0a
-    DW_EH_PE_sdata4   = 0x0b
-    DW_EH_PE_sdata8   = 0x0c
-    # FDE flags
-    DW_EH_PE_absptr   = 0x00
-    DW_EH_PE_pcrel    = 0x10
-    DW_EH_PE_textrel  = 0x20
-    DW_EH_PE_datarel  = 0x30
-    DW_EH_PE_funcrel  = 0x40
-    DW_EH_PE_aligned  = 0x50
-    DW_EH_PE_indirect = 0x80
-    DW_EH_PE_omit     = 0xff
-
-    def read_encoded(self, encoding, data, pos):
-        if (encoding & 0xf) == self.DW_EH_PE_ptr:
-            if self.elf.e_class == Elf.ELF_32_BITS:
-                pos, res = self.read_4ubyte(data, pos)
-            else:
-                pos, res = self.read_8ubyte(data, pos)
-        elif (encoding & 0xf) == self.DW_EH_PE_uleb128:
-            pos, res = self.get_uleb128(data, pos)
-        elif (encoding & 0xf) == self.DW_EH_PE_sleb128:
-            pos, res = self.get_sleb128(data, pos)
-        elif (encoding & 0xf) == self.DW_EH_PE_udata2:
-            pos, res = self.read_2ubyte(data, pos)
-        elif (encoding & 0xf) == self.DW_EH_PE_udata4:
-            pos, res = self.read_4ubyte(data, pos)
-        elif (encoding & 0xf) == self.DW_EH_PE_udata8:
-            pos, res = self.read_8ubyte(data, pos)
-        elif (encoding & 0xf) == self.DW_EH_PE_sdata2:
-            pos, res = self.read_2sbyte(data, pos)
-        elif (encoding & 0xf) == self.DW_EH_PE_sdata4:
-            pos, res = self.read_4sbyte(data, pos)
-        elif (encoding & 0xf) == self.DW_EH_PE_sdata8:
-            pos, res = self.read_8sbyte(data, pos)
-        else:
-            raise
-        return pos, res
-
-    def get_encoding_str(self, fde_encoding):
-        if fde_encoding == self.DW_EH_PE_omit:
-            return "omit"
-        s = []
-        if (fde_encoding & 0xf) == self.DW_EH_PE_ptr:
-            s.append("ptr")
-        elif (fde_encoding & 0xf) == self.DW_EH_PE_uleb128:
-            s.append("uleb128")
-        elif (fde_encoding & 0xf) == self.DW_EH_PE_sleb128:
-            s.append("sleb128")
-        elif (fde_encoding & 0xf) == self.DW_EH_PE_udata2:
-            s.append("udata2")
-        elif (fde_encoding & 0xf) == self.DW_EH_PE_sdata2:
-            s.append("sdata2")
-        elif (fde_encoding & 0xf) == self.DW_EH_PE_udata4:
-            s.append("udata4")
-        elif (fde_encoding & 0xf) == self.DW_EH_PE_sdata4:
-            s.append("sdata4")
-        elif (fde_encoding & 0xf) == self.DW_EH_PE_udata8:
-            s.append("udata8")
-        elif (fde_encoding & 0xf) == self.DW_EH_PE_sdata8:
-            s.append("sdata8")
-        if (fde_encoding & 0x70) == self.DW_EH_PE_absptr:
-            s.append("absptr")
-        elif (fde_encoding & 0x70) == self.DW_EH_PE_pcrel:
-            s.append("pcrel")
-        elif (fde_encoding & 0x70) == self.DW_EH_PE_textrel:
-            s.append("textrel")
-        elif (fde_encoding & 0x70) == self.DW_EH_PE_datarel:
-            s.append("datarel")
-        elif (fde_encoding & 0x70) == self.DW_EH_PE_funcrel:
-            s.append("funcrel")
-        elif (fde_encoding & 0x70) == self.DW_EH_PE_aligned:
-            s.append("aligned")
-        if (fde_encoding & 0x80) == self.DW_EH_PE_indirect:
-            s.append("indirect")
-        return ",".join(s)
-
-    def encoded_ptr_size(self, encoding, ptr_size):
-        if (encoding & 0xf) == self.DW_EH_PE_ptr:
-            return ptr_size
-        elif (encoding & 0xf) in [self.DW_EH_PE_udata2, self.DW_EH_PE_sdata2]:
-            return 2
-        elif (encoding & 0xf) in [self.DW_EH_PE_udata4, self.DW_EH_PE_sdata4]:
-            return 4
-        elif (encoding & 0xf) in [self.DW_EH_PE_udata8, self.DW_EH_PE_sdata8]:
-            return 8
-        elif encoding == self.DW_EH_PE_omit:
-            return 0
-        err("Unsupported pointer encoding: {:#x}, assuming pointer size of {:d}".format(
-            encoding, ptr_size,
-        ))
-        return 0
-
-    def parse_eh_frame_hdr(self, eh_frame_hdr):
-        data = eh_frame_hdr.data
-        shdr = self.elf.get_shdr(".eh_frame_hdr")
-        load_base = self.elf.get_phdr(Elf.Phdr.PT_LOAD).p_vaddr
-
-        entries = []
-        pos = 0
-
-        try:
-            new_pos, version = self.read_1ubyte(data, pos)
-            entries.append(self.DataEntry(pos, data[pos:new_pos], "version", version))
-            pos = new_pos
-
-            new_pos, eh_frame_ptr_enc = self.read_1ubyte(data, pos)
-            encoding_str = self.get_encoding_str(eh_frame_ptr_enc)
-            entries.append(self.DataEntry(
-                pos, data[pos:new_pos], "eh_frame_ptr_enc", eh_frame_ptr_enc,
-                "encoding: {:s}".format(encoding_str),
-            ))
-            pos = new_pos
-
-            new_pos, fde_count_enc = self.read_1ubyte(data, pos)
-            encoding_str = self.get_encoding_str(fde_count_enc)
-            entries.append(self.DataEntry(
-                pos, data[pos:new_pos], "fde_count_enc", fde_count_enc,
-                "encoding: {:s}".format(encoding_str),
-            ))
-            pos = new_pos
-
-            new_pos, table_enc = self.read_1ubyte(data, pos)
-            encoding_str = self.get_encoding_str(table_enc)
-            entries.append(self.DataEntry(
-                pos, data[pos:new_pos], "table_enc", table_enc,
-                "encoding: {:s}".format(encoding_str),
-            ))
-            pos = new_pos
-
-            eh_frame_ptr = 0
-            if eh_frame_ptr_enc != self.DW_EH_PE_omit:
-                new_pos, eh_frame_ptr = self.read_encoded(eh_frame_ptr_enc, data, pos)
-                if (eh_frame_ptr_enc & 0x70) == self.DW_EH_PE_pcrel:
-                    elf_offset = shdr.sh_offset + 4 + eh_frame_ptr
-                    if self.elf.is_pie():
-                        extra_s = "vma: $codebase+{:#x}".format(load_base + elf_offset)
-                    else:
-                        extra_s = "vma: {:#x}".format(load_base + elf_offset)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "eh_frame_ptr", elf_offset, extra_s,
-                    ))
-                else:
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "eh_frame_ptr", eh_frame_ptr,
-                    ))
-                pos = new_pos
-
-            fde_count = 0
-            if fde_count_enc != self.DW_EH_PE_omit:
-                new_pos, fde_count = self.read_encoded(fde_count_enc, data, pos)
-                entries.append(self.DataEntry(pos, data[pos:new_pos], "fde_count", fde_count))
-                pos = new_pos
-
-            table_cnt = 0
-            if table_enc == (self.DW_EH_PE_datarel | self.DW_EH_PE_sdata4):
-                while fde_count and data[pos:]:
-                    entries.append(self.SeparatorEntry(pos, "Table[{:4d}]".format(table_cnt)))
-
-                    new_pos, initial_loc = self.read_4sbyte(data, pos)
-                    initial_offset = shdr.sh_offset + initial_loc
-                    if self.elf.is_pie():
-                        extra_s = "vma: $codebase+{:#x}".format(load_base + initial_offset)
-                    else:
-                        extra_s = "vma: {:#x}".format(load_base + initial_offset)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "initial_loc", initial_offset, extra_s,
-                    ))
-                    pos = new_pos
-
-                    new_pos, fde_offset = self.read_4sbyte(data, pos)
-                    fde_offset_adjusted = fde_offset - (eh_frame_ptr + 4)
-                    if self.elf.is_pie():
-                        extra_s = "vma: $codebase+{:#x}".format(load_base + shdr.sh_offset + fde_offset)
-                    else:
-                        extra_s = "vma: {:#x}".format(load_base + shdr.sh_offset + fde_offset)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "fde", fde_offset_adjusted, extra_s,
-                    ))
-                    pos = new_pos
-
-                    table_cnt += 1
-        except (IndexError, ValueError):
-            _exc_type, exc_value, _exc_traceback = sys.exc_info()
-            entries.append(self.ErrorEntry("Parse Error", exc_value))
-        return entries
-
-    def parse_eh_frame(self, eh_frame):
-        data = eh_frame.data
-        shdr = self.elf.get_shdr(".eh_frame")
-        load_base = self.elf.get_phdr(Elf.Phdr.PT_LOAD).p_vaddr
-
-        cies = []
-        entries = []
-        pos = 0
-
-        try:
-            while data[pos:]:
-                offset = pos
-                tmp_entries = []
-
-                # parse length
-                new_pos, unit_length = self.read_4ubyte(data, pos)
-                length = 4 # default
-                tmp_entries.append(self.DataEntry(
-                    pos, data[pos:new_pos], "length", unit_length,
-                ))
-                pos = new_pos
-                if unit_length == 0xffff_ffff:
-                    new_pos, unit_length = self.read_8ubyte(data, pos)
-                    length = 8
-                    tmp_entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "extended_length", unit_length,
-                    ))
-                    pos = new_pos
-                if unit_length == 0:
-                    entries.append(self.SeparatorEntry(offset, "Zero terminator"))
-                    entries += tmp_entries
-                    tmp_entries = []
-                    continue
-
-                ptr_size = 4 if self.elf.e_class == Elf.ELF_32_BITS else 8
-                start = pos # use later
-                cie_end = pos + unit_length
-
-                # parse cie_id / cie_pointer
-                if length == 4:
-                    new_pos, cie_id = self.read_4ubyte(data, pos)
-                else:
-                    new_pos, cie_id = self.read_8ubyte(data, pos)
-                if cie_id == 0:
-                    tmp_entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "cie_id", cie_id, "type: CIE",
-                    ))
-                else:
-                    extra_s = "type: FDE, Associated_CIE: {:#x}(={:#x}-{:#x})".format(
-                        start - cie_id, start, cie_id,
-                    )
-                    tmp_entries.append(
-                        self.DataEntry(pos, data[pos:new_pos], "cie_pointer", cie_id, extra_s,
-                    ))
-                pos = new_pos
-
-                version = 2
-                fde_encoding = 0
-                lsda_encoding = 0
-                initial_location = 0
-                vma_base = 0
-
-                if cie_id == 0:  # CIE parsing
-                    entries.append(self.SeparatorEntry(offset, "CIE"))
-                    entries += tmp_entries
-                    tmp_entries = []
-
-                    # parse version
-                    new_pos, version = self.read_1ubyte(data, pos)
-                    entries.append(self.DataEntry(pos, data[pos:new_pos], "version", version))
-                    pos = new_pos
-
-                    # parse augmentation string
-                    orig_pos = pos
-                    augmentation = ""
-                    while data[pos]:
-                        augmentation += chr(data[pos])
-                        pos += 1
-                    pos += 1 # skip NUL
-                    entries.append(self.DataEntry(
-                        orig_pos, data[orig_pos:pos],
-                        "augmentation_string", '"{:s}"'.format(augmentation),
-                    ))
-
-                    # parse ptr_size, segment_size
-                    segment_size = 0
-                    if version >= 4:
-                        new_pos, ptr_size = self.read_1ubyte(data, pos)
-                        entries.append(self.DataEntry(pos, data[pos:new_pos], "ptr_size", ptr_size))
-                        pos = new_pos
-                        new_pos, segment_size = self.read_1ubyte(data, pos)
-                        entries.append(self.DataEntry(pos, data[pos:new_pos], "segment_size", segment_size))
-                        pos = new_pos
-
-                    # parse code/data alignment factor
-                    new_pos, code_alignment_factor = self.get_uleb128(data, pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "code_alignment_factor", code_alignment_factor,
-                    ))
-                    pos = new_pos
-                    new_pos, data_alignment_factor = self.get_sleb128(data, pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "data_alignment_factor", data_alignment_factor,
-                    ))
-                    pos = new_pos
-
-                    # parse augmentation data
-                    if augmentation == "eh":
-                        if self.elf.e_class == Elf.ELF_32_BITS:
-                            new_pos, adjust = self.read_4ubyte(data, pos)
-                        else:
-                            new_pos, adjust = self.read_8ubyte(data, pos)
-                        entries.append(self.DataEntry(pos, data[pos:new_pos], "eh_data", adjust))
-                        pos = new_pos
-
-                    if version == 1:
-                        new_pos, return_address_register = self.read_1ubyte(data, pos)
-                        ra_reg_name = self.get_register_name(return_address_register)
-                        extra_s = "Reg: {:s}".format(ra_reg_name)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            "return_address_register", return_address_register, extra_s,
-                        ))
-                        pos = new_pos
-                    else:
-                        new_pos, return_address_register = self.get_uleb128(data, pos)
-                        ra_reg_name = self.get_register_name(return_address_register)
-                        extra_s = "Reg: {:s}".format(ra_reg_name)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            "return_address_register", return_address_register, extra_s,
-                        ))
-                        pos = new_pos
-
-                    if augmentation[0] == "z":
-                        new_pos, augmentation_len = self.get_uleb128(data, pos)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos], "augmentation_len", augmentation_len,
-                        ))
-                        pos = new_pos
-
-                        for cp in augmentation[1:]:
-                            if cp == "R":
-                                new_pos, fde_encoding = self.read_1ubyte(data, pos)
-                                encoding_str = self.get_encoding_str(fde_encoding)
-                                extra_s = "FDE address encoding: {:s}".format(encoding_str)
-                                entries.append(self.DataEntry(
-                                    pos, data[pos:new_pos], "augmentation_data(R)", fde_encoding, extra_s,
-                                ))
-                                pos = new_pos
-                            elif cp == "L":
-                                new_pos, lsda_encoding = self.read_1ubyte(data, pos)
-                                encoding_str = self.get_encoding_str(lsda_encoding)
-                                extra_s = "LSDA pointer encoding: {:s}".format(encoding_str)
-                                entries.append(self.DataEntry(
-                                    pos, data[pos:new_pos], "augmentation_data(L)", lsda_encoding, extra_s,
-                                ))
-                                pos = new_pos
-                            elif cp == "P":
-                                new_pos, p_encoding = self.read_1ubyte(data, pos)
-                                encoding_str = self.get_encoding_str(p_encoding)
-                                extra_s = "Personality pointer encoding: {:s}".format(encoding_str)
-                                entries.append(self.DataEntry(
-                                    pos, data[pos:new_pos], "augmentation_data(P)", p_encoding, extra_s,
-                                ))
-                                pos = new_pos
-                                new_pos, p_addr = self.read_encoded(p_encoding, data, pos)
-                                if (p_encoding & 0x70) == self.DW_EH_PE_pcrel:
-                                    p_addr += shdr.sh_offset + pos
-                                    if self.elf.is_pie():
-                                        extra_s = "Personality pointer address: $codebase+{:#x}".format(
-                                            load_base + p_addr,
-                                        )
-                                    else:
-                                        extra_s = "Personality pointer address: {:#x}".format(
-                                            load_base + p_addr,
-                                        )
-                                else:
-                                    extra_s = "Personality pointer address"
-                                entries.append(self.DataEntry(
-                                    pos, data[pos:new_pos], "augmentation_data(P)", p_addr, extra_s,
-                                ))
-                                pos = new_pos
-                            else: # unknown
-                                new_pos, x = self.read_1ubyte(data, pos)
-                                entries.append(self.DataEntry(
-                                    pos, data[pos:new_pos], "augmentation_data({:s})".format(cp), x,
-                                ))
-                                pos = new_pos
-
-                    if ptr_size == 4 or ptr_size == 8:
-                        cie = {}
-                        cie["cie_offset"] = offset
-                        cie["augmentation"] = augmentation
-                        cie["fde_encoding"] = fde_encoding
-                        cie["lsda_encoding"] = lsda_encoding
-                        cie["address_size"] = ptr_size
-                        cie["code_alignment_factor"] = code_alignment_factor
-                        cie["data_alignment_factor"] = data_alignment_factor
-                        Cie = collections.namedtuple("Cie", cie.keys())
-                        cie = Cie(*cie.values())
-                        cies.append(cie)
-
-                else: # FDE parsing
-                    cie = [x for x in cies if start - cie_id == x.cie_offset][0]
-
-                    entries.append(self.SeparatorEntry(offset, "FDE"))
-                    entries += tmp_entries # unit_length, cie_pointer
-                    tmp_entries = []
-
-                    ptr_size = self.encoded_ptr_size(cie.fde_encoding, cie.address_size)
-                    base = pos
-
-                    # parse pc_begin
-                    if ptr_size == 4:
-                        new_pos, initial_location = self.read_4ubyte(data, pos)
-                    elif ptr_size == 8:
-                        new_pos, initial_location = self.read_8ubyte(data, pos)
-                    if (cie.fde_encoding & 0x70) == self.DW_EH_PE_pcrel:
-                        vma_base = shdr.sh_offset + base + initial_location
-                        if ptr_size == 4:
-                            vma_base &= 0xffff_ffff
-                        elif ptr_size == 8:
-                            vma_base &= 0xffff_ffff_ffff_ffff
-                        if self.elf.is_pie():
-                            extra_s = "pc_begin vma: $codebase+{:#x}".format(load_base + vma_base)
-                        else:
-                            extra_s = "pc_begin vma: {:#x}".format(load_base + vma_base)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos], "pc_begin", vma_base, extra_s,
-                        ))
-                    else:
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos], "pc_begin", initial_location,
-                        ))
-                    pos = new_pos
-
-                    # parse pc_range
-                    if ptr_size == 4:
-                        new_pos, pc_range = self.read_4ubyte(data, pos)
-                    elif ptr_size == 8:
-                        new_pos, pc_range = self.read_8ubyte(data, pos)
-                    if (cie.fde_encoding & 0x70) == self.DW_EH_PE_pcrel:
-                        end_off = vma_base + pc_range
-                    else:
-                        end_off = initial_location + pc_range
-                    if ptr_size == 4:
-                        end_off &= 0xffff_ffff
-                    elif ptr_size == 8:
-                        end_off &= 0xffff_ffff_ffff_ffff
-                    if self.elf.is_pie():
-                        extra_s = "pc_end vma: $codebase+{:#x}".format(load_base + end_off)
-                    else:
-                        extra_s = "pc_end vma: {:#x}".format(load_base + end_off)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "pc_range", pc_range, extra_s,
-                    ))
-                    pos = new_pos
-
-                    # parse augmentation
-                    if cie.augmentation[0] == "z":
-                        new_pos, augmentation_len = self.get_uleb128(data, pos)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos], "augmentation_len", augmentation_len,
-                        ))
-                        pos = new_pos
-
-                        aug_end = pos + augmentation_len
-                        if augmentation_len:
-                            for cp in cie.augmentation[1:]:
-                                if cp == "L":
-                                    new_pos, lsda_pointer = self.read_encoded(cie.lsda_encoding, data, pos)
-                                    if (cie.lsda_encoding & 0x70) == self.DW_EH_PE_pcrel:
-                                        lsda_pointer += shdr.sh_offset + pos
-                                        if self.elf.is_pie():
-                                            extra_s = "LSDA pointer vma: $codebase+{:#x}".format(
-                                                load_base + lsda_pointer,
-                                            )
-                                        else:
-                                            extra_s = "LSDA pointer vma: {:#x}".format(
-                                                load_base + lsda_pointer,
-                                            )
-                                        entries.append(self.DataEntry(
-                                            pos, data[pos:new_pos],
-                                            "augmentation_data(L)", lsda_pointer, extra_s,
-                                        ))
-                                    else:
-                                        entries.append(self.DataEntry(
-                                            pos, data[pos:new_pos],
-                                            "augmentation_data(L)", lsda_pointer, "LSDA pointer",
-                                        ))
-                                    pos = new_pos
-                            if pos < aug_end:
-                                entries.append(self.DataEntry(pos, data[pos:aug_end], "?"))
-                            pos = aug_end
-
-                # common
-                entries += self.parse_cfa_program(data, pos, cie_end, vma_base, version, cie)
-                pos = cie_end
-        except (IndexError, ValueError):
-            _exc_type, exc_value, _exc_traceback = sys.exc_info()
-            entries.append(self.ErrorEntry("Parse Error", exc_value))
-        return entries
-
-    DW_CFA_advance_loc                  = 0x40
-    DW_CFA_offset                       = 0x80
-    DW_CFA_restore                      = 0xc0
-    DW_CFA_nop                          = 0x00
-    DW_CFA_set_loc                      = 0x01
-    DW_CFA_advance_loc1                 = 0x02
-    DW_CFA_advance_loc2                 = 0x03
-    DW_CFA_advance_loc4                 = 0x04
-    DW_CFA_offset_extended              = 0x05
-    DW_CFA_restore_extended             = 0x06
-    DW_CFA_undefined                    = 0x07
-    DW_CFA_same_value                   = 0x08
-    DW_CFA_register                     = 0x09
-    DW_CFA_remember_state               = 0x0a
-    DW_CFA_restore_state                = 0x0b
-    DW_CFA_def_cfa                      = 0x0c
-    DW_CFA_def_cfa_register             = 0x0d
-    DW_CFA_def_cfa_offset               = 0x0e
-    DW_CFA_def_cfa_expression           = 0x0f
-    DW_CFA_expression                   = 0x10
-    DW_CFA_offset_extended_sf           = 0x11
-    DW_CFA_def_cfa_sf                   = 0x12
-    DW_CFA_def_cfa_offset_sf            = 0x13
-    DW_CFA_val_offset                   = 0x14
-    DW_CFA_val_offset_sf                = 0x15
-    DW_CFA_val_expression               = 0x16
-    DW_CFA_low_user                     = 0x1c # noqa: F841
-    DW_CFA_MIPS_advance_loc8            = 0x1d
-    DW_CFA_GNU_window_save              = 0x2d # dup
-    DW_CFA_AARCH64_negate_ra_state      = 0x2d # noqa: F841
-    DW_CFA_GNU_args_size                = 0x2e
-    DW_CFA_GNU_negative_offset_extended = 0x2f # noqa: F841
-    DW_CFA_high_user                    = 0x3f # noqa: F841
-
-    def get_register_name(self, reg):
-        if self.elf.e_machine == Elf.EM_X86_64:
-            REG_LIST = [
-                "rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp",
-                "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
-                "rip", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6",
-                "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
-                "xmm15", "st0", "st1", "st2", "st3", "st4", "st5", "st6", "st7",
-                "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "mm7",
-                "rflags", "es", "cs", "ss", "ds", "fs", "gs", "???",
-                "???", "fs.base", "gs.base", "???", "???", "tr", "ldtr", "mxcsr",
-                "fcw", "fsw",
-            ]
-        elif self.elf.e_machine == Elf.EM_386:
-            REG_LIST = [
-                "eax", "ecx", "edx", "rbx", "esp", "ebp", "esi", "edi",
-                "eip", "eflags", "trapno", "st0", "st1", "st2", "st3", "st4",
-                "st5", "st6", "st7", "???", "???", "xmm0", "xmm1", "xmm2",
-                "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "mm0", "mm1", "mm2",
-                "mm3", "mm4", "mm5", "mm6", "mm7", "fctrl", "fstat", "mxcsr",
-                "es", "cs", "ss", "ds", "fs", "gs",
-            ]
-        elif self.elf.e_machine == Elf.EM_ARM:
-            REG_LIST = [
-                "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7",
-                "r8", "r9", "r10", "r11", "r12", "sp", "lr", "pc",
-                "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
-            ] + ["???"] * 40 + [
-                "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7",
-                "s8", "s9", "s10", "s11", "s12", "s13", "s14", "s15",
-                "s16", "s17", "s18", "s19", "s20", "s21", "s22", "s23",
-                "s24", "s25", "s26", "s27", "s28", "s29", "s30", "s31",
-                "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
-                "wcgr0", "wcgr1", "wcgr2", "wcgr3", "wcgr4", "wcgr5", "wcgr6", "wcgr7",
-                "wr0", "wr1", "wr2", "wr3", "wr4", "wr5", "wr6", "wr7",
-                "wr8", "wr9", "wr10", "wr11", "wr12", "wr13", "wr14", "wr15",
-                "spsr", "spsr_fiq", "spsr_irq", "spsr_abt", "spsr_und", "spsr_svc",
-            ] + ["???"] * 10 + [
-                "r8_usr", "r9_usr", "r10_usr", "r11_usr", "r12_usr", "r13_usr", "r14_usr", "r8_fiq",
-                "r9_fiq", "r10_fiq", "r11_fiq", "r12_fiq", "r13_fiq", "r14_fiq", "r13_irq", "r14_irq",
-                "r13_abt", "r14_abt", "r13_und", "r14_und", "r13_svc", "r14_svc",
-            ] + ["???"] * 26 + [
-                "wc0", "wc1", "wc2", "wc3", "wc4", "wc5", "wc6", "wc7",
-            ]
-        elif self.elf.e_machine == Elf.EM_AARCH64:
-            REG_LIST = [
-                "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
-                "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
-                "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23",
-                "x24", "x25", "x26", "x27", "x28", "x29", "x30", "sp",
-                "???", "elr",
-            ] + ["???"] * 30 + [
-                "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7",
-                "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15",
-                "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
-                "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
-            ]
-        else:
-            # other arch is unimplemented
-            return "r{:d}".format(reg)
-
-        if reg < len(REG_LIST):
-            return REG_LIST[reg]
-        return "???"
-
-    def parse_cfa_program(self, data, pos, pos_end, vma_base, version, cie):
-        encoding = cie.fde_encoding
-        ptr_size = cie.address_size
-        code_align = cie.code_alignment_factor
-        data_align = cie.data_alignment_factor
-        pc = vma_base
-        indent = " " * 4
-
-        entries = []
-        entries.append(self.DataEntry(pos, None, "program"))
-        try:
-            while pos < pos_end:
-                new_pos, opcode = self.read_1ubyte(data, pos)
-
-                if opcode < self.DW_CFA_advance_loc:
-                    if opcode == self.DW_CFA_nop:
-                        entries.append(self.DataEntry(pos, data[pos:new_pos], indent + "nop"))
-                    elif opcode == self.DW_CFA_set_loc:
-                        new_pos, op1 = self.read_encoded(encoding, data, new_pos)
-                        pc = vma_base + op1
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "set_loc {:#x} to {:#x}".format(op1, pc),
-                        ))
-                    elif opcode == self.DW_CFA_advance_loc1:
-                        op1 = data[new_pos]
-                        new_pos += 1
-                        pc += op1 * code_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "advance_loc1 {:#x} to {:#x}".format(op1, pc),
-                        ))
-                    elif opcode == self.DW_CFA_advance_loc2:
-                        new_pos, op1 = self.read_2ubyte(data, new_pos)
-                        pc += op1 * code_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "advance_loc2 {:#x} to {:#x}".format(op1, pc),
-                        ))
-                    elif opcode == self.DW_CFA_advance_loc4:
-                        new_pos, op1 = self.read_4ubyte(data, new_pos)
-                        pc += op1 * code_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "advance_loc4 {:#x} to {:#x}".format(op1, pc),
-                        ))
-                    elif opcode == self.DW_CFA_offset_extended:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        off = op2 * data_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "offset_extended r{:d} ({:s}) at cfa{:+#x}".format(op1, regname, off),
-                        ))
-                    elif opcode == self.DW_CFA_restore_extended:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "restore_extended r{:d} ({:s})".fomart(op1, regname),
-                        ))
-                    elif opcode == self.DW_CFA_undefined:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "undefined r{:d} ({:s})".format(op1, regname),
-                        ))
-                    elif opcode == self.DW_CFA_same_value:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "same_value r{:d} ({:s})".format(op1, regname),
-                        ))
-                    elif opcode == self.DW_CFA_register:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        regname1 = self.get_register_name(op1)
-                        regname2 = self.get_register_name(op2)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "register r{:d} ({:s}) in r{:d} ({:s})".format(op1, regname1, op2, regname2),
-                        ))
-                    elif opcode == self.DW_CFA_remember_state:
-                        entries.append(self.DataEntry(pos, data[pos:new_pos], indent + "remember_state"))
-                    elif opcode == self.DW_CFA_restore_state:
-                        entries.append(self.DataEntry(pos, data[pos:new_pos], indent + "restore_state"))
-                    elif opcode == self.DW_CFA_def_cfa:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "def_cfa r{:d} ({:s}) at offset {:#x}".format(op1, regname, op2),
-                        ))
-                    elif opcode == self.DW_CFA_def_cfa_register:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "def_cfa_register r{:d} ({:s})".format(op1, regname),
-                        ))
-                    elif opcode == self.DW_CFA_def_cfa_offset:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "def_cfa_offset {:#x}".format(op1),
-                        ))
-                    elif opcode == self.DW_CFA_def_cfa_expression:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "def_cfa_expression {:#x}".format(op1),
-                        ))
-                        entries += self.parse_ops(version, ptr_size, op1, data, new_pos)
-                        new_pos += op1
-                    elif opcode == self.DW_CFA_expression:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "expression r{:d} ({:s})".format(op1, regname),
-                        ))
-                        entries += self.parse_ops(version, ptr_size, op2, data, new_pos)
-                        new_pos += op2
-                    elif opcode == self.DW_CFA_offset_extended_sf:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        off = op2 * data_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "offset_extended_sf r{:d} ({:s}) at cfa{:+#x}".format(op1, regname, off),
-                        ))
-                    elif opcode == self.DW_CFA_def_cfa_sf:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        off = op2 * data_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "def_cfa_sf r{:d} ({:s}) at offset {:#x}".format(op1, regname, off),
-                        ))
-                    elif opcode == self.DW_CFA_def_cfa_offset_sf:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "def_cfa_offset_sf {:#x}".format(op1 * data_align),
-                        ))
-                    elif opcode == self.DW_CFA_val_offset:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        off = op2 * data_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "val_offset {:#x} at offset {:#x}".format(op1, off),
-                        ))
-                    elif opcode == self.DW_CFA_val_offset_sf:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        off = op2 * data_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "val_offset_sf {:#x} at offset {:#x}".format(op1, off),
-                        ))
-                    elif opcode == self.DW_CFA_val_expression:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        new_pos, op2 = self.get_uleb128(data, new_pos)
-                        regname = self.get_register_name(op1)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "val_expression r{:d} ({:s})".format(op1, regname),
-                        ))
-                        entries += self.parse_ops(version, ptr_size, op2, data, new_pos)
-                        new_pos += op2
-                    elif opcode == self.DW_CFA_MIPS_advance_loc8:
-                        new_pos, op1 = self.read_8ubyte(data, new_pos)
-                        pc += op1 * code_align
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "MIPS_advance_loc8 {:#x} to {:#x}".format(op1, pc),
-                        ))
-                    elif opcode == self.DW_CFA_GNU_window_save:
-                        if self.elf.e_machine == Elf.EM_AARCH64:
-                            entries.append(self.DataEntry(
-                                pos, data[pos:new_pos],
-                                indent + "AARCH64_negate_ra_state",
-                            ))
-                        else:
-                            entries.append(self.DataEntry(
-                                pos, data[pos:new_pos],
-                                indent + "GNU_window_save",
-                            ))
-                    elif opcode == self.DW_CFA_GNU_args_size:
-                        new_pos, op1 = self.get_uleb128(data, new_pos)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "args_size {:#x}".format(op1),
-                        ))
-                    else:
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos],
-                            indent + "??? {:#x}".format(opcode),
-                        ))
-                elif opcode < self.DW_CFA_offset:
-                    op1 = opcode & 0x3f
-                    pc += op1 * code_align
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "advance_loc {:d} to {:#x}".format(op1, pc),
-                    ))
-                elif opcode < self.DW_CFA_restore:
-                    op1 = opcode & 0x3f
-                    new_pos, op2 = self.get_uleb128(data, new_pos)
-                    regname = self.get_register_name(op1)
-                    off = op2 * data_align
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "offset r{:d} ({:s}) at cfa{:+#x}".format(op1, regname, off),
-                    ))
-                else:
-                    op1 = opcode & 0x3f
-                    regname = self.get_register_name(op1)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "restore r{:d}".format(op1),
-                    ))
-                pos = new_pos
-        except (IndexError, ValueError):
-            _exc_type, exc_value, _exc_traceback = sys.exc_info()
-            entries.append(self.ErrorEntry("Parse Error", exc_value))
-        return entries
-
-    DW_OP_addr                 = 0x03  # Constant address
-    DW_OP_deref                = 0x06  #
-    DW_OP_const1u              = 0x08  # Unsigned 1-byte constant
-    DW_OP_const1s              = 0x09  # Signed 1-byte constant
-    DW_OP_const2u              = 0x0a  # Unsigned 2-byte constant
-    DW_OP_const2s              = 0x0b  # Signed 2-byte constant
-    DW_OP_const4u              = 0x0c  # Unsigned 4-byte constant
-    DW_OP_const4s              = 0x0d  # Signed 4-byte constant
-    DW_OP_const8u              = 0x0e  # Unsigned 8-byte constant
-    DW_OP_const8s              = 0x0f  # Signed 8-byte constant
-    DW_OP_constu               = 0x10  # Unsigned LEB128 constant
-    DW_OP_consts               = 0x11  # Signed LEB128 constant
-    DW_OP_dup                  = 0x12  #
-    DW_OP_drop                 = 0x13  #
-    DW_OP_over                 = 0x14  #
-    DW_OP_pick                 = 0x15  # 1-byte stack index
-    DW_OP_swap                 = 0x16  #
-    DW_OP_rot                  = 0x17  #
-    DW_OP_xderef               = 0x18  #
-    DW_OP_abs                  = 0x19  #
-    DW_OP_and                  = 0x1a  #
-    DW_OP_div                  = 0x1b  #
-    DW_OP_minus                = 0x1c  #
-    DW_OP_mod                  = 0x1d  #
-    DW_OP_mul                  = 0x1e  #
-    DW_OP_neg                  = 0x1f  #
-    DW_OP_not                  = 0x20  #
-    DW_OP_or                   = 0x21  #
-    DW_OP_plus                 = 0x22  #
-    DW_OP_plus_uconst          = 0x23  # Unsigned LEB128 addend
-    DW_OP_shl                  = 0x24  #
-    DW_OP_shr                  = 0x25  #
-    DW_OP_shra                 = 0x26  #
-    DW_OP_xor                  = 0x27  #
-    DW_OP_bra                  = 0x28  # Signed 2-byte constant
-    DW_OP_eq                   = 0x29  #
-    DW_OP_ge                   = 0x2a  #
-    DW_OP_gt                   = 0x2b  #
-    DW_OP_le                   = 0x2c  #
-    DW_OP_lt                   = 0x2d  #
-    DW_OP_ne                   = 0x2e  #
-    DW_OP_skip                 = 0x2f  # Signed 2-byte constant
-    DW_OP_lit0                 = 0x30  # Literal 0
-    DW_OP_lit1                 = 0x31  # Literal 1
-    DW_OP_lit2                 = 0x32  # Literal 2
-    DW_OP_lit3                 = 0x33  # Literal 3
-    DW_OP_lit4                 = 0x34  # Literal 4
-    DW_OP_lit5                 = 0x35  # Literal 5
-    DW_OP_lit6                 = 0x36  # Literal 6
-    DW_OP_lit7                 = 0x37  # Literal 7
-    DW_OP_lit8                 = 0x38  # Literal 8
-    DW_OP_lit9                 = 0x39  # Literal 9
-    DW_OP_lit10                = 0x3a  # Literal 10
-    DW_OP_lit11                = 0x3b  # Literal 11
-    DW_OP_lit12                = 0x3c  # Literal 12
-    DW_OP_lit13                = 0x3d  # Literal 13
-    DW_OP_lit14                = 0x3e  # Literal 14
-    DW_OP_lit15                = 0x3f  # Literal 15
-    DW_OP_lit16                = 0x40  # Literal 16
-    DW_OP_lit17                = 0x41  # Literal 17
-    DW_OP_lit18                = 0x42  # Literal 18
-    DW_OP_lit19                = 0x43  # Literal 19
-    DW_OP_lit20                = 0x44  # Literal 20
-    DW_OP_lit21                = 0x45  # Literal 21
-    DW_OP_lit22                = 0x46  # Literal 22
-    DW_OP_lit23                = 0x47  # Literal 23
-    DW_OP_lit24                = 0x48  # Literal 24
-    DW_OP_lit25                = 0x49  # Literal 25
-    DW_OP_lit26                = 0x4a  # Literal 26
-    DW_OP_lit27                = 0x4b  # Literal 27
-    DW_OP_lit28                = 0x4c  # Literal 28
-    DW_OP_lit29                = 0x4d  # Literal 29
-    DW_OP_lit30                = 0x4e  # Literal 30
-    DW_OP_lit31                = 0x4f  # Literal 31
-    DW_OP_reg0                 = 0x50  # Register 0
-    DW_OP_reg1                 = 0x51  # Register 1
-    DW_OP_reg2                 = 0x52  # Register 2
-    DW_OP_reg3                 = 0x53  # Register 3
-    DW_OP_reg4                 = 0x54  # Register 4
-    DW_OP_reg5                 = 0x55  # Register 5
-    DW_OP_reg6                 = 0x56  # Register 6
-    DW_OP_reg7                 = 0x57  # Register 7
-    DW_OP_reg8                 = 0x58  # Register 8
-    DW_OP_reg9                 = 0x59  # Register 9
-    DW_OP_reg10                = 0x5a  # Register 10
-    DW_OP_reg11                = 0x5b  # Register 11
-    DW_OP_reg12                = 0x5c  # Register 12
-    DW_OP_reg13                = 0x5d  # Register 13
-    DW_OP_reg14                = 0x5e  # Register 14
-    DW_OP_reg15                = 0x5f  # Register 15
-    DW_OP_reg16                = 0x60  # Register 16
-    DW_OP_reg17                = 0x61  # Register 17
-    DW_OP_reg18                = 0x62  # Register 18
-    DW_OP_reg19                = 0x63  # Register 19
-    DW_OP_reg20                = 0x64  # Register 20
-    DW_OP_reg21                = 0x65  # Register 21
-    DW_OP_reg22                = 0x66  # Register 22
-    DW_OP_reg23                = 0x67  # Register 24
-    DW_OP_reg24                = 0x68  # Register 24
-    DW_OP_reg25                = 0x69  # Register 25
-    DW_OP_reg26                = 0x6a  # Register 26
-    DW_OP_reg27                = 0x6b  # Register 27
-    DW_OP_reg28                = 0x6c  # Register 28
-    DW_OP_reg29                = 0x6d  # Register 29
-    DW_OP_reg30                = 0x6e  # Register 30
-    DW_OP_reg31                = 0x6f  # Register 31
-    DW_OP_breg0                = 0x70  # Base register 0
-    DW_OP_breg1                = 0x71  # Base register 1
-    DW_OP_breg2                = 0x72  # Base register 2
-    DW_OP_breg3                = 0x73  # Base register 3
-    DW_OP_breg4                = 0x74  # Base register 4
-    DW_OP_breg5                = 0x75  # Base register 5
-    DW_OP_breg6                = 0x76  # Base register 6
-    DW_OP_breg7                = 0x77  # Base register 7
-    DW_OP_breg8                = 0x78  # Base register 8
-    DW_OP_breg9                = 0x79  # Base register 9
-    DW_OP_breg10               = 0x7a  # Base register 10
-    DW_OP_breg11               = 0x7b  # Base register 11
-    DW_OP_breg12               = 0x7c  # Base register 12
-    DW_OP_breg13               = 0x7d  # Base register 13
-    DW_OP_breg14               = 0x7e  # Base register 14
-    DW_OP_breg15               = 0x7f  # Base register 15
-    DW_OP_breg16               = 0x80  # Base register 16
-    DW_OP_breg17               = 0x81  # Base register 17
-    DW_OP_breg18               = 0x82  # Base register 18
-    DW_OP_breg19               = 0x83  # Base register 19
-    DW_OP_breg20               = 0x84  # Base register 20
-    DW_OP_breg21               = 0x85  # Base register 21
-    DW_OP_breg22               = 0x86  # Base register 22
-    DW_OP_breg23               = 0x87  # Base register 23
-    DW_OP_breg24               = 0x88  # Base register 24
-    DW_OP_breg25               = 0x89  # Base register 25
-    DW_OP_breg26               = 0x8a  # Base register 26
-    DW_OP_breg27               = 0x8b  # Base register 27
-    DW_OP_breg28               = 0x8c  # Base register 28
-    DW_OP_breg29               = 0x8d  # Base register 29
-    DW_OP_breg30               = 0x8e  # Base register 30
-    DW_OP_breg31               = 0x8f  # Base register 31
-    DW_OP_regx                 = 0x90  # Unsigned LEB128 register
-    DW_OP_fbreg                = 0x91  # Signed LEB128 offset
-    DW_OP_bregx                = 0x92  # ULEB128 register followed by SLEB128 off
-    DW_OP_piece                = 0x93  # ULEB128 size of piece addressed
-    DW_OP_deref_size           = 0x94  # 1-byte size of data retrieved
-    DW_OP_xderef_size          = 0x95  # 1-byte size of data retrieved
-    DW_OP_nop                  = 0x96  #
-    DW_OP_push_object_address  = 0x97  #
-    DW_OP_call2                = 0x98  #
-    DW_OP_call4                = 0x99  #
-    DW_OP_call_ref             = 0x9a  #
-    DW_OP_form_tls_address     = 0x9b  # TLS offset to address in current thread
-    DW_OP_call_frame_cfa       = 0x9c  # CFA as determined by CFI
-    DW_OP_bit_piece            = 0x9d  # ULEB128 size and ULEB128 offset in bits
-    DW_OP_implicit_value       = 0x9e  # DW_FORM_block follows opcode
-    DW_OP_stack_value          = 0x9f  # No operands, special like DW_OP_piece
-    #
-    DW_OP_implicit_pointer     = 0xa0  #
-    DW_OP_addrx                = 0xa1  #
-    DW_OP_constx               = 0xa2  #
-    DW_OP_entry_value          = 0xa3  #
-    DW_OP_const_type           = 0xa4  #
-    DW_OP_regval_type          = 0xa5  #
-    DW_OP_deref_type           = 0xa6  #
-    DW_OP_xderef_type          = 0xa7  #
-    DW_OP_convert              = 0xa8  #
-    DW_OP_reinterpret          = 0xa9  #
-    # GNU extensions
-    DW_OP_GNU_push_tls_address = 0xe0  #
-    DW_OP_GNU_uninit           = 0xf0  #
-    DW_OP_GNU_encoded_addr     = 0xf1  #
-    DW_OP_GNU_implicit_pointer = 0xf2  #
-    DW_OP_GNU_entry_value      = 0xf3  #
-    DW_OP_GNU_const_type       = 0xf4  #
-    DW_OP_GNU_regval_type      = 0xf5  #
-    DW_OP_GNU_deref_type       = 0xf6  #
-    DW_OP_GNU_convert          = 0xf7  #
-    DW_OP_GNU_reinterpret      = 0xf9  #
-    DW_OP_GNU_parameter_ref    = 0xfa  #
-    # GNU Debug Fission extensions
-    DW_OP_GNU_addr_index       = 0xfb  #
-    DW_OP_GNU_const_index      = 0xfc  #
-    DW_OP_GNU_variable_value   = 0xfd  #
-    DW_OP_lo_user              = 0xe0  # Implementation-defined range start
-    DW_OP_hi_user              = 0xff  # Implementation-defined range end # noqa: F841
-
-    DWARF_ONE_KNOWN_DW_OP = {
-        DW_OP_GNU_addr_index       : "GNU_addr_index",
-        DW_OP_GNU_const_index      : "GNU_const_index",
-        DW_OP_GNU_const_type       : "GNU_const_type",
-        DW_OP_GNU_convert          : "GNU_convert",
-        DW_OP_GNU_deref_type       : "GNU_deref_type",
-        DW_OP_GNU_encoded_addr     : "GNU_encoded_addr",
-        DW_OP_GNU_entry_value      : "GNU_entry_value",
-        DW_OP_GNU_implicit_pointer : "GNU_implicit_pointer",
-        DW_OP_GNU_parameter_ref    : "GNU_parameter_ref",
-        DW_OP_GNU_push_tls_address : "GNU_push_tls_address",
-        DW_OP_GNU_regval_type      : "GNU_regval_type",
-        DW_OP_GNU_reinterpret      : "GNU_reinterpret",
-        DW_OP_GNU_uninit           : "GNU_uninit",
-        DW_OP_GNU_variable_value   : "GNU_variable_value",
-        DW_OP_abs                  : "abs",
-        DW_OP_addr                 : "addr",
-        DW_OP_addrx                : "addrx",
-        DW_OP_and                  : "and",
-        DW_OP_bit_piece            : "bit_piece",
-        DW_OP_bra                  : "bra",
-        DW_OP_breg0                : "breg0",
-        DW_OP_breg1                : "breg1",
-        DW_OP_breg2                : "breg2",
-        DW_OP_breg3                : "breg3",
-        DW_OP_breg4                : "breg4",
-        DW_OP_breg5                : "breg5",
-        DW_OP_breg6                : "breg6",
-        DW_OP_breg7                : "breg7",
-        DW_OP_breg8                : "breg8",
-        DW_OP_breg9                : "breg9",
-        DW_OP_breg10               : "breg10",
-        DW_OP_breg11               : "breg11",
-        DW_OP_breg12               : "breg12",
-        DW_OP_breg13               : "breg13",
-        DW_OP_breg14               : "breg14",
-        DW_OP_breg15               : "breg15",
-        DW_OP_breg16               : "breg16",
-        DW_OP_breg17               : "breg17",
-        DW_OP_breg18               : "breg18",
-        DW_OP_breg19               : "breg19",
-        DW_OP_breg20               : "breg20",
-        DW_OP_breg21               : "breg21",
-        DW_OP_breg22               : "breg22",
-        DW_OP_breg23               : "breg23",
-        DW_OP_breg24               : "breg24",
-        DW_OP_breg25               : "breg25",
-        DW_OP_breg26               : "breg26",
-        DW_OP_breg27               : "breg27",
-        DW_OP_breg28               : "breg28",
-        DW_OP_breg29               : "breg29",
-        DW_OP_breg30               : "breg30",
-        DW_OP_breg31               : "breg31",
-        DW_OP_bregx                : "bregx",
-        DW_OP_call2                : "call2",
-        DW_OP_call4                : "call4",
-        DW_OP_call_frame_cfa       : "call_frame_cfa",
-        DW_OP_call_ref             : "call_ref",
-        DW_OP_const1s              : "const1s",
-        DW_OP_const1u              : "const1u",
-        DW_OP_const2s              : "const2s",
-        DW_OP_const2u              : "const2u",
-        DW_OP_const4s              : "const4s",
-        DW_OP_const4u              : "const4u",
-        DW_OP_const8s              : "const8s",
-        DW_OP_const8u              : "const8u",
-        DW_OP_const_type           : "const_type",
-        DW_OP_consts               : "consts",
-        DW_OP_constu               : "constu",
-        DW_OP_constx               : "constx",
-        DW_OP_convert              : "convert",
-        DW_OP_deref                : "deref",
-        DW_OP_deref_size           : "deref_size",
-        DW_OP_deref_type           : "deref_type",
-        DW_OP_div                  : "div",
-        DW_OP_drop                 : "drop",
-        DW_OP_dup                  : "dup",
-        DW_OP_entry_value          : "entry_value",
-        DW_OP_eq                   : "eq",
-        DW_OP_fbreg                : "fbreg",
-        DW_OP_form_tls_address     : "form_tls_address",
-        DW_OP_ge                   : "ge",
-        DW_OP_gt                   : "gt",
-        DW_OP_implicit_pointer     : "implicit_pointer",
-        DW_OP_implicit_value       : "implicit_value",
-        DW_OP_le                   : "le",
-        DW_OP_lit0                 : "lit0",
-        DW_OP_lit1                 : "lit1",
-        DW_OP_lit2                 : "lit2",
-        DW_OP_lit3                 : "lit3",
-        DW_OP_lit4                 : "lit4",
-        DW_OP_lit5                 : "lit5",
-        DW_OP_lit6                 : "lit6",
-        DW_OP_lit7                 : "lit7",
-        DW_OP_lit8                 : "lit8",
-        DW_OP_lit9                 : "lit9",
-        DW_OP_lit10                : "lit10",
-        DW_OP_lit11                : "lit11",
-        DW_OP_lit12                : "lit12",
-        DW_OP_lit13                : "lit13",
-        DW_OP_lit14                : "lit14",
-        DW_OP_lit15                : "lit15",
-        DW_OP_lit16                : "lit16",
-        DW_OP_lit17                : "lit17",
-        DW_OP_lit18                : "lit18",
-        DW_OP_lit19                : "lit19",
-        DW_OP_lit20                : "lit20",
-        DW_OP_lit21                : "lit21",
-        DW_OP_lit22                : "lit22",
-        DW_OP_lit23                : "lit23",
-        DW_OP_lit24                : "lit24",
-        DW_OP_lit25                : "lit25",
-        DW_OP_lit26                : "lit26",
-        DW_OP_lit27                : "lit27",
-        DW_OP_lit28                : "lit28",
-        DW_OP_lit29                : "lit29",
-        DW_OP_lit30                : "lit30",
-        DW_OP_lit31                : "lit31",
-        DW_OP_lt                   : "lt",
-        DW_OP_minus                : "minus",
-        DW_OP_mod                  : "mod",
-        DW_OP_mul                  : "mul",
-        DW_OP_ne                   : "ne",
-        DW_OP_neg                  : "neg",
-        DW_OP_nop                  : "nop",
-        DW_OP_not                  : "not",
-        DW_OP_or                   : "or",
-        DW_OP_over                 : "over",
-        DW_OP_pick                 : "pick",
-        DW_OP_piece                : "piece",
-        DW_OP_plus                 : "plus",
-        DW_OP_plus_uconst          : "plus_uconst",
-        DW_OP_push_object_address  : "push_object_address",
-        DW_OP_reg0                 : "reg0",
-        DW_OP_reg1                 : "reg1",
-        DW_OP_reg2                 : "reg2",
-        DW_OP_reg3                 : "reg3",
-        DW_OP_reg4                 : "reg4",
-        DW_OP_reg5                 : "reg5",
-        DW_OP_reg6                 : "reg6",
-        DW_OP_reg7                 : "reg7",
-        DW_OP_reg8                 : "reg8",
-        DW_OP_reg9                 : "reg9",
-        DW_OP_reg10                : "reg10",
-        DW_OP_reg11                : "reg11",
-        DW_OP_reg12                : "reg12",
-        DW_OP_reg13                : "reg13",
-        DW_OP_reg14                : "reg14",
-        DW_OP_reg15                : "reg15",
-        DW_OP_reg16                : "reg16",
-        DW_OP_reg17                : "reg17",
-        DW_OP_reg18                : "reg18",
-        DW_OP_reg19                : "reg19",
-        DW_OP_reg20                : "reg20",
-        DW_OP_reg21                : "reg21",
-        DW_OP_reg22                : "reg22",
-        DW_OP_reg23                : "reg23",
-        DW_OP_reg24                : "reg24",
-        DW_OP_reg25                : "reg25",
-        DW_OP_reg26                : "reg26",
-        DW_OP_reg27                : "reg27",
-        DW_OP_reg28                : "reg28",
-        DW_OP_reg29                : "reg29",
-        DW_OP_reg30                : "reg30",
-        DW_OP_reg31                : "reg31",
-        DW_OP_regval_type          : "regval_type",
-        DW_OP_regx                 : "regx",
-        DW_OP_reinterpret          : "reinterpret",
-        DW_OP_rot                  : "rot",
-        DW_OP_shl                  : "shl",
-        DW_OP_shr                  : "shr",
-        DW_OP_shra                 : "shra",
-        DW_OP_skip                 : "skip",
-        DW_OP_stack_value          : "stack_value",
-        DW_OP_swap                 : "swap",
-        DW_OP_xderef               : "xderef",
-        DW_OP_xderef_size          : "xderef_size",
-        DW_OP_xderef_type          : "xderef_type",
-        DW_OP_xor                  : "xor",
-    }
-
-    def dwarf_locexpr_opcode_string(self, code):
-        if code in self.DWARF_ONE_KNOWN_DW_OP:
-            return self.DWARF_ONE_KNOWN_DW_OP[code]
-        elif code >= self.DW_OP_lo_user:
-            return "lo_user+{:#x}".format(code - self.DW_OP_lo_user)
-        else:
-            return "??? ({:#x})".format(code)
-
-    def parse_ops(self, vers, addrsize, length, data, pos, indent_n=0):
-        indent = " " * ((indent_n + 2) * 4)
-        entries = []
-        ref_size = addrsize if vers < 3 else 0
-
-        if length == 0:
-            entries.append(self.DataEntry(pos, None, indent + "(empty)"))
-            return entries
-
-        offset = 0
-        try:
-            while length:
-                new_pos, op = self.read_1ubyte(data, pos)
-                op_name = self.dwarf_locexpr_opcode_string(op)
-
-                if op in [self.DW_OP_addr]:
-                    if addrsize == 4:
-                        new_pos, d = self.read_4ubyte(data, new_pos)
-                    elif addrsize == 8:
-                        new_pos, d = self.read_8ubyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_call_ref, self.DW_OP_GNU_variable_value]:
-                    if ref_size == 4:
-                        new_pos, d = self.read_4ubyte(data, new_pos)
-                    else:
-                        new_pos, d = self.read_8ubyte(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                    ))
-                elif op in [self.DW_OP_deref]:
-                    typ = {4: "uint", 8: "ulong"}[addrsize]
-                    extra_s = "pop; push *({:s}*)popped_value".format(typ)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_xderef]:
-                    typ = {4: "uint", 8: "ulong"}[addrsize]
-                    extra_s = "pop; pop; push *({:s}*)(popped_value2_as_segment:popped_value1)".format(typ)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_deref_size]:
-                    new_pos, d = self.read_1ubyte(data, new_pos)
-                    typ = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}[d]
-                    extra_s = "pop; push *({:s}*)popped_value".format(typ)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_xderef_size]:
-                    new_pos, d = self.read_1ubyte(data, new_pos)
-                    typ = {1: "uchar", 2: "ushort", 4: "uint", 8: "ulong"}[d]
-                    extra_s = "pop; pop; push *({:s}*)(popped_value2_as_segment:popped_value1)".forma(typ)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_pick]:
-                    new_pos, d = self.read_1ubyte(data, new_pos)
-                    extra_s = "push stack[{:d}]".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_const1u]:
-                    new_pos, d = self.read_1ubyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_const2u]:
-                    new_pos, d = self.read_2ubyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_const4u]:
-                    new_pos, d = self.read_4ubyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_const8u]:
-                    new_pos, d = self.read_8ubyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_const1s]:
-                    new_pos, d = self.read_1sbyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_const2u]:
-                    new_pos, d = self.read_2sbyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_const4s]:
-                    new_pos, d = self.read_4sbyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_const8s]:
-                    new_pos, d = self.read_8sbyte(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_piece, self.DW_OP_regx, self.DW_OP_plus_uconst]:
-                    new_pos, d = self.get_uleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                    ))
-                elif op in [self.DW_OP_constu]:
-                    new_pos, d = self.get_uleb128(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_consts]:
-                    new_pos, d = self.get_sleb128(data, new_pos)
-                    extra_s = "push {:#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_addrx, self.DW_OP_GNU_addr_index,
-                            self.DW_OP_constx, self.DW_OP_GNU_const_index]:
-                    new_pos, d = self.get_uleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}]".format(offset, op_name, d),
-                    ))
-                elif op in [self.DW_OP_bit_piece]:
-                    new_pos, d1 = self.get_uleb128(data, new_pos)
-                    new_pos, d2 = self.get_uleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x},{:#x}".format(offset, op_name, d1, d2),
-                    ))
-                elif op in [self.DW_OP_lit0, self.DW_OP_lit1, self.DW_OP_lit2, self.DW_OP_lit3,
-                            self.DW_OP_lit4, self.DW_OP_lit5, self.DW_OP_lit6, self.DW_OP_lit7,
-                            self.DW_OP_lit8, self.DW_OP_lit9, self.DW_OP_lit10, self.DW_OP_lit11,
-                            self.DW_OP_lit12, self.DW_OP_lit13, self.DW_OP_lit14, self.DW_OP_lit15,
-                            self.DW_OP_lit16, self.DW_OP_lit17, self.DW_OP_lit18, self.DW_OP_lit19,
-                            self.DW_OP_lit20, self.DW_OP_lit21, self.DW_OP_lit22, self.DW_OP_lit23,
-                            self.DW_OP_lit24, self.DW_OP_lit25, self.DW_OP_lit26, self.DW_OP_lit27,
-                            self.DW_OP_lit28, self.DW_OP_lit29, self.DW_OP_lit30, self.DW_OP_lit31]:
-                    extra_s = "push {:#x}".format(op - 0x30)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_reg0, self.DW_OP_reg1, self.DW_OP_reg2, self.DW_OP_reg3,
-                            self.DW_OP_reg4, self.DW_OP_reg5, self.DW_OP_reg6, self.DW_OP_reg7,
-                            self.DW_OP_reg8, self.DW_OP_reg9, self.DW_OP_reg10, self.DW_OP_reg11,
-                            self.DW_OP_reg12, self.DW_OP_reg13, self.DW_OP_reg14, self.DW_OP_reg15,
-                            self.DW_OP_reg16, self.DW_OP_reg17, self.DW_OP_reg18, self.DW_OP_reg19,
-                            self.DW_OP_reg20, self.DW_OP_reg21, self.DW_OP_reg22, self.DW_OP_reg23,
-                            self.DW_OP_reg24, self.DW_OP_reg25, self.DW_OP_reg26, self.DW_OP_reg27,
-                            self.DW_OP_reg28, self.DW_OP_reg29, self.DW_OP_reg30, self.DW_OP_reg31]:
-                    regname = self.get_register_name(op - 0x50)
-                    extra_s = "push {:s}".format(regname)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_breg0, self.DW_OP_breg1, self.DW_OP_breg2, self.DW_OP_breg3,
-                            self.DW_OP_breg4, self.DW_OP_breg5, self.DW_OP_breg6, self.DW_OP_breg7,
-                            self.DW_OP_breg8, self.DW_OP_breg9, self.DW_OP_breg10, self.DW_OP_breg11,
-                            self.DW_OP_breg12, self.DW_OP_breg13, self.DW_OP_breg14, self.DW_OP_breg15,
-                            self.DW_OP_breg16, self.DW_OP_breg17, self.DW_OP_breg18, self.DW_OP_breg19,
-                            self.DW_OP_breg20, self.DW_OP_breg21, self.DW_OP_breg22, self.DW_OP_breg23,
-                            self.DW_OP_breg24, self.DW_OP_breg25, self.DW_OP_breg26, self.DW_OP_breg27,
-                            self.DW_OP_breg28, self.DW_OP_breg29, self.DW_OP_breg30, self.DW_OP_breg31]:
-                    new_pos, d = self.get_sleb128(data, new_pos)
-                    regname = self.get_register_name(op - 0x70)
-                    extra_s = "push {:s}{:+#x}".format(regname, d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_fbreg]:
-                    new_pos, d = self.get_sleb128(data, new_pos)
-                    regname = "push frame_base{:*#x}".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_bregx]:
-                    new_pos, d1 = self.get_uleb128(data, new_pos)
-                    new_pos, d2 = self.get_sleb128(data, new_pos)
-                    regname = self.get_register_name(d1)
-                    extra_s = "push {:s}{:+#x}".format(regname, d2)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x},{:#x}".format(offset, op_name, d1, d2),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_call2]:
-                    new_pos, d = self.read_2ubyte(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}]".format(offset, op_name, d),
-                    ))
-                elif op in [self.DW_OP_call4]:
-                    new_pos, d = self.read_4ubyte(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}]".format(offset, op_name, d),
-                    ))
-                elif op in [self.DW_OP_bra]:
-                    new_pos, d = self.read_2sbyte(data, new_pos)
-                    d += offset + 3
-                    extra_s = "pop; jmp to [{:#x}] if popped_value != 0".format(d)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}]".format(offset, op_name, d),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_skip]:
-                    new_pos, d = self.read_2sbyte(data, new_pos)
-                    d += offset + 3
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}]".format(offset, op_name, d),
-                    ))
-                elif op in [self.DW_OP_implicit_value]:
-                    new_pos, d = self.get_uleb128(data, new_pos)
-                    block_s = " ".join(["{:02x}".format(x) for x in data[new_pos:new_pos + d]])
-                    new_pos += d
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:s}".format(offset, op_name, block_s),
-                    ))
-                elif op in [self.DW_OP_implicit_pointer, self.DW_OP_GNU_implicit_pointer]:
-                    if ref_size == 4:
-                        new_pos, d1 = self.read_4ubyte(data, new_pos)
-                    elif ref_size == 8:
-                        new_pos, d1 = self.read_8ubyte(data, new_pos)
-                    new_pos, d2 = self.get_sleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}] {:+#x}".format(offset, op_name, d1, d2),
-                    ))
-                elif op in [self.DW_OP_entry_value, self.DW_OP_GNU_entry_value]:
-                    new_pos, d = self.get_uleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                    ))
-                    entries += self.parse_ops(vers, addrsize, d, data, new_pos, indent=indent + 1)
-                    new_pos += d
-                elif op in [self.DW_OP_const_type, self.DW_OP_GNU_const_type]:
-                    new_pos, d1 = self.get_uleb128(data, new_pos)
-                    new_pos, d2 = self.read_1ubyte(data, new_pos)
-                    block_s = " ".join(["{:02x}".format(x) for x in data[new_pos:new_pos + d2]])
-                    new_pos += d2
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}] {:s}".format(offset, op_name, d1, block_s),
-                    ))
-                elif op in [self.DW_OP_regval_type, self.DW_OP_GNU_regval_type]:
-                    new_pos, d1 = self.get_uleb128(data, new_pos)
-                    new_pos, d2 = self.get_uleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x} [{:#x}]".format(offset, op_name, d1, d2),
-                    ))
-                elif op in [self.DW_OP_deref_type, self.DW_OP_GNU_deref_type]:
-                    new_pos, d1 = self.read_1ubyte(data, new_pos)
-                    new_pos, d2 = self.get_uleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x} [{:#x}]".format(offset, op_name, d1, d2),
-                    ))
-                elif op in [self.DW_OP_xderef_type]:
-                    new_pos, d1 = self.read_1ubyte(data, new_pos)
-                    new_pos, d2 = self.get_uleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} {:#x} [{:#x}]".format(offset, op_name, d1, d2),
-                    ))
-                elif op in [self.DW_OP_convert, self.DW_OP_GNU_convert,
-                            self.DW_OP_reinterpret, self.DW_OP_GNU_reinterpret]:
-                    new_pos, d = self.get_uleb128(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}]".format(offset, op_name, d),
-                    ))
-                elif op in [self.DW_OP_GNU_parameter_ref]:
-                    new_pos, d = self.read_4ubyte(data, new_pos)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s} [{:#x}]".format(offset, op_name, d),
-                    ))
-                elif op in [self.DW_OP_drop]:
-                    extra_s = "pop"
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_dup]:
-                    extra_s = "push stack[0]"
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_over]:
-                    extra_s = "push stack[1]"
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_swap]:
-                    extra_s = "stack[0],stack[1] = stack[1],stack[0]"
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                elif op in [self.DW_OP_rot]:
-                    extra_s = "stack[0],stack[1],stack[2] = stack[1],stack[2],stack[0]"
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                        None, extra_s,
-                    ))
-                else:
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        indent + "[{:#04x}] {:s}".format(offset, op_name),
-                    ))
-                length -= new_pos - pos
-                offset += new_pos - pos
-                pos = new_pos
-        except (KeyError, IndexError, ValueError):
-            _exc_type, exc_value, _exc_traceback = sys.exc_info()
-            entries.append(self.ErrorEntry("Parse Error", exc_value))
-        return entries
-
-    def parse_gcc_except_table(self, gcc_except_table, eh_frame_entries):
-
-        def get_lsda_info(eh_frame_entries):
-            dic = {}
-            is_fde = False
-            for entry in eh_frame_entries:
-                if entry.tag != "data":
-                    continue
-                if entry.name == "cie_pointer":
-                    is_fde = True
-                    continue
-                if entry.name == "cie_id":
-                    is_fde = False
-                    continue
-                if is_fde:
-                    if entry.name == "pc_begin":
-                        pc_begin = entry.value
-                        continue
-                    if entry.name != "augmentation_data(L)":
-                        continue
-                    dic[entry.value - load_base] = pc_begin + load_base
-            return dic
-
-        section_base = gcc_except_table.offset
-        data = gcc_except_table.data
-        shdr = self.elf.get_shdr(".gcc_except_table")
-        load_base = self.elf.get_phdr(Elf.Phdr.PT_LOAD).p_vaddr
-        ptr_size = 4 if self.elf.e_class == Elf.ELF_32_BITS else 8
-        lsda_pos_info = get_lsda_info(eh_frame_entries)
-
-        entries = []
-        pos = 0
-        lsda_table_cnt = 0
-
-        try:
-            lsda_pos_padding = 0
-            while data[pos:]:
-                # search LSDA start address
-                if (section_base + pos) not in lsda_pos_info:
-                    lsda_pos_padding += 1
-                    pos += 1
-                    continue
-
-                # Found
-                if lsda_pos_padding:
-                    entries.append(self.SeparatorEntry(pos - lsda_pos_padding, "Padding"))
-                    entries.append(self.DataEntry(
-                        pos - lsda_pos_padding, data[pos - lsda_pos_padding:pos], "padding",
-                    ))
-                    lsda_pos_padding = 0
-
-                entries.append(self.SeparatorEntry(pos, "LSDA Table[{:4d}]".format(lsda_table_cnt)))
-                lpstart = lsda_pos_info[section_base + pos]
-
-                # parse lpstart_encoding
-                new_pos, lpstart_encoding = self.read_1ubyte(data, pos)
-                encoding_str = self.get_encoding_str(lpstart_encoding)
-                entries.append(self.DataEntry(
-                    pos, data[pos:new_pos],
-                    "landing_pad_start_encoding", lpstart_encoding,
-                    "encoding: {:s}".format(encoding_str),
-                ))
-                pos = new_pos
-
-                # parse lpstart
-                if lpstart_encoding != self.DW_EH_PE_omit:
-                    new_pos, lpstart = self.read_encoded(lpstart_encoding, data, pos) # overwrite lpstart
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        "landing_pad_start", lpstart,
-                    ))
-                    pos = new_pos
-
-                # parse ttype_encoding
-                new_pos, ttype_encoding = self.read_1ubyte(data, pos)
-                encoding_str = self.get_encoding_str(ttype_encoding)
-                entries.append(self.DataEntry(
-                    pos, data[pos:new_pos],
-                    "ttype_encoding", ttype_encoding,
-                    "encoding: {:s}".format(encoding_str),
-                ))
-                pos = new_pos
-
-                # parse ttype_base_offset
-                ttype_base = None
-                if ttype_encoding != self.DW_EH_PE_omit:
-                    new_pos, ttype_base_offset = self.get_uleb128(data, pos)
-                    ttype_base = new_pos + ttype_base_offset
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos],
-                        "ttype_base_offset", ttype_base_offset,
-                        "ttype_base: {:#x}".format(ttype_base),
-                    ))
-                    pos = new_pos
-
-                # parse call_site_encoding
-                new_pos, call_site_encoding = self.read_1ubyte(data, pos)
-                encoding_str = self.get_encoding_str(call_site_encoding)
-                entries.append(self.DataEntry(
-                    pos, data[pos:new_pos],
-                    "call_site_encoding", call_site_encoding,
-                    "encoding: {:s}".format(encoding_str),
-                ))
-                pos = new_pos
-
-                # parse call_site_table_len
-                new_pos, call_site_table_len = self.get_uleb128(data, pos)
-                entries.append(self.DataEntry(
-                    pos, data[pos:new_pos],
-                    "call_site_table_len", call_site_table_len,
-                ))
-                pos = new_pos
-
-                # parse call_site_table
-                action_table_pos = pos + call_site_table_len
-                table_cnt = 0
-                max_action = 0
-                while pos < action_table_pos:
-                    entries.append(self.SeparatorEntry(pos, "Call site table[{:4d}]".format(table_cnt)))
-
-                    new_pos, call_site_start = self.read_encoded(call_site_encoding, data, pos)
-                    if self.elf.is_pie():
-                        extra_s = "try-start vma: $codebase+{:#x}".format(lpstart + call_site_start)
-                    else:
-                        extra_s = "try-start vma: {:#x}".format(lpstart + call_site_start)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "call_site_start", call_site_start, extra_s,
-                    ))
-                    pos = new_pos
-
-                    new_pos, call_site_length = self.read_encoded(call_site_encoding, data, pos)
-                    if self.elf.is_pie():
-                        extra_s = "try-end vma: $codebase+{:#x}".format(lpstart + call_site_start + call_site_length)
-                    else:
-                        extra_s = "try-end vma: {:#x}".format(lpstart + call_site_start + call_site_length)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "call_site_length", call_site_length, extra_s,
-                    ))
-                    pos = new_pos
-
-                    new_pos, call_site_lpad = self.read_encoded(call_site_encoding, data, pos)
-                    if call_site_lpad == 0:
-                        extra_s = ""
-                    elif self.elf.is_pie():
-                        extra_s = "catch vma: $codebase+{:#x}".format(lpstart + call_site_lpad)
-                    else:
-                        extra_s = "catch vma: {:#x}".format(lpstart + call_site_lpad)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "landing_pad", call_site_lpad, extra_s,
-                    ))
-                    pos = new_pos
-
-                    new_pos, action = self.get_uleb128(data, pos)
-                    max_action = max(action, max_action)
-                    if action == 0:
-                        extra_s = "no action"
-                    else:
-                        extra_s = "action: {:#x}".format(action_table_pos + action - 1)
-                    entries.append(self.DataEntry(
-                        pos, data[pos:new_pos], "action", action, extra_s,
-                    ))
-                    pos = new_pos
-
-                    table_cnt += 1
-
-                # parse action_table
-                max_ar_filter = 0
-                table_cnt = 0
-                if max_action:
-                    action_table_end_pos = action_table_pos + max_action + 1
-                    while pos < action_table_end_pos:
-                        entries.append(self.SeparatorEntry(pos, "Action table[{:4d}]".format(table_cnt)))
-
-                        new_pos, ar_filter = self.get_sleb128(data, pos)
-                        if ar_filter == 0:
-                            extra_s = "cleanup"
-                        else:
-                            enc_size = self.encoded_ptr_size(ttype_encoding, ptr_size)
-                            extra_s = "catch typeinfo: {:#x}".format(ttype_base - ar_filter * enc_size)
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos], "action_record_filter", ar_filter, extra_s,
-                        ))
-                        max_ar_filter = max(ar_filter, max_ar_filter)
-                        pos = new_pos
-
-                        new_pos, ar_disp = self.get_sleb128(data, pos)
-                        if ar_disp & 1:
-                            extra_s = "-> Action Table[{:4d}]".format(table_cnt + (ar_disp + 1) // 2)
-                        elif ar_disp:
-                            extra_s = "-> ???"
-                        else:
-                            extra_s = "list end"
-                        entries.append(self.DataEntry(
-                            pos, data[pos:new_pos], "action_record_next", ar_disp, extra_s,
-                        ))
-                        pos = new_pos
-
-                        table_cnt += 1
-
-                # parse ttype_table
-                if max_ar_filter > 0 and ttype_base is not None:
-                    enc_size = self.encoded_ptr_size(ttype_encoding, ptr_size)
-                    new_pos = ttype_base - max_ar_filter * enc_size
-                    if pos != new_pos:
-                        entries.append(self.SeparatorEntry(pos, "Padding"))
-                        entries.append(self.DataEntry(pos, data[pos:new_pos], "padding"))
-                        pos = new_pos
-                    current_ar_filter = max_ar_filter
-                    while pos < ttype_base:
-                        entries.append(self.SeparatorEntry(pos, "TType table[{:4d}]".format(current_ar_filter)))
-                        new_pos, ttype = self.read_encoded(ttype_encoding, data, pos)
-                        if (ttype_encoding & 0x70) == self.DW_EH_PE_pcrel:
-                            ttype_pointer = shdr.sh_offset + pos + ttype
-                            if ttype:
-                                if self.elf.is_pie():
-                                    extra_s = "TType pointer vma: $codebase+{:#x}".format(load_base + ttype_pointer)
-                                else:
-                                    extra_s = "TType pointer vma: {:#x}".format(load_base + ttype_pointer)
-                            else:
-                                extra_s = ""
-                            entries.append(self.DataEntry(pos, data[pos:new_pos], "ttype", ttype, extra_s))
-                        else:
-                            entries.append(self.DataEntry(pos, data[pos:new_pos], "ttype", ttype, "TType pointer"))
-                        pos = new_pos
-                        current_ar_filter -= 1
-                if ttype_base is not None:
-                    entries.append(self.SeparatorEntry(ttype_base, "TType table base (Stored upwards)"))
-
-                # next LSDA
-                if ttype_base is None:
-                    pass
-                else:
-                    pos = ttype_base
-                lsda_table_cnt += 1
-        except (KeyError, IndexError, ValueError):
-            _exc_type, exc_value, _exc_traceback = sys.exc_info()
-            entries.append(self.ErrorEntry("Parse Error", exc_value))
-        return entries
-
-    def read_section(self, section_name):
-        shdr = self.elf.get_shdr(section_name)
-        if shdr is None:
-            err("Could not find {} section".format(section_name))
-            return None
-
-        f = open(self.elf.filename, "rb")
-        f.seek(shdr.sh_offset)
-        data = f.read(shdr.sh_size)
-        f.close()
-        info("Found {} section".format(section_name))
-
-        dic = {"name": section_name, "offset": shdr.sh_offset, "data": data}
-        Section = collections.namedtuple("Section", dic.keys())
-        return Section(*dic.values())
+    ])
 
     @parse_args
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     def do_invoke(self, args):
-        local_filepath = None
-        remote_filepath = None
-        tmp_filepath = None
-
-        if args.remote:
-            if not is_remote_debug():
-                err("-r option is allowed only remote debug")
+        with ContextManager.local_elf(
+            args.file, remote=args.remote, prefix=self._cmdline_
+        ) as (local_filepath, remote_filepath):
+            if local_filepath is None:
                 return
 
-            if args.file:
-                remote_filepath = args.file # if specified, assume it is remote
-            elif gdb.current_progspace().filename:
-                f = gdb.current_progspace().filename
-                if f.startswith("target:"): # gdbserver
-                    f = f[7:]
-                remote_filepath = f
-            elif Pid.get_pid(remote=True):
-                remote_filepath = "/proc/{:d}/exe".format(Pid.get_pid(remote=True))
-            else:
-                err("File name could not be determined")
+            elf = Elf.get_elf(local_filepath)
+            if elf is None or not elf.is_valid():
+                err("Failed to parse ELF")
                 return
+            self.out = DwarfExceptionHandler(elf, is_main=args.file is None).dump(with_hexdump=args.hexdump)
 
-            data = Path.read_remote_file(remote_filepath, as_byte=True) # qemu-user is failed here, it is ok
-            if not data:
-                err("Failed to read remote filepath")
-                return
-            tmp_fd, tmp_filepath = GefUtil.mkstemp(prefix="dwarf-exception-handler", suffix=".elf")
-            os.fdopen(tmp_fd, "wb").write(data)
-            local_filepath = tmp_filepath
-            del data
-
-        elif args.file:
-            local_filepath = args.file
-
-        elif args.file is None:
-            if is_qemu_system():
-                err("Argument-less calls are unsupported under qemu-system")
-                return
-            local_filepath = Path.get_filepath()
-
-        if local_filepath is None:
-            err("File name could not be determined")
-            return
-
-        def unlink_tmp_filepath(tmp_filepath):
-            if tmp_filepath and os.path.exists(tmp_filepath):
-                os.unlink(tmp_filepath)
-            return
-
-        self.elf = Elf.get_elf(local_filepath)
-        if self.elf is None or not self.elf.is_valid():
-            err("Failed to parse ELF")
-            unlink_tmp_filepath(tmp_filepath)
-            return
-
-        # read section
-        eh_frame_hdr = self.read_section(".eh_frame_hdr")
-        if eh_frame_hdr is None:
-            unlink_tmp_filepath(tmp_filepath)
-            return
-
-        eh_frame = self.read_section(".eh_frame")
-        if eh_frame is None:
-            unlink_tmp_filepath(tmp_filepath)
-            return
-
-        gcc_except_table = self.read_section(".gcc_except_table")
-        if gcc_except_table is None:
-            unlink_tmp_filepath(tmp_filepath)
-            return
-
-        # parse section
-        self.out = []
-        entries1 = self.parse_eh_frame_hdr(eh_frame_hdr)
-        self.out += self.format_entry(eh_frame_hdr, entries1)
-
-        entries2 = self.parse_eh_frame(eh_frame)
-        self.out += self.format_entry(eh_frame, entries2)
-
-        entries3 = self.parse_gcc_except_table(gcc_except_table, entries2)
-        self.out += self.format_entry(gcc_except_table, entries3)
-
-        # print
-        self.print_output()
-        unlink_tmp_filepath(tmp_filepath)
+        if self.out:
+            self.print_output()
         return
 
 
@@ -3061,18 +1047,17 @@ class UnwindInfoCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="PC", nargs="?", type=AddressUtil.parse_address,
-                        help="the program counter to inspect. (default: current_arch.pc)")
+                        help="the program counter to inspect. (default: runtime.current_arch.pc)")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="decode the selected CIE and FDE.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}",
         "{0:s} $pc",
         "{0:s} -v $pc",
         "{0:s} 0x55555555529a",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def find_handler(self, pc):
         section = ProcessMap.process_lookup_address(pc)
@@ -3118,19 +1103,23 @@ class UnwindInfoCommand(GenericCommand):
             candidate = Elf.get_elf(filepath)
             if not candidate or not candidate.is_valid() or not candidate.get_shdr(".eh_frame"):
                 continue
-            if remote:
-                loads = [phdr for phdr in candidate.phdrs if phdr.p_type == Elf.Phdr.PT_LOAD]
-                if not loads:
-                    continue
-                linked_base = min(phdr.p_vaddr - phdr.p_offset for phdr in loads)
-                note = candidate.get_shdr(".note.gnu.build-id")
-                check_section = note or candidate.get_shdr(".eh_frame")
-                try:
-                    actual = read_memory(mapped_base + check_section.sh_addr - linked_base, check_section.sh_size)
-                except gdb.error:
-                    continue
-                if actual != candidate.read_shdr(".note.gnu.build-id" if note else ".eh_frame"):
-                    continue
+            # the local file may also differ from the mapped one (e.g., rebuilt while running, `(deleted)`)
+            loads = [phdr for phdr in candidate.phdrs if phdr.p_type == Elf.Phdr.PT_LOAD]
+            if not loads:
+                continue
+            linked_base = min(phdr.p_vaddr - phdr.p_offset for phdr in loads)
+            note = candidate.get_shdr(".note.gnu.build-id")
+            check_section = note or candidate.get_shdr(".eh_frame")
+            try:
+                actual = read_memory(mapped_base + check_section.sh_addr - linked_base, check_section.sh_size)
+            except gdb.error:
+                continue
+            if note:
+                section_name = ".note.gnu.build-id"
+            else:
+                section_name = ".eh_frame"
+            if actual != candidate.read_shdr(section_name):
+                continue
             elf = candidate
             break
 
@@ -3148,7 +1137,8 @@ class UnwindInfoCommand(GenericCommand):
         if not load_segments:
             return None, None
         linked_base = min(phdr.p_vaddr - phdr.p_offset for phdr in load_segments)
-        return DwarfExceptionHandler(elf), mapped_base - linked_base
+        load_bias = mapped_base - linked_base
+        return DwarfExceptionHandler(elf, load_bias=load_bias), load_bias
 
     @parse_args
     @only_if_gdb_running
@@ -3157,20 +1147,28 @@ class UnwindInfoCommand(GenericCommand):
     def do_invoke(self, args):
         if args.location is None:
             pc = runtime.current_arch.pc
+            lookup_pc = pc
+            # A caller frame has the return address, which is out of the function after a call of a noreturn function.
+            # So use the address in the call like get_frame_address_in_block of gdb, except under a signal frame.
+            frame = gdb.selected_frame()
+            level = GefUtil.get_frame_level(frame)
+            if level and frame.newer().type() != gdb.SIGTRAMP_FRAME:
+                lookup_pc = frame.pc() - 1
         else:
             pc = args.location
-        handler, load_bias = self.find_handler(pc)
+            lookup_pc = pc
+        handler, load_bias = self.find_handler(lookup_pc)
         if handler is None:
             err("Could not read .eh_frame for the mapping containing {:#x}".format(pc))
             return
 
         try:
-            unwind = handler.unwind_info(pc, load_bias)
+            unwind = handler.unwind_info(lookup_pc, load_bias)
         except (IndexError, KeyError, ValueError) as exception:
             err("Failed to evaluate unwind information: {!s}".format(exception))
             return
         if unwind is None:
-            err("No FDE covers {:#x}".format(pc))
+            err("No FDE covers {:#x}".format(lookup_pc))
             return
 
         cie = unwind["cie"]
@@ -3181,12 +1179,18 @@ class UnwindInfoCommand(GenericCommand):
         fde_start = fde["pc_begin"] + load_bias
         fde_end = fde["pc_end"] + load_bias
 
+        # Without a rule, libgcc and gdb take the value as still in the register (only DW_CFA_undefined ends the
+        # unwinding), so tell it from the explicit undefined
+        if return_register in registers:
+            return_rule = handler.format_register_rule(registers[return_register])
+        else:
+            return_rule = "same_value (unspecified)"
         lines = [
             ("CIE", "{:#x}".format(cie["address"] + load_bias)),
             ("FDE", "{:#x} [{:#x}-{:#x})".format(fde["address"] + load_bias, fde_start, fde_end)),
             ("PC", Symbol.format(pc, show_address=True)),
             ("CFA", handler.format_cfa_rule(state["cfa"])),
-            ("RA", handler.format_register_rule(registers.get(return_register, ("undefined",)))),
+            ("RA", return_rule),
         ]
         for reg in sorted(registers):
             if reg == return_register:
@@ -3211,7 +1215,7 @@ class UnwindInfoCommand(GenericCommand):
 
 @register_command
 class LinkMapCommand(GenericCommand, BufferingOutput):
-    """Dump useful members of link_map with iterating."""
+    """Dump useful members of each link_map by iterating over the chain."""
 
     _cmdline_ = "link-map"
     _category_ = "02-e. Process Information - Complex Structure Information"
@@ -3219,19 +1223,18 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-e", dest="elf_address", type=AddressUtil.parse_address,
-                       help="the ELF address to parse.")
+                       help="the ELF header address of the executable to parse.")
     group.add_argument("-l", dest="link_map_address", type=AddressUtil.parse_address,
                        help="the link_map address to parse.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="verbose output.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
-        "{0:s}                    # dump itself",
+    _example_ = "\n".join([
+        "{0:s}                    # dump all loaded objects",
         "{0:s} -e 0x555555554000  # dump specified address as ELF",
         "{0:s} -l 0x7ffff7ffe2e0  # dump specified address as link_map",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
@@ -3240,6 +1243,9 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
     def dump_link_map(self, link_map):
         if link_map is None:
             info("Could not find link_map")
+            return
+        if link_map.section is None:
+            err("link_map at {:#x} is not mapped".format(link_map.value))
             return
 
         info("link_map: {!s} [{!s}]".format(link_map, link_map.section.permission))
@@ -3256,7 +1262,7 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
             else:
                 DT_NUM = 35
             # Note that the number of elements in an array varies depending on the architecture.
-            DT_THISPROCNUM, ARCH_SPECIFIC_DT_TABLE = DynamicCommand.get_ARCH_SPECIFIC_DT_TABLE()
+            DT_THISPROCNUM = DynamicCommand.get_DT_THISPROCNUM()
             # These values do not change between versions or architectures.
             DT_VERSIONTAGNUM = 16
             DT_EXTRANUM = 3
@@ -3291,18 +1297,32 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
                     tag = 0x6fff_feff - (i - (DT_NUM + DT_THISPROCNUM + DT_VERSIONTAGNUM + DT_EXTRANUM + DT_VALNUM))
                     mb += "(={:s})".format(DT_TABLE.get(tag, "???"))
                 members.append(mb)
-            members += ["l_phdr", "l_entry", "l_ldnum || l_phnum"]
+            # l_phnum comes first, so it is the upper half of the word on big endian
+            if Endian.is_big_endian():
+                members += ["l_phdr", "l_entry", "l_phnum || l_ldnum"]
+            else:
+                members += ["l_phdr", "l_entry", "l_ldnum || l_phnum"]
 
         tag_maxlen = max(len(x) for x in members) + 1
 
         current = link_map.value
+        seen = set()
         while True:
-            l_name = ProcessMap.lookup_address(read_int_from_memory(current + runtime.current_arch.ptrsize * 1))
-            name = read_cstring_from_memory(l_name.value)
-            l_next = ProcessMap.lookup_address(read_int_from_memory(current + runtime.current_arch.ptrsize * 3))
+            if current in seen:
+                self.err_add_out("Loop detected")
+                break
+            seen.add(current)
+            l_name = ProcessMap.lookup(read_int_from_memory(current + runtime.current_arch.ptrsize * 1))
+            # a path may be longer than context.nb_max_string_length, and have non-ASCII characters
+            name = read_cstring_from_memory(l_name.value, max_length=0x1000, allow_non_ascii=True)
+            l_next = ProcessMap.lookup(read_int_from_memory(current + runtime.current_arch.ptrsize * 3))
+            l_prev = ProcessMap.lookup(read_int_from_memory(current + runtime.current_arch.ptrsize * 4))
 
             if not name:
-                if Path.get_filepath():
+                # only the first one is the binary itself, and the others can also have no name (e.g., vdso of musl)
+                if l_prev.value:
+                    name = "(no name)"
+                elif Path.get_filepath():
                     name = "(binary itself: {:s})".format(Path.get_filepath())
                 else:
                     name = "(binary itself)"
@@ -3319,53 +1339,71 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def get_link_map(filename_or_addr=None, silent=False):
-        if not filename_or_addr:
+        if filename_or_addr is None:
             # fast path
             try:
                 link_map = AddressUtil.parse_address("(void*) _rtld_global")
-                link_map = ProcessMap.lookup_address(link_map)
+                if link_map == 0:
+                    # ld.so has not set `_dl_ns[0]._ns_loaded` yet (e.g., at `starti`)
+                    if not silent:
+                        info("link_map is not initialized yet")
+                    return None
+                link_map = ProcessMap.lookup(link_map)
                 return link_map
             except gdb.error:
                 pass
 
         # slow path
         dynamic = DynamicCommand.get_dynamic(filename_or_addr, silent)
-        DT_TABLE = DynamicCommand.get_DT_TABLE()
         if dynamic is None:
             return None
 
-        current = dynamic.value
-        while True:
-            tag = read_int_from_memory(current)
-            current += runtime.current_arch.ptrsize
-            val = ProcessMap.lookup_address(read_int_from_memory(current))
-            current += runtime.current_arch.ptrsize
-            if tag not in DT_TABLE:
-                if not silent:
-                    info("Could not find link_map")
-                return None
-            if DT_TABLE[tag] == "DT_DEBUG":
-                dt_debug = val
-                val_addr = ProcessMap.lookup_address(current - runtime.current_arch.ptrsize)
+        dt_debug = None
+        rld_map = None
+        for addr, tag, val in DynamicCommand.iter_dynamic(dynamic):
+            if tag == 21: # DT_DEBUG
+                dt_debug = ProcessMap.lookup(val)
+                val_addr = ProcessMap.lookup(addr + runtime.current_arch.ptrsize)
                 val_addr_offset = val_addr.value - dynamic.value
                 if not silent:
                     info("_DYNAMIC+{:#x}(=DT_DEBUG): {!s} -> {!s}".format(
                         val_addr_offset, val_addr, dt_debug,
                     ))
-                link_map_ptr = ProcessMap.lookup_address(dt_debug.value + runtime.current_arch.ptrsize)
-                if not is_valid_addr(link_map_ptr.value):
+                if dt_debug.value:
+                    break
+            elif is_mips() and tag == 0x70000035: # DT_MIPS_RLD_MAP_REL, relative to the entry itself
+                rld_map = ProcessMap.lookup((addr + val) & ((1 << (runtime.current_arch.ptrsize * 8)) - 1))
+            elif is_mips() and tag == 0x70000016 and rld_map is None: # DT_MIPS_RLD_MAP
+                rld_map = ProcessMap.lookup(val)
+
+        # .dynamic of MIPS is read-only, so ld.so leaves DT_DEBUG zero, and writes the address of r_debug
+        # where DT_MIPS_RLD_MAP_REL or DT_MIPS_RLD_MAP points instead (sysdeps/mips/dl-debug.h of glibc,
+        # and DT_DEBUG_INDIRECT of musl)
+        if rld_map is not None:
+            if dt_debug is None or dt_debug.value == 0:
+                if not is_valid_addr(rld_map.value):
                     return None
-                link_map = ProcessMap.lookup_address(read_int_from_memory(link_map_ptr.value))
+                dt_debug = ProcessMap.lookup(read_int_from_memory(rld_map.value))
                 if not silent:
-                    info("DT_DEBUG+{:#x}: {!s} -> {!s}".format(
-                        runtime.current_arch.ptrsize, link_map_ptr, link_map,
-                    ))
-                break
+                    info("DT_MIPS_RLD_MAP: {!s} -> {!s}".format(rld_map, dt_debug))
+        # DT_DEBUG is only in the executable
+        if dt_debug is None:
+            return None
+
+        link_map_ptr = ProcessMap.lookup(dt_debug.value + runtime.current_arch.ptrsize)
+        if not is_valid_addr(link_map_ptr.value):
+            return None
+        link_map = ProcessMap.lookup(read_int_from_memory(link_map_ptr.value))
+        if not silent:
+            info("r_debug+{:#x}: {!s} -> {!s}".format(
+                runtime.current_arch.ptrsize, link_map_ptr, link_map,
+            ))
         return link_map
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         Cache.reset_gef_caches(all=True)
@@ -3376,8 +1414,8 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
             if "GNU C Library" in res:
                 self.verbose = True
 
-        if args.link_map_address:
-            link_map = ProcessMap.lookup_address(args.link_map_address)
+        if args.link_map_address is not None:
+            link_map = ProcessMap.lookup(args.link_map_address)
         else:
             try:
                 link_map = self.get_link_map(args.elf_address)
@@ -3415,14 +1453,13 @@ class DynamicCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                                         # dump itself",
         "{0:s} -f /usr/lib/x86_64-linux-gnu/libc.so.6  # dump specified binary",
         "{0:s} -e 0x555555554000                       # dump specified address as ELF",
         "{0:s} -d 0x555555575a98                       # dump specified address as dynamic",
         "{0:s} -d 0x555555575a98 --size 0x1c0          # dump specified address with specified size",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     DT_TABLE = {
         0: "DT_NULL",
@@ -3475,6 +1512,7 @@ class DynamicCommand(GenericCommand, BufferingOutput):
         0x6fffe005: "DT_ANDROID_RELRCOUNT",
         #0x6ffff000: "DT_HIOS", # unspecified
         #0x6ffffd00: "DT_VALRNGLO", # unspecified
+        0x6ffffdf4: "DT_GNU_FLAGS_1",
         0x6ffffdf5: "DT_GNU_PRELINKED",
         0x6ffffdf6: "DT_GNU_CONFLICTSZ",
         0x6ffffdf7: "DT_GNU_LIBLISTSZ",
@@ -3524,6 +1562,10 @@ class DynamicCommand(GenericCommand, BufferingOutput):
             0x7000000b: "DT_AARCH64_MEMTAG_HEAP",
             0x7000000c: "DT_AARCH64_MEMTAG_STACK",
             0x7000000d: "DT_AARCH64_MEMTAG_GLOBALS",
+            0x7000000f: "DT_AARCH64_MEMTAG_GLOBALSSZ",
+            0x70000011: "DT_AARCH64_AUTH_RELRSZ",
+            0x70000012: "DT_AARCH64_AUTH_RELR",
+            0x70000013: "DT_AARCH64_AUTH_RELRENT",
         },
         "alpha": {
             0x70000000: "DT_ALPHA_PLTRO",
@@ -3614,11 +1656,11 @@ class DynamicCommand(GenericCommand, BufferingOutput):
 
         # Considering glibc 2.20 and later
         if is_arm64():
-            if get_libc_version() >= (2, 33):
+            if get_libc_version() >= (2, 30):
                 DT_THISPROCNUM = 6
         elif is_alpha():
             DT_THISPROCNUM = 1
-        elif is_mips32() or is_mips64() or is_mipsn32():
+        elif is_mips():
             if get_libc_version() >= (2, 31):
                 DT_THISPROCNUM = 0x37
             elif get_libc_version() >= (2, 22):
@@ -3632,7 +1674,7 @@ class DynamicCommand(GenericCommand, BufferingOutput):
                 DT_THISPROCNUM = 1
         elif is_ppc64():
             DT_THISPROCNUM = 4
-        elif is_sparc32() or is_sparc32plus() or is_sparc64():
+        elif is_sparc():
             DT_THISPROCNUM = 2
         elif is_x86_64():
             if get_libc_version() >= (2, 39):
@@ -3647,7 +1689,7 @@ class DynamicCommand(GenericCommand, BufferingOutput):
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["arm64"]
         elif is_alpha():
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["alpha"]
-        elif is_mips32() or is_mips64() or is_mipsn32():
+        elif is_mips():
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["mips"]
         elif is_nios2():
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["nios2"]
@@ -3655,9 +1697,9 @@ class DynamicCommand(GenericCommand, BufferingOutput):
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["ppc32"]
         elif is_ppc64():
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["ppc64"]
-        elif is_riscv32() or is_riscv64():
+        elif is_riscv():
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["riscv"]
-        elif is_sparc32() or is_sparc32plus() or is_sparc64():
+        elif is_sparc():
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["sparc"]
         elif is_x86_64():
             ARCH_SPECIFIC_DT_TABLE = DynamicCommand.ARCH_SPECIFIC_DT_TABLE["x86-64"]
@@ -3720,18 +1762,29 @@ class DynamicCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def get_dynamic(filename_or_addr=None, silent=False):
-        if not filename_or_addr:
+        if filename_or_addr is None:
             # fast path
             try:
                 dynamic = Symbol.resolve_address("_DYNAMIC")
-                # patchelf may leave _DYNAMIC pointing to a clobbered old .dynamic section.
-                if dynamic is not None and read_memory(dynamic, 4) != b"\x5a\x5a\x5a\x5a":
-                    return ProcessMap.lookup(dynamic)
+                # gdb resolves the local _DYNAMIC of the objfile found first, which may be a shared library
+                # (e.g., ld-musl, or an unstripped library with the stripped executable), so use it only in the executable
+                section = None
+                if dynamic is not None:
+                    section = ProcessMap.process_lookup_address(dynamic)
+                if section is not None and ProcessMap.get_section_load_base_address(section) == ProcessMap.get_codebase():
+                    # patchelf may leave _DYNAMIC pointing to a clobbered old .dynamic section.
+                    if read_memory(dynamic, 4) != b"\x5a\x5a\x5a\x5a":
+                        return ProcessMap.lookup(dynamic)
             except gdb.error:
                 pass
 
             # prepare slow path
             filename_or_addr = Path.get_filepath()
+            # the local file may be mapped as another path, or be missing (e.g., the remote path of gdbserver)
+            if filename_or_addr is None or ProcessMap.get_section_base_address(filename_or_addr) is None:
+                binary_path = Path.get_binary_map_path()
+                if binary_path is not None:
+                    filename_or_addr = ProcessMap.get_section_base_address(binary_path)
             if filename_or_addr is None:
                 if not silent:
                     err("Failed to get filename")
@@ -3781,21 +1834,26 @@ class DynamicCommand(GenericCommand, BufferingOutput):
 
         phdr = elf.get_phdr(Elf.Phdr.PT_DYNAMIC)
         if phdr is None:
+            if not silent:
+                err("Could not find _DYNAMIC")
             return None
 
-        if isinstance(filename_or_addr, str):
-            if elf.is_pie():
+        if elf.is_pie():
+            if isinstance(filename_or_addr, str):
                 load_base = ProcessMap.get_section_base_address(filename_or_addr)
-                dynamic = phdr.p_vaddr + load_base
             else:
-                dynamic = phdr.p_vaddr
+                load_base = filename_or_addr
+            # the first PT_LOAD of ET_DYN is not always at 0 (e.g., prelinked or linked with -Ttext-segment)
+            first_vaddr = min(x.p_vaddr for x in elf.phdrs if x.p_type == Elf.Phdr.PT_LOAD)
+            dynamic = load_base - (first_vaddr & get_pagesize_mask_high()) + phdr.p_vaddr
         else:
-            if phdr.p_vaddr < filename_or_addr:
-                dynamic = phdr.p_vaddr + filename_or_addr
-            else:
-                dynamic = phdr.p_vaddr
+            dynamic = phdr.p_vaddr
 
         dynamic = ProcessMap.lookup(dynamic)
+        if dynamic.section is None:
+            if not silent:
+                err("_DYNAMIC at {:#x} is not mapped".format(dynamic.value))
+            return None
         if not silent:
             info("_DYNAMIC: {!s} [{!s}]".format(dynamic, dynamic.section.permission))
         return dynamic
@@ -3803,21 +1861,34 @@ class DynamicCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         dynamic_size = args.dynamic_size
         if args.dynamic_address is not None:
             dynamic = ProcessMap.lookup(args.dynamic_address)
         else:
+            elf_source = args.filename
+            if args.elf_address is not None:
+                elf_source = args.elf_address
+            if elf_source is None:
+                # the local file may be mapped as another path (e.g., the remote path of gdbserver)
+                filepath = Path.get_filepath()
+                if filepath is None or ProcessMap.get_section_base_address(filepath) is None:
+                    binary_path = Path.get_binary_map_path()
+                    if binary_path is not None:
+                        elf_source = ProcessMap.get_section_base_address(binary_path)
             try:
-                dynamic = self.get_dynamic(args.elf_address or args.filename)
+                dynamic = self.get_dynamic(elf_source)
             except gdb.error:
                 err("Failed to get _DYNAMIC")
+                return
+            if dynamic is None:
                 return
 
             if dynamic_size is None:
                 try:
-                    elf = Elf.get_elf(args.elf_address or args.filename)
+                    elf = Elf.get_elf(elf_source)
                     dynamic_size = elf.get_phdr(Elf.Phdr.PT_DYNAMIC).p_memsz
                 except Exception:
                     dynamic_size = None
@@ -3850,26 +1921,26 @@ class DestructorDumpCommand(GenericCommand):
                         help="specify the offset of `tls_dtor_list` from TLS base.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}",
         "{0:s} --tdl 0x50                # specify offset of tls_dtor_list",
         "{0:s} --tdl 0xffffffffffffffa8  # specify negative offset",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def C(self, addr):
-        base_address_color = Config.get_gef_setting("theme.dereference_base_address")
+        base_address_color = Config.get("theme.dereference_base_address")
         a = Color.colorify("{:#0{:d}x}".format(
             addr, AddressUtil.get_format_address_width(),
         ), base_address_color)
         try:
-            b = "[{!s}]".format(ProcessMap.lookup_address(addr).section.permission)
+            b = "[{!s}]".format(ProcessMap.lookup(addr).section.permission)
             return a + b
         except Exception:
             return a + "[???]"
 
     """
-    glibc 2.37~
+    glibc 2.44 uses the unified XOR-and-rotate pointer mangling algorithm on every architecture.
+    The compatibility matrix below applies to glibc 2.37 through 2.43.
 
     x86_32: dynamic symboled: linkmap-relative
     x86_32: dynamic stripped: linkmap-relative
@@ -3934,55 +2005,55 @@ class DestructorDumpCommand(GenericCommand):
     riscv64: dynamic symboled: linkmap-relative
     riscv64: dynamic stripped: linkmap-relative
     riscv64: static symboled: msymbols
-    riscv64: static stripped: NG (PTR_MANGLE is no-XOR)
+    riscv64: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
     riscv32: dynamic symboled: linkmap-relative
     riscv32: dynamic stripped: linkmap-relative
     riscv32: static symboled: msymbols
-    riscv32: static stripped: NG (PTR_MANGLE is no-XOR)
+    riscv32: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
     or1k: dynamic symboled: linkmap-relative
     or1k: dynamic stripped: linkmap-relative
     or1k: static symboled: msymbols
-    or1k: static stripped: NG (PTR_MANGLE is no-XOR)
+    or1k: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
     arc32: dynamic symboled: linkmap-relative
     arc32: dynamic stripped: linkmap-relative
     arc32: static symboled: msymbols
-    arc32: static stripped: NG (PTR_MANGLE is no-XOR)
+    arc32: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
-    m68k: dynamic symboled: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
-    m68k: dynamic stripped: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    m68k: dynamic symboled: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    m68k: dynamic stripped: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
     m68k: static symboled: msymbols
-    m68k: static stripped: NG (PTR_MANGLE is no-XOR)
+    m68k: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
-    mips32: dynamic symboled: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
-    mips32: dynamic stripped: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    mips32: dynamic symboled: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    mips32: dynamic stripped: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
     mips32: static symboled: msymbols
-    mips32: static stripped: NG (PTR_MANGLE is no-XOR)
+    mips32: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
-    mips64: dynamic symboled: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
-    mips64: dynamic stripped: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    mips64: dynamic symboled: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    mips64: dynamic stripped: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
     mips64: static symboled: msymbols
-    mips64: static stripped: NG (PTR_MANGLE is no-XOR)
+    mips64: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
-    hppa32: dynamic symboled: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
-    hppa32: dynamic stripped: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    hppa32: dynamic symboled: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    hppa32: dynamic stripped: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
     hppa32: static symboled: msymbols
-    hppa32: static stripped: NG (PTR_MANGLE is no-XOR)
+    hppa32: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
-    microblaze: dynamic symboled: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
-    microblaze: dynamic stripped: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    microblaze: dynamic symboled: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    microblaze: dynamic stripped: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
     microblaze: static symboled: msymbols
-    microblaze: static stripped: NG (PTR_MANGLE is no-XOR)
+    microblaze: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
-    arc64: dynamic symboled: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
-    arc64: dynamic stripped: NG (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    arc64: dynamic symboled: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
+    arc64: dynamic stripped: unsupported (link_map is not in TLS and PTR_MANGLE is no-XOR)
     arc64: static symboled: msymbols
-    arc64: static stripped: NG (PTR_MANGLE is no-XOR)
+    arc64: static stripped: unsupported (PTR_MANGLE is no-XOR)
 
-    csky: dynamic symboled: ???
-    csky: dynamic stripped: ???
+    csky: dynamic symboled: untested
+    csky: dynamic stripped: untested
     csky: static symboled: msymbols
     csky: static stripped: heuristic
     """
@@ -3991,10 +2062,11 @@ class DestructorDumpCommand(GenericCommand):
         # Statically linked binaries cannot resolve the address of thread-local storage variables.
         # Therefore, identify it from the output of the msymbols command and the offset of thread_arena.
 
-        # thread_arena address of main thread
-        main_thread_main_arena = GlibcHeap.search_for_main_arena_from_tls()
-        if main_thread_main_arena is None:
+        # TLS address and thread_arena address of a thread
+        ret = GlibcHeap.search_for_thread_arena_from_tls()
+        if ret is None:
             return None
+        thread_tls, thread_arena = ret[:2]
 
         # thread_arena offset from .tbss
         ret = gdb.execute("maintenance print msymbols", to_string=True)
@@ -4010,25 +2082,31 @@ class DestructorDumpCommand(GenericCommand):
         tls_dtor_list_offset = int(m.group(1), 16)
 
         # tls_dtor_list offset from TLS
-        main_thread_tbss_base = main_thread_main_arena - thread_arena_offset
-        main_thread_tls_dtor_list = main_thread_tbss_base + tls_dtor_list_offset
+        thread_tbss_base = thread_arena - thread_arena_offset
+        thread_tls_dtor_list = thread_tbss_base + tls_dtor_list_offset
 
-        # TLS address of main thread
-        orig_thread = gdb.selected_thread()
-        orig_frame = gdb.selected_frame()
-        threads = gdb.selected_inferior().threads()
-        main_thread = [th for th in threads if th.num == 1][0]
-        main_thread.switch() # switch temporarily
-        main_tls = runtime.current_arch.get_tls()
-        orig_thread.switch() # revert thread
-        orig_frame.select()
-
-        # tls_dotr_list of current thread
-        tls_dtor_list = main_thread_tls_dtor_list - main_tls + runtime.current_arch.get_tls()
+        # tls_dtor_list of current thread
+        tls_dtor_list = thread_tls_dtor_list - thread_tls + runtime.current_arch.get_tls()
         return tls_dtor_list
 
-    def get_dtor_list_from_linkmap_relative(self):
-        if self.codebase is None:
+    def get_tls_search_range(self):
+        # the static TLS of the executable (and libstdc++ etc.) shifts the TLS block of libc,
+        # so search around &thread_arena in the TLS block of libc if found
+        ret = GlibcHeap.search_for_thread_arena_from_tls()
+        if ret is None:
+            return range(1, 16)
+        tls, thread_arena_addr = ret[:2]
+        index = (thread_arena_addr - tls) // runtime.current_arch.ptrsize * TlsCommand.get_direction()
+        return range(max(1, index - 15), index + 16)
+
+    def get_dtor_list_from_linkmap_relative(self, codebase):
+        if codebase is None:
+            return None
+
+        # lm_cache next to tls_dtor_list points to the link_map of the object that registered it,
+        # whose l_addr is not codebase for non-PIE and shared libraries
+        link_map_addresses = [link_map.address for link_map in self.yield_link_map(codebase)]
+        if not link_map_addresses:
             return None
 
         direction = TlsCommand.get_direction()
@@ -4055,19 +2133,24 @@ class DestructorDumpCommand(GenericCommand):
         ...
         """
         tls = runtime.current_arch.get_tls()
-        for i in range(1, 16):
+        for i in self.get_tls_search_range():
             addr = tls + (runtime.current_arch.ptrsize * i) * direction
 
             if not is_valid_addr(addr):
                 break
 
             candidate_link_map = read_int_from_memory(addr)
-            if not is_valid_addr(candidate_link_map):
-                continue
-
-            candidate_codebase = read_int_from_memory(candidate_link_map)
-            if candidate_codebase == self.codebase:
-                # found
+            if candidate_link_map in link_map_addresses:
+                # found lm_cache. tls_dtor_list is near it (e.g., the next on x86_64, 3 words before on ppc64le),
+                # and the first node of it has the link_map at +2 words
+                for j in [i - 1, i + 1, i - 2, i + 2, i - 3, i + 3]:
+                    tls_dtor_list = tls + (runtime.current_arch.ptrsize * j) * direction
+                    node = read_int_from_memory(tls_dtor_list, safe=True)
+                    if not node or not is_valid_addr(node):
+                        continue
+                    if read_int_from_memory(node + runtime.current_arch.ptrsize * 2, safe=True) in link_map_addresses:
+                        return tls_dtor_list
+                # the empty list cannot be told, so assume the usual layout
                 if is_s390x():
                     tls_dtor_list = tls + (runtime.current_arch.ptrsize * (i + 1)) * direction
                 else:
@@ -4105,7 +2188,7 @@ class DestructorDumpCommand(GenericCommand):
         ...
         """
         tls = runtime.current_arch.get_tls()
-        for i in range(1, 16):
+        for i in self.get_tls_search_range():
             addr = tls + (runtime.current_arch.ptrsize * i) * direction
 
             if not is_valid_addr(addr):
@@ -4125,17 +2208,22 @@ class DestructorDumpCommand(GenericCommand):
                 return addr
         return None
 
-    def dump_tls_dtors(self, offset_tls_dtor_list):
+    def dump_tls_dtors(self, offset_tls_dtor_list, cookie, codebase):
         info("Probably only exists in glibc")
-        if not self.tls:
+
+        tls = runtime.current_arch.get_tls()
+        if tls is None or not is_valid_addr(tls):
             err("Could not find the TLS")
             return
 
         tls_dtor_list = None
 
         # user specified
-        if offset_tls_dtor_list:
+        if offset_tls_dtor_list is not None:
             tls_dtor_list = AddressUtil.normalize_address(runtime.current_arch.get_tls() + offset_tls_dtor_list)
+            if not is_valid_addr(tls_dtor_list):
+                err("Memory read error at {:#x}".format(tls_dtor_list))
+                return
 
         # method 1 (directly)
         if tls_dtor_list is None:
@@ -4154,7 +2242,7 @@ class DestructorDumpCommand(GenericCommand):
         # method 3 (from link-map)
         if tls_dtor_list is None:
             if not self.elf.is_static():
-                tls_dtor_list = self.get_dtor_list_from_linkmap_relative()
+                tls_dtor_list = self.get_dtor_list_from_linkmap_relative(codebase)
 
         # method 4 (from tls with likely pattern)
         if tls_dtor_list is None:
@@ -4162,12 +2250,12 @@ class DestructorDumpCommand(GenericCommand):
                 tls_dtor_list = self.get_dtor_list_from_heuristic()
 
         if tls_dtor_list is None:
-            err("Could not find tls_dtor_list")
+            err("Could not find tls_dtor_list (specify the offset from TLS by --tdl)")
             return
 
         # parse tls_dtor_list and print
         head_p = tls_dtor_list
-        head = ProcessMap.lookup_address(read_int_from_memory(head_p))
+        head = ProcessMap.lookup(read_int_from_memory(head_p))
         current = head.value
         if head.section is None:
             gef_print("{:s}: {:s}: {!s}".format("tls_dtor_list", self.C(head_p), head))
@@ -4177,30 +2265,42 @@ class DestructorDumpCommand(GenericCommand):
         ptrsize = runtime.current_arch.ptrsize
 
         def read_fns(addr):
-            func = ProcessMap.lookup_address(read_int_from_memory(current))
-            obj = ProcessMap.lookup_address(read_int_from_memory(current + ptrsize * 1))
-            link_map = ProcessMap.lookup_address(read_int_from_memory(current + ptrsize * 2))
-            next = ProcessMap.lookup_address(read_int_from_memory(current + ptrsize * 3))
+            func = ProcessMap.lookup(read_int_from_memory(current))
+            obj = ProcessMap.lookup(read_int_from_memory(current + ptrsize * 1))
+            link_map = ProcessMap.lookup(read_int_from_memory(current + ptrsize * 2))
+            next = ProcessMap.lookup(read_int_from_memory(current + ptrsize * 3))
             return func, obj, link_map, next
 
+        seen = set()
         while current:
+            if current in seen:
+                err("Loop detected at {:#x}".format(current))
+                break
+            seen.add(current)
             try:
                 func, obj, link_map, next = read_fns(current)
             except gdb.MemoryError:
                 err("Memory read error at {:#x}".format(current))
                 break
 
-            decoded_fn = runtime.current_arch.decode_cookie(func.value, self.cookie)
-            decoded_fn = ProcessMap.lookup_address(decoded_fn)
-            sym = Symbol.get_symbol_string(decoded_fn.value)
+            if cookie is None:
+                decoded_fn = func.value
+            else:
+                decoded_fn = runtime.current_arch.decode_cookie(func.value, cookie)
 
-            if is_valid_addr(decoded_fn.value):
+            if is_valid_addr(decoded_fn):
                 valid_msg = Color.colorify("valid", "bold green")
             else:
                 valid_msg = Color.colorify("invalid", "bold red")
 
-            gef_print("    -> func:     {:s}: {!s} (={!s}{:s}) [{:s}]".format(
-                self.C(current), func, decoded_fn, sym, valid_msg,
+            current_label = self.C(current)
+            decoded_symbol = Symbol.format(decoded_fn, show_address=True)
+            if cookie is None:
+                decode_status = "not decoded"
+            else:
+                decode_status = valid_msg
+            gef_print("    -> func:     {:s}: {!s} (={:s}) [{:s}]".format(
+                current_label, func, decoded_symbol, decode_status,
             ))
             gef_print("       obj:      {:s}: {!s}".format(
                 self.C(current + ptrsize * 1), obj,
@@ -4214,14 +2314,13 @@ class DestructorDumpCommand(GenericCommand):
             current = next.value
         return
 
-    def dump_exit_funcs(self, name):
-        try:
-            head_p = AddressUtil.parse_address("&" + name)
-        except gdb.error:
+    def dump_exit_funcs(self, name, cookie):
+        head_p = Symbol.resolve_address(name)
+        if head_p is None:
             err("Could not find symbol ({:s})".format(name))
             return
 
-        head = ProcessMap.lookup_address(read_int_from_memory(head_p))
+        head = ProcessMap.lookup(read_int_from_memory(head_p))
         current = head.value
         if head.section is None:
             gef_print("{:s}: {:s}: {!s}".format(name, self.C(head_p), head))
@@ -4232,49 +2331,71 @@ class DestructorDumpCommand(GenericCommand):
 
         ptrsize = runtime.current_arch.ptrsize
 
-        try:
-            next = ProcessMap.lookup_address(read_int_from_memory(current))
-            idx = ProcessMap.lookup_address(read_int_from_memory(current + ptrsize))
-        except gdb.MemoryError:
-            err("Memory read error at {:#x}".format(current))
-            return
-        current += ptrsize * 2
-        gef_print("    -> next:     {:s}: {!s}".format(self.C(head.value + ptrsize * 0), next))
-        gef_print("       idx:      {:s}: {!s}".format(self.C(head.value + ptrsize * 1), idx))
-
         def read_fns(addr):
-            flavor = ProcessMap.lookup_address(read_int_from_memory(addr))
-            fn = ProcessMap.lookup_address(read_int_from_memory(addr + ptrsize * 1))
-            arg = ProcessMap.lookup_address(read_int_from_memory(addr + ptrsize * 2))
-            dso_handle = ProcessMap.lookup_address(read_int_from_memory(addr + ptrsize * 3))
+            flavor = ProcessMap.lookup(read_int_from_memory(addr))
+            fn = ProcessMap.lookup(read_int_from_memory(addr + ptrsize * 1))
+            arg = ProcessMap.lookup(read_int_from_memory(addr + ptrsize * 2))
+            dso_handle = ProcessMap.lookup(read_int_from_memory(addr + ptrsize * 3))
             return flavor, fn, arg, dso_handle
 
         fns_size = ptrsize * 4 # flavor, fn, arg, dso_handle
+        # stdlib/exit.h
+        flavor_names = {2: "ef_on", 3: "ef_at", 4: "ef_cxa"}
 
-        for i in range(idx.value, -1, -1):
-            addr = AddressUtil.normalize_address(current + fns_size * i)
-            try:
-                flavor, fn, arg, dso_handle = read_fns(addr)
-            except gdb.MemoryError:
-                err("Memory read error at {:#x}".format(addr))
+        seen = set()
+        while current:
+            if current in seen:
+                err("Loop detected at {:#x}".format(current))
                 break
-            if fn.value == 0:
-                continue
-            decoded_fn = runtime.current_arch.decode_cookie(fn.value, self.cookie)
-            decoded_fn = ProcessMap.lookup_address(decoded_fn)
-            sym = Symbol.get_symbol_string(decoded_fn.value)
+            seen.add(current)
+            try:
+                next = ProcessMap.lookup(read_int_from_memory(current))
+                idx = ProcessMap.lookup(read_int_from_memory(current + ptrsize))
+            except gdb.MemoryError:
+                err("Memory read error at {:#x}".format(current))
+                break
+            gef_print("    -> next:     {:s}: {!s}".format(self.C(current), next))
+            gef_print("       idx:      {:s}: {!s}".format(self.C(current + ptrsize), idx))
+            if idx.value > 32:
+                err("Invalid exit function count: {:d}".format(idx.value))
+                break
 
-            if is_valid_addr(decoded_fn.value):
-                valid_msg = Color.colorify("valid", "bold green")
-            else:
-                valid_msg = Color.colorify("invalid", "bold red")
+            for i in range(idx.value - 1, -1, -1):
+                addr = AddressUtil.normalize_address(current + ptrsize * 2 + fns_size * i)
+                try:
+                    flavor, fn, arg, dso_handle = read_fns(addr)
+                except gdb.MemoryError:
+                    err("Memory read error at {:#x}".format(addr))
+                    break
+                if fn.value == 0:
+                    continue
+                # ef_free (0) is left by __cxa_finalize of dlclose without decreasing idx, and ef_us (1) is not set yet
+                if flavor.value not in flavor_names:
+                    continue
+                if cookie is None:
+                    decoded_fn = fn.value
+                else:
+                    decoded_fn = runtime.current_arch.decode_cookie(fn.value, cookie)
 
-            fns = "       fns[{:#x}]: {:s}:".format(i, self.C(addr))
-            width = len(fns) - 9
-            gef_print("{} flavor:     {!s}".format(fns, flavor))
-            gef_print("{} func:       {!s} (={!s}{:s}) [{:s}]".format(" " * width, fn, decoded_fn, sym, valid_msg))
-            gef_print("{} arg:        {!s}".format(" " * width, arg))
-            gef_print("{} dso_handle: {!s}".format(" " * width, dso_handle))
+                if cookie is None:
+                    valid_msg = "not decoded"
+                elif is_valid_addr(decoded_fn):
+                    valid_msg = Color.colorify("valid", "bold green")
+                else:
+                    valid_msg = Color.colorify("invalid", "bold red")
+
+                fns = "       fns[{:#x}]: {:s}:".format(i, self.C(addr))
+                width = len(Color.remove_color(fns))
+                gef_print("{} flavor:     {!s} ({:s})".format(fns, flavor, flavor_names[flavor.value]))
+                gef_print("{} func:       {!s} (={:s}) [{:s}]".format(
+                    " " * width, fn, Symbol.format(decoded_fn, show_address=True), valid_msg,
+                ))
+                # the union has arg for ef_on and ef_cxa, and dso_handle only for ef_cxa
+                if flavor.value in (2, 4):
+                    gef_print("{} arg:        {!s}".format(" " * width, arg))
+                if flavor.value == 4:
+                    gef_print("{} dso_handle: {!s}".format(" " * width, dso_handle))
+            current = next.value
         return
 
     def yield_link_map(self, codebase):
@@ -4282,59 +2403,76 @@ class DestructorDumpCommand(GenericCommand):
         if link_map is None:
             return
         current = link_map.value
+        seen = set()
         while current:
+            if current in seen:
+                err("Loop detected at {:#x}".format(current))
+                break
+            seen.add(current)
             dic = {}
+            dic["address"] = current
             dic["load_address"] = read_int_from_memory(current)
             name_ptr = read_int_from_memory(current + runtime.current_arch.ptrsize * 1)
-            dic["name"] = dic["name_org"] = read_cstring_from_memory(name_ptr)
+            # a path may be longer than context.nb_max_string_length, and have non-ASCII characters
+            dic["name"] = dic["name_org"] = read_cstring_from_memory(name_ptr, max_length=0x1000, allow_non_ascii=True)
             if dic["name_org"] == "":
-                dic["name"] = "{:s}".format(self.local_filepath)
+                # the local file is a temporary one with -r
+                dic["name"] = "{:s}".format(self.remote_filepath or self.local_filepath)
             dic["dynamic"] = read_int_from_memory(current + runtime.current_arch.ptrsize * 2)
             dic["next"] = read_int_from_memory(current + runtime.current_arch.ptrsize * 3)
-            LinkMap = collections.namedtuple("LinkMap", dic.keys())
-            link_map = LinkMap(*dic.values())
+            link_map = GefUtil.dict_to_namedtuple("LinkMap", dic)
             yield link_map
             current = dic["next"]
         return
 
-    def dump_fini(self):
-        if not self.codebase:
+    def get_dynamic(self, link_map):
+        # l_ld is the runtime address of _DYNAMIC, while the local file may not be mapped (e.g., -r of non-PIE)
+        if link_map.dynamic:
+            dynamic = ProcessMap.lookup(link_map.dynamic)
+            if dynamic.section is not None:
+                return dynamic
+        return DynamicCommand.get_dynamic(link_map.load_address or link_map.name, silent=True)
+
+    def get_link_maps(self, codebase):
+        link_maps = []
+        if self.elf.has_dynamic():
+            link_maps = list(self.yield_link_map(codebase))
+            if not link_maps:
+                # e.g., at `starti`, `ld.so ./a.out`, -f of a shared library, and static-pie of glibc 2.27 (no DT_DEBUG)
+                err("Could not find link_map, so parse only the section header of the binary")
+        return link_maps
+
+    def dump_fini(self, codebase):
+        if not codebase:
             return None
 
-        DT_TABLE = DynamicCommand.get_DT_TABLE()
-
-        if self.elf.has_dynamic():
+        link_maps = self.get_link_maps(codebase)
+        if link_maps:
             # Parse all loaded libraries.
-            for link_map in self.yield_link_map(self.codebase):
+            for link_map in link_maps:
                 # get dynamic
-                dynamic = DynamicCommand.get_dynamic(link_map.load_address or link_map.name, silent=True)
+                dynamic = self.get_dynamic(link_map)
                 if dynamic is None:
                     continue
 
                 # search for .fini
                 fini = None
-                current = dynamic.value
-                while True:
-                    tag = read_int_from_memory(current)
+                for entry in DynamicCommand.iter_dynamic(dynamic):
+                    tag, val = entry[1:]
                     if tag == 13: # DT_FINI
-                        fini = read_int_from_memory(current + runtime.current_arch.ptrsize)
+                        fini = val
                         if fini < link_map.load_address:
                             fini += link_map.load_address
                         break
-                    if tag not in DT_TABLE:
-                        break
-                    current += runtime.current_arch.ptrsize * 2
 
                 if fini is None:
                     continue
 
                 # print .fini
                 gef_print(link_map.name)
-                fini = ProcessMap.lookup_address(fini)
-                sym = Symbol.get_symbol_string(fini.value)
-                gef_print("    -> {!s}{:s}".format(fini, sym))
+                gef_print("    -> {:s}".format(Symbol.format(fini, show_address=True)))
         else:
-            # Static binary has no _DYNAMIC, but we can resolve the target address
+            # Static binary has no _DYNAMIC (and link_map may not be found), but we can resolve the target address
             # from section name due to local file path.
             shdr = self.elf.get_shdr(".fini")
             if shdr is None:
@@ -4342,45 +2480,38 @@ class DestructorDumpCommand(GenericCommand):
                 return
 
             fini = shdr.sh_addr
-            if fini < self.codebase:
-                fini += self.codebase
-            gef_print(self.local_filepath)
-            fini = ProcessMap.lookup_address(fini)
-            sym = Symbol.get_symbol_string(fini.value)
-            gef_print("    -> {!s}{:s}".format(fini, sym))
+            if fini < codebase:
+                fini += codebase
+            gef_print(self.remote_filepath or self.local_filepath)
+            gef_print("    -> {:s}".format(Symbol.format(fini, show_address=True)))
         return
 
-    def dump_fini_array(self):
-        if not self.codebase:
+    def dump_fini_array(self, codebase):
+        if not codebase:
             return None
 
-        DT_TABLE = DynamicCommand.get_DT_TABLE()
-
-        if self.elf.has_dynamic():
+        link_maps = self.get_link_maps(codebase)
+        if link_maps:
             # Parse all loaded libraries.
-            for link_map in self.yield_link_map(self.codebase):
+            for link_map in link_maps:
                 # get dynamic
-                dynamic = DynamicCommand.get_dynamic(link_map.load_address or link_map.name, silent=True)
+                dynamic = self.get_dynamic(link_map)
                 if dynamic is None:
                     continue
 
                 # search for .fini_array, fini_array_sz
                 fini_array = None
                 fini_array_sz = None
-                current = dynamic.value
-                while True:
-                    tag = read_int_from_memory(current)
+                for entry in DynamicCommand.iter_dynamic(dynamic):
+                    tag, val = entry[1:]
                     if tag == 26: # DT_FINI_ARRAY
-                        fini_array = read_int_from_memory(current + runtime.current_arch.ptrsize)
+                        fini_array = val
                         if fini_array < link_map.load_address:
                             fini_array += link_map.load_address
-                    if tag == 28: # DT_FINI_ARRAY_SZ
-                        fini_array_sz = read_int_from_memory(current + runtime.current_arch.ptrsize)
+                    if tag == 28: # DT_FINI_ARRAYSZ
+                        fini_array_sz = val
                     if fini_array is not None and fini_array_sz is not None:
                         break
-                    if tag not in DT_TABLE:
-                        break
-                    current += runtime.current_arch.ptrsize * 2
 
                 if fini_array is None or fini_array_sz is None:
                     continue
@@ -4389,7 +2520,10 @@ class DestructorDumpCommand(GenericCommand):
                 entries = []
                 for i in range(fini_array_sz // runtime.current_arch.ptrsize):
                     addr = fini_array + runtime.current_arch.ptrsize * i
-                    func = read_int_from_memory(addr)
+                    func = read_int_from_memory(addr, safe=True)
+                    if func is None:
+                        warn("Cannot read .fini_array at {:#x}".format(addr))
+                        break
                     if not is_valid_addr(func):
                         continue
                     entries.append([addr, func])
@@ -4399,140 +2533,102 @@ class DestructorDumpCommand(GenericCommand):
                 # print .fini_array
                 gef_print(link_map.name)
                 for addr, func in entries:
-                    func = ProcessMap.lookup_address(func)
-                    sym = Symbol.get_symbol_string(func.value)
-                    gef_print("    -> {:s}: {!s}{:s}".format(self.C(addr), func, sym))
+                    gef_print("    -> {:s}: {:s}".format(self.C(addr), Symbol.format(func, show_address=True)))
         else:
-            # Static binary has no _DYNAMIC, but we can resolve the target address
+            # Static binary has no _DYNAMIC (and link_map may not be found), but we can resolve the target address
             # from section name due to local file path.
             shdr = self.elf.get_shdr(".fini_array")
             if shdr is None:
                 err("Could not find .fini_array section")
                 return
 
+            fini_array = shdr.sh_addr
+            if fini_array < codebase:
+                fini_array += codebase
             entries = []
             vend = AddressUtil.get_vmem_end() - 1
             for i in range(shdr.sh_size // runtime.current_arch.ptrsize):
-                addr = shdr.sh_addr + runtime.current_arch.ptrsize * i
-                func = read_int_from_memory(addr)
+                addr = fini_array + runtime.current_arch.ptrsize * i
+                func = read_int_from_memory(addr, safe=True)
+                if func is None:
+                    warn("Cannot read .fini_array at {:#x}".format(addr))
+                    break
                 if func in [0, vend]:
                     continue
                 entries.append([addr, func])
             if not entries:
                 err("Could not find valid entry")
                 return
-            gef_print(self.local_filepath)
+            gef_print(self.remote_filepath or self.local_filepath)
             for addr, func in entries:
-                func = ProcessMap.lookup_address(func)
-                sym = Symbol.get_symbol_string(func.value)
-                gef_print("    -> {:s}: {!s}{:s}".format(self.C(addr), func, sym))
+                gef_print("    -> {:s}: {:s}".format(self.C(addr), Symbol.format(func, show_address=True)))
         return
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @exclude_specific_arch(arch=("SPARC32", "XTENSA", "CRIS"))
+    @exclude_specific_arch(arch=("SPARC32", "XTENSA", "CRIS", "x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         from gef.commands.process.security import PtrDemangleCommand
+
         Cache.reset_gef_caches(all=True)
 
-        # init
-        local_filepath = None
-        remote_filepath = None
-        tmp_filepath = None
-
-        if args.remote:
-            if not is_remote_debug():
-                err("-r option is allowed only remote debug")
+        with ContextManager.local_elf(
+            args.file, remote=args.remote, prefix=self._cmdline_
+        ) as (local_filepath, remote_filepath):
+            if local_filepath is None:
+                # e.g., gdbserver without the local file
+                if is_remote_debug() and not args.remote:
+                    info("Use -r to parse the remote binary")
                 return
 
-            if args.file:
-                remote_filepath = args.file # if specified, assume it is remote
-            elif gdb.current_progspace().filename:
-                f = gdb.current_progspace().filename
-                if f.startswith("target:"): # gdbserver
-                    f = f[7:]
-                remote_filepath = f
-            elif Pid.get_pid(remote=True):
-                remote_filepath = "/proc/{:d}/exe".format(Pid.get_pid(remote=True))
-            else:
-                err("File name could not be determined")
+            # filepath and elf
+            self.local_filepath = local_filepath
+            self.remote_filepath = remote_filepath
+            self.elf = Elf.get_elf(local_filepath)
+            if self.elf is None or not self.elf.is_valid():
+                err("Invalid ELF")
                 return
 
-            data = Path.read_remote_file(remote_filepath, as_byte=True) # qemu-user is failed here, it is ok
-            if not data:
-                err("Failed to read remote filepath")
-                return
-            tmp_fd, tmp_filepath = GefUtil.mkstemp(prefix="dtor-dump", suffix=".elf")
-            os.fdopen(tmp_fd, "wb").write(data)
-            local_filepath = tmp_filepath
-            del data
+            # codebase
+            if remote_filepath:
+                codebase = ProcessMap.get_section_base_address(remote_filepath)
+            elif local_filepath:
+                codebase = ProcessMap.get_section_base_address(local_filepath)
+            if codebase is None:
+                codebase = ProcessMap.get_section_base_address(Path.get_filepath(append_proc_root_prefix=False))
+            if codebase is None:
+                codebase = ProcessMap.get_section_base_address(Path.get_filepath_from_info_proc())
+            if codebase is None:
+                warn("Could not find codebase")
 
-        elif args.file:
-            local_filepath = args.file
+            # cookie
+            cookie = PtrDemangleCommand.get_cookie()
+            if cookie is None:
+                warn("Could not find cookie")
 
-        elif args.file is None:
-            local_filepath = Path.get_filepath()
+            # dump
+            gef_print(titlify("tls_dtor_list: registered by __cxa_thread_atexit_impl()"))
+            self.dump_tls_dtors(args.tdl, cookie, codebase)
 
-        if local_filepath is None:
-            err("File name could not be determined")
-            return
+            gef_print(titlify("__exit_funcs: registered by atexit(), on_exit()"))
+            self.dump_exit_funcs("__exit_funcs", cookie)
 
-        # filepath and elf
-        self.local_filepath = local_filepath
-        self.elf = Elf.get_elf(local_filepath)
-        if self.elf is None or not self.elf.is_valid():
-            err("Invalid ELF")
-            return
+            gef_print(titlify("__quick_exit_funcs: registered by at_quick_exit()"))
+            self.dump_exit_funcs("__quick_exit_funcs", cookie)
 
-        # codebase
-        if remote_filepath:
-            self.codebase = ProcessMap.get_section_base_address(remote_filepath)
-        elif local_filepath:
-            self.codebase = ProcessMap.get_section_base_address(local_filepath)
-        if self.codebase is None:
-            self.codebase = ProcessMap.get_section_base_address(Path.get_filepath(append_proc_root_prefix=False))
-        if self.codebase is None:
-            self.codebase = ProcessMap.get_section_base_address(Path.get_filepath_from_info_proc())
-        if self.codebase is None:
-            warn("Could not find codebase")
+            gef_print(titlify(".fini_array section"))
+            self.dump_fini_array(codebase)
 
-        # tls
-        self.tls = runtime.current_arch.get_tls()
-        if self.tls is None or not is_valid_addr(self.tls):
-            warn("Could not find tls")
-
-        # cookie
-        self.cookie = PtrDemangleCommand.get_cookie()
-        if self.cookie is None:
-            warn("Could not find cookie")
-
-        # dump
-        gef_print(titlify("tls_dtor_list: registered by __cxa_thread_atexit_impl()"))
-        self.dump_tls_dtors(args.tdl)
-
-        gef_print(titlify("__exit_funcs: registered by atexit(), on_exit()"))
-        self.dump_exit_funcs("__exit_funcs")
-
-        gef_print(titlify("__quick_exit_funcs: registered by at_quick_exit()"))
-        self.dump_exit_funcs("__quick_exit_funcs")
-
-        gef_print(titlify(".fini_array section"))
-        self.dump_fini_array()
-
-        gef_print(titlify(".fini section"))
-        self.dump_fini()
-
-        # cleanup
-        if tmp_filepath and os.path.exists(tmp_filepath):
-            os.unlink(tmp_filepath)
+            gef_print(titlify(".fini section"))
+            self.dump_fini(codebase)
         return
 
 
 @register_command
 class FpChainCommand(GenericCommand):
-    """Dump chains from __IO_list_all."""
+    """Dump chains from _IO_list_all."""
 
     _cmdline_ = "fpchain"
     _category_ = "02-e. Process Information - Complex Structure Information"
@@ -4543,15 +2639,14 @@ class FpChainCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     def get_io_list_all(self):
-        try:
-            return AddressUtil.parse_address("(void*) &_IO_list_all")
-        except gdb.error:
-            pass
-        return None
+        # the language of the frame (e.g., Rust) cannot evaluate it
+        with ContextManager.gdb_parameter("language", "c"):
+            return Symbol.resolve_address("_IO_list_all")
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.address is None:
             io_list_all = self.get_io_list_all()
@@ -4561,9 +2656,11 @@ class FpChainCommand(GenericCommand):
         else:
             io_list_all = args.address
 
-        gef_print("[0]    {!s}{:s}".format(
-            ProcessMap.lookup_address(io_list_all), Symbol.get_symbol_string(io_list_all),
-        ))
+        if args.address is not None and not is_valid_addr(io_list_all):
+            err("Invalid _IO_list_all address: {:#x}".format(io_list_all))
+            return
+
+        gef_print("[0]    {:s}".format(Symbol.format(io_list_all, show_address=True)))
 
         if is_64bit():
             offset_of_chain = 0x68
@@ -4572,14 +2669,25 @@ class FpChainCommand(GenericCommand):
 
         current = io_list_all
         i = 1
+        seen = set()
         while is_valid_addr(current):
             if i == 1:
-                current = read_int_from_memory(current)
+                addr = current
             else:
-                current = read_int_from_memory(current + offset_of_chain)
-            gef_print("[{:d}] -> {!s}{:s}".format(
-                i, ProcessMap.lookup_address(current), Symbol.get_symbol_string(current),
-            ))
+                addr = current + offset_of_chain
+            next_value = read_int_from_memory(addr, safe=True)
+            if next_value is None:
+                warn("Memory read error at {:#x}".format(addr))
+                break
+            current = next_value
+            if current in seen:
+                err("Loop detected at {:#x}".format(current))
+                break
+            seen.add(current)
+            gef_print("[{:d}] -> {:s}".format(i, Symbol.format(current, show_address=True)))
+            # the end of the chain, even if the address 0 is mapped (e.g., the gateway page of qemu-hppa)
+            if current == 0:
+                break
 
             i += 1
         return
@@ -4595,7 +2703,7 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", nargs="*", type=AddressUtil.parse_address,
-                        help="the ELF address to parse (default: stdin, stdout, stderr).")
+                        help="the FILE address to parse (default: stdin, stdout, stderr).")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -4614,7 +2722,7 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
     def process_member(self, member_name, member_defines, struct_array):
         # member name
         if not member_name:
-            return 0
+            return
         elif member_name == "__addr__":
             member_offset = 0
             member_size = runtime.current_arch.ptrsize
@@ -4624,7 +2732,6 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
             member_size = self.get_size(member_name, member_defines)
             msg = "{:+#05x} | {:16s}: ".format(member_offset, member_name)
 
-        adjust = 0
         val_width = [10, 18][is_64bit()]
         sym_width = [25, 29][is_arm32()]
 
@@ -4632,35 +2739,36 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
         for st in struct_array:
             member_addr = st + member_offset
             if member_name == "__addr__":
-                address_obj = ProcessMap.lookup_address(st)
-                sym = Symbol.get_symbol_string(st)
+                address_obj = ProcessMap.lookup(st)
+                sym = Symbol.format(st)
+                if sym:
+                    sym = " " + sym
+                else:
+                    sym = ""
                 msg += "{:s}{:{:d}s} ".format(address_obj.long_fmt(), sym, sym_width)
             elif not is_valid_addr(member_addr):
                 msg += "{:{:d}s}{:{:d}s} ".format("", val_width, "", sym_width)
             elif member_size == runtime.current_arch.ptrsize:
                 val = read_int_from_memory(member_addr)
-                address_obj = ProcessMap.lookup_address(val)
-                sym = Symbol.get_symbol_string(val)
+                address_obj = ProcessMap.lookup(val)
+                sym = Symbol.format(val)
+                if sym:
+                    sym = " " + sym
+                else:
+                    sym = ""
                 msg += "{:s}{:{:d}s} ".format(address_obj.long_fmt(), sym, sym_width)
             elif member_size == 8:
                 val = read_int64_from_memory(member_addr)
-                # special case
-                if is_32bit() and member_name == "_offset":
-                    if Endian.is_big_endian():
-                        val_ = byteswap(val, 8)
-                    else:
-                        val_ = val
-                    if val_ == 0xffff_ffff_0000_0000:
-                        adjust = 4
-                        member_offset += adjust
-                        msg = "{:+#05x} | {:16s}: ".format(member_offset, member_name)
-                        member_addr += adjust
-                        val = read_int64_from_memory(member_addr)
                 val_s = "{:#018x}".format(val)
                 msg += "{:s}{:{:d}s} ".format(val_s, "", sym_width - [8, 0][is_64bit()])
             elif member_size == 4:
                 val = read_int32_from_memory(member_addr)
                 val_s = "{:#010x}".format(val)
+                msg += "{:{:d}s}{:{:d}s} ".format(val_s, val_width, "", sym_width)
+            elif member_size == 3:
+                # the bit-field of 24 bits (e.g., _flags2) is at the first 3 bytes on both endians
+                val = int.from_bytes(read_memory(member_addr, 3), Endian.endian_str())
+                val_s = "{:#08x}".format(val)
                 msg += "{:{:d}s}{:{:d}s} ".format(val_s, val_width, "", sym_width)
             elif member_size == 2:
                 val = read_int16_from_memory(member_addr)
@@ -4674,10 +2782,49 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
                 msg += "{:{:d}s}{:{:d}s} ".format("...", val_width, "", sym_width)
 
         self.out.append(msg.rstrip())
-        return adjust
+        return
 
     def stdio_dump(self, struct_io_file_array):
         self.process_member("__addr__", None, struct_io_file_array)
+
+        # an unknown version (e.g., a static binary under qemu-user) uses the layout of 2.31-2.39
+        libc_version = get_libc_version(silent=True)
+
+        # __off_t is 64-bit on the 32-bit architectures with 64-bit time (sysdeps/unix/sysv/linux/bits/typesizes.h)
+        if is_riscv32() or is_arc32() or is_or1k():
+            size_old_offset = 8
+        else:
+            size_old_offset = runtime.current_arch.ptrsize
+
+        # gdb does not return the alignment of long long of the ABI for some architectures (e.g., 8 for SH4)
+        if is_x86_32() or is_sh4() or is_csky() or is_microblaze() or is_nios2() or is_or1k() or is_arc32():
+            align_long_long = 4
+        elif is_m68k():
+            align_long_long = 2
+        elif is_cris():
+            align_long_long = 1
+        else:
+            align_long_long = 8
+
+        # glibc 2.41 splits _flags2 into `int _flags2:24` and `char _short_backupbuf[1]`
+        if libc_version is not None and libc_version >= (2, 41):
+            flags2_member = [[3, "_flags2"], [1, "_short_backupbuf"]]
+        else:
+            flags2_member = [[4, "_flags2"], [0, ""]]
+
+        # glibc 2.40 replaces __pad5 with _prevchain
+        if libc_version is not None and libc_version >= (2, 40):
+            pad5_name = "_prevchain"
+        else:
+            pad5_name = "__pad5"
+
+        # glibc 2.42 adds _total_written (and _unused3) after _mode
+        if libc_version is not None and libc_version >= (2, 42) and is_64bit():
+            mode_member = [[4, "_mode"], [4, "_unused3"], [8, "_total_written"], [8, "_unused2"]]
+        elif libc_version is not None and libc_version >= (2, 42):
+            mode_member = [[4, "_mode"], [8, "_total_written"], [4, "_unused3"], [28, "_unused2"]]
+        else:
+            mode_member = [[4, "_mode"], [[40, 20][is_64bit()], "_unused2"]]
 
         # _IO_FILE
         self.out.append(titlify("FILE"))
@@ -4698,29 +2845,27 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
             [runtime.current_arch.ptrsize, "_markers"],
             [runtime.current_arch.ptrsize, "_chain"],
             [4,                    "_fileno"],
-            [4,                    "_flags2"],
-            [runtime.current_arch.ptrsize, "_old_offset"],
+            *flags2_member,
+            [size_old_offset,      "_old_offset"],
             [2,                    "_cur_column"],
             [1,                    "_vtable_offset"],
             [1,                    "_shortbuf"],
             [[0, 4][is_64bit()],   ""],
             [runtime.current_arch.ptrsize, "_lock"],
-            [0,                    ""], # varies depending on environment
+            [0,                    ""], # alignment padding
             [8,                    "_offset"],
             [runtime.current_arch.ptrsize, "_codecvt"],
             [runtime.current_arch.ptrsize, "_wide_data"],
             [runtime.current_arch.ptrsize, "_freeres_list"],
             [runtime.current_arch.ptrsize, "_freeres_buf"],
-            [runtime.current_arch.ptrsize, "__pad5"],
-            [4,                    "_mode"],
-            [[40, 20][is_64bit()], "_unused2"],
+            [runtime.current_arch.ptrsize, pad5_name],
+            *mode_member,
             [runtime.current_arch.ptrsize, "vtable"],
         ]
+        offset = self.get_offset("_offset", struct_io_file_member)
+        struct_io_file_member[24][0] = align(offset, align_long_long) - offset
         for _, m in struct_io_file_member:
-            adjust = self.process_member(m, struct_io_file_member, struct_io_file_array)
-            if adjust:
-                if is_32bit() and m == "_offset":
-                    struct_io_file_member[23][0] = adjust
+            self.process_member(m, struct_io_file_member, struct_io_file_array)
 
         # vtable
         self.out.append(titlify("FILE->vtable"))
@@ -4776,6 +2921,13 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
                     struct_io_wide_data_array.append(0)
                 else:
                     struct_io_wide_data_array.append(wide_data)
+        # struct _IO_codecvt has the function pointers before 2.30, and the union `_IO_iconv_t` before 2.31
+        if libc_version is not None and libc_version < (2, 30):
+            size_codecvt = [0x70, 0xc0][is_64bit()]
+        elif libc_version is not None and libc_version < (2, 31):
+            size_codecvt = [0x50, 0x80][is_64bit()]
+        else:
+            size_codecvt = [0x48, 0x70][is_64bit()]
         struct_io_wide_data_member = [
             [runtime.current_arch.ptrsize,     "_IO_read_ptr"],
             [runtime.current_arch.ptrsize,     "_IO_read_end"],
@@ -4790,7 +2942,7 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
             [runtime.current_arch.ptrsize,     "_IO_save_end"],
             [8,                        "_IO_state"],
             [8,                        "_IO_last_state"],
-            [[0x48, 0x70][is_64bit()], "_codecvt"],
+            [size_codecvt,             "_codecvt"],
             [4,                        "_shortbuf"],
             [[0, 4][is_64bit()],       ""],
             [runtime.current_arch.ptrsize,     "_wide_vtable"],
@@ -4819,7 +2971,12 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
+        libc = GefUtil.get_libc()
+        if libc is not None and libc != "glibc":
+            err("Unsupported libc: {:s}".format(libc))
+            return
         if args.address:
             struct_io_file_array = []
             for x in args.address:
@@ -4828,13 +2985,22 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
                     return
                 struct_io_file_array.append(x)
         else:
-            try:
-                stdin = AddressUtil.parse_address("(void*) stdin")
-                stdout = AddressUtil.parse_address("(void*) stdout")
-                stderr = AddressUtil.parse_address("(void*) stderr")
-            except gdb.error:
-                err("Could not find stdin, stdout, and stderr")
-                return
+            # the language of the frame (e.g., Rust) cannot evaluate them
+            with ContextManager.gdb_parameter("language", "c"):
+                # uClibc and bionic, which get_libc() does not know, have FILE of other layouts
+                # (the gdb of SH4 drops the leading underscore of symbols)
+                if libc is None:
+                    names = ["_IO_2_1_stdin_", "IO_2_1_stdin_"]
+                    if all(Symbol.resolve_address(name) is None for name in names):
+                        err("Unsupported libc: _IO_2_1_stdin_ of glibc is not found")
+                        return
+                try:
+                    stdin = AddressUtil.parse_address("(void*) stdin")
+                    stdout = AddressUtil.parse_address("(void*) stdout")
+                    stderr = AddressUtil.parse_address("(void*) stderr")
+                except gdb.error:
+                    err("Could not find stdin, stdout, and stderr")
+                    return
 
             if not is_valid_addr(stdin):
                 err("stdin: memory read error")
@@ -4850,7 +3016,10 @@ class StandardIoCommand(GenericCommand, BufferingOutput):
             struct_io_file_array = [stdin, stdout, stderr]
 
         self.out = []
-        self.stdio_dump(struct_io_file_array)
+        try:
+            self.stdio_dump(struct_io_file_array)
+        except gdb.MemoryError as e:
+            self.warn_add_out("Memory read error: {:s}".format(str(e)))
         self.print_output(check_terminal_size=True)
         return
 
@@ -4866,7 +3035,7 @@ class GotCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-f", "--file", help="the filename to parse.")
     parser.add_argument("-e", "--elf-address", type=AddressUtil.parse_address,
-                        help="the ELF address to parse.")
+                        help="the base address where the file of -f is loaded.")
     parser.add_argument("-r", "--remote", action="store_true",
                         help="parse remote binary if download feature is available.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -4877,12 +3046,11 @@ class GotCommand(GenericCommand, BufferingOutput):
     parser.add_argument("--cppfilt", action="store_true", help="use c++filt to demangle.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
-        "{0:s} read print                              # filter specified keyword",
-        "{0:s} -f /usr/lib/x86_64-linux-gnu/libc.so.6  # specified target binary",
+    _example_ = "\n".join([
+        "{0:s} read print                              # filter by the specified keywords",
+        "{0:s} -f /usr/lib/x86_64-linux-gnu/libc.so.6  # specify the target binary",
         "{0:s} -f /bin/ls -e 0x4000000000              # use specified address, it is useful under qemu",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self, *args, **kwargs):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
@@ -4894,7 +3062,7 @@ class GotCommand(GenericCommand, BufferingOutput):
 
     def get_jmp_slots(self):
         try:
-            readelf = GefUtil.which(Config.get_gef_setting("gef.readelf_command"))
+            readelf = GefUtil.which(Config.get("gef.readelf_command"))
             cmd = [readelf, "--relocs", "--wide", self.filename]
             lines = GefUtil.gef_execute_external(cmd, as_list=True)
         except (FileNotFoundError, subprocess.CalledProcessError):
@@ -4902,15 +3070,29 @@ class GotCommand(GenericCommand, BufferingOutput):
 
         elf = Elf.get_elf(self.filename)
 
+        # the sections where the GOT entries are
+        got_ranges = []
+        for shdr in elf.shdrs:
+            if shdr.sh_name in [".got", ".got.plt", ".plt"]:
+                got_ranges.append([shdr.sh_addr, shdr.sh_addr + shdr.sh_size])
+
         output = {}
         section_name = None
+        section = None
         reloc_count = 0
         for line in lines:
             # get section
             r = re.findall("'(.+?)' at offset", line)
             if r:
                 section_name = r[0]
+                section = elf.get_shdr(section_name)
+                reloc_count = 0
                 continue
+
+            if not re.match(r"\s*[0-9a-f]+\s+[0-9a-f]+\s+R_", line):
+                continue
+            reloc_index = reloc_count
+            reloc_count += 1
 
             # GOT entry pattern 1
             if "JUMP_SLOT" in line or "JMP_SLOT" in line:
@@ -4935,36 +3117,51 @@ class GotCommand(GenericCommand, BufferingOutput):
                     address, _, _, addend = line.split()[:4]
                     address = int(address, 16)
                     name = "*ABS*+{:#x}".format(int(addend, 16))
+            # GOT entry pattern 4: a relocation with a symbol to the GOT, e.g., R_RISCV_64 and R_LARCH_64 (no GLOB_DAT),
+            # R_PPC64_ADDR64 of GNU ld, and R_PARISC_IPLT (the function descriptor in .plt)
+            elif re.search(r"\sR_[A-Z0-9]+_(64|32|ADDR64|ADDR32|IPLT)\s", line) and len(line.split()) >= 5:
+                address, _, type, _, name = line.split()[:5]
+                address = int(address, 16)
+                if not any(start <= address < end for start, end in got_ranges):
+                    continue
+                type = type.split("_", 2)[-1]
+                name = name.split("@")[0]
             # Not GOT entry
             else:
                 continue
 
-            # count up reloc_arg
+            # resolve reloc_arg
             if elf.is_static():
                 reloc_arg = None
             elif section_name not in [".rel.plt", ".rela.plt"]:
                 reloc_arg = None
+            elif elf.e_machine == Elf.EM_X86_64:
+                reloc_arg = reloc_index
+            elif section and section.sh_entsize and elf.e_machine in (
+                Elf.EM_386, Elf.EM_ARM, Elf.EM_AARCH64, Elf.EM_RISCV, Elf.EM_PPC, Elf.EM_PPC64,
+                Elf.EM_SPARC, Elf.EM_SPARC32PLUS, Elf.EM_SPARCV9, Elf.EM_S390, Elf.EM_68K,
+                Elf.EM_SH, Elf.EM_ALPHA, Elf.EM_ALPHA_UNOFFICIAL, Elf.EM_LOONGARCH,
+            ):
+                reloc_arg = reloc_index * section.sh_entsize
             else:
-                reloc_arg = reloc_count * [1, 8][is_32bit()]
-                reloc_count += 1
+                reloc_arg = None
 
             # fix address
             if elf.is_pie():
-                address += self.base_address
+                address += self.load_bias
 
             # save
-            array = output.get(type, [])
-            output[type] = array + [[address, name, section_name, type, reloc_arg]]
+            output.setdefault(type, []).append([address, name, section_name, type, reloc_arg])
 
-        # flatten
-        a = output.get("JUMP_SLOT", [])
-        b = output.get("IRELATIVE", [])
-        c = output.get("GLOB_DAT", [])
-        return a + b + c
+        # flatten (the pattern 4 follows the others)
+        jmpslots = output.pop("JUMP_SLOT", []) + output.pop("IRELATIVE", []) + output.pop("GLOB_DAT", [])
+        for entries in output.values():
+            jmpslots += entries
+        return jmpslots
 
     def get_jmp_slots_arch_specific(self):
         try:
-            readelf = GefUtil.which(Config.get_gef_setting("gef.readelf_command"))
+            readelf = GefUtil.which(Config.get("gef.readelf_command"))
             cmd = [readelf, "--arch-specific", "--wide", self.filename]
             lines = GefUtil.gef_execute_external(cmd, as_list=True)
         except (FileNotFoundError, subprocess.CalledProcessError):
@@ -4974,10 +3171,13 @@ class GotCommand(GenericCommand, BufferingOutput):
 
         output = []
         ncol = -1
+        has_purpose = False
         for line in lines:
             r = re.search(r"^\s+Address\s+.*\s+Initial\s+", line)
             if r:
                 ncol = len(line.split())
+                # the reserved entries of PLT GOT (-mplt) have no Access column
+                has_purpose = "Purpose" in line
                 continue
 
             r = re.search(r"^\s+[0-9a-f]+", line)
@@ -4989,9 +3189,11 @@ class GotCommand(GenericCommand, BufferingOutput):
             address = int(ls[0], 16)
             # fix address
             if elf.is_pie():
-                address += self.base_address
+                address += self.load_bias
 
-            if ncol == 3:
+            if has_purpose:
+                name = " ".join(ls[ncol - 1:])
+            elif ncol == 3:
                 name = ""
             elif ncol == 4:
                 name = " ".join(ls[3:])
@@ -5002,55 +3204,66 @@ class GotCommand(GenericCommand, BufferingOutput):
         return output
 
     def get_plt_addresses(self):
+        elf = Elf.get_elf(self.filename)
+
         try:
-            objdump = GefUtil.which(Config.get_gef_setting("gef.objdump_command"))
+            objdump = GefUtil.which(Config.get("gef.objdump_command"))
             cmd = [objdump, "-j", ".plt", "-j", ".plt.sec", "-j", ".plt.got", "-d", self.filename]
+            if elf.e_machine in (Elf.EM_PPC, Elf.EM_PPC64):
+                # the call stubs of PPC are in .text
+                cmd += ["-j", ".text"]
             lines = GefUtil.gef_execute_external(cmd, as_list=True)
         except (FileNotFoundError, subprocess.CalledProcessError):
             return {}
-
-        elf = Elf.get_elf(self.filename)
 
         output = {}
         for line in lines:
             # get function name
             r = re.findall(r"^([0-9a-f]+) <(.+)@plt>:", line)
             if not r:
+                # e.g., `00000018.plt_call.puts@@GLIBC_2.3` of PPC64
+                r = re.findall(r"^([0-9a-f]+) <[0-9a-f]+\.plt_call\.([^@>]+)", line)
+            if not r:
                 continue
             address, func_name = int(r[0][0], 16), r[0][1]
 
             # fix address
             if elf.is_pie():
-                address += self.base_address
+                address += self.load_bias
 
             # save
             # Since DT_REL (used at i386) has no r_addend, the information of identification does not exist.
             # So there are multiple "*ABS*" entries, keep them in a list.
-            array = output.get(func_name, [])
-            output[func_name] = array + [address]
+            output.setdefault(func_name, []).append(address)
         return output
 
     def get_plt_addresses_arch_specific(self):
         try:
-            readelf = GefUtil.which(Config.get_gef_setting("gef.readelf_command"))
+            readelf = GefUtil.which(Config.get("gef.readelf_command"))
             cmd = [readelf, "--arch-specific", "--wide", self.filename]
             lines = GefUtil.gef_execute_external(cmd, as_list=True)
         except (FileNotFoundError, subprocess.CalledProcessError):
             return []
 
         elf = Elf.get_elf(self.filename)
+        plt_begin, plt_end = self.get_plt_range()
 
         output = {}
         ncol = -1
+        is_global = False
         for line in lines:
             r = re.search(r"^\s+Address\s+.*\s+Initial\s+", line)
             if r:
                 initial_idx = line.split().index("Initial")
                 ncol = len(line.split())
+                # only the global entries can point to PLT (the reserved and local entries do not)
+                is_global = "Sym.Val." in line
                 continue
 
             r = re.search(r"^\s+[0-9a-f]+", line)
             if not r:
+                continue
+            if not is_global:
                 continue
 
             ls = line.split()
@@ -5058,8 +3271,9 @@ class GotCommand(GenericCommand, BufferingOutput):
             plt_address = int(ls[initial_idx], 16)
             # fix address
             if elf.is_pie():
-                plt_address += self.base_address
-            if not is_valid_addr(plt_address):
+                plt_address += self.load_bias
+            # the initial value of a data symbol (or 0 of PIE, which becomes the ELF header) is not PLT
+            if not plt_begin <= plt_address < plt_end:
                 plt_address = 0
 
             if ncol == 3:
@@ -5075,20 +3289,36 @@ class GotCommand(GenericCommand, BufferingOutput):
     def get_plt_range(self):
         # The PLT range is required to determine whether the information in the GOT is resolved or not.
         elf = Elf.get_elf(self.filename)
-        sections = [x for x in elf.shdrs if x.sh_name in [".plt", ".plt.got", ".plt.sec", ".MIPS.stubs"]]
-        if len(sections) == 0:
-            return 0, 0
-        plt_begin = min([x.sh_addr for x in sections])
-        plt_end = max([x.sh_addr + x.sh_size for x in sections])
+        if elf.e_machine == Elf.EM_PPC64 and elf.get_dynamic_value(0x70000000) is not None: # DT_PPC64_GLINK
+            # .plt is a table of addresses, and the unresolved entries point to the lazy stubs of glink,
+            # which follow 32 bytes after DT_PPC64_GLINK, 4 bytes each (sysdeps/powerpc/powerpc64/dl-machine.h)
+            plt_begin = elf.get_dynamic_value(0x70000000) # DT_PPC64_GLINK
+            # each Elf64_Rela is 24 bytes, and a stub is up to 12 bytes (ELFv1)
+            plt_end = plt_begin + 32 + (elf.get_dynamic_value(0x2) or 0) // 24 * 12 # DT_PLTRELSZ
+        elif elf.e_machine == Elf.EM_PPC and elf.get_dynamic_value(0x70000000) is not None: # DT_PPC_GOT
+            # .plt of the secure-plt is a table of addresses, and the unresolved entries keep the addresses
+            # of the lazy stubs of glink in the file (sysdeps/powerpc/powerpc32/dl-machine.h)
+            data = elf.read_shdr(".plt")
+            if not data:
+                return 0, 0
+            stubs = [int.from_bytes(data[i:i + 4], Endian.endian_str()) for i in range(0, len(data) - 3, 4)]
+            plt_begin = min(stubs)
+            plt_end = max(stubs) + 4
+        else:
+            sections = [x for x in elf.shdrs if x.sh_name in [".plt", ".plt.got", ".plt.sec", ".MIPS.stubs"]]
+            if len(sections) == 0:
+                return 0, 0
+            plt_begin = min([x.sh_addr for x in sections])
+            plt_end = max([x.sh_addr + x.sh_size for x in sections])
 
         # fix address
         if elf.is_pie():
-            plt_begin += self.base_address
-            plt_end += self.base_address
+            plt_begin += self.load_bias
+            plt_end += self.load_bias
         return plt_begin, plt_end
 
     def perm(self, addr):
-        sec = ProcessMap.lookup_address(addr).section
+        sec = ProcessMap.lookup(addr).section
         if sec is None:
             return "[???]"
         return "[{!s}]".format(sec.permission)
@@ -5098,11 +3328,17 @@ class GotCommand(GenericCommand, BufferingOutput):
         elf = Elf.get_elf(self.filename)
         ranges = []
         for shdr in elf.shdrs:
+            # a section that is not loaded (e.g., .comment) has no address
+            if not shdr.sh_flags & Elf.Shdr.SHF_ALLOC:
+                continue
+            # .tbss occupies no memory, so the following sections (e.g., .init_array) are at the range
+            if shdr.sh_flags & Elf.Shdr.SHF_TLS and shdr.sh_type == Elf.Shdr.SHT_NOBITS:
+                continue
             sh_start = shdr.sh_addr
             sh_end = shdr.sh_addr + shdr.sh_size
             if elf.is_pie():
-                sh_start += self.base_address
-                sh_end += self.base_address
+                sh_start += self.load_bias
+                sh_end += self.load_bias
             ranges.append([shdr.sh_name, sh_start, sh_end])
         return ranges
 
@@ -5120,6 +3356,52 @@ class GotCommand(GenericCommand, BufferingOutput):
                 return " <{:s}+{:#x}>".format(name, addr - start)
         return ""
 
+    def get_sparc_plt_target(self, plt_address):
+        # ld.so rewrites the PLT entry into `ba,a f`, `ba,a,pt %icc, f`, `sethi %hi(f), %g1; jmpl %g1 + %lo(f), %g0`,
+        # `mov %o7, %g1; call f; mov %g1, %o7`, or the sequence building the 64-bit f in %g1 and %g5
+        # (sysdeps/sparc/sparc{32,64}/dl-plt.h). The unresolved one branches to .PLT1 by `ba,a` or `ba,a,pt %xcc`.
+        if is_sparc64():
+            count = 8
+        else:
+            count = 3
+        data = read_memory(plt_address, count * 4, safe=True)
+        if data is None:
+            return None
+        mask = (1 << (runtime.current_arch.ptrsize * 8)) - 1
+
+        regs = {}
+        for i in range(count):
+            insn = int.from_bytes(data[i * 4:i * 4 + 4], "big")
+            pc = plt_address + i * 4
+            rd = (insn >> 25) & 0x1f
+            rs1 = (insn >> 14) & 0x1f
+            if insn & 0xffc00000 == 0x30800000: # ba,a disp22
+                disp = insn & 0x3fffff
+                if disp & 0x200000:
+                    disp -= 0x400000
+                return (pc + disp * 4) & mask
+            if insn & 0xfff80000 in (0x30480000, 0x30680000): # ba,a,pt %icc/%xcc, disp19
+                disp = insn & 0x7ffff
+                if disp & 0x40000:
+                    disp -= 0x80000
+                return (pc + disp * 4) & mask
+            if insn & 0xc0000000 == 0x40000000: # call disp30
+                disp = insn & 0x3fffffff
+                if disp & 0x20000000:
+                    disp -= 0x40000000
+                return (pc + disp * 4) & mask
+            if insn & 0xc1c00000 == 0x01000000: # sethi %hi(imm22), rd
+                regs[rd] = (insn & 0x3fffff) << 10
+            elif insn & 0xc1f82000 == 0x80102000: # or rs1, simm13, rd
+                regs[rd] = regs.get(rs1, 0) | (insn & 0x1fff)
+            elif insn & 0xc1f83fff == 0x81283020: # sllx rs1, 32, rd
+                regs[rd] = (regs.get(rs1, 0) << 32) & mask
+            elif insn & 0xfff82000 == 0x81c02000: # jmpl rs1 + simm13, %g0
+                return (regs.get(rs1, 0) + (insn & 0x1fff)) & mask
+            elif insn & 0xfff82000 == 0x81c00000: # jmpl rs1 + rs2, %g0
+                return (regs.get(rs1, 0) + regs.get(insn & 0x1f, 0)) & mask
+        return None
+
     def parse_plt_got(self):
         # retrieve jump slots using readelf
         jmpslots = self.get_jmp_slots()
@@ -5127,12 +3409,21 @@ class GotCommand(GenericCommand, BufferingOutput):
             # On some architectures, such as mips, the GOT detection fails.
             # Some information will be lost, but detection will still be performed in such cases.
             jmpslots = self.get_jmp_slots_arch_specific()
+        elif is_mips():
+            # the primary GOT is also used with .rel.plt of -mplt (e.g., calls via .MIPS.stubs)
+            got_addresses = [x[0] for x in jmpslots]
+            for entry in self.get_jmp_slots_arch_specific():
+                if entry[0] not in got_addresses:
+                    jmpslots.append(entry)
 
         # retrieve plt address using objdump
         plts = self.get_plt_addresses()
         if plts == {}:
             # On some architectures, such as mips, the PLT detection fails.
             plts = self.get_plt_addresses_arch_specific()
+        elif is_mips():
+            for name, plt_addresses in self.get_plt_addresses_arch_specific().items():
+                plts.setdefault(name, plt_addresses)
 
         # retrieve the end of plt from elf parsing
         plt_begin, plt_end = self.get_plt_range()
@@ -5169,36 +3460,45 @@ class GotCommand(GenericCommand, BufferingOutput):
                 plt_offset = 0
 
             # read the address of the function
-            try:
-                got_value = read_int_from_memory(got_address)
-            except gdb.error:
-                self.quiet_err("Memory read error")
-                return
+            got_value = read_int_from_memory(got_address, safe=True)
+            if got_value is None:
+                self.quiet_err("Cannot read GOT entry at {:#x}".format(got_address))
+                continue
+
+            # the GOT entry of SPARC is the PLT entry itself, so use the branch target of the instructions
+            if is_sparc():
+                target = self.get_sparc_plt_target(got_address)
+                if target is not None:
+                    got_value = target
 
             # resolve got value's symbol
             if got_value == 0:
                 got_value_sym = ""
             elif plt_begin <= got_value < plt_end: # Non-PIE
                 got_value_sym = self.get_section_sym(got_value)
-            elif plt_begin - self.base_address <= got_value < plt_end - self.base_address: # PIE
+            elif plt_begin - self.load_bias <= got_value < plt_end - self.load_bias: # PIE
                 got_value_sym = self.get_section_sym(got_value)
             else:
-                got_value_sym = Symbol.get_symbol_string(got_value)
+                got_value_sym = Symbol.format(got_value)
+                if got_value_sym:
+                    got_value_sym = " " + got_value_sym
+                else:
+                    got_value_sym = ""
 
             # different colors if the function has been resolved or not
             if got_value == 0:
-                got_value_color = Config.get_gef_setting("got.function_resolved") # .rela.dyn && uninitialized, etc.
+                got_value_color = Config.get("got.function_resolved") # .rela.dyn && uninitialized, etc.
             elif plt_begin <= got_value < plt_end: # Non-PIE
-                got_value_color = Config.get_gef_setting("got.function_not_resolved")
-            elif plt_begin - self.base_address <= got_value < plt_end - self.base_address: # PIE
-                got_value_color = Config.get_gef_setting("got.function_not_resolved")
+                got_value_color = Config.get("got.function_not_resolved")
+            elif plt_begin - self.load_bias <= got_value < plt_end - self.load_bias: # PIE
+                got_value_color = Config.get("got.function_not_resolved")
             else:
-                got_value_color = Config.get_gef_setting("got.function_resolved")
+                got_value_color = Config.get("got.function_resolved")
 
             # c++filt
             if self.args.cppfilt:
                 if name.startswith("_Z"):
-                    cppfilt_command = GefUtil.which(Config.get_gef_setting("gef.cppfilt_command"))
+                    cppfilt_command = GefUtil.which(Config.get("gef.cppfilt_command"))
                     res = GefUtil.gef_execute_external([cppfilt_command, name], as_list=True)
                     if len(res) == 1:
                         name = res[0]
@@ -5219,8 +3519,7 @@ class GotCommand(GenericCommand, BufferingOutput):
                 "got_value_sym": got_value_sym,
                 "got_value_color": got_value_color,
             }
-            PltGotInfo = collections.namedtuple("PltGotInfo", dic.keys())
-            plt_got_info = PltGotInfo(*dic.values())
+            plt_got_info = GefUtil.dict_to_namedtuple("PltGotInfo", dic)
             resolved_info.append(plt_got_info)
         return resolved_info
 
@@ -5278,7 +3577,7 @@ class GotCommand(GenericCommand, BufferingOutput):
             if self.args.verbose:
                 if info.plt_address:
                     plt_info = "{!s} @{:{:d}s} {:#{:d}x} {:9s}".format(
-                        ProcessMap.lookup_address(info.plt_address),
+                        ProcessMap.lookup(info.plt_address),
                         info.plt_section, plt_section_width,
                         info.plt_offset, plt_offset_width,
                         reloc_arg_info,
@@ -5292,19 +3591,19 @@ class GotCommand(GenericCommand, BufferingOutput):
                     )
             else:
                 if info.plt_address:
-                    plt_info = "{!s}".format(ProcessMap.lookup_address(info.plt_address))
+                    plt_info = "{!s}".format(ProcessMap.lookup(info.plt_address))
                 else:
                     plt_info = "{:{:d}s}".format("Not found", width)
 
             # make got format
             if self.args.verbose:
                 got_info = "{!s} @{:{:d}s} {:#{:d}x}".format(
-                    ProcessMap.lookup_address(info.got_address),
+                    ProcessMap.lookup(info.got_address),
                     info.got_section, got_section_width,
                     info.got_offset, got_offset_width,
                 )
             else:
-                got_info = "{!s}".format(ProcessMap.lookup_address(info.got_address))
+                got_info = "{!s}".format(ProcessMap.lookup(info.got_address))
 
             # make got value format
             got_value_info = Color.colorify(
@@ -5329,161 +3628,132 @@ class GotCommand(GenericCommand, BufferingOutput):
         # print
         prev_section = None
         for _, info, line in sorted(entries):
-            # print section name
-            if prev_section != info.section_name:
-                self.quiet_add_out(titlify(info.section_name))
-            prev_section = info.section_name
             # if we have a filter let's skip the entries that are not requested
             if self.args.filter:
                 if self.args.exact:
                     if not any(pattern == info.name for pattern in self.args.filter):
                         continue
                 else:
-                    if not any(pattern in line for pattern in self.args.filter):
+                    # match against the text without the escape sequences of the colors
+                    plain_line = Color.remove_color(line)
+                    if not any(pattern in plain_line for pattern in self.args.filter):
                         continue
+            # print section name
+            if prev_section != info.section_name:
+                self.quiet_add_out(titlify(info.section_name))
+            prev_section = info.section_name
             self.out.append(line)
         return
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         try:
-            GefUtil.which(Config.get_gef_setting("gef.objdump_command"))
-            GefUtil.which(Config.get_gef_setting("gef.readelf_command"))
+            GefUtil.which(Config.get("gef.objdump_command"))
+            GefUtil.which(Config.get("gef.readelf_command"))
             if args.cppfilt:
-                GefUtil.which(Config.get_gef_setting("gef.cppfilt_command"))
+                GefUtil.which(Config.get("gef.cppfilt_command"))
         except FileNotFoundError as e:
             self.quiet_err("{}".format(e))
             return
 
-        # A valid path even if the mount namespace is different.
-        local_filepath = None
-
-        # A path in /proc/PID/maps. Ignore namespace differences.
-        # Used to find the base address.
-        vmmap_filepath = None
-
-        # A path in remote environment.
-        remote_filepath = None
-
-        # A path downloaded file from remote environment.
-        # It should be removed later.
-        tmp_filepath = None
-
-        # get local_filepath
-        if args.remote:
-            if not is_remote_debug():
-                self.quiet_err("-r option is allowed only remote debug")
+        with ContextManager.local_elf(
+            args.file, remote=args.remote, prefix=self._cmdline_, error=self.quiet_err
+        ) as (local_filepath, remote_filepath):
+            if local_filepath is None:
                 return
 
-            if args.file:
-                remote_filepath = args.file # if specified, assume it is remote
-                vmmap_filepath = args.file
-            elif gdb.current_progspace().filename:
-                f = gdb.current_progspace().filename
-                if f.startswith("target:"): # gdbserver
-                    f = f[7:]
-                remote_filepath = f
-                vmmap_filepath = f
-            elif Pid.get_pid(remote=True):
-                remote_filepath = "/proc/{:d}/exe".format(Pid.get_pid(remote=True))
-            else:
-                self.quiet_err("File name could not be determined")
+            vmmap_filepath = remote_filepath
+            if not args.remote and args.file is None:
+                vmmap_filepath = Path.get_filepath(append_proc_root_prefix=False)
+
+            if not os.path.exists(local_filepath):
+                self.quiet_err("{:s} does not exist".format(local_filepath))
                 return
 
-            data = Path.read_remote_file(remote_filepath, as_byte=True) # qemu-user is failed here, it is ok
-            if not data:
-                self.quiet_err("Failed to read remote filepath")
+            elf = Elf.get_elf(local_filepath)
+            if elf is None or not elf.is_valid():
+                self.quiet_err("Invalid ELF")
                 return
-            tmp_fd, tmp_filepath = GefUtil.mkstemp(prefix="got", suffix=".elf")
-            os.fdopen(tmp_fd, "wb").write(data)
-            local_filepath = tmp_filepath
-            del data
 
-        elif args.file:
-            local_filepath = args.file
-
-        elif args.file is None:
-            local_filepath = Path.get_filepath() # /proc/<PID>/root/path/to/binary if another mnt namespace
-            vmmap_filepath = Path.get_filepath(append_proc_root_prefix=False)
-
-        # check local filepath
-        if local_filepath is None:
-            self.quiet_err("File name could not be determined")
-            return
-
-        if not os.path.exists(local_filepath):
-            self.quiet_err("{:s} does not exist".format(local_filepath))
-            return
-
-        elf = Elf.get_elf(local_filepath)
-        if elf is None or not elf.is_valid():
-            self.quiet_err("Invalid ELF")
-            return
-
-        # title
-        self.out = []
-        if not args.quiet:
-            if remote_filepath:
-                print_filename = "{:s} (remote: {:s})".format(local_filepath, remote_filepath)
-            else:
-                print_filename = local_filepath
-
-            if elf.is_relro():
-                if elf.is_full_relro():
-                    relro_status = "Full RELRO"
+            # title
+            self.out = []
+            if not args.quiet:
+                if remote_filepath:
+                    print_filename = "{:s} (remote: {:s})".format(local_filepath, remote_filepath)
                 else:
-                    relro_status = "Partial RELRO"
-            else:
-                relro_status = "No RELRO"
-            self.out.append(titlify("PLT / GOT - {:s} - {:s}".format(print_filename, relro_status)))
+                    print_filename = local_filepath
 
-        # get base address
-        if args.elf_address:
-            if not args.file:
-                self.quiet_err("-e option needs -f option: in-memory ELF lacks Shdr, preventing full information resolution")
-                return
-            base_address = args.elf_address
-        else:
-            vmmap = ProcessMap.get_process_maps()
-            target_filepath = vmmap_filepath or local_filepath
-
-            # get the address matching the specified path
-            path_match = [x.page_start for x in vmmap if x.path == target_filepath]
-            if path_match:
-                base_address = min(path_match)
-            else:
-                # When using the -L option with qemu-user,
-                # the file path on the disk and the file path on vmmap are different.
-                #
-                # e.g., qemu-arm -g 1234 -L /usr/arm-linux-gnueabihf ./a.out
-                # gef> vmm
-                # [ Legend:  Code | Heap | Stack | Writable | ReadOnly | None | RWX ]
-                # Start      End        Size       Offset     Perm Path
-                # 0x3f694000 0x3f79f000 0x0010b000 0x00000000 r-x /lib/libc.so.6
-                # 0x3f79f000 0x3f7b9000 0x0001a000 0x0010a000 r-- /lib/libc.so.6
-                # 0x3f7b9000 0x3f7c4000 0x0000b000 0x00124000 rw- /lib/libc.so.6
-                # ...
-                path_match_end = [x.page_start for x in vmmap if x.path and target_filepath.endswith(x.path)]
-                if path_match_end:
-                    base_address = min(path_match_end)
+                if elf.is_relro():
+                    if elf.is_full_relro():
+                        relro_status = "Full RELRO"
+                    else:
+                        relro_status = "Partial RELRO"
+                    # PT_GNU_RELRO may not cover .got (e.g., MIPS)
+                    got = elf.get_shdr(".got")
+                    relro = elf.get_phdr(Elf.Phdr.PT_GNU_RELRO)
+                    if got is not None and not relro.p_vaddr <= got.sh_addr < relro.p_vaddr + relro.p_memsz:
+                        relro_status += " (.got is not covered)"
                 else:
-                    self.quiet_err("Could not find {:s} in memory (Use -e option)".format(target_filepath))
+                    relro_status = "No RELRO"
+                self.out.append(titlify("PLT / GOT - {:s} - {:s}".format(print_filename, relro_status)))
+
+            # get base address
+            if args.elf_address:
+                if not args.file:
+                    self.quiet_err(
+                        "-e option needs -f option: in-memory ELF lacks Shdr, preventing full information resolution"
+                    )
                     return
+                base_address = args.elf_address
+            else:
+                vmmap = ProcessMap.get_process_maps()
+                target_filepath = vmmap_filepath or local_filepath
 
-        # get the filtering parameter
-        self.filename = local_filepath
-        self.base_address = base_address
+                # get the address matching the specified path
+                path_match = [x.page_start for x in vmmap if x.path == target_filepath]
+                if not path_match and not args.remote and os.path.isfile(target_filepath):
+                    real_filepath = os.path.realpath(target_filepath)
+                    path_match = []
+                    for x in vmmap:
+                        if x.path and os.path.isfile(x.path) and os.path.realpath(x.path) == real_filepath:
+                            path_match.append(x.page_start)
+                if path_match:
+                    base_address = min(path_match)
+                else:
+                    # When using the -L option with qemu-user,
+                    # the file path on the disk and the file path on vmmap are different.
+                    #
+                    # e.g., qemu-arm -g 1234 -L /usr/arm-linux-gnueabihf ./a.out
+                    # gef> vmm
+                    # [ Legend:  Code | Heap | Stack | Writable | ReadOnly | None | RWX ]
+                    # Start      End        Size       Offset     Perm Path
+                    # 0x3f694000 0x3f79f000 0x0010b000 0x00000000 r-x /lib/libc.so.6
+                    # 0x3f79f000 0x3f7b9000 0x0001a000 0x0010a000 r-- /lib/libc.so.6
+                    # 0x3f7b9000 0x3f7c4000 0x0000b000 0x00124000 rw- /lib/libc.so.6
+                    # ...
+                    path_match_end = [x.page_start for x in vmmap if x.path and target_filepath.endswith(x.path)]
+                    if path_match_end:
+                        base_address = min(path_match_end)
+                    else:
+                        self.quiet_err("Could not find {:s} in memory (Use -f and -e options)".format(target_filepath))
+                        return
 
-        # doit
-        resolved_info = self.parse_plt_got()
-        self.make_output(resolved_info)
-        self.print_output(check_terminal_size=True)
+            # get the filtering parameter
+            self.filename = local_filepath
+            self.base_address = base_address
+            # the first PT_LOAD of ET_DYN is not always at 0 (e.g., prelinked or linked with -Ttext-segment)
+            self.load_bias = 0
+            if elf.is_pie():
+                first_vaddr = min(x.p_vaddr for x in elf.phdrs if x.p_type == Elf.Phdr.PT_LOAD)
+                self.load_bias = base_address - (first_vaddr & get_pagesize_mask_high())
 
-        # clean up
-        if tmp_filepath and os.path.exists(tmp_filepath):
-            os.unlink(tmp_filepath)
+            # doit
+            resolved_info = self.parse_plt_got()
+            self.make_output(resolved_info)
+            self.print_output(check_terminal_size=True)
         return
 
 
@@ -5507,33 +3777,49 @@ class GotAllCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
-        verbose = ["", "-v"][args.verbose]
-        remote = ["", "-r"][args.remote]
-        exact = ["", "--exact"][args.exact]
-        cppfilt = ["", "--cppfilt"][args.cppfilt]
-        extra_args = "{:s} {:s} {:s} {:s} {:s}".format(verbose, remote, cppfilt, exact, " ".join(args.filter))
+        if args.remote and not is_remote_debug():
+            err("-r option is allowed only remote debug")
+            return
+
+        extra_args = []
+        for enabled, option in [
+            (args.verbose, "-v"), (args.remote, "-r"),
+            (args.cppfilt, "--cppfilt"), (args.exact, "--exact")
+        ]:
+            if enabled:
+                extra_args.append(option)
+        extra_args += ["--"] + args.filter
 
         self.out = []
-        processed = []
+        processed = set()
         for m in ProcessMap.get_process_maps():
             if not m.path:
                 continue
-            if m.path.startswith(("[", "<")) or m.path.endswith(("]", ">")):
+            if m.path.startswith(("[", "<")):
                 continue
             if m.path in processed:
                 continue
 
             if not is_valid_addr(m.page_start):
                 continue
-            x = read_memory(m.page_start, 4)
+            x = read_memory(m.page_start, 4, safe=True)
+            if x is None:
+                continue
             if x != b"\x7fELF":
                 continue
 
-            ret = gdb.execute("got -f {!r} -n {:s}".format(m.path, extra_args), to_string=True)
+            # the path is in the container under the container attach (like GefUtil.read_mapped_file)
+            filepath = m.path
+            if is_container_attach():
+                filepath = Path.append_proc_root(m.path)
+            argv = ["-f", filepath, "-n"] + extra_args
+            command_args = " ".join('"' + arg.replace("\\", "\\\\").replace('"', '\\"') + '"' for arg in argv)
+            ret = gdb.execute("got " + command_args, to_string=True)
             self.out.extend(ret.splitlines())
             self.out.append("")
-            processed.append(m.path)
+            processed.add(m.path)
 
         self.print_output(check_terminal_size=True)
         return
@@ -5542,8 +3828,10 @@ class GotAllCommand(GenericCommand, BufferingOutput):
 class DwarfExceptionHandler:
     """Parse the DWARF exception handler sections (.eh_frame_hdr, .eh_frame and .gcc_except_table)."""
 
-    def __init__(self, elf):
+    def __init__(self, elf, load_bias=0, is_main=False):
         self.elf = elf
+        self.load_bias = load_bias # added to the vma for the runtime address (e.g., unwind-info)
+        self.is_main = is_main # $codebase is the base of the main binary, not of a library
         if elf.e_endianness == Elf.LITTLE_ENDIAN:
             self.endian = "little"
         else:
@@ -5600,10 +3888,10 @@ class DwarfExceptionHandler:
             self.pos = args[0]
             self.raw_data = args[1]
             self.name = args[2]
-            if len(args) >= 4 and args[3] is not None:
+            if len(args) >= 4:
                 self.value = args[3]
             else:
-                self.value = ""
+                self.value = None # the line without a value has no colon
             if len(args) == 5 and args[4] is not None:
                 self.extra = args[4]
             else:
@@ -5622,7 +3910,9 @@ class DwarfExceptionHandler:
             else:
                 raise TypeError("unsupported raw_data type: {!s}".format(type(self.raw_data)))
 
-            if isinstance(self.value, str):
+            if self.value is None:
+                value_s = ""
+            elif isinstance(self.value, str):
                 value_s = self.value
             elif isinstance(self.value, int):
                 value_s = "{:#018x}".format(self.value)
@@ -5818,12 +4108,12 @@ class DwarfExceptionHandler:
         err("Unsupported pointer encoding: {:#x}, assuming pointer size of {:d}".format(
             encoding, ptr_size,
         ))
-        return 0
+        return ptr_size
 
     def format_vma(self, offset):
-        if self.elf.is_pie():
+        if self.is_main and self.elf.is_pie():
             return "$codebase+{:#x}".format(self.load_base + offset)
-        return "{:#x}".format(self.load_base + offset)
+        return "{:#x}".format(self.load_bias + self.load_base + offset)
 
     def section_offset(self, section_name):
         shdr = self.elf.get_shdr(section_name)
@@ -6373,7 +4663,7 @@ class DwarfExceptionHandler:
         ptr_size = cie.address_size
         code_align = cie.code_alignment_factor
         data_align = cie.data_alignment_factor
-        pc = vma_base
+        pc = self.load_bias + vma_base
         indent = " " * 4
 
         entries = []
@@ -6390,9 +4680,9 @@ class DwarfExceptionHandler:
                         func_off = vma_base - self.load_base
                         loc_off = self.encoded_offset(encoding, op1, sec_off + pos + 1, func_off=func_off)
                         if loc_off is None:
-                            pc = op1
+                            pc = self.load_bias + op1
                         else:
-                            pc = self.load_base + loc_off
+                            pc = self.load_bias + self.load_base + loc_off
                         entries.append(self.DataEntry(
                             pos, data[pos:new_pos],
                             indent + "set_loc {:#x} to {:#x}".format(op1, pc),
@@ -6767,7 +5057,11 @@ class DwarfExceptionHandler:
                 continue
             if primary == self.DW_CFA_restore:
                 reg = opcode & 0x3f
-                registers[reg] = initial_rules.get(reg, ("undefined",))
+                # the column without a rule in CIE becomes unspecified, not undefined
+                if reg in initial_rules:
+                    registers[reg] = initial_rules[reg]
+                else:
+                    registers.pop(reg, None)
                 continue
 
             if opcode == self.DW_CFA_nop:
@@ -6787,8 +5081,10 @@ class DwarfExceptionHandler:
                 if target_pc is not None and target_pc < next_pc:
                     break
                 pc = next_pc
-            elif opcode in (self.DW_CFA_advance_loc1, self.DW_CFA_advance_loc2,
-                             self.DW_CFA_advance_loc4, self.DW_CFA_MIPS_advance_loc8):
+            elif opcode in (
+                self.DW_CFA_advance_loc1, self.DW_CFA_advance_loc2,
+                self.DW_CFA_advance_loc4, self.DW_CFA_MIPS_advance_loc8
+            ):
                 readers = {
                     self.DW_CFA_advance_loc1: self.read_1ubyte,
                     self.DW_CFA_advance_loc2: self.read_2ubyte,
@@ -6816,11 +5112,16 @@ class DwarfExceptionHandler:
                 else:
                     kind = "val_offset"
                 registers[reg] = (kind, operand * data_align)
-            elif opcode in (self.DW_CFA_restore_extended, self.DW_CFA_undefined,
-                             self.DW_CFA_same_value):
+            elif opcode in (
+                self.DW_CFA_restore_extended, self.DW_CFA_undefined,
+                self.DW_CFA_same_value
+            ):
                 pos, reg = self.get_uleb128(data, pos)
                 if opcode == self.DW_CFA_restore_extended:
-                    registers[reg] = initial_rules.get(reg, ("undefined",))
+                    if reg in initial_rules:
+                        registers[reg] = initial_rules[reg]
+                    else:
+                        registers.pop(reg, None)
                 elif opcode == self.DW_CFA_undefined:
                     registers[reg] = ("undefined",)
                 else:
@@ -7529,8 +5830,10 @@ class DwarfExceptionHandler:
                         indent + "[{:#04x}] {:s} {:#x}".format(offset, op_name, d),
                         None, extra_s,
                     ))
-                elif op in [self.DW_OP_addrx, self.DW_OP_GNU_addr_index,
-                            self.DW_OP_constx, self.DW_OP_GNU_const_index]:
+                elif op in [
+                    self.DW_OP_addrx, self.DW_OP_GNU_addr_index,
+                    self.DW_OP_constx, self.DW_OP_GNU_const_index
+                ]:
                     new_pos, d = self.get_uleb128(data, new_pos)
                     entries.append(self.DataEntry(
                         pos, data[pos:new_pos],
@@ -7543,28 +5846,32 @@ class DwarfExceptionHandler:
                         pos, data[pos:new_pos],
                         indent + "[{:#04x}] {:s} {:#x},{:#x}".format(offset, op_name, d1, d2),
                     ))
-                elif op in [self.DW_OP_lit0, self.DW_OP_lit1, self.DW_OP_lit2, self.DW_OP_lit3,
-                            self.DW_OP_lit4, self.DW_OP_lit5, self.DW_OP_lit6, self.DW_OP_lit7,
-                            self.DW_OP_lit8, self.DW_OP_lit9, self.DW_OP_lit10, self.DW_OP_lit11,
-                            self.DW_OP_lit12, self.DW_OP_lit13, self.DW_OP_lit14, self.DW_OP_lit15,
-                            self.DW_OP_lit16, self.DW_OP_lit17, self.DW_OP_lit18, self.DW_OP_lit19,
-                            self.DW_OP_lit20, self.DW_OP_lit21, self.DW_OP_lit22, self.DW_OP_lit23,
-                            self.DW_OP_lit24, self.DW_OP_lit25, self.DW_OP_lit26, self.DW_OP_lit27,
-                            self.DW_OP_lit28, self.DW_OP_lit29, self.DW_OP_lit30, self.DW_OP_lit31]:
+                elif op in [
+                    self.DW_OP_lit0, self.DW_OP_lit1, self.DW_OP_lit2, self.DW_OP_lit3,
+                    self.DW_OP_lit4, self.DW_OP_lit5, self.DW_OP_lit6, self.DW_OP_lit7,
+                    self.DW_OP_lit8, self.DW_OP_lit9, self.DW_OP_lit10, self.DW_OP_lit11,
+                    self.DW_OP_lit12, self.DW_OP_lit13, self.DW_OP_lit14, self.DW_OP_lit15,
+                    self.DW_OP_lit16, self.DW_OP_lit17, self.DW_OP_lit18, self.DW_OP_lit19,
+                    self.DW_OP_lit20, self.DW_OP_lit21, self.DW_OP_lit22, self.DW_OP_lit23,
+                    self.DW_OP_lit24, self.DW_OP_lit25, self.DW_OP_lit26, self.DW_OP_lit27,
+                    self.DW_OP_lit28, self.DW_OP_lit29, self.DW_OP_lit30, self.DW_OP_lit31
+                ]:
                     extra_s = "push {:#x}".format(op - 0x30)
                     entries.append(self.DataEntry(
                         pos, data[pos:new_pos],
                         indent + "[{:#04x}] {:s}".format(offset, op_name),
                         None, extra_s,
                     ))
-                elif op in [self.DW_OP_reg0, self.DW_OP_reg1, self.DW_OP_reg2, self.DW_OP_reg3,
-                            self.DW_OP_reg4, self.DW_OP_reg5, self.DW_OP_reg6, self.DW_OP_reg7,
-                            self.DW_OP_reg8, self.DW_OP_reg9, self.DW_OP_reg10, self.DW_OP_reg11,
-                            self.DW_OP_reg12, self.DW_OP_reg13, self.DW_OP_reg14, self.DW_OP_reg15,
-                            self.DW_OP_reg16, self.DW_OP_reg17, self.DW_OP_reg18, self.DW_OP_reg19,
-                            self.DW_OP_reg20, self.DW_OP_reg21, self.DW_OP_reg22, self.DW_OP_reg23,
-                            self.DW_OP_reg24, self.DW_OP_reg25, self.DW_OP_reg26, self.DW_OP_reg27,
-                            self.DW_OP_reg28, self.DW_OP_reg29, self.DW_OP_reg30, self.DW_OP_reg31]:
+                elif op in [
+                    self.DW_OP_reg0, self.DW_OP_reg1, self.DW_OP_reg2, self.DW_OP_reg3,
+                    self.DW_OP_reg4, self.DW_OP_reg5, self.DW_OP_reg6, self.DW_OP_reg7,
+                    self.DW_OP_reg8, self.DW_OP_reg9, self.DW_OP_reg10, self.DW_OP_reg11,
+                    self.DW_OP_reg12, self.DW_OP_reg13, self.DW_OP_reg14, self.DW_OP_reg15,
+                    self.DW_OP_reg16, self.DW_OP_reg17, self.DW_OP_reg18, self.DW_OP_reg19,
+                    self.DW_OP_reg20, self.DW_OP_reg21, self.DW_OP_reg22, self.DW_OP_reg23,
+                    self.DW_OP_reg24, self.DW_OP_reg25, self.DW_OP_reg26, self.DW_OP_reg27,
+                    self.DW_OP_reg28, self.DW_OP_reg29, self.DW_OP_reg30, self.DW_OP_reg31
+                ]:
                     regname = self.get_register_name(op - 0x50)
                     extra_s = "push {:s}".format(regname)
                     entries.append(self.DataEntry(
@@ -7572,14 +5879,16 @@ class DwarfExceptionHandler:
                         indent + "[{:#04x}] {:s}".format(offset, op_name),
                         None, extra_s,
                     ))
-                elif op in [self.DW_OP_breg0, self.DW_OP_breg1, self.DW_OP_breg2, self.DW_OP_breg3,
-                            self.DW_OP_breg4, self.DW_OP_breg5, self.DW_OP_breg6, self.DW_OP_breg7,
-                            self.DW_OP_breg8, self.DW_OP_breg9, self.DW_OP_breg10, self.DW_OP_breg11,
-                            self.DW_OP_breg12, self.DW_OP_breg13, self.DW_OP_breg14, self.DW_OP_breg15,
-                            self.DW_OP_breg16, self.DW_OP_breg17, self.DW_OP_breg18, self.DW_OP_breg19,
-                            self.DW_OP_breg20, self.DW_OP_breg21, self.DW_OP_breg22, self.DW_OP_breg23,
-                            self.DW_OP_breg24, self.DW_OP_breg25, self.DW_OP_breg26, self.DW_OP_breg27,
-                            self.DW_OP_breg28, self.DW_OP_breg29, self.DW_OP_breg30, self.DW_OP_breg31]:
+                elif op in [
+                    self.DW_OP_breg0, self.DW_OP_breg1, self.DW_OP_breg2, self.DW_OP_breg3,
+                    self.DW_OP_breg4, self.DW_OP_breg5, self.DW_OP_breg6, self.DW_OP_breg7,
+                    self.DW_OP_breg8, self.DW_OP_breg9, self.DW_OP_breg10, self.DW_OP_breg11,
+                    self.DW_OP_breg12, self.DW_OP_breg13, self.DW_OP_breg14, self.DW_OP_breg15,
+                    self.DW_OP_breg16, self.DW_OP_breg17, self.DW_OP_breg18, self.DW_OP_breg19,
+                    self.DW_OP_breg20, self.DW_OP_breg21, self.DW_OP_breg22, self.DW_OP_breg23,
+                    self.DW_OP_breg24, self.DW_OP_breg25, self.DW_OP_breg26, self.DW_OP_breg27,
+                    self.DW_OP_breg28, self.DW_OP_breg29, self.DW_OP_breg30, self.DW_OP_breg31
+                ]:
                     new_pos, d = self.get_sleb128(data, new_pos)
                     regname = self.get_register_name(op - 0x70)
                     extra_s = "push {:s}{:+#x}".format(regname, d)
@@ -7690,8 +5999,10 @@ class DwarfExceptionHandler:
                         pos, data[pos:new_pos],
                         indent + "[{:#04x}] {:s} {:#x} [{:#x}]".format(offset, op_name, d1, d2),
                     ))
-                elif op in [self.DW_OP_convert, self.DW_OP_GNU_convert,
-                            self.DW_OP_reinterpret, self.DW_OP_GNU_reinterpret]:
+                elif op in [
+                    self.DW_OP_convert, self.DW_OP_GNU_convert,
+                    self.DW_OP_reinterpret, self.DW_OP_GNU_reinterpret
+                ]:
                     new_pos, d = self.get_uleb128(data, new_pos)
                     entries.append(self.DataEntry(
                         pos, data[pos:new_pos],
@@ -7892,6 +6203,7 @@ class DwarfExceptionHandler:
 
                 # parse action_table
                 max_ar_filter = 0
+                spec_positions = set()
                 table_cnt = 0
                 if max_action:
                     action_table_end_pos = action_table_pos + max_action + 1
@@ -7901,9 +6213,15 @@ class DwarfExceptionHandler:
                         new_pos, ar_filter = self.get_sleb128(data, pos)
                         if ar_filter == 0:
                             extra_s = "cleanup"
-                        else:
+                        elif ar_filter > 0:
                             enc_size = self.encoded_ptr_size(ttype_encoding, self.ptr_size)
                             extra_s = "catch typeinfo: {:#x}".format(ttype_base - ar_filter * enc_size)
+                        else:
+                            # the exception specification of throw(...): a list of TType indices at ttype_base
+                            if ttype_base is None:
+                                raise ValueError("exception specification without TType table")
+                            spec_positions.add(ttype_base - ar_filter - 1)
+                            extra_s = "exception spec: {:#x}".format(ttype_base - ar_filter - 1)
                         entries.append(self.DataEntry(
                             pos, data[pos:new_pos], "action_record_filter", ar_filter, extra_s,
                         ))
@@ -7923,6 +6241,28 @@ class DwarfExceptionHandler:
                         pos = new_pos
 
                         table_cnt += 1
+
+                # parse the exception specifications, which are stored after ttype_base and also refer to TType
+                spec_entries = []
+                spec_end = ttype_base
+                for spec_pos in sorted(spec_positions):
+                    if spec_pos < spec_end:
+                        continue # shared by another list
+                    spec_entries.append(self.SeparatorEntry(spec_pos, "Exception spec[{:#x}]".format(spec_pos)))
+                    while True:
+                        new_spec_pos, ttype_index = self.get_uleb128(data, spec_pos)
+                        if ttype_index == 0:
+                            extra_s = "list end"
+                        else:
+                            extra_s = "-> TType table[{:4d}]".format(ttype_index)
+                        spec_entries.append(self.DataEntry(
+                            spec_pos, data[spec_pos:new_spec_pos], "ttype_index", ttype_index, extra_s,
+                        ))
+                        max_ar_filter = max(ttype_index, max_ar_filter)
+                        spec_pos = new_spec_pos
+                        if ttype_index == 0:
+                            break
+                    spec_end = spec_pos
 
                 # parse ttype_table
                 if max_ar_filter > 0 and ttype_base is not None:
@@ -7948,12 +6288,13 @@ class DwarfExceptionHandler:
                         current_ar_filter -= 1
                 if ttype_base is not None:
                     entries.append(self.SeparatorEntry(ttype_base, "TType table base (Stored upwards)"))
+                entries.extend(spec_entries)
 
                 # next LSDA
                 if ttype_base is None:
                     pass
                 else:
-                    pos = ttype_base
+                    pos = spec_end
                 lsda_table_cnt += 1
 
             if lsda_pos_padding:
@@ -7966,10 +6307,10 @@ class DwarfExceptionHandler:
             entries.append(self.ErrorEntry("Parse Error", exc_value))
         return entries
 
-    def read_section(self, section_name, quiet=False):
+    def read_section(self, section_name, quiet=False, optional=False):
         shdr = self.elf.get_shdr(section_name)
         if shdr is None:
-            if not quiet:
+            if not quiet and not optional:
                 err("Could not find {} section".format(section_name))
             return None
 
@@ -7988,8 +6329,8 @@ class DwarfExceptionHandler:
         eh_frame = self.read_section(".eh_frame")
         if eh_frame is None:
             return None
-        eh_frame_hdr = self.read_section(".eh_frame_hdr")
-        gcc_except_table = self.read_section(".gcc_except_table")
+        eh_frame_hdr = self.read_section(".eh_frame_hdr", optional=True)
+        gcc_except_table = self.read_section(".gcc_except_table", optional=True)
 
         out = []
         if eh_frame_hdr:

@@ -3164,14 +3164,14 @@ Simplified DWARF exception structure:
 +-----------------------+      +-->+----------------+
 | ...                   |      |   | p_type         |
 | frame_hdr_cache_head  |---+  |   | p_flags        |
-+-frame_hdr_cache_entry-+<--+  |   | p_offset       |
++frame_hdr_cache_element+<--+  |   | p_offset       |
 | pc_low                |      |   | p_vaddr        |----+
 | pc_high               |      |   | p_paddr        |    |
 | load_base             |      |   | p_filesz       |    |
 | p_eh_frame_hdr        |------+   | p_memsz        |    |
 | p_dynamic             |          | p_align        |    |         [NEW IMPLEMENTATION]
-| link                  |---+      +----------------+    |          _dlfo_main@ld.so rodata area
-+-frame_hdr_cache_entry-+<--+                            |          _dlfo_nodelete_mappings@ld.so rodata area
+| link                  |---+      +----------------+    |          _dlfo_main@ld.so relro area
++frame_hdr_cache_element+<--+                            |          _dlfo_nodelete_mappings[]@heap (pointer in relro)
 | pc_low                |                                |         +-------------+
 | pc_high               |                                |         | map_start   |
 | load_base             |                                |         | map_end     |
@@ -3179,8 +3179,8 @@ Simplified DWARF exception structure:
 | p_dynamic             |                                |<--------| eh_frame    |
 | link                  |                                |         | (eh_dbase)  |
 +-----------------------+                                |         | (eh_count)  |
-The frame_hdr_cache_head and frame_hdr_cache_entry are   |         +-------------+
-initialized the first time they are called.              |
+The frame_hdr_cache_head and frame_hdr_cache[] are       |         +-------------+
+initialized the first time they are used.                |
                                                          |
                            +-----------------------------+
                            |
@@ -3248,7 +3248,7 @@ dynamic -d 0x555555575a98 --size 0x1c0          # dump specified address with sp
 
 ## fpchain
 
-Dump chains from __IO_list_all.
+Dump chains from _IO_list_all.
 
 
 ### Syntax
@@ -3281,7 +3281,7 @@ options:
   -h, --help            show this help message and exit
   -f, --file FILE       the filename to parse.
   -e, --elf-address ELF_ADDRESS
-                        the ELF address to parse.
+                        the base address where the file of -f is loaded.
   -r, --remote          parse remote binary if download feature is available.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -3293,8 +3293,8 @@ options:
 ### Examples
 
 ```gdb
-got read print                              # filter specified keyword
-got -f /usr/lib/x86_64-linux-gnu/libc.so.6  # specified target binary
+got read print                              # filter by the specified keywords
+got -f /usr/lib/x86_64-linux-gnu/libc.so.6  # specify the target binary
 got -f /bin/ls -e 0x4000000000              # use specified address, it is useful under qemu
 ```
 
@@ -3359,7 +3359,7 @@ They are searched in writable memory. Their SQEs are guessed from the liburing l
 
 ## link-map
 
-Dump useful members of link_map with iterating.
+Dump useful members of each link_map by iterating over the chain.
 
 
 ### Syntax
@@ -3369,7 +3369,7 @@ usage: link-map [-h] [-e ELF_ADDRESS | -l LINK_MAP_ADDRESS] [-n] [-v]
 
 options:
   -h, --help           show this help message and exit
-  -e ELF_ADDRESS       the ELF address to parse.
+  -e ELF_ADDRESS       the ELF header address of the executable to parse.
   -l LINK_MAP_ADDRESS  the link_map address to parse.
   -n, --no-pager       do not use the pager.
   -v, --verbose        verbose output.
@@ -3378,7 +3378,7 @@ options:
 ### Examples
 
 ```gdb
-link-map                    # dump itself
+link-map                    # dump all loaded objects
 link-map -e 0x555555554000  # dump specified address as ELF
 link-map -l 0x7ffff7ffe2e0  # dump specified address as link_map
 ```
@@ -3395,7 +3395,7 @@ Dump members of stdin/stdout/stderr.
 usage: stdio-dump [-h] [-n] [address ...]
 
 positional arguments:
-  address         the ELF address to parse (default: stdin, stdout, stderr).
+  address         the FILE address to parse (default: stdin, stdout, stderr).
 
 options:
   -h, --help      show this help message and exit
@@ -3413,7 +3413,7 @@ Show the effective DWARF unwind rules at the current or specified PC.
 usage: unwind-info [-h] [-v] [PC]
 
 positional arguments:
-  PC             the program counter to inspect. (default: current_arch.pc)
+  PC             the program counter to inspect. (default: runtime.current_arch.pc)
 
 options:
   -h, --help     show this help message and exit
@@ -3706,16 +3706,16 @@ dt "struct malloc_state" $rsp  # shortcut for `p ((struct malloc_state*) $rsp)[0
 
 ```text
 This command is designed for several purposes.
-1. When displaying very large struct, you may want to go through a pager because the results will not fit on one screen.
-   However, using a pager, the color information disappears. This command calls the pager with preserving colors.
-2. When `ptype /ox TYPE`, interpreting member type recursively often result is too long and difficult to read.
-   This command keeps result compact by displaying only top-level members.
-3. When `p ((TYPE*) ADDRESS)[0]` for large struct, the gdb setting of `max-value-size` is too small to display.
+1. When displaying a very large struct, you may want to use a pager because the results will not fit on one screen.
+   However, using a pager, the color information disappears. This command calls the pager while preserving colors.
+2. When `ptype /ox TYPE`, expanding member types recursively often makes the result too long and difficult to read.
+   This command keeps the result compact by displaying only top-level members.
+3. When `p ((TYPE*) ADDRESS)[0]` for a large struct, the gdb setting of `max-value-size` is too small to display.
    This command adjusts it automatically.
-4. When debugging a binary written in the Golang, the offset information of the type is not displayed.
+4. When debugging a binary written in Go, the offset information of the type is not displayed.
    This command also displays the offset.
-5. When debugging a binary written in the Golang, the `p ((TYPE*) ADDRESS)[0]` command will be broken.
-   This is because the Golang helper script is automatically loaded and overwrites the behavior of `p` command.
+5. When debugging a binary written in Go, the `p ((TYPE*) ADDRESS)[0]` command fails with a syntax error.
+   This is because the expression parser of gdb for Go does not accept the C-style cast.
    This command creates the display results on the python side, so we can display it without any problems.
 ```
 
