@@ -31,7 +31,7 @@ from gef.core.address import AddressUtil
 from gef.core.color import Color, err, gef_print, info, titlify, warn
 from gef.core.instruction import Disasm, Instruction
 from gef.core.kernel import Kernel, KernelText, Ksym
-from gef.core.memory import is_valid_addr, read_int32_from_memory, read_memory
+from gef.core.memory import is_valid_addr, read_memory
 from gef.core.process import (
     is_remote_debug,
     Pid,
@@ -334,8 +334,6 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
         self.print_output(check_terminal_size=True)
         return
 
-
-
 @register_command
 class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
     """Read the local host's page flags of a page frame (needs root)."""
@@ -478,136 +476,6 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
         self.print_output(check_terminal_size=True)
         return
 
-
-
-@register_command
-class SixelMemoryCommand(GenericCommand):
-    """Show image (png, jpg, bmp, etc.) to terminal by imagemagick."""
-
-    _cmdline_ = "sixel-memory"
-    _category_ = "03-g. Memory - Investigation"
-
-    parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="start address of the image.")
-    parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
-                        help="the size of the image.")
-    parser.add_argument("-b", "--decode-barcode", action="store_true", help="decode barcode if found.")
-    _syntax_ = parser.format_help()
-
-    def get_jpg_size(self, start_address):
-        # parse header
-        pos = start_address + 2
-        while True:
-            marker = read_memory(pos, 2)
-            pos += 2
-            if marker[0] != 0xff:
-                return None
-            length = struct.unpack(">H", read_memory(pos, 2))[0]
-            pos += length
-            if marker == b"\xff\xda":
-                break
-        header_size = pos - start_address
-
-        # saerch EOI
-        if pos % get_pagesize():
-            read_size = get_pagesize() - (pos % get_pagesize())
-        else:
-            read_size = get_pagesize()
-
-        MAX_FILE_SIZE = get_pagesize() * 4096 # 16MB
-        jpg_data = b"" # except header
-        while len(jpg_data) < MAX_FILE_SIZE:
-            try:
-                jpg_data += read_memory(pos, read_size)
-            except (gdb.MemoryError, MemoryError):
-                return None
-            if b"\xff\xd9" in jpg_data:
-                image_data_size = jpg_data.index(b"\xff\xd9") + 2
-                return header_size + image_data_size
-            pos += read_size
-            read_size = get_pagesize()
-        return None
-
-    def get_png_size(self, start_address):
-        pos = start_address
-
-        if start_address % get_pagesize():
-            read_size = get_pagesize() - (start_address % get_pagesize())
-        else:
-            read_size = get_pagesize()
-
-        MAX_FILE_SIZE = get_pagesize() * 4096 # 16MB
-        png_data = b""
-        while len(png_data) < MAX_FILE_SIZE:
-            try:
-                png_data += read_memory(pos, read_size)
-            except (gdb.MemoryError, MemoryError):
-                return None
-            if b"IEND" in png_data:
-                image_data_size = png_data.index(b"IEND") + 4
-                return image_data_size + 4 # crc
-            pos += read_size
-            read_size = get_pagesize()
-        return None
-
-    def decode_barcode(self, path):
-        try:
-            import PIL.Image
-            import pyzbar.pyzbar
-        except ImportError as e:
-            err("Import error {}".format(e))
-            return
-
-        image = PIL.Image.open(path)
-        decoded = pyzbar.pyzbar.decode(image)
-        if decoded == []:
-            err("Not found")
-            return
-
-        for i, data in enumerate(decoded):
-            gef_print("[{}] type:{} data:{}".format(i, data.type, data.data))
-        return
-
-    @parse_args
-    @only_if_gdb_running
-    def do_invoke(self, args):
-        try:
-            convert_command = GefUtil.which("convert") # imagemagick
-        except FileNotFoundError as e:
-            err("{}".format(e))
-            return
-
-        if not is_valid_addr(args.location):
-            err("Memory read error")
-            return
-
-        try:
-            if args.size is not None:
-                size = args.size
-            elif read_memory(args.location, 2) == b"BM": # BMP
-                size = read_int32_from_memory(args.location + 2)
-            elif read_memory(args.location, 2) == b"\xff\xd8": # JPG
-                size = self.get_jpg_size(args.location)
-            elif read_memory(args.location, 4) == b"\x89PNG": # PNG
-                size = self.get_png_size(args.location)
-            else:
-                err("Specify the SIZE parameter")
-                return
-            data = read_memory(args.location, size)
-        except (gdb.MemoryError, MemoryError, TypeError):
-            err("Memory read error")
-            return
-
-        tmp_fd, tmp_path = GefUtil.mkstemp(prefix="sixel-memory", suffix=".img")
-        os.fdopen(tmp_fd, "wb").write(data)
-        os.system("{!r} {!r} sixel:-".format(convert_command, tmp_path))
-
-        if args.decode_barcode:
-            self.decode_barcode(tmp_path)
-
-        os.unlink(tmp_path)
-        return
 
 
 @register_command

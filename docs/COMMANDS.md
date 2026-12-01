@@ -6231,6 +6231,60 @@ freq-analysis $rax 0x1000 -a            # use ascii compatible result
 freq-analysis $rax 0x1000 -e 00 -e 01   # exclude some characters
 ```
 
+## lsix
+
+Show images from memory or files in the terminal using imagemagick.
+
+
+### Syntax
+
+```text
+usage: lsix [-h] {memory,file} ...
+
+options:
+  -h, --help     show this help message and exit
+
+command:
+  {memory,file}
+```
+
+## lsix file
+
+Show an image file in the terminal using imagemagick.
+
+
+### Syntax
+
+```text
+usage: lsix file [-h] [-b] FILE
+
+positional arguments:
+  FILE                  the image file path.
+
+options:
+  -h, --help            show this help message and exit
+  -b, --decode-barcode  decode barcode if found.
+```
+
+## lsix memory
+
+Show an image from memory in the terminal using imagemagick.
+
+
+### Syntax
+
+```text
+usage: lsix memory [-h] [-b] LOCATION [SIZE]
+
+positional arguments:
+  LOCATION              start address of the image.
+  SIZE                  the size of the image.
+
+options:
+  -h, --help            show this help message and exit
+  -b, --decode-barcode  decode barcode if found.
+```
+
 ## peek-pageflags
 
 Read the local host's page flags of a page frame (needs root).
@@ -6304,25 +6358,6 @@ Reads the local host's /proc/PID/pagemap; qemu-user is not supported.
 Range flags: P=present, S=swapped, F=file/shared-anon, D=soft-dirty, E=exclusive, U=uffd-wp.
 Unknown or unavailable flags are shown as '?' (or 'unknown' for a single address).
 On Linux 3.11-4.1, bits 55-60 are decoded only when the entry identifies the format.
-```
-
-## sixel-memory
-
-Show image (png, jpg, bmp, etc.) to terminal by imagemagick.
-
-
-### Syntax
-
-```text
-usage: sixel-memory [-h] [-b] LOCATION [SIZE]
-
-positional arguments:
-  LOCATION              start address of the image.
-  SIZE                  the size of the image.
-
-options:
-  -h, --help            show this help message and exit
-  -b, --decode-barcode  decode barcode if found.
 ```
 
 ## stack-recover
@@ -13848,7 +13883,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --abi {linux,linux-compat,qemu-user}
-                        the signal frame ABI for SPARC64, m68k or PA-RISC32. (default: detect QEMU-user, else Linux)
+                        the signal frame ABI for PPC64, SH4, m68k or PA-RISC32. (default: detect QEMU-user, else Linux)
 ```
 
 # 07-e. Misc - Calculation
@@ -13932,7 +13967,7 @@ options:
 # 07-f. Misc - Diff
 ## diffo
 
-The base command to diff of the command outputs.
+The base command to diff the command outputs.
 
 
 ### Syntax
@@ -13949,7 +13984,7 @@ command:
 
 ## diffo clear
 
-Clear all saved outputs.
+Clear saved outputs.
 
 
 ### Syntax
