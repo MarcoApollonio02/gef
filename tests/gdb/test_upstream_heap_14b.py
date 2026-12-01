@@ -145,6 +145,8 @@ def test_start_status_stop_on_local_inferior_and_listener_cleanup():
             undecorated(command.do_invoke)(command, args("clear"))
 
     assert inferior not in glibc.GlibcHeapTimelineCommand.states
+    assert state["server"] is None
+    assert state["url"] is None
     assert all(not breakpoint.is_valid() for breakpoint in entry_breakpoints)
     assert return_breakpoint.enabled is False
     assert len(FakeServer.instances) == 1
