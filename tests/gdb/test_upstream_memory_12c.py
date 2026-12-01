@@ -2,6 +2,7 @@
 """Focused parity checks for Task 12C XOR replacement commands."""
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,9 @@ failures = []
 source = "volatile unsigned char data[] = {0x10,0x20,0x30,0x40}; int main(void) { __builtin_trap(); }"
 try:
     Gef.main()
+    from gef.commands.memory.calc import XorCommand
+    parsed = XorCommand.parser.parse_args(["memory"])
+    check(parsed.command == "memory", "xor root parser did not preserve selected subcommand")
     names = [c._cmdline_ for c in runtime.CommandRegistry.registered if hasattr(c, "_cmdline_")]
     check(names.count("xor") == 1 and names.count("xor memory") == 1 and names.count("xor file") == 1, repr(names))
     check(not any(name.startswith("xor-memory") for name in names), repr(names))
@@ -36,7 +40,9 @@ try:
         gdb.execute("run", to_string=True)
         address = int(gdb.parse_and_eval("&data[0]"))
         output = gdb.execute("xor memory {:#x} 4 ff".format(address), to_string=True)
-        check("Original block" in output and "XOR-ed block" in output, output)
+        plain_output = re.sub(r"\x1b\[[0-9;:]*m", "", output)
+        check("Original block" in plain_output and "10 20 30 40" in plain_output, output)
+        check("XOR-ed block" in plain_output and "ef df cf bf" in plain_output.lower(), output)
         gdb.execute("xor memory {:#x} 4 ff --patch".format(address), to_string=True)
         check(bytes(gdb.selected_inferior().read_memory(address, 4)) == b"\xef\xdf\xcf\xbf", "patch mismatch")
         infile = os.path.join(directory, "in.bin")

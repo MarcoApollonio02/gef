@@ -56,7 +56,7 @@ class XorCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
@@ -68,7 +68,6 @@ class XorCommand(GenericCommand):
         return
 
     @parse_args
-    @only_if_gdb_running
     def do_invoke(self, args):
         self.usage()
         return
