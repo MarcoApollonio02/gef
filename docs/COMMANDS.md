@@ -5454,7 +5454,7 @@ command:
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## crc file
@@ -5481,7 +5481,7 @@ options:
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## crc memory
@@ -5513,12 +5513,12 @@ crc memory $rsp 0x20
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## crc value
 
-Calculate hash from specified values.
+Calculate crc from specified values.
 
 
 ### Syntax
@@ -5546,7 +5546,7 @@ crc value --hex "41 42 43 44"
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## hash
@@ -5569,7 +5569,7 @@ command:
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5594,7 +5594,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5605,7 +5605,7 @@ options:
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5615,7 +5615,7 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 ## hash known-collision
 
-Show hash collision example.
+Show known hash collision examples.
 
 
 ### Syntax
@@ -5626,17 +5626,6 @@ usage: hash known-collision [-h] [-n]
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
-```
-
-### Notes
-
-```text
-[128b/16B] means 128 bits (16 bytes).
-The salt for BLAKE2s and BLAKE2b is blank.
-The key for KMAC128 and KMAC256 is blank.
-The key for SipHash is "\0" * 16.
-The key for HalfSipHash is "\0" * 8.
-To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
 ## hash list
@@ -5651,7 +5640,7 @@ usage: hash list [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [-n]
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5674,7 +5663,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5691,7 +5680,7 @@ hash memory $rsp 0x20
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5711,7 +5700,7 @@ usage: hash test [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [--extended | -t | -T] 
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           show only failed.
@@ -5739,7 +5728,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --hex                 interpret VALUE as hex. invalid character is ignored.
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5757,7 +5746,7 @@ hash value --hex "41 42 43 44"
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5767,7 +5756,7 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 ## is-mem-zero
 
-Check if all the memory in the specified range is 0x00, 0xff.
+Check if all the memory in the specified range is 0x00 or 0xff.
 
 
 ### Syntax

@@ -25,6 +25,7 @@ import gdb
 
 from gef.commands.base import (
     BufferingOutput,
+    Decorator,
     GenericCommand,
     only_if_gdb_running,
     parse_args,
@@ -212,7 +213,7 @@ class HashCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
@@ -223,15 +224,14 @@ class HashCommand(GenericCommand):
     subparsers.add_parser("known-collision")
     _syntax_ = parser.format_help()
 
-    _note_ = [
-        "[128b/16B] means 128 bits (16 bytes).",
+    _note_ = "\n".join([
+        "[ 128b/ 16B] means 128 bits (16 bytes).",
         'The salt for BLAKE2s and BLAKE2b is blank.',
         'The key for KMAC128 and KMAC256 is blank.',
         'The key for SipHash is "\\0" * 16.',
         'The key for HalfSipHash is "\\0" * 8.',
         "To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self, *args, **kwargs):
         prefix = kwargs.get("prefix", True)
@@ -250,12 +250,13 @@ class HashCommand(GenericCommand):
             "SHA-256": ("sha256", 32),
             "SHA-384": ("sha384", 48),
             "SHA-512": ("sha512", 64),
-            "SHA-512/224": ("sha512-224", 28), # May not be usable depending on availability of OpenSSL
-            "SHA-512/256": ("sha512-256", 32), # May not be usable depending on availability of OpenSSL
-            "SHA3-224": ("sha3-224", 28),
-            "SHA3-256": ("sha3-256", 32),
-            "SHA3-384": ("sha3-384", 48),
-            "SHA3-512": ("sha3-512", 64),
+            # the names of Python, since OpenSSL may lack them (e.g., only the base provider) and hashlib has its own
+            "SHA-512/224": ("sha512_224", 28), # May not be usable depending on availability of OpenSSL
+            "SHA-512/256": ("sha512_256", 32), # May not be usable depending on availability of OpenSSL
+            "SHA3-224": ("sha3_224", 28),
+            "SHA3-256": ("sha3_256", 32),
+            "SHA3-384": ("sha3_384", 48),
+            "SHA3-512": ("sha3_512", 64),
             "BLAKE2s": ("blake2s", 32),
             "BLAKE2b": ("blake2b", 64),
             "SM3": ("sm3", 32),
@@ -277,9 +278,10 @@ class HashCommand(GenericCommand):
             def __getattr__(self, name):
                 return getattr(self.hfunc, name)
 
-        for hname_base in ["shake-128", "shake-256"]:
+        # OpenSSL 1.1.1 lacks shake-128, and Python 3.8 returns HASH (not HASHXOF) of OpenSSL 3 for it
+        for hname_base in ["shake_128", "shake_256"]:
             for bits in [128, 256, 512]:
-                hname = "{:s}-{:d}".format(hname_base.upper().replace("-", ""), bits)
+                hname = "{:s}-{:d}".format(hname_base.upper().replace("_", ""), bits)
                 yield (hname, bits // 8, functools.partial(ShakeWrapper, hname_base, bits))
 
         # SHA-3 Round3 candidates
@@ -798,7 +800,8 @@ class HashCommand(GenericCommand):
             try:
                 hfunc = factory()
             except Exception:
-                if category == "hashlib":
+                # e.g., md5 is disabled in the FIPS mode of OpenSSL
+                if category in ("hashlib", "MD5/SHA1/SHA256 n-times"):
                     continue
                 raise
             yield (hname, hfunc)
@@ -842,12 +845,13 @@ class HashCommand(GenericCommand):
             x = x.replace("-", "")
             return x
 
+        # the case and the separators are ignored (e.g., `sha256` and `SHA3256` match SHA-256 and SHA3-256)
         for filt in self.args.filter:
-            if filt.search(norm(hname)):
+            if re.search(filt.pattern, norm(hname), filt.flags | re.IGNORECASE):
                 return True
         return False
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
         self.usage()
         return
@@ -867,7 +871,7 @@ class HashMemoryCommand(HashCommand, BufferingOutput):
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
                         help="the size for hash calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
-                        help="filter by REGEX pattern.")
+                        help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
     parser.add_argument("-s", "--smart", action="count", default=0, help="increase output smart level. (-s, -ss)")
@@ -888,63 +892,69 @@ class HashMemoryCommand(HashCommand, BufferingOutput):
         # it is not practical to store the entire data in memory.
         # It is preferable to calculate it in blocks.
 
+        if end_address < start_address:
+            err("Size must be >= 0")
+            return False
+        update = hfunc.update
+        if isinstance(hfunc, Hash.TupleHashBase):
+            hfunc.begin_element(end_address - start_address)
+            update = hfunc.update_element
+
         step = 0x400 * get_pagesize()
         if is_qemu_system():
             step = get_pagesize()
 
         for chunk_addr in range(start_address, end_address, step):
             chunk_size = min(end_address - chunk_addr, step)
+            mem = read_memory(chunk_addr, chunk_size, safe=True)
+            if mem is None:
+                raise gdb.MemoryError("Memory read error at {:#x}".format(chunk_addr))
             try:
-                mem = read_memory(chunk_addr, chunk_size)
-            except (gdb.MemoryError, MemoryError):
-                err("Memory read error")
-                return False
-            try:
-                hfunc.update(mem)
+                update(mem)
             except ValueError:
                 return None
             del mem
         return hfunc.hexdigest()
 
     def process(self):
-        tqdm = GefUtil.get_tqdm(not self.args.quiet)
-        hash_funcs = list(self.get_valid_hash_funcs())
-        pbar = tqdm(hash_funcs, leave=False, total=len(hash_funcs))
+        hash_funcs = list(self.get_valid_hash_funcs(filtered=True))
+        pbar = ProgressBar(hash_funcs, total=len(hash_funcs), disable=self.args.quiet)
         for elem in pbar:
             if isinstance(elem, str):
-                if self.args.smart:
-                    if elem != "hashlib":
-                        break
                 if not self.args.quiet:
                     self.out.append(titlify(elem))
                 continue
 
             hname, hfunc = elem
-            if not self.should_be_displayed(hname, hfunc):
-                continue
-
             if not self.args.quiet:
-                try:
-                    pbar.set_description(hname)
-                except Exception:
-                    pass
+                pbar.set_description(hname)
 
-            h = self.calc_hash(hfunc, self.args.location, self.args.location + self.args.size)
+            try:
+                h = self.calc_hash(hfunc, self.args.location, self.args.location + self.args.size)
+            except gdb.MemoryError as e:
+                # the error must not follow the progress bar on its line
+                pbar.close()
+                err(str(e))
+                return False
             if h is False:
-                return
+                return False
             if h is None:
                 continue
             line = self.make_line(hname, hfunc, h)
             self.out.append(line)
-        return
+        return True
 
-    @parse_args
-    @only_if_gdb_running
+    @Decorator.parse_args
+    @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.size < 0:
+            err("Size must be >= 0")
+            return
         self.out = []
         self.out.append("Address: {:#x}".format(args.location))
         self.out.append("Size: {:#x}".format(args.size))
-        self.process()
+        if not self.process():
+            return
         self.print_output(check_terminal_size=True)
         return
 
@@ -964,7 +974,7 @@ class HashFileCommand(HashCommand, BufferingOutput):
     parser.add_argument("size", metavar="SIZE", nargs="?", type=AddressUtil.parse_address,
                         help="the size for hash calculation.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
-                        help="filter by REGEX pattern.")
+                        help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
     parser.add_argument("-s", "--smart", action="count", default=0, help="increase output smart level. (-s, -ss)")
@@ -981,67 +991,106 @@ class HashFileCommand(HashCommand, BufferingOutput):
         # it is not practical to store the entire data in memory.
         # It is preferable to calculate it in blocks.
 
+        if start_pos < 0 or end_pos < start_pos:
+            err("Start position and size must be >= 0")
+            return False
         step = 0x400 * get_pagesize()
 
-        with open(self.args.filename, "rb") as f:
-            f.seek(start_pos)
-            for chunk_pos in range(start_pos, end_pos, step):
-                chunk_size = min(end_pos - chunk_pos, step)
-                data = f.read(chunk_size)
-                try:
-                    hfunc.update(data)
-                except ValueError:
-                    return None
-                del data
-        return hfunc.hexdigest()
+        update = hfunc.update
+        if isinstance(hfunc, Hash.TupleHashBase):
+            hfunc.begin_element(end_pos - start_pos)
+            update = hfunc.update_element
+        # the empty range is not read, since seek() may fail at a position after EOF
+        if start_pos < end_pos:
+            with open(filename, "rb") as f:
+                f.seek(start_pos)
+                for chunk_pos in range(start_pos, end_pos, step):
+                    chunk_size = min(end_pos - chunk_pos, step)
+                    data = f.read(chunk_size)
+                    try:
+                        update(data)
+                    except ValueError:
+                        return None
+                    del data
+        try:
+            return hfunc.hexdigest()
+        except ValueError:
+            # the content was changed after its size was read (e.g., procfs), which TupleHash rejects
+            return None
 
     def process(self, filename, start_pos, end_pos):
-        tqdm = GefUtil.get_tqdm(not self.args.quiet)
-        hash_funcs = list(self.get_valid_hash_funcs())
-        pbar = tqdm(hash_funcs, leave=False, total=len(hash_funcs))
+        hash_funcs = list(self.get_valid_hash_funcs(filtered=True))
+        pbar = ProgressBar(hash_funcs, total=len(hash_funcs), disable=self.args.quiet)
         for elem in pbar:
             if isinstance(elem, str):
-                if self.args.smart:
-                    if elem != "hashlib":
-                        break
                 if not self.args.quiet:
                     self.out.append(titlify(elem))
                 continue
 
             hname, hfunc = elem
-            if not self.should_be_displayed(hname, hfunc):
-                continue
-
             if not self.args.quiet:
-                try:
-                    pbar.set_description(hname)
-                except Exception:
-                    pass
+                pbar.set_description(hname)
 
-            h = self.calc_hash(hfunc, filename, start_pos, end_pos)
+            try:
+                h = self.calc_hash(hfunc, filename, start_pos, end_pos)
+            except OSError as e:
+                # the error must not follow the progress bar on its line
+                pbar.close()
+                err("Cannot read file {:s}: {:s}".format(filename, str(e)))
+                return False
             if h is False:
-                return
+                return False
             if h is None:
                 continue
             line = self.make_line(hname, hfunc, h)
             self.out.append(line)
-        return
+        return True
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
+        if args.start < 0 or (args.size is not None and args.size < 0):
+            err("Start position and size must be >= 0")
+            return
         self.out = []
-        if not os.path.exists(args.filename):
+        # gdb completes the path with ~ left
+        filename = os.path.expanduser(args.filename)
+        if not os.path.exists(filename):
             err("File not found")
             return
-        self.out.append("Path: {:s}".format(args.filename))
-        self.out.append("FileSize: {:#x}".format(os.path.getsize(args.filename)))
+        if not os.path.isfile(filename):
+            err("Not a regular file")
+            return
+        file_size = os.path.getsize(filename)
+        self.out.append("Path: {:s}".format(filename))
+        self.out.append("FileSize: {:#x}".format(file_size))
 
-        if args.size is None:
-            end_pos = args.start + os.path.getsize(args.filename)
-        else:
-            end_pos = args.start + args.size
+        # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read it until EOF
+        step = 0x400 * get_pagesize()
+        actual_size = 0
+        try:
+            with open(filename, "rb") as f:
+                # a position after EOF is empty, while seek() fails at 2^63 or more
+                if file_size == 0 or args.start < file_size:
+                    f.seek(args.start)
+                    while args.size is None or actual_size < args.size:
+                        if args.size is None:
+                            chunk_size = step
+                        else:
+                            chunk_size = min(step, args.size - actual_size)
+                        data = f.read(chunk_size)
+                        if not data:
+                            break
+                        actual_size += len(data)
+        except (OSError, ValueError) as e:
+            err("Cannot read file {:s}: {:s}".format(filename, str(e)))
+            return
+        actual_end = args.start + actual_size
+        self.out.append("Range: {:#x}-{:#x} ({:d} bytes)".format(args.start, actual_end, actual_size))
+        if args.size is not None and actual_size < args.size:
+            self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
 
-        self.process(args.filename, args.start, end_pos)
+        if not self.process(filename, args.start, actual_end):
+            return
         self.print_output(check_terminal_size=True)
         return
 
@@ -1058,7 +1107,7 @@ class HashValueCommand(HashCommand, BufferingOutput):
     parser.add_argument("value", metavar="VALUE", help="the string for hash calculation.")
     parser.add_argument("--hex", action="store_true", help="interpret VALUE as hex. invalid character is ignored.")
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
-                        help="filter by REGEX pattern.")
+                        help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
     parser.add_argument("-s", "--smart", action="count", default=0, help="increase output smart level. (-s, -ss)")
@@ -1066,38 +1115,27 @@ class HashValueCommand(HashCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         '{0:s} "\\\\x41\\\\x42\\\\x43\\\\x44"',
         '{0:s} --hex "41 42 43 44"',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_NONE)
         return
 
     def process(self, value):
-        tqdm = GefUtil.get_tqdm(not self.args.quiet)
-        hash_funcs = list(self.get_valid_hash_funcs())
-        pbar = tqdm(hash_funcs, leave=False, total=len(hash_funcs))
+        hash_funcs = list(self.get_valid_hash_funcs(filtered=True))
+        pbar = ProgressBar(hash_funcs, total=len(hash_funcs), disable=self.args.quiet)
         for elem in pbar:
             if isinstance(elem, str):
-                if self.args.smart:
-                    if elem != "hashlib":
-                        break
                 if not self.args.quiet:
                     self.out.append(titlify(elem))
                 continue
 
             hname, hfunc = elem
-            if not self.should_be_displayed(hname, hfunc):
-                continue
-
             if not self.args.quiet:
-                try:
-                    pbar.set_description(hname)
-                except Exception:
-                    pass
+                pbar.set_description(hname)
 
             hfunc.update(value)
             h = hfunc.hexdigest()
@@ -1105,16 +1143,16 @@ class HashValueCommand(HashCommand, BufferingOutput):
             self.out.append(line)
         return
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
         if args.hex: # "41414141" -> b"\x41\x41\x41\x41"
             value = GefUtil.fromhex_ignore_invalid(args.value)
-            if not value:
+            if value is None:
                 return
         else:
             try:
                 value = codecs.escape_decode(args.value)[0]
-            except binascii.Error:
+            except (binascii.Error, ValueError):
                 err('Could not decode "\\xXX" encoded string')
                 return
 
@@ -1134,7 +1172,7 @@ class HashListCommand(HashCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
-                        help="filter by REGEX pattern.")
+                        help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
     parser.add_argument("-s", "--smart", action="count", default=0, help="increase output smart level. (-s, -ss)")
@@ -1158,7 +1196,7 @@ class HashListCommand(HashCommand, BufferingOutput):
                 continue
 
             hname, hfunc = elem
-            if not self.should_be_displayed(hname, hfunc):
+            if not self.should_be_displayed(hname, hfunc.digest_size):
                 i += 1
                 continue
             line = self.make_line(hname, hfunc, None)
@@ -1166,7 +1204,7 @@ class HashListCommand(HashCommand, BufferingOutput):
             i += 1
         return
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
         self.out = []
         self.process()
@@ -1184,7 +1222,7 @@ class HashTestCommand(HashCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-f", "--filter", metavar="REGEX", type=re.compile, default=[], action="append",
-                        help="filter by REGEX pattern.")
+                        help="filter by REGEX pattern. the case and separators (-, /) are also ignored.")
     parser.add_argument("-l", "--length-filter", type=AddressUtil.parse_address,
                         help="filter by hash byte length.")
     parser.add_argument("-s", "--smart", action="store_true", help="show only failed.")
@@ -2397,8 +2435,13 @@ class HashTestCommand(HashCommand, BufferingOutput):
             hname, hfunc = elem
             if not self.should_be_displayed(hname, hfunc.digest_size):
                 continue
-            hfunc.update(value)
-            h = hfunc.hexdigest()
+            # a broken algorithm is reported, and the others are still checked
+            try:
+                hfunc.update(value)
+                h = hfunc.hexdigest()
+            except Exception as e:
+                self.err_add_out("{:26s}: Error: {!s}".format(hname, e))
+                continue
             self.hash_check_one(hname, h)
         return
 
@@ -2416,30 +2459,34 @@ class HashTestCommand(HashCommand, BufferingOutput):
             split, other, expected, other_expected = [elem[1] for elem in elems[1:]]
             size = max(129, min(getattr(hfunc, "block_size", 128), 4096) + 1)
             value = bytes(pos % 256 for pos in range(size))
-            expected.update(value)
-            expected.update(tail)
-            expected_digest = expected.hexdigest()
-            other_expected.update(tail)
-            other_expected.update(value)
-            other_digest = other_expected.hexdigest()
+            # a broken algorithm is reported, and the others are still checked
+            try:
+                expected.update(value)
+                expected.update(tail)
+                expected_digest = expected.hexdigest()
+                other_expected.update(tail)
+                other_expected.update(value)
+                other_digest = other_expected.hexdigest()
 
-            hfunc.update(value)
-            digest = hfunc.hexdigest()
-            self.hash_check_one(hname, hfunc.hexdigest(), digest, "repeat digest")
-            update = split.update
-            if isinstance(split, Hash.TupleHashBase):
-                split.begin_element(len(value))
-                update = split.update_element
-            update(value[:17])
-            other.update(tail)
-            for pos in range(17, len(value), 17):
-                update(value[pos:pos + 17])
-            self.hash_check_one(hname, split.hexdigest(), digest, "split input")
-            self.hash_check_one(hname, hfunc.hexdigest(), digest, "independent state")
-            hfunc.update(tail)
-            other.update(value)
-            self.hash_check_one(hname, hfunc.hexdigest(), expected_digest, "update after digest")
-            self.hash_check_one(hname, other.hexdigest(), other_digest, "interleaved updates")
+                hfunc.update(value)
+                digest = hfunc.hexdigest()
+                self.hash_check_one(hname, hfunc.hexdigest(), digest, "repeat digest")
+                update = split.update
+                if isinstance(split, Hash.TupleHashBase):
+                    split.begin_element(len(value))
+                    update = split.update_element
+                update(value[:17])
+                other.update(tail)
+                for pos in range(17, len(value), 17):
+                    update(value[pos:pos + 17])
+                self.hash_check_one(hname, split.hexdigest(), digest, "split input")
+                self.hash_check_one(hname, hfunc.hexdigest(), digest, "independent state")
+                hfunc.update(tail)
+                other.update(value)
+                self.hash_check_one(hname, hfunc.hexdigest(), expected_digest, "update after digest")
+                self.hash_check_one(hname, other.hexdigest(), other_digest, "interleaved updates")
+            except Exception as e:
+                self.err_add_out("{:26s}: Error: {!s}".format(hname, e))
         return
 
     def hash_test_time(self):
@@ -2534,7 +2581,7 @@ class HashTestCommand(HashCommand, BufferingOutput):
 
         return manager()
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
         self.out = []
         if args.no_cffi:
@@ -2559,7 +2606,7 @@ class HashTestCommand(HashCommand, BufferingOutput):
 
 @register_command
 class HashKnownCollisionCommand(HashCommand, BufferingOutput):
-    """Show hash collision example."""
+    """Show known hash collision examples."""
 
     _cmdline_ = "hash known-collision"
     _category_ = "03-e. Memory - Calculation"
@@ -2570,81 +2617,17 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
 
     _example_ = None
 
+    _note_ = None
+
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_NONE)
         return
 
     def make_cmp(self, data1, data2, show_full=True):
-        diff_found = False
-        asterisk = False
+        lines = GefUtil.hexdump_diff(data1, data2, lambda pos: "{:#06x}".format(pos), full=show_full)
+        self.out.extend(lines)
 
-        hex_pad_len = {
-            1: 37,
-            2: 35,
-            3: 32,
-            4: 30,
-            5: 27,
-            6: 25,
-            7: 22,
-            8: 20,
-            9: 17,
-            10: 15,
-            11: 12,
-            12: 9,
-            13: 7,
-            14: 5,
-            15: 2,
-            16: 0,
-        }
-
-        for pos in range(0, len(data1), 16):
-            # determining continuity
-            f1_bin = data1[pos : pos + 16]
-            f2_bin = data2[pos : pos + 16]
-            if not show_full:
-                if f1_bin == f2_bin:
-                    if asterisk is False:
-                        self.out.append("*")
-                        asterisk = True
-                    continue
-
-            diff_found = True
-            asterisk = False
-
-            # coloring
-            f1_hex = []
-            f2_hex = []
-            f1_ascii = []
-            f2_ascii = []
-            for i in range(min(len(f1_bin), 16)):
-                if f1_bin[i] == f2_bin[i]:
-                    color_func = lambda x: x
-                else:
-                    color_func = Color.boldify
-                f1_hex.append(color_func("{:02x}".format(f1_bin[i])))
-                f2_hex.append(color_func("{:02x}".format(f2_bin[i])))
-                f1_ascii.append(color_func(chr(f1_bin[i]) if 0x20 <= f1_bin[i] < 0x7f else "."))
-                f2_ascii.append(color_func(chr(f2_bin[i]) if 0x20 <= f2_bin[i] < 0x7f else "."))
-
-            # formatting
-            # ["00", "00", "00" "00", ...] -> ["0000", "0000", ...]
-            f1_hex2 = ["".join(x) for x in slicer(f1_hex, 2)]
-            f2_hex2 = ["".join(x) for x in slicer(f2_hex, 2)]
-
-            # padding
-            # ["0000", "0000", ...] -> "0000 0000 ..."
-            f1_hex_s = " ".join(f1_hex2) + " " * hex_pad_len[len(f1_hex)]
-            f2_hex_s = " ".join(f2_hex2) + " " * hex_pad_len[len(f2_hex)]
-            # [".", ".", ...] -> "................"
-            f1_ascii_s = "".join(f1_ascii) + " " * (16 - len(f1_ascii))
-            f2_ascii_s = "".join(f2_ascii) + " " * (16 - len(f2_ascii))
-
-            # make line
-            self.out.append("{:#06x}: {:s} |{:s}| {:s} |{:s}|".format(
-                pos, f1_hex_s, f1_ascii_s, f2_hex_s, f2_ascii_s,
-            ))
-
-        if diff_found is False:
+        if all(line == "*" for line in lines):
             self.info_add_out("No difference")
         return
 
@@ -2735,7 +2718,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         self.show_hash_info(md5_1, md5_2, "md5")
 
         self.out.append(titlify("MD5 (FastColl)"))
-        self.out.append("https://github.com/corkami/collisions/README.md")
+        self.out.append("https://github.com/corkami/collisions/blob/master/README.md")
         md5_1 = bytes.fromhex(
             "37 75 c1 f1 c4 a7 5a e7 9c e0 de 7a 5b 10 80 26"
             "02 ab d9 39 c9 6c 5f 02 12 c2 7f da cd 0d a3 b0"
@@ -2792,7 +2775,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         self.show_hash_info(md5_1, md5_2, "md5")
 
         self.out.append(titlify("MD5 (UniColl)"))
-        self.out.append("https://github.com/corkami/collisions/README.md")
+        self.out.append("https://github.com/corkami/collisions/blob/master/README.md")
         md5_1 = bytes.fromhex(
             "55 6e 69 43 6f 6c 6c 20 31 20 70 72 65 66 69 78"
             "20 32 30 62 f5 48 34 b9 3b 1c 01 9f c8 6b e6 44"
@@ -2816,7 +2799,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         self.show_hash_info(md5_1, md5_2, "md5")
 
         self.out.append(titlify("MD5 (Hashclash)"))
-        self.out.append("https://github.com/corkami/collisions/README.md")
+        self.out.append("https://github.com/corkami/collisions/blob/master/README.md")
         md5_1 = bytes.fromhex(
             "79 65 73 0a 3d 62 84 11 01 75 d3 4d eb 80 93 de"
             "31 c1 d9 30 45 fb be 1e 71 f0 0a 63 75 a8 30 aa"
@@ -3034,7 +3017,7 @@ class HashKnownCollisionCommand(HashCommand, BufferingOutput):
         self.show_hash_info(sha1_1, sha1_2, "sha1")
         return
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
         self.out = []
         self.show_md5_hash_collision()
@@ -3051,7 +3034,6 @@ class CrcEngine:
 
     # name, width, poly, initvalue, reflect_input, reflect_output, xor_output[, append_length]
     PARAMETERS = [
-        ("CrcBase", 0, 0x0, 0x0, False, False, 0x0),
         ("Crc8Base", 8, 0x7, 0x0, False, False, 0x0),
         ("Crc16Base", 16, 0x1021, 0x0, False, False, 0x0),
         ("Crc32Base", 32, 0x4c11db7, 0xffffffff, True, True, 0xffffffff),
@@ -3268,7 +3250,7 @@ class CrcEngine:
 
     def process(self, data):
         crc = self.value
-        highbit = 1 << (self._width - 1) # ValueError is raised if width is 0
+        highbit = 1 << (self._width - 1)
         mask = (1 << self._width) - 1
         poly = self.poly
         shift = self._width - 8
@@ -3326,7 +3308,7 @@ class CrcCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
@@ -3334,10 +3316,9 @@ class CrcCommand(GenericCommand, BufferingOutput):
     subparsers.add_parser("value")
     _syntax_ = parser.format_help()
 
-    _note_ = [
-        "[32b/04B] means 32 bits (4 bytes).",
-    ]
-    _note_ = "\n".join(_note_)
+    _note_ = "\n".join([
+        "[32b/ 4B] means 32 bits (4 bytes).",
+    ])
 
     def __init__(self, *args, **kwargs):
         prefix = kwargs.get("prefix", True)
@@ -3363,7 +3344,7 @@ class CrcCommand(GenericCommand, BufferingOutput):
         line = "{:20s}:[{:2d}b/{:2d}B] {:s}".format(cname, bit, byte, crc)
         return line
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
         self.usage()
         return
@@ -3387,10 +3368,9 @@ class CrcMemoryCommand(CrcCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} $rsp 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -3414,15 +3394,12 @@ class CrcMemoryCommand(CrcCommand):
             if mem is None:
                 err("Memory read error")
                 return False
-            try:
-                cfunc.process(mem)
-            except ValueError:
-                return None
+            cfunc.process(mem)
             del mem
         return cfunc.finalhex()
 
-    @parse_args
-    @only_if_gdb_running
+    @Decorator.parse_args
+    @Decorator.only_if_gdb_running
     def do_invoke(self, args):
         if args.size < 0:
             err("Invalid size")
@@ -3435,8 +3412,6 @@ class CrcMemoryCommand(CrcCommand):
             crc = self.calc_crc(cfunc, args.location, args.location + args.size)
             if crc is False:
                 return
-            if crc is None:
-                continue
             line = self.make_line(cname, cfunc, crc)
             self.out.append(line)
         self.print_output(check_terminal_size=True)
@@ -3473,49 +3448,68 @@ class CrcFileCommand(CrcCommand):
 
         step = 0x400 * get_pagesize()
 
-        with open(filename, "rb") as f:
-            end_pos = min(end_pos, os.fstat(f.fileno()).st_size)
-            f.seek(start_pos)
-            for chunk_pos in range(start_pos, end_pos, step):
-                chunk_size = min(end_pos - chunk_pos, step)
-                data = f.read(chunk_size)
-                try:
+        # the empty range is not read, since seek() may fail at a position after EOF
+        if start_pos < end_pos:
+            with open(filename, "rb") as f:
+                f.seek(start_pos)
+                for chunk_pos in range(start_pos, end_pos, step):
+                    chunk_size = min(end_pos - chunk_pos, step)
+                    data = f.read(chunk_size)
                     cfunc.process(data)
-                except ValueError:
-                    return None
-                del data
+                    del data
         return cfunc.finalhex()
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
-        if args.start < 0 or args.size is not None and args.size < 0:
+        if args.start < 0 or (args.size is not None and args.size < 0):
             err("Invalid range")
             return
         self.out = []
-        if not os.path.exists(args.filename):
+        # gdb completes the path with ~ left
+        filename = os.path.expanduser(args.filename)
+        if not os.path.exists(filename):
             err("File not found")
             return
-        if not os.path.isfile(args.filename):
+        if not os.path.isfile(filename):
             err("Not a regular file")
             return
-        self.out.append("Path: {:s}".format(args.filename))
-        self.out.append("FileSize: {:#x}".format(os.path.getsize(args.filename)))
+        file_size = os.path.getsize(filename)
+        self.out.append("Path: {:s}".format(filename))
+        self.out.append("FileSize: {:#x}".format(file_size))
 
-        if args.size is None:
-            end_pos = os.path.getsize(args.filename)
-        else:
-            end_pos = args.start + args.size
+        # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read it until EOF
+        step = 0x400 * get_pagesize()
+        actual_size = 0
+        try:
+            with open(filename, "rb") as f:
+                # a position after EOF is empty, while seek() fails at 2^63 or more
+                if file_size == 0 or args.start < file_size:
+                    f.seek(args.start)
+                    while args.size is None or actual_size < args.size:
+                        if args.size is None:
+                            chunk_size = step
+                        else:
+                            chunk_size = min(step, args.size - actual_size)
+                        data = f.read(chunk_size)
+                        if not data:
+                            break
+                        actual_size += len(data)
+        except (OSError, ValueError) as e:
+            err("Cannot read file {:s}: {:s}".format(filename, str(e)))
+            return
+        actual_end = args.start + actual_size
+        self.out.append("Range: {:#x}-{:#x} ({:d} bytes)".format(args.start, actual_end, actual_size))
+        if args.size is not None and actual_size < args.size:
+            self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
 
         for cname, cfunc in self.get_valid_crc_funcs():
             try:
-                crc = self.calc_crc(cfunc, args.filename, args.start, end_pos)
+                crc = self.calc_crc(cfunc, filename, args.start, actual_end)
             except OSError as e:
-                err("Cannot read file {:s}: {:s}".format(args.filename, str(e)))
+                err("Cannot read file {:s}: {:s}".format(filename, str(e)))
                 return
             if crc is False:
                 return
-            if crc is None:
-                continue
             line = self.make_line(cname, cfunc, crc)
             self.out.append(line)
         self.print_output(check_terminal_size=True)
@@ -3525,7 +3519,7 @@ class CrcFileCommand(CrcCommand):
 
 @register_command
 class CrcValueCommand(CrcCommand):
-    """Calculate hash from specified values."""
+    """Calculate crc from specified values."""
 
     _cmdline_ = "crc value"
     _category_ = "03-e. Memory - Calculation"
@@ -3538,17 +3532,16 @@ class CrcValueCommand(CrcCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         '{0:s} "\\\\x41\\\\x42\\\\x43\\\\x44"',
         '{0:s} --hex "41 42 43 44"',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False)
         return
 
-    @parse_args
+    @Decorator.parse_args
     def do_invoke(self, args):
         if args.hex: # "41414141" -> b"\x41\x41\x41\x41"
             value = GefUtil.fromhex_ignore_invalid(args.value)
@@ -3563,10 +3556,7 @@ class CrcValueCommand(CrcCommand):
 
         self.out = []
         for cname, cfunc in self.get_valid_crc_funcs():
-            try:
-                crc = cfunc.calchex(value)
-            except ValueError:
-                continue
+            crc = cfunc.calchex(value)
             line = self.make_line(cname, cfunc, crc)
             self.out.append(line)
         self.print_output(check_terminal_size=True)
@@ -4734,7 +4724,7 @@ class MorseEncodeValueCommand(MorseEncodeCommand):
 
 @register_command
 class IsMemoryZeroCommand(GenericCommand):
-    """Check if all the memory in the specified range is 0x00, 0xff."""
+    """Check if all the memory in the specified range is 0x00 or 0xff."""
 
     _cmdline_ = "is-mem-zero"
     _category_ = "03-e. Memory - Calculation"
@@ -4755,14 +4745,22 @@ class IsMemoryZeroCommand(GenericCommand):
         end = addr + size
         is_zero = True
         is_ff = True
+        nonzero_addr = None
         current = addr
         while current < end:
-            read_size = min(end - current, page_size)
+            # do not read across a page boundary, since the next page may be unmapped
+            if current & get_pagesize_mask_low():
+                read_size = align_to_pagesize(current) - current
+            else:
+                read_size = page_size
+            read_size = min(end - current, read_size)
             try:
                 if phys_mode:
                     data = read_physmem(current, read_size)
                 else:
                     data = read_memory(current, read_size)
+                if data is None or len(data) != read_size:
+                    raise gdb.MemoryError
             except (gdb.MemoryError, ValueError, OverflowError):
                 err("Read error {:#x}".format(current))
                 return
@@ -4773,6 +4771,11 @@ class IsMemoryZeroCommand(GenericCommand):
             else:
                 is_zero = False
                 is_ff = False
+            if not is_zero and nonzero_addr is None:
+                for i, d in enumerate(data):
+                    if d != 0:
+                        nonzero_addr = current + i
+                        break
             if is_zero is False and is_ff is False:
                 end = current + read_size
                 break
@@ -4787,21 +4790,25 @@ class IsMemoryZeroCommand(GenericCommand):
             return
 
         # find non-zero address
-        for i, d in enumerate(data):
-            if d != 0:
-                found_addr = ProcessMap.lookup_address(current + i)
-                break
-        else:
+        if nonzero_addr is None:
             warn("Scan failed to find non-zero byte unexpectedly")
             return
+        if phys_mode:
+            # do not truncate a physical address to the width of a virtual address (e.g., PAE and LPAE)
+            found_addr = "{:#x}".format(nonzero_addr)
+        else:
+            found_addr = ProcessMap.lookup(nonzero_addr)
         info("{:#x} - {:#x} is {:s}".format(start, end, Color.colorify("NON-ZERO", "bold red")))
         info("Around {!s} is NON-ZERO".format(found_addr))
-        info("Length of 0x00: {:d}".format(found_addr.value - start))
+        info("Length of 0x00: {:d}".format(nonzero_addr - start))
         return
 
-    @parse_args
-    @only_if_gdb_running
+    @Decorator.parse_args
+    @Decorator.only_if_gdb_running
     def do_invoke(self, args):
+        if args.size < 0:
+            err("Invalid size")
+            return
         if args.phys:
             if not is_qemu_system():
                 err("Unsupported `--phys` option in this gdb mode")
@@ -4902,17 +4909,26 @@ class SequenceLengthCommand(GenericCommand):
                 read_size = align_to_pagesize(current) - current
             else:
                 read_size = get_pagesize()
-            while read_size < unit:
-                read_size += get_pagesize()
             # read
             try:
                 if phys_mode:
-                    data += read_physmem(current, read_size)
+                    chunk = read_physmem(current, read_size)
                 else:
-                    data += read_memory(current, read_size)
+                    chunk = read_memory(current, read_size)
+                if chunk is None or len(chunk) != read_size:
+                    raise gdb.MemoryError
+                data += chunk
             except (gdb.MemoryError, ValueError, OverflowError):
-                err("Read error {:#x}".format(addr))
-                return None
+                if target is None:
+                    err("Read error {:#x}".format(current))
+                    return None
+                warn("Read error {:#x}, stopped counting there".format(current))
+                return count, target
+            # goto next
+            current += read_size
+            # read page by page until a whole unit is read, so that the units in the readable pages are counted
+            if len(data) < unit:
+                continue
             # init target
             if target is None:
                 target = data[:unit]
@@ -4929,23 +4945,28 @@ class SequenceLengthCommand(GenericCommand):
                 data = elem
             else:
                 data = b""
-            # goto next
-            current += read_size
         return None
 
-    @parse_args
-    @only_if_gdb_running
+    @Decorator.parse_args
+    @Decorator.only_if_gdb_running
     def do_invoke(self, args):
         if args.phys:
             if not is_qemu_system():
                 err("Unsupported `--phys` option in this gdb mode")
                 return
 
+        if args.unit <= 0:
+            err("Invalid unit size")
+            return
         if args.unit >= 0x100_000:
             err("Too large unit size")
             return
 
-        addr = ProcessMap.lookup_address(args.addr)
+        if args.phys:
+            # do not truncate a physical address to the width of a virtual address (e.g., PAE and LPAE)
+            addr = "{:#x}".format(args.addr)
+        else:
+            addr = ProcessMap.lookup(args.addr)
         info("Check from {!s} in units of {:s} bytes".format(
             addr, Color.colorify_hex(args.unit, "bold"),
         ))
@@ -4956,12 +4977,15 @@ class SequenceLengthCommand(GenericCommand):
 
         count, target = ret
         size = args.unit * count
-        end = ProcessMap.lookup_address(args.addr + size)
+        if args.phys:
+            end = "{:#x}".format(args.addr + size)
+        else:
+            end = ProcessMap.lookup(args.addr + size)
 
         if len(target) > 0x100:
             target = target[:0x100] + b"..."
 
-        gef_print("{!s} - {!s} is same value".format(addr, end))
+        gef_print("{!s} - {!s} have the same value".format(addr, end))
         gef_print("{!s} is found {:s} times, {:s} bytes".format(
             target,
             Color.colorify_hex(count, "bold"),
