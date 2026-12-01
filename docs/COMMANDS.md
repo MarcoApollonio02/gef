@@ -10865,6 +10865,57 @@ options:
 ```
 
 # 06-f. Qemu-system/KGDB Cooperation - Linux Task
+## kbt
+
+Scan the saved kernel stacks of inactive tasks for text addresses.
+
+
+### Syntax
+
+```text
+usage: kbt [-h] [-hh] [-f FILTER] [-t] [--meta] [-n] [-q] [PID|TASK_ADDRESS]
+
+positional arguments:
+  PID|TASK_ADDRESS     select a task by its pid or task_struct address.
+
+options:
+  -h, --help           show this help message and exit
+  -hh, --help-simple   show help without ASCII diagram.
+  -f, --filter FILTER  comm string REGEXP filter.
+  -t, --print-thread   display by thread (LWP), not by process.
+  --meta               display offset information.
+  -n, --no-pager       do not use the pager.
+  -q, --quiet          enable quiet mode.
+```
+
+### Examples
+
+```gdb
+kbt            # scan the saved kernel stack of each inactive process
+kbt 1          # select PID 1
+kbt -t -f ssh  # include threads and filter by comm
+```
+
+### Notes
+
+```text
++-task_struct------+      +-kernel stack----+
+| stack            |----->| (thread_info)   |
+| ...              |      | ...             |
+| thread.sp        |----->| saved context   |
++------------------+      | text addresses  |
+                          | ...             |
+                          | saved pt_regs   |
+                          +-----------------+
+
+ARM uses thread_info.cpu_context.sp, ARM64 thread.cpu_context.sp, MIPS thread.reg29, PPC and s390x
+thread.ksp, LoongArch thread.reg03, and SPARC32 thread_info.ksp. The saved pc/ra is also shown on
+ARM, RISC-V, MIPS, LoongArch and SPARC32. Running tasks are skipped because their saved
+context is stale. Text addresses are candidates, including stale values and function pointers;
+this is a stack scan, not a frame unwinder. User registers are available with `ktask -r`.
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+```
+
 ## kcred
 
 Dump the credentials of each task.
@@ -10954,108 +11005,44 @@ options:
   -n, --no-pager  do not use the pager.
 ```
 
-## kkeyring
+## kmem-task
 
-Display the keyrings referenced by tasks, or inspect an arbitrary struct key.
+Dump the user-land memory of a task through the page table of its mm.
 
 
 ### Syntax
 
 ```text
-usage: kkeyring [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-d MAX_DEPTH] [--max-keys MAX_KEYS] [--meta] [-n] [-v] [-q] [KEY_ADDR]
+usage: kmem-task [-h] [-t] [-n] [-q] PID /FMT ADDRESS
 
 positional arguments:
-  KEY_ADDR              inspect this `struct key` directly instead of walking task credentials.
+  PID                   the process or thread ID of the target task.
+  /FMT                  specified output format.
+  ADDRESS               the user-land virtual address of the target task to dump.
 
 options:
   -h, --help            show this help message and exit
-  -hh, --help-simple    show help without ASCII diagram.
-  -p, --pid PID         filter by task pid.
-  -T, --task-filter TASK_FILTER
-                        filter by specific task_struct address.
-  -f, --filter FILTER   comm string REGEXP filter.
-  -d, --max-depth MAX_DEPTH
-                        maximum nested keyring depth (default: 6).
-  --max-keys MAX_KEYS   maximum number of keys to walk (default: 0x1000).
-  --meta                display offset information.
+  -t, --telescope-like  dereference each pointer like telescope (the count of FMT is the number of lines).
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display ownership and internal key details.
   -q, --quiet           show result only.
 ```
 
 ### Examples
 
 ```gdb
-kkeyring -p 1337
-kkeyring -p 1337 -v
-kkeyring -f 'bash$'
-kkeyring 0xffff888012345000
+kmem-task 1337 /16xg 0x7ffd12345000     # like `x/16xg`
+kmem-task 1337 /8i 0x5555555551a9       # disassemble
+kmem-task -t 1337 /16 0x7ffd12345000    # like `telescope`
 ```
 
 ### Notes
 
 ```text
-Simplified keyring structures:
-
-[v3.8~]
-+-task_struct-+    +-cred-------------+
-| cred        |--->| session_keyring  |----+
-+-------------+    | process_keyring  |----+
-                   | thread_keyring   |----+--->struct key
-                   | request_key_auth |----+
-                   +------------------+
-[~v3.7]
-+-task_struct-+    +-cred-------------+
-| cred        |--->| thread_keyring   |---------------------------->struct key
-+-------------+    | request_key_auth |---------------------------->struct key
-                   | tgcred           |--->+-thread_group_cred-+
-                   +------------------+    | session_keyring   |--->struct key
-                                           | process_keyring   |--->struct key
-                                           +-------------------+
-+-key----------------------------+
-| usage                          |
-| serial                         |
-| uid, gid, perm                 |
-| expiry                         |
-| flags                          |
-| state (v4.14~)                 |
-| type                           |
-| description                    |
-| payload.subscriptions (~v3.12) |---->struct keyring_list
-| payload.data[0] (auth key)     |---->struct request_key_auth
-| keys.root (v3.13~)             |---->assoc_array_ptr
-+--------------------------------+
-
-+-request_key_auth-+
-| rcu (v5.3~)      |
-| usage (v7.2~)    |
-| target_key       |---->struct key (being constructed)
-| dest_keyring     |---->struct key
-| cred             |---->struct cred (requester)
-| callout_info     |
-| callout_len      |
-| pid              |
-| op[8] (v5.0~)    |
-+------------------+
-
-[~v3.12]
-+-keyring_list-+
-| nkeys        |
-| keys[]       |---->struct key ...
-+--------------+
-
-[v3.13~]
-keys.root ---> assoc_array_ptr (tagged)
-                +-- leaf -----> struct key (bit 1 is set if it is a keyring)
-                +-- node -----> +-assoc_array_node-----+
-                |               | slots[16]            |---> assoc_array_ptr ...
-                |               +----------------------+
-                +-- shortcut -> +-assoc_array_shortcut-+
-                                | next_node            |---> assoc_array_ptr
-                                +----------------------+
-
-A keyring leaf may itself be another keyring, so the command walks child keys recursively.
-The request-key authorisation key held by an upcall helper is shown as the `request` root.
+Reads the user-land memory of a task other than current through the page table of its mm->pgd.
+The page table is walked by `pagewalk` with its root specified (--cr3, --ttbr0, --satp, --pgd, --asce or --pgdl).
+Pages that are not present (not faulted in yet, or swapped out) cannot be read.
+Without debug information, mm->pgd is the field whose page table maps the task's own VMAs.
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 ```
 
 ## knamespaces
@@ -11156,7 +11143,7 @@ Display process list.
 ### Syntax
 
 ```text
-usage: ktask [-h] [-hh] [-f FILTER] [-T TASK_FILTER] [-m] [-r] [-i] [-t] [-F] [-s] [-S] [-N] [-u] [--init-task INIT_TASK] [--meta] [--all] [-n] [-q]
+usage: ktask [-h] [-hh] [-f FILTER] [-T TASK_FILTER] [-m] [-r] [-i] [-t] [-F] [-s] [-S] [-N] [-u] [--no-current] [--init-task INIT_TASK] [--meta] [--all] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -11175,10 +11162,11 @@ options:
                         print namespaces for each user process.
   -u, --user-process-only
                         display user-land process (+ thread) only.
+  --no-current          ignore the current task of each CPU (for kdiff).
   --init-task INIT_TASK
                         specifies the address of init_task.
   --meta                display offset information.
-  --all                 enable all option.
+  --all                 enable all options.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
 ```
@@ -11202,7 +11190,7 @@ Simplified task_struct structure:
     | list_head |---+    +-->+-kstack----------+    +--->+-vm_area_struct--+
     +-----------+   |    |   | (thread_info)   |    |    | vm_start        |
                     |    |   | STACK_END_MAGIC |    |    | vm_end          |
-+-------------------+    |   | ...             |    |    | vm_next (~6.1)  |
++-------------------+    |   | ...             |    |    | vm_next (~6.0)  |
 |                        |   | ...             |    |    | ...             |
 |   +-task_struct---+    |   | ...             |    |    | vm_flags        |
 |   | (thread_info) |    |   | ...             |    |    | vm_file         |-----+
@@ -11212,9 +11200,9 @@ Simplified task_struct structure:
 +-->| tasks         |-->...               +---------+<------------------------+  |
     | ...           |                     |                                   |  |
     | mm            |-->+-mm_struct----+  |  +-------->+-maple_node(6.1~)--+  |  |
-    | ...           |   | mmap (~6.1)  |--+  |         | ...               |  |  |
+    | ...           |   | mmap (~6.0)  |--+  |         | ...               |  |  |
     | pid           |   | ...          |     |         | mr64|ma64|alloc   |  |  |
-    | tid           |   | mm_mt (6.1~) |     |         |   ...             |  |  |
+    | tgid          |   | mm_mt (6.1~) |     |         |   ...             |  |  |
     | ...           |   |   ma_root    |-----+         |   slot[]          |--+  |
     | stack_canary  |   | ...          |               +-------------------+     |
     | ...           |   +--------------+                                         |
@@ -11903,6 +11891,112 @@ Simplified irq structure:
 +-irq_desc[NR_IRQS] (CONFIG_SPARSE_IRQ=n)-+          |    +-----------+
 | irq_desc[0], irq_desc[1], ...           |----------+
 +-----------------------------------------+
+```
+
+## kkeyring
+
+Display the keyrings referenced by tasks, or inspect an arbitrary struct key.
+
+
+### Syntax
+
+```text
+usage: kkeyring [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-d MAX_DEPTH] [--max-keys MAX_KEYS] [--meta] [-n] [-v] [-q] [KEY_ADDR]
+
+positional arguments:
+  KEY_ADDR              inspect this `struct key` directly instead of walking task credentials.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -p, --pid PID         filter by task pid.
+  -T, --task-filter TASK_FILTER
+                        filter by specific task_struct address.
+  -f, --filter FILTER   comm string REGEXP filter.
+  -d, --max-depth MAX_DEPTH
+                        maximum nested keyring depth (default: 6).
+  --max-keys MAX_KEYS   maximum number of keys to walk (default: 0x1000).
+  --meta                display offset information.
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         display ownership and internal key details.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+kkeyring -p 1337
+kkeyring -p 1337 -v
+kkeyring -f 'bash$'
+kkeyring 0xffff888012345000
+```
+
+### Notes
+
+```text
+Simplified keyring structures:
+
+[v3.8~]
++-task_struct-+    +-cred-------------+
+| cred        |--->| session_keyring  |----+
++-------------+    | process_keyring  |----+
+                   | thread_keyring   |----+--->struct key
+                   | request_key_auth |----+
+                   +------------------+
+[~v3.7]
++-task_struct-+    +-cred-------------+
+| cred        |--->| thread_keyring   |---------------------------->struct key
++-------------+    | request_key_auth |---------------------------->struct key
+                   | tgcred           |--->+-thread_group_cred-+
+                   +------------------+    | session_keyring   |--->struct key
+                                           | process_keyring   |--->struct key
+                                           +-------------------+
++-key----------------------------+
+| usage                          |
+| serial                         |
+| type (~v3.12)                  |
+| expiry                         |
+| uid, gid, perm                 |
+| datalen                        |
+| state (v4.14~)                 |
+| flags                          |
+| type (v3.13~)                  |
+| description                    |
+| payload.subscriptions (~v3.12) |---->struct keyring_list
+| payload.data[0] (auth key)     |---->struct request_key_auth
+| keys.root (v3.13~)             |---->assoc_array_ptr
++--------------------------------+
+
++-request_key_auth------+
+| rcu (v5.3~)           |
+| usage (v7.2~, stable) |
+| target_key            |---->struct key (being constructed)
+| dest_keyring          |---->struct key
+| cred                  |---->struct cred (requester)
+| callout_info          |
+| callout_len           |
+| pid                   |
+| op[8] (v5.0~)         |
++-----------------------+
+
+[~v3.12]
++-keyring_list-+
+| nkeys        |
+| keys[]       |---->struct key ...
++--------------+
+
+[v3.13~]
+keys.root ---> assoc_array_ptr (tagged)
+                +-- leaf -----> struct key (bit 1 is set if it is a keyring)
+                +-- node -----> +-assoc_array_node-----+
+                |               | slots[16]            |---> assoc_array_ptr ...
+                |               +----------------------+
+                +-- shortcut -> +-assoc_array_shortcut-+
+                                | next_node            |---> assoc_array_ptr
+                                +----------------------+
+
+A keyring leaf may itself be another keyring, so the command walks child keys recursively.
+The request-key authorisation key held by an upcall helper is shown as the `request` root.
 ```
 
 ## klsm
