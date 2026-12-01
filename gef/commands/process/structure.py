@@ -26,8 +26,6 @@ from gef.commands.base import (
     register_command,
     require_arch_set,
 )
-from gef.commands.debugging.context import DereferenceCommand
-from gef.commands.process.base_address import TlsCommand
 from gef.core import runtime
 from gef.core.address import AddressUtil, Endian
 from gef.core.cache import Cache
@@ -1047,7 +1045,7 @@ class UnwindInfoCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="PC", nargs="?", type=AddressUtil.parse_address,
-                        help="the program counter to inspect. (default: runtime.current_arch.pc)")
+                        help="the program counter to inspect. (default: current_arch.pc)")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="decode the selected CIE and FDE.")
     _syntax_ = parser.format_help()
@@ -1241,6 +1239,8 @@ class LinkMapCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_link_map(self, link_map):
+        from gef.commands.debugging.context import DereferenceCommand
+
         if link_map is None:
             info("Could not find link_map")
             return
@@ -2090,6 +2090,8 @@ class DestructorDumpCommand(GenericCommand):
         return tls_dtor_list
 
     def get_tls_search_range(self):
+        from gef.commands.process.base_address import TlsCommand
+
         # the static TLS of the executable (and libstdc++ etc.) shifts the TLS block of libc,
         # so search around &thread_arena in the TLS block of libc if found
         ret = GlibcHeap.search_for_thread_arena_from_tls()
@@ -2100,6 +2102,8 @@ class DestructorDumpCommand(GenericCommand):
         return range(max(1, index - 15), index + 16)
 
     def get_dtor_list_from_linkmap_relative(self, codebase):
+        from gef.commands.process.base_address import TlsCommand
+
         if codebase is None:
             return None
 
@@ -2164,6 +2168,8 @@ class DestructorDumpCommand(GenericCommand):
         return None
 
     def get_dtor_list_from_heuristic(self):
+        from gef.commands.process.base_address import TlsCommand
+
         direction = TlsCommand.get_direction()
 
         """

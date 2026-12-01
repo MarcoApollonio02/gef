@@ -3413,7 +3413,7 @@ Show the effective DWARF unwind rules at the current or specified PC.
 usage: unwind-info [-h] [-v] [PC]
 
 positional arguments:
-  PC             the program counter to inspect. (default: runtime.current_arch.pc)
+  PC             the program counter to inspect. (default: current_arch.pc)
 
 options:
   -h, --help     show this help message and exit
