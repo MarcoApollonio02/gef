@@ -67,7 +67,7 @@ from gef.core.process import (
     is_csky,
 )
 from gef.core.runtime import CommandRegistry
-from gef.core.utils import GefUtil
+from gef.core.utils import GefUtil, cperf, perf
 from gef.core.events import EventHooking, EventHandler
 from gef.core.registers import get_register
 
@@ -392,6 +392,8 @@ class Decorator:
     exclude_specific_arch = staticmethod(exclude_specific_arch)
     timeout = staticmethod(timeout)
     only_if_events_supported = staticmethod(only_if_events_supported)
+    perf = staticmethod(perf)
+    cperf = staticmethod(cperf)
 
 
 def register_command(cls):

@@ -32,10 +32,18 @@ probe = Task9ProbeCommand()
 probe.invoke("one two", True)
 assert probe.seen == (["one", "two"], True), probe.seen
 
-# The upstream facade remains available while modular commands can keep importing
+# The upstream facade remains complete while modular commands can keep importing
 # the individual decorators.
-assert Decorator.parse_args.__name__ == "parse_args"
-assert Decorator.only_if_events_supported.__name__ == "only_if_events_supported"
+expected_decorators = {
+    "parse_args", "switch_to_intel_syntax", "only_if_gdb_running",
+    "only_if_gdb_target_local", "only_if_in_kernel", "in_kernel_or_kpti_disabled",
+    "only_if_in_kernel_or_kpti_disabled", "only_if_kvm_disabled", "only_if_smp_disabled",
+    "require_arch_set", "only_if_specific_gdb_mode", "exclude_specific_gdb_mode",
+    "only_if_specific_arch", "exclude_specific_arch", "timeout",
+    "only_if_events_supported", "perf", "cperf",
+}
+actual_decorators = {name for name in Decorator.__dict__ if not name.startswith("_")}
+assert actual_decorators == expected_decorators, actual_decorators ^ expected_decorators
 
 alias = GefAlias("task9-alias", "task9-probe")
 runtime.alias_instances.pop("task9-alias")
