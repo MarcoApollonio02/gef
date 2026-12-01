@@ -3,6 +3,7 @@
 Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
 """
 import argparse
+import functools
 import os
 import re
 import struct
@@ -12,6 +13,7 @@ import gdb
 
 from gef.arch.x86 import X86
 from gef.commands.base import (
+    ContextManager,
     GenericCommand,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
@@ -21,12 +23,13 @@ from gef.commands.base import (
     switch_to_intel_syntax,
 )
 from gef.core import runtime
-from gef.core.address import AddressUtil
+from gef.core.address import AddressUtil, Endian
+from gef.core.auxv import Auxv
 from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, info, ok, titlify, warn
 from gef.core.config import Config
 from gef.core.events import EventHooking
-from gef.core.instruction import Disasm, Instruction, get_insn, get_insn_prev
+from gef.core.instruction import Disasm, Instruction, get_insn, get_insn_next, get_insn_prev
 from gef.core.kernel import Kernel
 from gef.core.memory import (
     GDB_VERSION,
@@ -40,6 +43,7 @@ from gef.core.memory import (
     u64,
 )
 from gef.core.process import (
+    Pid,
     ProcessMap,
     get_arch,
     is_32bit,
@@ -49,13 +53,16 @@ from gef.core.process import (
     is_arm32,
     is_arm32_cortex_m,
     is_arm64,
+    is_arm,
     is_hppa32,
     is_kdb,
     is_kgdb,
     is_loongarch64,
     is_microblaze,
     is_mips,
+    is_mips32,
     is_mipsn32,
+    is_nios2,
     is_ppc32,
     is_ppc64,
     is_qemu_system,
@@ -66,6 +73,7 @@ from gef.core.process import (
     is_m68k,
     is_alpha,
     is_sparc,
+    is_sparc64,
     is_ppc,
     is_vmware,
     is_wine,
@@ -73,9 +81,10 @@ from gef.core.process import (
     is_x86_16,
     is_x86_32,
     is_x86_64,
+    is_xtensa,
     set_arch,
 )
-from gef.core.qemu import read_physmem
+from gef.core.qemu import QemuMonitor, read_physmem
 from gef.core.registers import get_register, to_unsigned_long
 from gef.core.symbols import Symbol
 from gef.core.syscall import Syscall
@@ -854,6 +863,8 @@ class ContextRegistersCommand(GenericCommand):
         return
 
     def context_regs_syscall_errno(self, redirect):
+        from gef.commands.process.info import ErrnoCommand
+
         if not Config.get_gef_setting("context_regs.show_errno"):
             return
 
@@ -2547,6 +2558,8 @@ class ContextMemoryWatchCommand(GenericCommand):
         return
 
     def context_memory_watch(self, redirect):
+        from gef.commands.debugging.other import MemoryWatchCommand
+
         if runtime.current_arch is None:
             return
 
@@ -3165,6 +3178,8 @@ class DereferenceCommand(GenericCommand):
         """Format and display a single dereferenced memory entry, including pointer
         chains and optional annotations such as retaddr, canary, cookie, or registers.
         """
+        from gef.commands.process.security import CanaryCommand, PtrDemangleCommand
+
         base_address_color = Config.get_gef_setting("theme.dereference_base_address")
         registers_color = Config.get_gef_setting("theme.dereference_register_value")
         memalign = runtime.current_arch.ptrsize
