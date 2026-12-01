@@ -58,6 +58,32 @@ def test_dmesg_malformed_ring_stops_without_dumping():
     assert errors == ["malformed printk ring"]
 
 
+def test_dmesg_oldest_ring_rejects_malformed_size_before_buffer_read():
+    ring = advanced.KernelDmesgOldestRing({})
+    with patch.object(
+        advanced.KernelAddressHeuristicFinder,
+        "get_printk_text_ring_symbols",
+        return_value=(0x1000, 0x2000, 0x3000, "test"),
+    ), patch.object(
+        advanced,
+        "read_int32_from_memory",
+        side_effect=lambda address, safe=True: {
+            0x1000: 0x20,
+            0x2000: (1 << 30) + 1,
+        }[address],
+    ), patch.object(
+        advanced.KernelAddressHeuristicFinder,
+        "get_log_buffer",
+        side_effect=AssertionError("malformed size reached buffer lookup"),
+    ), patch.object(
+        advanced,
+        "read_memory",
+        side_effect=AssertionError("malformed size reached target data read"),
+    ):
+        assert ring.resolve() is False
+    assert ring.meta == [("err", "Invalid legacy printk ring metadata")]
+
+
 def test_dmesg_reader_honors_resolved_target_limit():
     reads = []
     ring = advanced.KernelDmesgOldestRing({})
@@ -93,6 +119,7 @@ def run_checks():
     test_new_command_registrations()
     test_owned_parsers_reject_invalid_arguments_before_target_reads()
     test_dmesg_malformed_ring_stops_without_dumping()
+    test_dmesg_oldest_ring_rejects_malformed_size_before_buffer_read()
     test_dmesg_reader_honors_resolved_target_limit()
     test_netdevice_malformed_optional_fields_render_safely()
 
