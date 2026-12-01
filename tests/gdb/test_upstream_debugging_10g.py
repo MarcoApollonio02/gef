@@ -69,6 +69,25 @@ def test_syscall_search_rejects_an_invalid_regex_before_target_lookup():
     assert calls == [], calls
 
 
+def test_syscall_search_reports_an_invalid_architecture_target():
+    original_get_table = syscall_module.Syscall.get_syscall_table
+    calls = []
+    try:
+        syscall_module.Syscall.get_syscall_table = staticmethod(
+            lambda *args: calls.append(args)
+        )
+        command = SyscallSearchCommand.__new__(SyscallSearchCommand)
+        args = argparse.Namespace(
+            arch="NOT-AN-ARCH", mode="invalid-mode", search_pattern="write",
+            no_pager=True, verbose=False,
+        )
+        rendered = capture(undecorated(SyscallSearchCommand.do_invoke), command, args)
+    finally:
+        syscall_module.Syscall.get_syscall_table = original_get_table
+    assert calls == [("NOT-AN-ARCH", "invalid-mode")], calls
+    assert "Please specify the valid architecture." in rendered, rendered
+
+
 def test_hppa_help_only_advertises_the_supported_32_bit_table():
     assert "-a HPPA -m 32" in SyscallSearchCommand._example_
     assert "-a HPPA -m 64" not in SyscallSearchCommand._example_
@@ -78,6 +97,7 @@ failures = []
 for test in (
     test_call_syscall_rejects_an_argument_wider_than_its_abi_slot,
     test_syscall_search_rejects_an_invalid_regex_before_target_lookup,
+    test_syscall_search_reports_an_invalid_architecture_target,
     test_hppa_help_only_advertises_the_supported_32_bit_table,
 ):
     try:
