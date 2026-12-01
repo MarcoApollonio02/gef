@@ -428,7 +428,8 @@ def hexdump(source, length=0x10, separator=".", color=True, show_symbol=True, ba
 
         hexa = [style_byte(b, color=color) for b in chunk]
         if unit > 1:
-            hexa = ["0x" + "".join(x[::-1]) for x in slicer(hexa, unit)]
+            step = -1 if Endian.is_little_endian() else 1
+            hexa = ["0x" + "".join(x[::step]) for x in slicer(hexa, unit)]
         if unit == 1:
             hexa[min(len(hexa), 8) - 1] += " " # double the blank at the 8th byte
         hexa = " ".join(hexa)

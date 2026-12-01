@@ -5,6 +5,7 @@ gef_print applies highlight_text (core.highlight) before printing.
 """
 import os
 import re
+import shlex
 
 from gef.core.config import Config
 from gef.core.highlight import highlight_text
@@ -49,23 +50,23 @@ def gef_print(x="", less=False, redirect=None, skip_color=False, *args, **kwargs
     # write to file and less
     if isinstance(x, bytes):
         tmp_fd, tmp_path = GefUtil.mkstemp(prefix="gef_print", suffix=".txt")
-        os.fdopen(tmp_fd, "wb").write(x)
+        os.fdopen(tmp_fd, "wb").write(x + b"\n")
     else:
         try:
             # this is faster than converting to bytes and then writing.
             tmp_fd, tmp_path = GefUtil.mkstemp(prefix="gef_print", suffix=".txt")
-            os.fdopen(tmp_fd, "w").write(x)
+            os.fdopen(tmp_fd, "w").write(x + "\n")
         except Exception:
             # fallback if a write error occurs
             # tmp_fd is closed at this point, so delete it and reopen it
             os.unlink(tmp_path)
             tmp_fd, tmp_path = GefUtil.mkstemp(prefix="gef_print", suffix=".txt")
             from gef.core.strings import String
-            os.fdopen(tmp_fd, "wb").write(String.str2bytes(x))
+            os.fdopen(tmp_fd, "wb").write(String.str2bytes(x) + b"\n")
 
     # less
     less_option = Config.get_gef_setting("gef.less_option")
-    os.system("{!r} {:s} {!r}".format(less, less_option, tmp_path))
+    GefUtil.os_system("{:s} {:s} {:s}".format(shlex.quote(less), less_option, shlex.quote(tmp_path)))
 
     # cleanup
     keep_pager_result = Config.get_gef_setting("gef.keep_pager_result")

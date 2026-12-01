@@ -232,12 +232,12 @@ def xor(a, b=None):
             return bytes([c1 ^ c2 for (c1, c2) in zip(a, itertools.cycle(b))])
         elif isinstance(a, bytearray) and isinstance(b, bytearray):
             return bytearray([c1 ^ c2 for (c1, c2) in zip(a, itertools.cycle(b))])
-        raise
+        raise TypeError("xor: unsupported operand types: {!s}, {!s}".format(type(a), type(b)))
 
     if b is None:
         if hasattr(a, "__iter__"):
             return functools.reduce(_xor, a)
-        raise
+        raise TypeError("xor: unsupported operand type: {!s}".format(type(a)))
     return _xor(a, b)
 
 

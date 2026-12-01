@@ -663,7 +663,7 @@ class Permission:
 
         if perm_str[0] not in "rR-_?":
             return False
-        if perm_str[1] not in "wR-_?":
+        if perm_str[1] not in "wW-_?":
             return False
         if perm_str[2] not in "xX-_?":
             return False
