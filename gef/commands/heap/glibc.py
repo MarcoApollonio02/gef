@@ -6,6 +6,7 @@ Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
 """
 
 import argparse
+import bisect
 import collections
 import datetime
 import hashlib
@@ -15,6 +16,7 @@ import math
 import os
 import re
 import shlex
+import struct
 import sys
 import zlib
 
@@ -39,6 +41,7 @@ from gef.core.config import Config
 from gef.core.events import EventHooking
 from gef.core.heap import GlibcHeapBinsDump
 from gef.core.instruction import get_insn_prev
+from gef.core.kernel import Kernel
 from gef.core.memory import (
     hexdump,
     is_valid_addr,
@@ -66,6 +69,11 @@ from gef.core.process import (
     is_x86_32,
     is_x86_64,
     is_x86,
+    is_xtensa,
+    is_qemu_system,
+    is_kgdb,
+    is_vmware,
+    is_wine,
 )
 from gef.core.registers import get_register, to_unsigned_long
 from gef.core.symbols import ModuleLoader, Symbol
@@ -1347,17 +1355,18 @@ class GlibcHeapTryFreeCommand(GenericCommand):
                         help="the memory address of free().")
     parser.add_argument("-c", "--command", action="append", default=[],
                         help="command to be executed after emulation succeeds, with the memory state temporarily reflected.")
+    parser.add_argument("-B", "--initial-brk", type=AddressUtil.parse_address,
+                        help="[FOR DEVELOPER] used internally in gef, please don't use it.")
     parser.add_argument("-v", "--verbose", action="store_true", help="show internal state.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x555555579930",
         "{0:s} -a 0x7ffff7cadd30 0x555555579930    # need free address when no symbol",
         '{0:s} -c "visual-heap" 0x555555579930     # execute visual-heap',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "It may work even if NOT Glibc (untested).",
         "It may be detected as a failure even though it actually succeeded.",
         "  - Any system call was called",
@@ -1366,8 +1375,7 @@ class GlibcHeapTryFreeCommand(GenericCommand):
         "They are emulated to the best extent possible, but the emulation may be incomplete.",
         "  - The address returned by mmap can differ from the actual one; this is an emulation limitation.",
         "The failure message may not be detected because it is searched for heuristically.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_LOCATION)
@@ -1375,7 +1383,7 @@ class GlibcHeapTryFreeCommand(GenericCommand):
 
     def get_caller_address(self, name):
         """Resolve and return the caller address for a given symbol name,
-        considering user input, PLT, and real addresses."""
+        considering user input, GOT, and real addresses."""
         # user specified address
         if self.args.caller_address is not None:
             return self.args.caller_address
@@ -1383,86 +1391,98 @@ class GlibcHeapTryFreeCommand(GenericCommand):
         # searching through symbols
         caller_address = None
 
-        # PLT pattern (e.g., &'malloc@plt')
-        try:
-            caller_address = int(gdb.parse_and_eval("&'{:s}@plt'".format(name)))
-        except gdb.error:
-            pass
-        if caller_address is not None:
-            # If you use PLT, only userland binary's PLT is valid (libc PLT is invalid)
-            x = ProcessMap.lookup_address(caller_address)
-            if x and x.section and x.section.path == Path.get_filepath(append_proc_root_prefix=False):
-                return caller_address
+        # GOT pattern (e.g., &'malloc@got.plt'), to follow the GOT of the binary even if it is overwritten.
+        # The PLT itself is not called: an unresolved GOT goes to _dl_runtime_resolve that unicorn cannot emulate
+        # (e.g., xsavec), and the PLT of x86_32 PIC needs the GOT in ebx, which may be another value.
+        got = Symbol.resolve_address("'{:s}@got.plt'".format(name))
+        if got is not None:
+            # If you use GOT, only userland binary's GOT is valid (libc GOT is invalid)
+            filepath = Path.get_filepath(append_proc_root_prefix=False)
+            x = ProcessMap.lookup(got)
+            if x and x.section and x.section.path == filepath:
+                caller_address = read_int_from_memory(got)
+                # an unresolved GOT points to the PLT of the binary
+                x = ProcessMap.lookup(caller_address)
+                if x and x.section and x.section.path != filepath:
+                    return caller_address
 
         # real address (not PLT)
-        try:
-            caller_address = int(gdb.parse_and_eval("&{:s}".format(name)))
-        except gdb.error:
-            pass
-        return caller_address
+        return GlibcHeap.resolve_function(name)
 
     def make_patch_info(self, caller_address, arg1, arg2):
         """Prior to running unicorn-emulate, generate a patch to be applied."""
+        # The emulation starts at the function and stops when it returns to an address without any mapping
+        # (below mmap_min_addr). A call instruction is not patched at $pc, since $pc may be on the emulated path
+        # (e.g., stopped at free), and then the emulated function would execute the call again and again.
+        return_address = 0x1000
         patches = {}
         if is_x86_64():
-            regs_new = {"$rdi": arg1, "$rsi": arg2, "$rax": caller_address}
-            patches[runtime.current_arch.pc] = bytes.fromhex("ffd0") # call rax
-            stop_address = runtime.current_arch.pc + 2
+            # the return address below the red zone, aligned as a call does
+            sp = ((runtime.current_arch.sp - 128) & ~0xf) - 8
+            regs_new = {"$rdi": arg1, "$rsi": arg2, "$rsp": sp}
+            patches[sp] = return_address.to_bytes(8, "little")
 
         elif is_x86_32():
-            regs_new = {"$edi": arg1, "$esi": arg2, "$eax": caller_address}
-            patches[runtime.current_arch.pc] = bytes.fromhex("5657ffd0") # push esi; push edi; call eax
-            stop_address = runtime.current_arch.pc + 4
+            # the return address and the arguments, aligned as a call does
+            sp = ((runtime.current_arch.sp - 128) & ~0xf) - 4
+            regs_new = {"$esp": sp}
+            if arg2 is None:
+                arg2 = 0
+            patches[sp] = b"".join((x & 0xffff_ffff).to_bytes(4, "little") for x in (return_address, arg1, arg2))
 
         elif is_arm32():
-            # Check if caller_address is thumb2
-            # The reason for checking only 3 instructions is that xxx@plt is 3 instructions.
-            res = gdb.execute("x/3i {:#x}".format(caller_address), to_string=True)
-            # pattern 1 (thumb2)
-            #   0x4085fdb0 <realloc@plt>:                    @ <UNDEFINED> instruction: 0xe7fd4778
-            #   0x4085fdb4 <realloc@plt+4>:  add     r12, pc, #0, 12
-            #   0x4085fdb8 <realloc@plt+8>:  add     r12, r12, #240, 20      @ 0xf0000
-            # in fact:
-            #   0x4085fdb1 <realloc@plt>:    bx      pc
-            if "UNDEFINED" in res.splitlines()[0]:
-                caller_address += 1
-            else:
-                # pattern 2 (thumb2)
-                #   0x408abb60 <__GI___libc_malloc>:     push    {r3, r4, r5, r6, r7, lr}
-                #   0x408abb62 <__GI___libc_malloc+2>:   mov     r6, r0
-                #   0x408abb64 <__GI___libc_malloc+4>:   ldr     r3, [pc, #548]
-                addrs = [int(x.strip().split()[0], 16) for x in res.splitlines()]
-                if any(a % 4 == 2 for a in addrs):
+            # Check if caller_address is thumb2 (bit 0 is already set for the value of a GOT entry)
+            if (caller_address & 1) == 0:
+                # The reason for checking only 3 instructions is that xxx@plt is 3 instructions.
+                insns = list(Disasm.gdb_disassemble(caller_address, nb_insn=3))
+                # pattern 1 (thumb2)
+                #   0x4085fdb0 <realloc@plt>:                    @ <UNDEFINED> instruction: 0xe7fd4778
+                #   0x4085fdb4 <realloc@plt+4>:  add     r12, pc, #0, 12
+                #   0x4085fdb8 <realloc@plt+8>:  add     r12, r12, #240, 20      @ 0xf0000
+                # in fact:
+                #   0x4085fdb1 <realloc@plt>:    bx      pc
+                if insns and "UNDEFINED" in insns[0].operands:
                     caller_address += 1
                 else:
-                    # pattern 3 (ARM)
-                    #   0x4085fdc0 <calloc@plt>:     add     r12, pc, #0, 12
-                    #   0x4085fdc4 <calloc@plt+4>:   add     r12, r12, #240, 20      @ 0xf0000
-                    #   0x4085fdc8 <calloc@plt+8>:   ldr     pc, [r12, #152]!        @ 0x98
-                    pass
-            # Check current $pc is thumb2
-            if runtime.current_arch.is_thumb():
-                regs_new = {"$r0": arg1, "$r1": arg2, "$r2": caller_address}
-                patches[runtime.current_arch.pc & ~1] = bytes.fromhex("9047") # blx r2
-                stop_address = (runtime.current_arch.pc & ~1) + 2
-            else:
-                regs_new = {"$r0": arg1, "$r1": arg2, "$r2": caller_address}
-                patches[runtime.current_arch.pc] = bytes.fromhex("32ff2fe1") # blx r2
-                stop_address = runtime.current_arch.pc + 4
+                    # pattern 2 (thumb2)
+                    #   0x408abb60 <__GI___libc_malloc>:     push    {r3, r4, r5, r6, r7, lr}
+                    #   0x408abb62 <__GI___libc_malloc+2>:   mov     r6, r0
+                    #   0x408abb64 <__GI___libc_malloc+4>:   ldr     r3, [pc, #548]
+                    # pattern 2' (thumb2 with only 32-bit instructions)
+                    #   0x180e0 <realloc>:      stmdb   sp!, {r4, r5, r6, r7, r8, r9, r10, r11, lr}
+                    #   0x180e4 <realloc+4>:    ldr.w   r8, [pc, #784]  @ 0x183f8 <realloc+792>
+                    # gdb selects the mode by the symbols (e.g., the mapping symbol $t), and bit 0 forces Thumb.
+                    # So it is Thumb if both are disassembled in the same way. Only the first instruction is compared,
+                    # since gdb carries the IT block state over and may add a condition to the following ones.
+                    asm = None
+                    thumb_asm = None
+                    if insns:
+                        asm = (insns[0].mnemonic, insns[0].operands)
+                    for insn in Disasm.gdb_disassemble(caller_address | 1, nb_insn=1):
+                        thumb_asm = (insn.mnemonic, insn.operands)
+                    if any(insn.address % 4 == 2 for insn in insns):
+                        caller_address += 1
+                    elif asm is not None and asm == thumb_asm:
+                        caller_address += 1
+                    else:
+                        # pattern 3 (ARM)
+                        #   0x4085fdc0 <calloc@plt>:     add     r12, pc, #0, 12
+                        #   0x4085fdc4 <calloc@plt+4>:   add     r12, r12, #240, 20      @ 0xf0000
+                        #   0x4085fdc8 <calloc@plt+8>:   ldr     pc, [r12, #152]!        @ 0x98
+                        pass
+            regs_new = {"$r0": arg1, "$r1": arg2, "$lr": return_address}
 
         elif is_arm64():
-            regs_new = {"$x0": arg1, "$x1": arg2, "$x2": caller_address}
-            patches[runtime.current_arch.pc] = bytes.fromhex("40003fd6") # blr x2
-            stop_address = runtime.current_arch.pc + 4
+            regs_new = {"$x0": arg1, "$x1": arg2, "$x30": return_address}
 
         # create namedtuple
         dic = {}
         dic["regs_new"] = {r: v for r, v in regs_new.items() if v is not None}
         dic["regs_old"] = {r: get_register(r) for r, v in regs_new.items() if v is not None}
         dic["patches"] = patches
-        dic["stop_address"] = stop_address
-        Info = collections.namedtuple("Info", dic.keys())
-        return Info(*dic.values())
+        dic["start_address"] = caller_address
+        dic["stop_address"] = return_address
+        return GefUtil.dict_to_namedtuple("Info", dic)
 
     def get_reason(self, emulator):
         """From the emulator state, get the reason why the run failed."""
@@ -1478,8 +1498,10 @@ class GlibcHeapTryFreeCommand(GenericCommand):
         # likely contain a pointer to the error message, so scan the pointer-aligned
         # words the run modified and read their `after` value as a candidate pointer.
         ptrsize = runtime.current_arch.ptrsize
-        word_addrs = {addr & ~(ptrsize - 1) for addr, change in emulator.changed_mem.items()
-                      if change["after"] != change["before"]}
+        word_addrs = set()
+        for addr, change in emulator.changed_mem.items():
+            if change["after"] != change["before"]:
+                word_addrs.add(addr & ~(ptrsize - 1))
         message_strings = set()
         for word_addr in word_addrs:
             try:
@@ -1491,7 +1513,12 @@ class GlibcHeapTryFreeCommand(GenericCommand):
                 continue
             if len(s) <= ptrsize: # too short
                 continue
-            if " " not in s or "(" not in s or ")" not in s: # wrong message
+            if " " not in s: # wrong message
+                continue
+            # The messages of malloc_printerr have the function name (e.g., "free(): invalid pointer"), except for
+            # "corrupted size vs. prev_size ...", "corrupted double-linked list" and "break adjusted to free malloc space".
+            has_function_name = "(" in s and ")" in s
+            if not has_function_name and not s.startswith(("corrupted ", "break adjusted ")): # wrong message
                 continue
             message_strings.add(s)
         if message_strings:
@@ -1501,18 +1528,20 @@ class GlibcHeapTryFreeCommand(GenericCommand):
 
         if emulator.failed and "UC_ERR_INSN_INVALID" in emulator.failed:
             return "Maybe try to execute unicorn unsupported instruction"
-        return "???"
+        return emulator.failed or "???"
 
-    def get_syscall(self, emulator):
-        """From the emulator state, get information about the system call that was called."""
-        # the first syscall number encountered during emulation, recorded by the emulator
-        if emulator.last_syscall is None:
+    def get_syscall(self, sysno):
+        """Get the number and the name of the system call recorded by the emulator."""
+        if sysno is None:
             return None
 
         # match against syscall_table
-        syscall_entry = Syscall.get_syscall_table().nr_table.get(emulator.last_syscall, None)
-        syscall_name = syscall_entry.name if syscall_entry else "???"
-        return emulator.last_syscall, syscall_name
+        syscall_entry = Syscall.get_syscall_table().nr_table.get(sysno, None)
+        if syscall_entry:
+            syscall_name = syscall_entry.name
+        else:
+            syscall_name = "???"
+        return sysno, syscall_name
 
     def get_allocated_address(self, emulator):
         """From the emulator state, get the allocated address (the return register)."""
@@ -1528,25 +1557,26 @@ class GlibcHeapTryFreeCommand(GenericCommand):
 
     def print_result(self, name, emulator):
         """Print the result of an emulation run, displaying errors or success messages based on system call outcomes."""
-        syscall = self.get_syscall(emulator)
         if emulator.failed is not None:
             # fail
             success = False
 
-            # The system call that could not be emulated
+            # The system call that could not be emulated (not the first one, which may have been emulated)
+            syscall = self.get_syscall(emulator.failed_syscall)
             if syscall:
                 err("Trace failed: system call emulation error: {:d} (={:s})".format(syscall[0], syscall[1]))
 
-            # If write* system call was called, it is assumed that an abort was called.
-            # By investigating the changed memory address, the reason may be found.
-            if not syscall or "write" in syscall[1]:
-                reason = self.get_reason(emulator)
-                err("{:s} failed: {:s}".format(name, Color.boldify(reason)))
+            # If abort was called, the message is written by write*, but __libc_message of 2.23-2.25 opens /dev/tty
+            # before it. So by investigating the changed memory address regardless of the system call,
+            # the reason may be found.
+            reason = self.get_reason(emulator)
+            err("{:s} failed: {:s}".format(name, Color.boldify(reason)))
         else:
             # success
             success = True
 
-            # The system call that could be emulated
+            # The system call that could be emulated (the first one encountered during emulation)
+            syscall = self.get_syscall(emulator.last_syscall)
             if syscall:
                 info("System call emulated: {:d} (={:s})".format(syscall[0], syscall[1]))
 
@@ -1554,14 +1584,20 @@ class GlibcHeapTryFreeCommand(GenericCommand):
                 ok("{:s} succeeded".format(name))
             else:
                 allocated_address = self.get_allocated_address(emulator)
-                ok("{:s} succeeded: {:s}".format(name, Color.colorify_hex(allocated_address, "bold")))
+                # realloc(ptr, 0) frees ptr and returns NULL
+                if allocated_address == 0 and not (name == "realloc" and self.args.size == 0):
+                    success = False
+                    err("{:s} failed: {:s}".format(name, Color.boldify("NULL returned")))
+                else:
+                    ok("{:s} succeeded: {:s}".format(name, Color.colorify_hex(allocated_address, "bold")))
         return success
 
     def changed_mem_patches(self, emulator):
         """Coalesce the bytes the emulation modified into {address: bytes} patches."""
-        changed = {emulator.from_emu(addr): change["after"]
-                   for addr, change in emulator.changed_mem.items()
-                   if change["after"] != change["before"]}
+        changed = {}
+        for addr, change in emulator.changed_mem.items():
+            if change["after"] != change["before"]:
+                changed[emulator.from_emu(addr)] = change["after"]
         patches = {}
         start = None
         buf = bytearray()
@@ -1581,72 +1617,100 @@ class GlibcHeapTryFreeCommand(GenericCommand):
     def doit(self, name, arg1, arg2):
         """For each of free, malloc, realloc, and calloc, generate a patch to memory,
         emulate the execution, read the result directly from the emulator, then undo the patch."""
-        from gef.commands.debugging.emulate import UnicornEmulateCommand
-        from gef.commands.memory.patch import PatchCommand
         caller_address = self.get_caller_address(name)
         if caller_address is None:
             err("Could not find `{:s}`".format(name))
             return
+        # a value wider than the pointer is truncated by `set $reg` of 32-bit arches
+        width = runtime.current_arch.ptrsize * 8
+        if any(value is not None and not AddressUtil.fits_width(value, width) for value in (caller_address, arg1, arg2)):
+            err("Argument exceeds the pointer width")
+            return
 
         # make patch info
         # The arguments of free, malloc, realloc, and calloc are at most 2
-        patch_info = self.make_patch_info(caller_address, arg1, arg2)
+        try:
+            patch_info = self.make_patch_info(caller_address, arg1, arg2)
+        except gdb.error as e: # e.g., cannot disassemble an invalid -a on ARM32
+            err("Invalid address of `{:s}`: {!s}".format(name, e))
+            return
 
-        # modify (registers, memories)
-        for regname, regvalue in patch_info.regs_new.items():
-            if self.args.verbose:
-                info("set {:s}={:#x}".format(regname, regvalue))
-            gdb.execute("set {:s}={:#x}".format(regname, regvalue))
         tag = PatchCommand.PatchInfo.get_unique_tag()
-        for patch_addr, patch_code in patch_info.patches.items():
+        # the temporary patches clear the redo history, so restore it after reverting them
+        redo_history = PatchCommand.redo_history[:]
+        try:
+            # modify (registers, memories)
+            for regname, regvalue in patch_info.regs_new.items():
+                if self.args.verbose:
+                    info("set {:s}={:#x}".format(regname, regvalue))
+                gdb.execute("set {:s}={:#x}".format(regname, regvalue))
+            for patch_addr, patch_code in patch_info.patches.items():
+                if self.args.verbose:
+                    info("patch hex {:#x} {:s}".format(patch_addr, patch_code.hex()))
+                PatchCommand.PatchInfo(patch_addr, patch_code, tag=tag).patch(silent=not self.args.verbose)
+
+            # execute: run the emulation in-process and read its result directly, instead of
+            # invoking the `unicorn-emulate` command and parsing its text output.
+            # equivalent to `unicorn-emulate -f <start_address> -t <stop_address> -A -E`.
+            kwargs = {
+                "start_insn": patch_info.start_address,
+                "end_insn": patch_info.stop_address,
+                "nb_gadget": None,
+                "add_sse": False,
+                "verbose": False,
+                "quiet": False,
+                "only_insns": False,
+                "patch_got": True,    # -A
+                "emulate_mmap": True, # -E
+                "initial_brk": getattr(self.args, "initial_brk", None),
+            }
+            # we read the emulator state directly, so suppress its printed dump unless -v
+            emulator = UnicornEmulateCommand.run_in_process(kwargs, suppress_output=not self.args.verbose)
+
+            # print
+            if emulator is not None:
+                success = self.print_result(name, emulator)
+
+                # temporarily execute command
+                if success and self.args.command:
+                    # temporarily reflects changes in memory
+                    patches = self.changed_mem_patches(emulator)
+                    skipped = 0
+                    for addr, value in patches.items():
+                        section = ProcessMap.lookup(addr).section
+                        pages = range(addr & emulator.page_mask, addr + len(value), emulator.page_size)
+                        if (
+                            section is None or not section.is_writable() or addr + len(value) > section.page_end
+                            or any(page in emulator.synthetic_pages for page in pages)
+                        ):
+                            skipped += 1
+                            continue
+                        PatchCommand.PatchInfo(addr, value, tag=tag).patch(silent=not self.args.verbose)
+                    if skipped:
+                        warn("Skipped {:d} emulated memory change(s) outside the original writable mappings".format(skipped))
+                    # do command
+                    for cmd in self.args.command:
+                        try:
+                            gef_print(titlify(cmd, color="bold", msg_color="bold"))
+                            gdb.execute(cmd)
+                        except Exception:
+                            exc_type, exc_value, exc_traceback = sys.exc_info()
+                            gef_print(exc_value)
+        except gdb.error as e:
+            err("Emulation setup failed: {!s}".format(e))
+        finally:
+            # revert (registers, memories, thread locking)
+            for regname, regvalue in patch_info.regs_old.items():
+                if self.args.verbose:
+                    info("set {:s}={:#x}".format(regname, regvalue))
+                gdb.execute("set {:s}={:#x}".format(regname, regvalue))
+            if tag in PatchCommand.PatchInfo.get_tag_set():
+                PatchCommand.PatchInfo.revert_to_tag(tag, silent=not self.args.verbose)
+            if tag not in PatchCommand.PatchInfo.get_tag_set():
+                PatchCommand.redo_history[:] = redo_history
+            Cache.reset_gef_caches()
             if self.args.verbose:
-                info("patch hex {:#x} {:s}".format(patch_addr, patch_code.hex()))
-            PatchCommand.PatchInfo(patch_addr, patch_code, tag=tag).patch(silent=not self.args.verbose)
-
-        # execute: run the emulation in-process and read its result directly, instead of
-        # invoking the `unicorn-emulate` command and parsing its text output.
-        # equivalent to `unicorn-emulate -t <stop_address> -A -E`.
-        kwargs = {
-            "start_insn": runtime.current_arch.pc,
-            "end_insn": patch_info.stop_address,
-            "nb_gadget": None,
-            "add_sse": False,
-            "verbose": False,
-            "quiet": False,
-            "only_insns": False,
-            "patch_got": True,    # -A
-            "emulate_mmap": True, # -E
-        }
-        # we read the emulator state directly, so suppress its printed dump unless -v
-        emulator = UnicornEmulateCommand.run_in_process(kwargs, suppress_output=not self.args.verbose)
-
-        # print
-        if emulator is not None:
-            success = self.print_result(name, emulator)
-
-            # temporarily execute command
-            if success and self.args.command:
-                # temporarily reflects changes in memory
-                patches = self.changed_mem_patches(emulator)
-                for addr, value in patches.items():
-                    PatchCommand.PatchInfo(addr, value, tag=tag).patch(silent=not self.args.verbose)
-                # do command
-                for cmd in self.args.command:
-                    try:
-                        gef_print(titlify(cmd, color="bold", msg_color="bold"))
-                        gdb.execute(cmd)
-                    except Exception:
-                        exc_type, exc_value, exc_traceback = sys.exc_info()
-                        gef_print(exc_value)
-
-        # revert (registers, memories, thread locking)
-        for regname, regvalue in patch_info.regs_old.items():
-            if self.args.verbose:
-                info("set {:s}={:#x}".format(regname, regvalue))
-            gdb.execute("set {:s}={:#x}".format(regname, regvalue))
-        PatchCommand.PatchInfo.revert_to_tag(tag, silent=not self.args.verbose)
-        if self.args.verbose:
-            info("patch revert ok")
+                info("patch revert ok")
         return
 
     @parse_args
@@ -1656,6 +1720,7 @@ class GlibcHeapTryFreeCommand(GenericCommand):
     def do_invoke(self, args):
         self.doit("free", args.address, None)
         return
+
 
 
 @register_command
@@ -1673,15 +1738,16 @@ class GlibcHeapTryMallocCommand(GlibcHeapTryFreeCommand):
                         help="the memory address of malloc().")
     parser.add_argument("-c", "--command", action="append", default=[],
                         help="command to be executed after emulation succeeds, with the memory state temporarily reflected.")
+    parser.add_argument("-B", "--initial-brk", type=AddressUtil.parse_address,
+                        help="[FOR DEVELOPER] used internally in gef, please don't use it.")
     parser.add_argument("-v", "--verbose", action="store_true", help="show internal state.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x120",
         "{0:s} -a 0x7ffff7cad650 0x120    # need malloc address when no symbol",
         '{0:s} -c "visual-heap" 0x120     # execute visual-heap',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     @parse_args
     @only_if_gdb_running
@@ -1690,6 +1756,7 @@ class GlibcHeapTryMallocCommand(GlibcHeapTryFreeCommand):
     def do_invoke(self, args):
         self.doit("malloc", args.size, None)
         return
+
 
 
 @register_command
@@ -1709,15 +1776,16 @@ class GlibcHeapTryReallocCommand(GlibcHeapTryFreeCommand):
                         help="the memory address of realloc().")
     parser.add_argument("-c", "--command", action="append", default=[],
                         help="command to be executed after emulation succeeds, with the memory state temporarily reflected.")
+    parser.add_argument("-B", "--initial-brk", type=AddressUtil.parse_address,
+                        help="[FOR DEVELOPER] used internally in gef, please don't use it.")
     parser.add_argument("-v", "--verbose", action="store_true", help="show internal state.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x555555579930 0x120",
         "{0:s} -a 0x7ffff7cae0a0 0x555555579930 0x120    # need realloc address when no symbol",
         '{0:s} -c "visual-heap" 0x555555579930 0x120     # execute visual-heap',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     @parse_args
     @only_if_gdb_running
@@ -1726,6 +1794,7 @@ class GlibcHeapTryReallocCommand(GlibcHeapTryFreeCommand):
     def do_invoke(self, args):
         self.doit("realloc", args.address, args.size)
         return
+
 
 
 @register_command
@@ -1745,15 +1814,16 @@ class GlibcHeapTryCallocCommand(GlibcHeapTryFreeCommand):
                         help="the memory address of calloc().")
     parser.add_argument("-c", "--command", action="append", default=[],
                         help="command to be executed after emulation succeeds, with the memory state temporarily reflected.")
+    parser.add_argument("-B", "--initial-brk", type=AddressUtil.parse_address,
+                        help="[FOR DEVELOPER] used internally in gef, please don't use it.")
     parser.add_argument("-v", "--verbose", action="store_true", help="show internal state.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x10 1",
         "{0:s} -a 0x7ffff7cae7a0 0x10 1    # need calloc address when no symbol",
         '{0:s} -c "visual-heap" 0x10 1     # execute visual-heap',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     @parse_args
     @only_if_gdb_running
@@ -1762,6 +1832,7 @@ class GlibcHeapTryCallocCommand(GlibcHeapTryFreeCommand):
     def do_invoke(self, args):
         self.doit("calloc", args.size, args.nmemb)
         return
+
 
 
 @register_command
@@ -4576,35 +4647,47 @@ class GlibcHeapSnapshotCommand(GenericCommand):
     parser.add_argument("--all", action="store_true", help="dump all arenas.")
     _syntax_ = parser.format_help()
 
-    @staticmethod
-    def dump_heap(arena):
-        # data
-        try:
-            section = ProcessMap.lookup_address(arena.heap_base).section
-            page_start = section.page_start
-            region_size = section.size
-        except Exception:
-            err("Failed to get memory range")
-            return None
+    last_dumped_filepaths = {} # arena address -> the last snapshot, the default of heap snapshot-compare
 
-        try:
-            raw = read_memory(page_start, region_size)
-        except gdb.MemoryError:
-            err("Failed to dump memory")
-            return None
+    @staticmethod
+    def dump_heap(arena, metadata_only=False):
+        raw = b""
+        if not metadata_only:
+            try:
+                section = ProcessMap.lookup(arena.heap_base).section
+                region_size = section.page_end - arena.heap_base
+            except Exception:
+                err("Failed to get memory range")
+                return None
+
+            raw = read_memory(arena.heap_base, region_size, safe=True)
+            if raw is None:
+                err("Failed to dump memory")
+                return None
+
+            # heap snapshot-compare needs top in the dump. It may be outside of it, e.g., when a thread arena
+            # has a new heap below heap_base, or top is corrupted.
+            if not 0 <= arena.top - arena.heap_base <= len(raw):
+                err("The top chunk {:#x} is outside the dumped range {:#x}-{:#x}".format(
+                    arena.top, arena.heap_base, arena.heap_base + len(raw),
+                ))
+                return None
 
         # info
         try:
             heap_base = arena.heap_base
             dump_start = heap_base
             if arena.is_main_arena:
-                if (is_x86_32() or is_riscv32() or is_ppc32()) and get_libc_version() >= (2, 26):
+                if runtime.current_arch.ptrsize == 4 and GlibcHeap.HeapInfo.MALLOC_ALIGNMENT() == 0x10:
                     dump_start += 8
 
             info = {
                 "heap_base": arena.heap_base,
                 "dump_start": dump_start,
                 "top": arena.top,
+                "ptrsize": runtime.current_arch.ptrsize,
+                "endian": Endian.endian_str(),
+                "arena": arena.addr,
             }
 
             chunks = []
@@ -4616,6 +4699,9 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                 0x555555fa9520|+0x00020: 0x7269642d6e65706f 0x622d79726f746365
                 0x555555fa9530|+0x00030: 0x72637365642d6461 0x696c2f726f747069  <- end_offset
                 """
+                # before reading the size, since a chunk after top may be unreadable
+                if current_chunk.chunk_base_address > arena.top:
+                    break
                 start_offset = current_chunk.chunk_base_address - heap_base
                 chunks.append({
                     "start_offset": start_offset,
@@ -4624,8 +4710,6 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                     "used": current_chunk.is_real_used(),
                     "extra": "",
                 })
-                if current_chunk.chunk_base_address > arena.top:
-                    break
                 if current_chunk.size == 0:
                     break
                 chunks[-1]["extra"] = ",".join(arena.get_bins_info(current_chunk))
@@ -4640,29 +4724,37 @@ class GlibcHeapSnapshotCommand(GenericCommand):
                 current_chunk = next_chunk
 
             info["chunks"] = chunks
-        except Exception:
+        except Exception as e:
+            err("Failed to parse the chunks: {!s}".format(e))
             return None
 
         return raw, info
 
     @staticmethod
-    def take_snapshot(arena, arena_index):
+    def take_snapshot(arena, arena_name):
         ret = GlibcHeapSnapshotCommand.dump_heap(arena)
         if ret is None:
             return None
         raw, info = ret
 
         raw_fd, raw_filepath = GefUtil.mkstemp(
-            prefix="heap-ss-arena{:d}".format(arena_index),
+            prefix="heap-ss-{:s}".format(arena_name),
             dt=datetime.datetime.now().strftime("%H%M%S"),
             suffix=".raw",
         )
         os.fdopen(raw_fd, "wb").write(raw)
 
+        # GEF_TEMP_DIR has no sticky bit, so a link put by another user must not be followed.
         base, _ = os.path.splitext(raw_filepath)
-        json.dump(info, open(base + ".json", "w"))
+        try:
+            json_fd = os.open(base + ".json", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except OSError as e:
+            err("Failed to create {:s}.json: {!s}".format(base, e))
+            return None
+        with os.fdopen(json_fd, "w") as f:
+            json.dump(info, f)
 
-        GlibcHeapSnapshotCommand.last_dumped_filepath = raw_filepath
+        GlibcHeapSnapshotCommand.last_dumped_filepaths[arena.addr] = raw_filepath
         return raw_filepath
 
     @staticmethod
@@ -4674,26 +4766,34 @@ class GlibcHeapSnapshotCommand(GenericCommand):
         raw_path = base + ".raw"
         json_path = base + ".json"
 
-        if not os.path.exists(raw_path) or os.path.getsize(raw_path) == 0:
+        if not os.path.isfile(raw_path):
             err("Invalid file path (.raw)")
             return None
-        if not os.path.exists(json_path) or os.path.getsize(json_path) == 0:
+        if not os.path.isfile(json_path):
             err("Invalid file path (.json)")
             return None
 
         try:
-            raw = open(raw_path, "rb").read()
-        except gdb.MemoryError:
+            with open(raw_path, "rb") as file:
+                raw = file.read()
+        except OSError as e:
+            err("Cannot read snapshot {:s}: {:s}".format(raw_path, str(e)))
+            return None
+        if not raw:
+            err("Invalid file path (.raw)")
             return None
         try:
-            info = json.loads(open(json_path).read())
-        except Exception:
+            with open(json_path) as file:
+                info = json.load(file)
+        except (OSError, ValueError) as e:
+            err("Cannot read snapshot {:s}: {:s}".format(json_path, str(e)))
             return None
         return raw, info
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         # parse arena
@@ -4707,17 +4807,25 @@ class GlibcHeapSnapshotCommand(GenericCommand):
             err("Heap is not initialized")
             return
 
+        all_arenas = GlibcHeap.get_all_arenas()
         if args.all:
-            arenas = GlibcHeap.get_all_arenas()
+            arenas = all_arenas
         else:
             arenas = [arena]
 
         # doit
-        for i, arena in enumerate(arenas):
-            path = self.take_snapshot(arena, i)
+        # The file name has the number of the arena (as -a takes), or the address if it is not in the list.
+        arena_addrs = [a.addr for a in all_arenas]
+        for arena in arenas:
+            if arena.addr in arena_addrs:
+                arena_name = "arena{:d}".format(arena_addrs.index(arena.addr))
+            else:
+                arena_name = "arena-{:#x}".format(arena.addr)
+            path = self.take_snapshot(arena, arena_name)
             if path:
                 info("Snapshot successful: {:s}".format(path))
         return
+
 
 
 @register_command
@@ -4739,30 +4847,30 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} /path/to/snapshot1                     # compare the current memory and file1",
         "{0:s} /path/to/snapshot1 /path/to/snapshot2  # compare file1 and file2",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Please specify the file obtained by the `heap snapshot` command.",
         "Usually, it is saved in /tmp/gef/heap-snashot-arenaN-...",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
         return
 
     class LightRangeDict:
+        DEFAULT_UNSET = object()
+
         def __init__(self):
             self.starts = []
             self.items = []
+            self.default = self.DEFAULT_UNSET
             return
 
         def add(self, start, stop, value):
-            import bisect
             if not (start < stop):
                 raise ValueError("start must be < stop")
 
@@ -4779,13 +4887,12 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
             return None
 
         def __getitem__(self, key):
-            import bisect
             i = bisect.bisect_right(self.starts, key) - 1
             if 0 <= i:
                 start, stop, value = self.items[i]
                 if key < stop:
                     return value
-            if hasattr(self, "default"):
+            if self.default is not self.DEFAULT_UNSET:
                 return self.default
             raise KeyError(key)
 
@@ -4794,10 +4901,7 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
             return
 
     def compare(self, raw1, info1, raw2, info2):
-        ptrsize = runtime.current_arch.ptrsize
-        assert len(raw1) % ptrsize == 0
-        assert len(raw2) % ptrsize == 0
-
+        ptrsize = self.compare_ptrsize
         double_ptrsize = ptrsize * 2
         hex_width = double_ptrsize + 2
 
@@ -4808,6 +4912,23 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                 info1["top"] + double_ptrsize - info1["heap_base"],
                 info2["top"] + double_ptrsize - info2["heap_base"],
             )
+
+        # the widths of the columns, shared by the legend, the lines and the extra lines
+        if self.use_current:
+            addr_width = AddressUtil.get_format_address_width() # the same as str(Address)
+        else:
+            addr_width = hex_width
+        offset_width = max(8, len("{:+#x}".format(max_size)))
+        line_width = max(6, len("{:+d}".format(max_size // double_ptrsize)))
+
+        # legend
+        fwidth = hex_width * 2 + 7 + double_ptrsize
+        fmt = " {:{:d}s} {:{:d}s} {:{:d}s}  {:{:d}s} {:{:d}s}"
+        legend = [
+            "Address", addr_width, "Offset", offset_width, "Line", line_width,
+            self.file_path1, fwidth, self.file_path2, fwidth,
+        ]
+        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
         color_dict = {
             # same, is_size, is_underline, is_used
@@ -4831,33 +4952,34 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
 
         start_offset_list1 = {c["start_offset"] for c in info1["chunks"]}
         start_offset_list2 = {c["start_offset"] for c in info2["chunks"]}
-        end_offset_list1 = {c["end_offset"] for c in info1["chunks"]}
-        end_offset_list2 = {c["end_offset"] for c in info2["chunks"]}
+        end_offset_list1 = {c["end_offset"] for c in info1["chunks"] if c["size"] != 0}
+        end_offset_list2 = {c["end_offset"] for c in info2["chunks"] if c["size"] != 0}
         if self.args.extra:
-            prefix_blank = " " * (AddressUtil.get_format_address_width() + 18)
-            fwidth = (double_ptrsize + 2) * 2 + 7 + double_ptrsize
+            prefix_blank = " " * (addr_width + offset_width + line_width + 4)
             extra_dict1 = {c["start_offset"]: c["extra"] for c in info1["chunks"]}
             extra_dict2 = {c["start_offset"]: c["extra"] for c in info2["chunks"]}
 
         used_dict1 = self.LightRangeDict()
         used_dict1.setdefault(False)
-        for ch in info1["chunks"]:
-            used_dict1.add(ch["start_offset"], ch["start_offset"] + ch["size"], ch["used"])
         used_dict2 = self.LightRangeDict()
         used_dict2.setdefault(False)
-        for ch in info2["chunks"]:
-            used_dict2.add(ch["start_offset"], ch["start_offset"] + ch["size"], ch["used"])
+        for index, (info, used_dict) in enumerate(((info1, used_dict1), (info2, used_dict2)), 1):
+            for ch in info["chunks"]:
+                if ch["size"] == 0:
+                    self.warn_add_out("Snapshot {:d}: zero-size chunk at {:#x} (offset {:+#x}); heap walk stopped".format(
+                        index, info["heap_base"] + ch["start_offset"], ch["start_offset"],
+                    ))
+                    continue
+                used_dict.add(ch["start_offset"], ch["start_offset"] + ch["size"], ch["used"])
 
-        def to_ascii(v):
-            s = ""
-            for i in range(ptrsize):
-                c = (v >> (8 * i)) & 0xff
-                s += chr(c) if 0x20 <= c < 0x7f else "."
-            return s
+        if self.compare_endian == "little":
+            fmt = "<"
+        else:
+            fmt = ">"
+        fmt += AddressUtil.pack_str(ptrsize)
 
         # process block
-        tqdm = GefUtil.get_tqdm(not self.args.quiet)
-        for pos in tqdm(range(0, max_size, double_ptrsize), leave=False):
+        for pos in ProgressBar(range(0, max_size, double_ptrsize), disable=self.args.quiet):
             # skip or not
             raw16_1 = raw1[pos : pos + double_ptrsize]
             raw16_2 = raw2[pos : pos + double_ptrsize]
@@ -4870,8 +4992,8 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
             is_line_same = True
 
             # unpack
-            values1 = slice_unpack(raw16_1, ptrsize)
-            values2 = slice_unpack(raw16_2, ptrsize)
+            values1 = [struct.unpack(fmt, raw16_1[i:i + ptrsize])[0] for i in range(0, len(raw16_1) - ptrsize + 1, ptrsize)]
+            values2 = [struct.unpack(fmt, raw16_2[i:i + ptrsize])[0] for i in range(0, len(raw16_2) - ptrsize + 1, ptrsize)]
 
             # check size, underline, used
             is_size1 = pos in start_offset_list1
@@ -4886,7 +5008,7 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                 try:
                     v1 = values1[i]
                     h1 = "{:#0{:d}x}".format(v1, hex_width)
-                    a1 = to_ascii(v1)
+                    a1 = GefUtil.bytes_to_ascii(raw16_1[i * ptrsize : (i + 1) * ptrsize])
                 except IndexError:
                     v1 = None
                     h1 = " " * hex_width
@@ -4894,14 +5016,14 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                 try:
                     v2 = values2[i]
                     h2 = "{:#0{:d}x}".format(v2, hex_width)
-                    a2 = to_ascii(v2)
+                    a2 = GefUtil.bytes_to_ascii(raw16_2[i * ptrsize : (i + 1) * ptrsize])
                 except IndexError:
                     v2 = None
                     h2 = " " * hex_width
                     a2 = " " * ptrsize
 
                 # element coloring
-                is_same = (v1 is None) or (v2 is None) or v1 == v2
+                is_same = v1 == v2
                 is_line_same &= is_same
                 is_size1_e = is_size1 & (i == 1)
                 is_size2_e = is_size2 & (i == 1)
@@ -4911,8 +5033,8 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                 ascii_2.append(Color.colorify(a2, color_dict[is_same, is_size2_e, is_underline2, is_used2]))
 
             # blank coloring
-            sep1 = Color.colorify(" ", " ".join(color_dict[True, False, is_underline1, is_used1]))
-            sep2 = Color.colorify(" ", " ".join(color_dict[True, False, is_underline2, is_used2]))
+            sep1 = Color.colorify(" ", color_dict[True, False, is_underline1, is_used1])
+            sep2 = Color.colorify(" ", color_dict[True, False, is_underline2, is_used2])
             hex_1_joined = sep1.join(hex_1)
             hex_2_joined = sep2.join(hex_2)
             ascii_1_joined = sep1.join(ascii_1)
@@ -4927,27 +5049,117 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
                     self.out.append(line.rstrip())
 
             # make line
-            addr = ProcessMap.lookup_address(info1["dump_start"] + pos)
-            line = "{:s}{!s}|{:+#08x}|{:+06d}: {:s} | {:s} | {:s} | {:s} |".format(
-                " " if is_line_same else "+",
-                addr, pos, pos // double_ptrsize,
+            if self.use_current:
+                addr = ProcessMap.lookup(info1["heap_base"] + pos)
+            else:
+                # the address of another process is not colored by the current memory map
+                addr = "{:#0{:d}x}".format(info1["heap_base"] + pos, addr_width)
+            if is_line_same:
+                line_prefix = " "
+            else:
+                line_prefix = "+"
+            line = "{:s}{!s}|{:+#0{:d}x}|{:+0{:d}d}: {:s} | {:s} | {:s} | {:s} |".format(
+                line_prefix,
+                addr, pos, offset_width, pos // double_ptrsize, line_width,
                 hex_1_joined, ascii_1_joined,
                 hex_2_joined, ascii_2_joined,
             )
             self.out.append(line)
         return
 
+    def compare_snapshots(self, ret1, file_path1, ret2, file_path2, use_current):
+        if ret1 is None or ret2 is None:
+            return
+        raw1, info1 = ret1
+        raw2, info2 = ret2
+        formats = []
+        for raw, info in ((raw1, info1), (raw2, info2)):
+            if not isinstance(info, dict):
+                err("Invalid snapshot metadata")
+                return
+            try:
+                ptrsize = info.get("ptrsize")
+                if ptrsize is None:
+                    chunk = info["chunks"][0]
+                    width = chunk["start_offset"] + chunk["size"] - chunk["end_offset"]
+                    if width % 2 == 0:
+                        ptrsize = width // 2
+                    else:
+                        ptrsize = None
+                endian = info.get("endian")
+                if endian is None and ptrsize in (4, 8):
+                    # A snapshot before 2026-11-03 has no endian, so take the one that reads the size of the first chunk.
+                    chunk = info["chunks"][0]
+                    field = raw[chunk["start_offset"] + ptrsize:chunk["start_offset"] + ptrsize * 2]
+                    for candidate in ["little", "big"]:
+                        if len(field) == ptrsize and (int.from_bytes(field, candidate) & ~0b111) == chunk["size"]:
+                            endian = candidate
+                            break
+                chunks = info["chunks"]
+                if (
+                    ptrsize not in (4, 8) or endian not in ("little", "big")
+                    or type(info["heap_base"]) is not int or type(info["top"]) is not int
+                    or not 0 <= info["top"] - info["heap_base"] <= len(raw)
+                    or not isinstance(chunks, list)
+                ):
+                    raise ValueError
+                for chunk in chunks:
+                    if (
+                        not isinstance(chunk, dict)
+                        or any(type(chunk[key]) is not int for key in ("start_offset", "end_offset", "size"))
+                        or type(chunk["used"]) is not bool or not isinstance(chunk["extra"], str)
+                        or chunk["start_offset"] < 0 or chunk["size"] < 0
+                    ):
+                        raise ValueError
+            except (KeyError, IndexError, TypeError, ValueError):
+                err("Invalid snapshot metadata")
+                return
+            formats.append((ptrsize, endian))
+        if formats[0] != formats[1]:
+            err("Snapshot architecture mismatch")
+            return
+        self.compare_ptrsize, self.compare_endian = formats[0]
+        if use_current:
+            # only the current memory needs to match the process (two files are compared with each other)
+            if self.compare_ptrsize != runtime.current_arch.ptrsize or self.compare_endian != Endian.endian_str():
+                err("Snapshot architecture mismatch with the current process")
+                return
+        if len(raw1) % self.compare_ptrsize or len(raw2) % self.compare_ptrsize:
+            err("Invalid snapshot size")
+            return
+
+        # doit
+        self.out = []
+        self.use_current = use_current
+        self.file_path1 = file_path1
+        self.file_path2 = file_path2
+        try:
+            self.compare(memoryview(raw1), info1, memoryview(raw2), info2)
+        except (KeyError, TypeError, ValueError):
+            err("Invalid snapshot metadata")
+            return
+        self.print_output(check_terminal_size=True)
+        return
+
     @parse_args
-    @only_if_gdb_running
-    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @require_arch_set
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.file_path is not None and args.file_path2 is not None:
             ret1 = GlibcHeapSnapshotCommand.read_snapshot(self.args.file_path)
             ret2 = GlibcHeapSnapshotCommand.read_snapshot(self.args.file_path2)
             file_path1 = os.path.basename(self.args.file_path)
             file_path2 = os.path.basename(self.args.file_path2)
+            use_current = False
         else:
+            if not is_alive():
+                warn("No debugging session active")
+                return
+            if is_qemu_system() or is_kgdb() or is_vmware() or is_wine():
+                warn("This command is not supported in the current GDB mode")
+                return
+            if runtime.current_arch is None:
+                err("Unsupported architecture")
+                return
             # parse arena
             arena = GlibcHeap.get_arena(args.arena_addr)
 
@@ -4961,36 +5173,23 @@ class GlibcHeapSnapshotCompareCommand(GenericCommand, BufferingOutput):
 
             ret1 = GlibcHeapSnapshotCommand.dump_heap(arena)
             file_path1 = "Current memory"
+            use_current = True
 
             if args.file_path is None:
-                if not hasattr(GlibcHeapSnapshotCommand, "last_dumped_filepath"):
+                # the last snapshot of the same arena (not of the last arena of --all)
+                last_dumped_filepath = GlibcHeapSnapshotCommand.last_dumped_filepaths.get(arena.addr)
+                if last_dumped_filepath is None:
                     err("Invalid filepath")
                     return
-                ret2 = GlibcHeapSnapshotCommand.read_snapshot(GlibcHeapSnapshotCommand.last_dumped_filepath)
-                file_path2 = os.path.basename(GlibcHeapSnapshotCommand.last_dumped_filepath)
+                ret2 = GlibcHeapSnapshotCommand.read_snapshot(last_dumped_filepath)
+                file_path2 = os.path.basename(last_dumped_filepath)
             else:
                 ret2 = GlibcHeapSnapshotCommand.read_snapshot(self.args.file_path)
                 file_path2 = os.path.basename(self.args.file_path)
 
-        if ret1 is None or ret2 is None:
-            return
-        raw1, info1 = ret1
-        raw2, info2 = ret2
-
-        # legend
-        self.out = []
-        fwidth = (runtime.current_arch.ptrsize * 2 + 2) * 2 + 7 + (runtime.current_arch.ptrsize * 2)
-        fmt = " {:{:d}s} {:8s} {:6s}  {:{:d}s} {:{:d}s}"
-        legend = [
-            "Address", AddressUtil.get_format_address_width(), "Offset", "Line",
-            file_path1, fwidth, file_path2, fwidth,
-        ]
-        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
-
-        # doit
-        self.compare(memoryview(raw1), info1, memoryview(raw2), info2)
-        self.print_output(check_terminal_size=True)
+        self.compare_snapshots(ret1, file_path1, ret2, file_path2, use_current)
         return
+
 
 
 class TraceMallocBreakpoint(gdb.Breakpoint):
@@ -5002,6 +5201,7 @@ class TraceMallocBreakpoint(gdb.Breakpoint):
         self.name = name
         self.loc = loc
         self.output_filename = output_filename
+        GlibcHeapTracerCommand.add_breakpoint(self)
         return
 
     def check_nested(self):
@@ -5009,7 +5209,7 @@ class TraceMallocBreakpoint(gdb.Breakpoint):
         for bp in gdb.breakpoints():
             try:
                 if bp.__class__.__name__ in ["TraceMallocRetBreakpoint", "TraceReallocRetBreakpoint"]:
-                    if tid == bp.tid:
+                    if bp.traced_inferior == self.traced_inferior and tid == bp.tid:
                         if bp.enabled:
                             return True
             except Exception:
@@ -5017,6 +5217,9 @@ class TraceMallocBreakpoint(gdb.Breakpoint):
         return False
 
     def stop(self):
+        if gdb.selected_inferior() != self.traced_inferior:
+            return False
+
         Cache.reset_gef_caches()
 
         # fast return if nested break
@@ -5024,7 +5227,7 @@ class TraceMallocBreakpoint(gdb.Breakpoint):
             return False
 
         # set bp to return address
-        if self.name in ["malloc", "valloc"]:
+        if self.name in ["malloc", "valloc", "pvalloc"]:
             _, size = runtime.current_arch.get_ith_parameter(0)
             nmemb = 1
             memptr = None
@@ -5034,7 +5237,7 @@ class TraceMallocBreakpoint(gdb.Breakpoint):
             _, size = runtime.current_arch.get_ith_parameter(1)
             memptr = None
             alignment = None
-        elif self.name in ["aligned_alloc", "memalign"]:
+        elif self.name in ["aligned_alloc", "memalign", "aligned_alloc/memalign"]:
             _, alignment = runtime.current_arch.get_ith_parameter(0)
             _, size = runtime.current_arch.get_ith_parameter(1)
             nmemb = 1
@@ -5049,11 +5252,12 @@ class TraceMallocBreakpoint(gdb.Breakpoint):
         return False
 
 
+
 class TraceMallocRetBreakpoint(gdb.Breakpoint):
     """Internal breakpoint to retrieve the return value of malloc() etc."""
 
     def __init__(self, name, nmemb, size, memptr, alignment, output_filename):
-        ret_addr = gdb.newest_frame().older().pc()
+        ret_addr = GlibcHeapTracerCommand.get_return_address()
         super().__init__("*{:#x}".format(ret_addr), gdb.BP_BREAKPOINT, internal=True)
         self.silent = True
         self.name = name
@@ -5064,16 +5268,17 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         self.output_filename = output_filename
         self.tid = Pid.get_tid()
         GlibcHeapTracerCommand.clear_disabled_breakpoints()
+        GlibcHeapTracerCommand.add_breakpoint(self)
         return
 
     def search_allocated_index(self, addr):
-        for idx, (_action_index, allocated, _size) in enumerate(GlibcHeapTracerCommand.heap_allocated_list):
+        for idx, (_action_index, allocated, _size) in enumerate(self.state["allocated"]):
             if allocated.value == addr.value:
                 return idx
         return None
 
     def search_freed_index(self, addr):
-        for idx, (_action_index, freed, _size) in enumerate(GlibcHeapTracerCommand.heap_freed_list):
+        for idx, (_action_index, freed, _size) in enumerate(self.state["freed"]):
             if freed.value == addr.value:
                 return idx
         return None
@@ -5083,7 +5288,6 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         def get_offset_str(v):
             if v == 0:
                 return ""
-            arenas = GlibcHeap.get_all_arenas()
             for arena in arenas:
                 if arena.heap_base is None:
                     return ""
@@ -5096,7 +5300,7 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         def get_result():
             text1 = "{!s}{:s}{:s}".format(
                 allocated,
-                Color.colorify("#{:d}".format(GlibcHeapTracerCommand.heap_action_index), "bold cyan"),
+                Color.colorify("#{:d}".format(self.state["action_index"]), "bold cyan"),
                 get_offset_str(allocated.value),
             )
             padlen = 28 - len(Color.remove_color(text1))
@@ -5104,7 +5308,7 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
             return text1
 
         def get_function_and_args():
-            if self.name in ["malloc", "valloc"]:
+            if self.name in ["malloc", "valloc", "pvalloc"]:
                 text2 = "{:s}({:#x})".format(
                     self.name, self.size,
                 )
@@ -5112,7 +5316,7 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
                 text2 = "{:s}({:#x}, {:#x})".format(
                     self.name, self.nmemb, self.size,
                 )
-            elif self.name in ["aligned_alloc", "memalign"]:
+            elif self.name in ["aligned_alloc", "memalign", "aligned_alloc/memalign"]:
                 text2 = "{:s}({:#x}, {:#x})".format(
                     self.name, self.alignment, self.size,
                 )
@@ -5124,14 +5328,13 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
 
         def get_caller():
             try:
-                caller = get_insn_prev().address
-                caller = ProcessMap.lookup_address(caller)
-                sym = Symbol.get_symbol_string(caller.value, nosymbol_string=" <NO_SYMBOL>")
-                return "{!s}{:s}".format(caller, sym)
+                caller = GlibcHeapTracerCommand.get_call_address(runtime.current_arch.pc)
+                return Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
             except Exception:
                 return ""
 
         # dump
+        arenas = GlibcHeapTracerCommand.get_arenas()
         line = "{:s} - {:s} = {:s} @ {:s}".format(
             Color.colorify("Heap-Analysis", "bold yellow"),
             get_result(),
@@ -5141,7 +5344,7 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         gef_print(line)
 
         if self.output_filename:
-            open(self.output_filename, "a").write(line + "\n")
+            open(self.output_filename, "a").write(Color.remove_color(line) + "\n")
         return
 
     def check_inconsistency(self, allocated):
@@ -5161,16 +5364,16 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         # pop from freed list if it was in it
         idx = self.search_freed_index(allocated)
         if idx is not None:
-            GlibcHeapTracerCommand.heap_freed_list.pop(idx)
+            self.state["freed"].pop(idx)
 
         # add it to alloc-ed list
-        item = (GlibcHeapTracerCommand.heap_action_index, allocated, self.nmemb * self.size)
-        GlibcHeapTracerCommand.heap_allocated_list.append(item)
+        item = (self.state["action_index"], allocated, self.nmemb * self.size)
+        self.state["allocated"].append(item)
         return
 
     def stop(self):
         # check if expected thread
-        if Pid.get_tid() != self.tid:
+        if gdb.selected_inferior() != self.traced_inferior or Pid.get_tid() != self.tid:
             return False
 
         # invalidate
@@ -5178,14 +5381,18 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         Cache.reset_gef_caches()
 
         # count up action index
-        GlibcHeapTracerCommand.heap_action_index += 1
+        self.state["action_index"] += 1
 
         # get returned address
         if self.name == "posix_memalign":
-            allocated = read_int_from_memory(self.memptr)
+            # it returns an error number without storing on failure, so show it as NULL like a failed malloc
+            if GlibcHeapTracerCommand.get_return_value() & 0xffffffff:
+                allocated = 0
+            else:
+                allocated = read_int_from_memory(self.memptr)
         else:
-            allocated = AddressUtil.parse_address(runtime.current_arch.return_register)
-        allocated = ProcessMap.lookup_address(allocated)
+            allocated = GlibcHeapTracerCommand.get_return_value()
+        allocated = ProcessMap.lookup(allocated)
 
         # show information
         self.show_information(allocated)
@@ -5205,6 +5412,7 @@ class TraceMallocRetBreakpoint(gdb.Breakpoint):
         return False
 
 
+
 class TraceReallocBreakpoint(gdb.Breakpoint):
     """Track re-allocations for realloc() etc."""
 
@@ -5214,6 +5422,7 @@ class TraceReallocBreakpoint(gdb.Breakpoint):
         self.name = name
         self.loc = loc
         self.output_filename = output_filename
+        GlibcHeapTracerCommand.add_breakpoint(self)
         return
 
     def check_nested(self):
@@ -5221,141 +5430,18 @@ class TraceReallocBreakpoint(gdb.Breakpoint):
         for bp in gdb.breakpoints():
             try:
                 if bp.__class__.__name__ in ["TraceMallocRetBreakpoint", "TraceReallocRetBreakpoint"]:
-                    if tid == bp.tid:
+                    if bp.traced_inferior == self.traced_inferior and tid == bp.tid:
                         if bp.enabled:
                             return True
             except Exception:
                 pass
         return False
 
-    def stop(self):
-        Cache.reset_gef_caches()
-
-        # fast return if nested break
-        if self.check_nested():
-            return False
-
-        # set bp to return address
-        _, old_loc = runtime.current_arch.get_ith_parameter(0)
-        old_loc = ProcessMap.lookup_address(old_loc)
-        if self.name == "realloc":
-            nmemb = 1
-            _, size = runtime.current_arch.get_ith_parameter(1)
-        elif self.name == "reallocarray":
-            _, nmemb = runtime.current_arch.get_ith_parameter(1)
-            _, size = runtime.current_arch.get_ith_parameter(2)
-
-        TraceReallocRetBreakpoint(self.name, old_loc, nmemb, size, self.output_filename)
-        return False
-
-
-class TraceReallocRetBreakpoint(gdb.Breakpoint):
-    """Internal breakpoint to retrieve the return value of realloc() etc."""
-
-    def __init__(self, name, old_loc, nmemb, size, output_filename):
-        ret_addr = gdb.newest_frame().older().pc()
-        super().__init__("*{:#x}".format(ret_addr), gdb.BP_BREAKPOINT, internal=True)
-        self.silent = True
-        self.name = name
-        self.old_loc = old_loc
-        self.nmemb = nmemb
-        self.size = size
-        self.tid = Pid.get_tid()
-        self.output_filename = output_filename
-        GlibcHeapTracerCommand.clear_disabled_breakpoints()
-        return
-
-    def search_allocated_index(self, addr):
-        for idx, (_action_index, allocated, _size) in enumerate(GlibcHeapTracerCommand.heap_allocated_list):
-            if allocated.value == addr.value:
-                return idx
-        return None
-
     def search_freed_index(self, addr):
-        for idx, (_action_index, freed, _size) in enumerate(GlibcHeapTracerCommand.heap_freed_list):
+        for idx, (_action_index, freed, _size) in enumerate(self.state["freed"]):
             if freed.value == addr.value:
                 return idx
         return None
-
-    def show_information(self, new_loc):
-
-        def get_offset_str(v):
-            if v == 0:
-                return ""
-            arenas = GlibcHeap.get_all_arenas()
-            for arena in arenas:
-                if arena.heap_base is None:
-                    return ""
-                heap_base = arena.heap_base
-                size = to_unsigned_long(arena.system_mem)
-                if heap_base <= v < heap_base + size:
-                    return Color.colorify("${:+#x}".format(v - heap_base), "lilac")
-            return ""
-
-        def get_result():
-            text1 = "{!s}{:s}{:s}".format(
-                new_loc,
-                Color.colorify("#{:d}".format(GlibcHeapTracerCommand.heap_action_index), "bold cyan"),
-                get_offset_str(new_loc.value),
-            )
-            padlen = 28 - len(Color.remove_color(text1))
-            text1 += " " * padlen
-            return text1
-
-        def get_function_and_args():
-            # get action index
-            idx = self.search_allocated_index(self.old_loc)
-            if idx is None:
-                action_index_s = ""
-            else:
-                action_index = GlibcHeapTracerCommand.heap_allocated_list[idx][0]
-                action_index_s = "{:s}".format(Color.colorify("#{:d}".format(action_index), "bold cyan"))
-
-            if self.name == "realloc":
-                text2 = "{:s}({!s}{:s}{:s}, {:#x})".format(
-                    self.name,
-                    self.old_loc if self.old_loc.value != 0 else Color.boldify("NULL"),
-                    action_index_s, get_offset_str(self.old_loc.value), self.size,
-                )
-            elif self.name == "reallocarray":
-                text2 = "{:s}({!s}{:s}{:s}, {:#x}, {:#x})".format(
-                    self.name,
-                    self.old_loc if self.old_loc.value != 0 else Color.boldify("NULL"),
-                    action_index_s, get_offset_str(self.old_loc.value), self.nmemb, self.size,
-                )
-            return text2
-
-        def get_result_type():
-            if self.old_loc.value == 0:
-                result_type = Color.colorify("return new chunk", "bold yellow")
-            elif self.old_loc.value != new_loc.value:
-                result_type = Color.colorify("return another chunk", "bold red")
-            else:
-                result_type = Color.colorify("return same chunk", "bold green")
-            return result_type
-
-        def get_caller():
-            try:
-                caller = get_insn_prev().address
-                caller = ProcessMap.lookup_address(caller)
-                sym = Symbol.get_symbol_string(caller.value, nosymbol_string=" <NO_SYMBOL>")
-                return "{!s}{:s}".format(caller, sym)
-            except Exception:
-                return ""
-
-        # dump
-        line = "{:s} - {:s} = {:s} @ {:s} // {:s}".format(
-            Color.colorify("Heap-Analysis", "bold yellow"),
-            get_result(),
-            get_function_and_args(),
-            get_caller(),
-            get_result_type(),
-        )
-        gef_print(line)
-
-        if self.output_filename:
-            open(self.output_filename, "a").write(line + "\n")
-        return
 
     def check_double_free(self, to_free):
         from gef.commands.debugging.context import ContextExtraCommand
@@ -5374,6 +5460,143 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
         ))
         ContextExtraCommand.push_context_message("warn", "\n".join(msg))
         return True
+
+    def stop(self):
+        if gdb.selected_inferior() != self.traced_inferior:
+            return False
+
+        Cache.reset_gef_caches()
+
+        # fast return if nested break
+        if self.check_nested():
+            return False
+
+        # set bp to return address
+        _, old_loc = runtime.current_arch.get_ith_parameter(0)
+        old_loc = ProcessMap.lookup(old_loc)
+        if self.name == "realloc":
+            nmemb = 1
+            _, size = runtime.current_arch.get_ith_parameter(1)
+        elif self.name == "reallocarray":
+            _, nmemb = runtime.current_arch.get_ith_parameter(1)
+            _, size = runtime.current_arch.get_ith_parameter(2)
+
+        # check double free before realloc, since it may free the old chunk by free (e.g., uClibc-ng)
+        ret = self.check_double_free(old_loc)
+        if ret:
+            return True # break
+
+        TraceReallocRetBreakpoint(self.name, old_loc, nmemb, size, self.output_filename)
+        return False
+
+
+
+class TraceReallocRetBreakpoint(gdb.Breakpoint):
+    """Internal breakpoint to retrieve the return value of realloc() etc."""
+
+    def __init__(self, name, old_loc, nmemb, size, output_filename):
+        ret_addr = GlibcHeapTracerCommand.get_return_address()
+        super().__init__("*{:#x}".format(ret_addr), gdb.BP_BREAKPOINT, internal=True)
+        self.silent = True
+        self.name = name
+        self.old_loc = old_loc
+        self.nmemb = nmemb
+        self.size = size
+        self.tid = Pid.get_tid()
+        self.output_filename = output_filename
+        GlibcHeapTracerCommand.clear_disabled_breakpoints()
+        GlibcHeapTracerCommand.add_breakpoint(self)
+        return
+
+    def search_allocated_index(self, addr):
+        for idx, (_action_index, allocated, _size) in enumerate(self.state["allocated"]):
+            if allocated.value == addr.value:
+                return idx
+        return None
+
+    def search_freed_index(self, addr):
+        for idx, (_action_index, freed, _size) in enumerate(self.state["freed"]):
+            if freed.value == addr.value:
+                return idx
+        return None
+
+    def show_information(self, new_loc):
+
+        def get_offset_str(v):
+            if v == 0:
+                return ""
+            for arena in arenas:
+                if arena.heap_base is None:
+                    return ""
+                heap_base = arena.heap_base
+                size = to_unsigned_long(arena.system_mem)
+                if heap_base <= v < heap_base + size:
+                    return Color.colorify("${:+#x}".format(v - heap_base), "lilac")
+            return ""
+
+        def get_result():
+            text1 = "{!s}{:s}{:s}".format(
+                new_loc,
+                Color.colorify("#{:d}".format(self.state["action_index"]), "bold cyan"),
+                get_offset_str(new_loc.value),
+            )
+            padlen = 28 - len(Color.remove_color(text1))
+            text1 += " " * padlen
+            return text1
+
+        def get_function_and_args():
+            # get action index
+            idx = self.search_allocated_index(self.old_loc)
+            if idx is None:
+                action_index_s = ""
+            else:
+                action_index = self.state["allocated"][idx][0]
+                action_index_s = "{:s}".format(Color.colorify("#{:d}".format(action_index), "bold cyan"))
+
+            if self.old_loc.value != 0:
+                old_loc_text = self.old_loc
+            else:
+                old_loc_text = Color.boldify("NULL")
+            if self.name == "realloc":
+                text2 = "{:s}({!s}{:s}{:s}, {:#x})".format(
+                    self.name, old_loc_text, action_index_s, get_offset_str(self.old_loc.value), self.size,
+                )
+            elif self.name == "reallocarray":
+                text2 = "{:s}({!s}{:s}{:s}, {:#x}, {:#x})".format(
+                    self.name, old_loc_text, action_index_s, get_offset_str(self.old_loc.value), self.nmemb, self.size,
+                )
+            return text2
+
+        def get_result_type():
+            if self.old_loc.value == 0:
+                result_type = Color.colorify("return new chunk", "bold yellow")
+            elif self.old_loc.value != new_loc.value:
+                result_type = Color.colorify("return another chunk", "bold red")
+            else:
+                result_type = Color.colorify("return same chunk", "bold green")
+            return result_type
+
+        def get_caller():
+            try:
+                caller = GlibcHeapTracerCommand.get_call_address(runtime.current_arch.pc)
+                return Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
+            except Exception:
+                return ""
+
+        # dump
+        arenas = GlibcHeapTracerCommand.get_arenas()
+        line = "{:s} - {:s} = {:s} @ {:s} // {:s}".format(
+            Color.colorify("Heap-Analysis", "bold yellow"),
+            get_result(),
+            get_function_and_args(),
+            get_caller(),
+            get_result_type(),
+        )
+        gef_print(line)
+
+        if self.output_filename:
+            open(self.output_filename, "a").write(Color.remove_color(line) + "\n")
+        return
 
     def check_inconsistency(self, new_loc):
         from gef.commands.debugging.context import ContextExtraCommand
@@ -5396,30 +5619,32 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
             # pop from freed list if it was in it
             idx = self.search_freed_index(new_loc)
             if idx is not None:
-                GlibcHeapTracerCommand.heap_freed_list.pop(idx)
+                self.state["freed"].pop(idx)
         elif self.old_loc.value != new_loc.value:
-            # pop from allocated list if it was in it
+            # move from allocated list to freed list if it was in it, since realloc frees the old chunk
             idx = self.search_allocated_index(self.old_loc)
             if idx is not None:
-                GlibcHeapTracerCommand.heap_allocated_list.pop(idx)
+                item = self.state["allocated"].pop(idx)
+                item = (self.state["action_index"], item[1], item[2])
+                self.state["freed"].append(item)
             # pop from freed list if it was in it
             idx = self.search_freed_index(new_loc)
             if idx is not None:
-                GlibcHeapTracerCommand.heap_freed_list.pop(idx)
+                self.state["freed"].pop(idx)
         else:
             # pop from allocated list if it was in it
             idx = self.search_allocated_index(self.old_loc)
             if idx is not None:
-                GlibcHeapTracerCommand.heap_allocated_list.pop(idx)
+                self.state["allocated"].pop(idx)
 
         # add new item to alloc-ed list
-        item = (GlibcHeapTracerCommand.heap_action_index, new_loc, self.nmemb * self.size)
-        GlibcHeapTracerCommand.heap_allocated_list.append(item)
+        item = (self.state["action_index"], new_loc, self.nmemb * self.size)
+        self.state["allocated"].append(item)
         return
 
     def stop(self):
         # check if expected thread
-        if Pid.get_tid() != self.tid:
+        if gdb.selected_inferior() != self.traced_inferior or Pid.get_tid() != self.tid:
             return False
 
         # invalidate
@@ -5427,11 +5652,11 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
         Cache.reset_gef_caches()
 
         # count up action index
-        GlibcHeapTracerCommand.heap_action_index += 1
+        self.state["action_index"] += 1
 
         # get returned address
-        new_loc = AddressUtil.parse_address(runtime.current_arch.return_register)
-        new_loc = ProcessMap.lookup_address(new_loc)
+        new_loc = GlibcHeapTracerCommand.get_return_value()
+        new_loc = ProcessMap.lookup(new_loc)
 
         # show information
         self.show_information(new_loc)
@@ -5439,11 +5664,6 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
         # fast return if NULL
         if new_loc.value == 0:
             return False
-
-        # check double free
-        ret = self.check_double_free(self.old_loc)
-        if ret:
-            return True # break
 
         # check inconsistency
         ret = self.check_inconsistency(new_loc)
@@ -5456,6 +5676,7 @@ class TraceReallocRetBreakpoint(gdb.Breakpoint):
         return False
 
 
+
 class TraceFreeBreakpoint(gdb.Breakpoint):
     """Track calls to free() and attempts to detect inconsistencies."""
 
@@ -5465,19 +5686,31 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         self.name = name
         self.loc = loc
         self.output_filename = output_filename
+        GlibcHeapTracerCommand.add_breakpoint(self)
         return
+
+    def check_nested(self, to_free):
+        tid = Pid.get_tid()
+        for bp in gdb.breakpoints():
+            if isinstance(bp, TraceFreeRetBreakpoint) and bp.enabled:
+                if (
+                    bp.traced_inferior == self.traced_inferior
+                    and bp.tid == tid and bp.to_free == to_free.value
+                ):
+                    return True
+        return False
 
     def search_allocated_index(self, addr):
         if addr.value == 0:
             return None
 
-        for idx, (_action_index, allocated, _size) in enumerate(GlibcHeapTracerCommand.heap_allocated_list):
+        for idx, (_action_index, allocated, _size) in enumerate(self.state["allocated"]):
             if allocated.value == addr.value:
                 return idx
         return None
 
     def search_freed_index(self, addr):
-        for idx, (_action_index, freed, _size) in enumerate(GlibcHeapTracerCommand.heap_freed_list):
+        for idx, (_action_index, freed, _size) in enumerate(self.state["freed"]):
             if freed.value == addr.value:
                 return idx
         return None
@@ -5487,7 +5720,6 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         def get_offset_str(v):
             if v == 0:
                 return ""
-            arenas = GlibcHeap.get_all_arenas()
             for arena in arenas:
                 if arena.heap_base is None:
                     return ""
@@ -5506,26 +5738,24 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
             if idx is None:
                 action_index_s = ""
             else:
-                action_index = GlibcHeapTracerCommand.heap_allocated_list[idx][0]
+                action_index = self.state["allocated"][idx][0]
                 action_index_s = "{:s}".format(Color.colorify("#{:d}".format(action_index), "bold cyan"))
 
-            text2 = "free({!s}{:s}{:s})".format(
-                to_free if to_free.value != 0 else Color.boldify("NULL"),
-                action_index_s, get_offset_str(to_free.value),
-            )
+            value = to_free
+            if to_free.value == 0:
+                value = Color.boldify("NULL")
+            text2 = "free({!s}{:s}{:s})".format(value, action_index_s, get_offset_str(to_free.value))
             return text2
 
         def get_caller():
             try:
-                caller = gdb.selected_frame().older().pc()
-                caller = get_insn_prev(caller).address
-                caller = ProcessMap.lookup_address(caller)
-                sym = Symbol.get_symbol_string(caller.value, nosymbol_string=" <NO_SYMBOL>")
-                return "{!s}{:s}".format(caller, sym)
+                caller = GlibcHeapTracerCommand.get_call_address(GlibcHeapTracerCommand.get_return_address())
+                return Symbol.format(caller, missing="NO_SYMBOL", show_address=True)
             except Exception:
                 return ""
 
         # dump
+        arenas = GlibcHeapTracerCommand.get_arenas()
         line = "{:s} - {:s} = {:s} @ {:s}".format(
             Color.colorify("Heap-Analysis", "bold yellow"),
             get_result(),
@@ -5535,7 +5765,7 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         gef_print(line)
 
         if self.output_filename:
-            open(self.output_filename, "a").write(line + "\n")
+            open(self.output_filename, "a").write(Color.remove_color(line) + "\n")
         return
 
     def check_double_free(self, to_free):
@@ -5569,23 +5799,51 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         ContextExtraCommand.push_context_message("warn", "\n".join(msg))
         return True
 
+    def is_drained_tcache(self, to_free):
+        # tcache_thread_shutdown of glibc 2.26-2.42 frees the tcache after draining its entries
+        libc_version = get_libc_version(silent=True)
+        if libc_version is None or libc_version < (2, 26) or libc_version >= (2, 43):
+            return False
+        chunk = GlibcHeap.GlibcChunk(None, to_free.value)
+        try:
+            if chunk.size not in GlibcHeap.get_tcache_perthread_struct_sizes():
+                return False
+        except gdb.MemoryError:
+            return False
+        if libc_version < (2, 30):
+            sizeof_counts = GlibcHeap.GlibcArena.TCACHE_MAX_BINS()
+        else:
+            sizeof_counts = GlibcHeap.GlibcArena.TCACHE_MAX_BINS() * 2
+        # the entries are all NULL, while the counts are left
+        entries_size = runtime.current_arch.ptrsize * GlibcHeap.GlibcArena.TCACHE_MAX_BINS()
+        entries = read_memory(to_free.value + sizeof_counts, entries_size, safe=True)
+        if entries is None:
+            return False
+        return not any(entries)
+
     def update_list(self, to_free):
         # move from allocated list to freed list
         idx = self.search_allocated_index(to_free)
-        item = GlibcHeapTracerCommand.heap_allocated_list.pop(idx)
-        item = (GlibcHeapTracerCommand.heap_action_index, item[1], item[2])
-        GlibcHeapTracerCommand.heap_freed_list.append(item)
+        item = self.state["allocated"].pop(idx)
+        item = (self.state["action_index"], item[1], item[2])
+        self.state["freed"].append(item)
         return
 
     def stop(self):
-        Cache.reset_gef_caches()
+        if gdb.selected_inferior() != self.traced_inferior:
+            return False
 
-        # count up action index
-        GlibcHeapTracerCommand.heap_action_index += 1
+        Cache.reset_gef_caches()
 
         # get the address to free
         _, to_free = runtime.current_arch.get_ith_parameter(0)
-        to_free = ProcessMap.lookup_address(to_free)
+        to_free = ProcessMap.lookup(to_free)
+
+        if self.check_nested(to_free):
+            return False
+
+        # count up action index
+        self.state["action_index"] += 1
 
         # show information
         self.show_information(to_free)
@@ -5593,6 +5851,16 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         # fast return if free(NULL)
         if to_free.value == 0:
             return False
+
+        # glibc 2.26-2.42 frees the tcache (allocated by _int_malloc, not by malloc) and its entries (freed already)
+        # by tcache_thread_shutdown at the thread exit, so do not check what libc frees by itself
+        if self.search_allocated_index(to_free) is None:
+            libc = gdb.solib_name(self.loc.value)
+            if libc is not None and libc == gdb.solib_name(GlibcHeapTracerCommand.get_return_address()):
+                return False
+            # the callers in a static binary are not told from libc
+            if self.is_drained_tcache(to_free):
+                return False
 
         # check double free
         ret = self.check_double_free(to_free)
@@ -5607,16 +5875,13 @@ class TraceFreeBreakpoint(gdb.Breakpoint):
         # update list
         self.update_list(to_free)
 
+        # FinishBreakpoint cannot be set on a dummy frame (e.g., `call (void)free(p)` from gdb), nor without the caller
+        frame = gdb.newest_frame().older()
+        if frame is not None and frame.type() != gdb.DUMMY_FRAME:
+            TraceFreeRetBreakpoint(to_free)
+
         return False
 
-    def check_nested(self, to_free):
-        tid = Pid.get_tid()
-        for bp in gdb.breakpoints():
-            if isinstance(bp, TraceFreeRetBreakpoint) and bp.enabled:
-                if (bp.traced_inferior == self.traced_inferior
-                        and bp.tid == tid and bp.to_free == to_free.value):
-                    return True
-        return False
 
 
 @register_command
@@ -5633,11 +5898,10 @@ class GlibcHeapTracerCommand(GenericCommand):
     parser.add_argument("-r", "--reset", action="store_true", help="remove breakpoints etc.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Note that splits and consolidates (which are performed inside `malloc` and `free`) are not tracked.",
         "So this is not a strict trace.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     heap_states = {}
 
@@ -5674,6 +5938,46 @@ class GlibcHeapTracerCommand(GenericCommand):
             state["breakpoints"].remove(bp)
         return
 
+    @staticmethod
+    def get_arenas():
+        # other libcs (e.g., musl) and glibc of an unknown version have no arena, and get_arena shows errors for them
+        if get_libc_version(silent=True) is None:
+            return []
+        try:
+            GlibcHeap.search_for_main_arena()
+        except OSError:
+            return []
+        return GlibcHeap.get_all_arenas()
+
+    @staticmethod
+    def get_return_address():
+        frame = gdb.newest_frame().older()
+        # gdb may not unwind at the entry (e.g., __libc_malloc of MicroBlaze)
+        if frame is None:
+            return Kernel.get_return_address()
+        return frame.pc()
+
+    @staticmethod
+    def get_call_address(ret_addr):
+        insn = get_insn_prev(ret_addr)
+        # the arches with the delay slot (e.g., MIPS, SPARC and HPPA) return after it,
+        # except for a call without it (e.g., `balc` of MIPS R6)
+        if runtime.current_arch.has_delay_slot and not runtime.current_arch.is_call(insn):
+            prev_insn = get_insn_prev(insn.address)
+            if prev_insn is not None and runtime.current_arch.is_call(prev_insn):
+                insn = prev_insn
+        return insn.address
+
+    @staticmethod
+    def get_return_value():
+        # the windowed ABI of Xtensa returns in a(N+2) of the caller of callN (e.g., a10 for call8)
+        if is_xtensa():
+            insn = get_insn_prev()
+            if insn is not None and runtime.current_arch.is_call(insn):
+                regnum = int(re.sub(r"\D", "", insn.mnemonic)) + 2
+                return AddressUtil.parse_address("$a{:d}".format(regnum))
+        return AddressUtil.parse_address(runtime.current_arch.return_register)
+
     def dump_tracked_allocations(self):
         state = self.get_state()
         if state["allocated"]:
@@ -5691,47 +5995,74 @@ class GlibcHeapTracerCommand(GenericCommand):
             ok("No freed chunk tracked")
         return
 
-    def setup(self):
+    def set_breakpoints(self, verbose):
 
         def setup_breakpoints(bp_class, name):
-            try:
-                address = AddressUtil.parse_address(name)
-                address = ProcessMap.lookup(address)
-            except gdb.error:
-                warn("breakpoint setup failed: {:s}".format(name))
+            if verbose:
+                ok("Tracking {:s}()".format(name))
+            address = GlibcHeap.resolve_function(name)
+            if address is None:
+                if verbose:
+                    warn("breakpoint setup failed: {:s}".format(name))
                 return
+            # the callers in the same module enter after the TOC/GP setup (e.g., PPC64 ELFv2 and Alpha)
+            address = ProcessMap.lookup(Kernel.get_local_entry(address))
+            # aligned_alloc of glibc 2.37 and earlier is an alias of memalign, so trace them by 1 breakpoint
+            for bp in state["breakpoints"]:
+                if isinstance(bp, bp_class) and bp.loc.value == address.value:
+                    bp.name += "/" + name
+                    return
             bp_class(name, address, self.output_filename)
             return
 
+        # a new objfile may change the resolved functions (e.g., libc loaded after `starti`), so set them again
+        state = self.get_state()
+        for bp in state["breakpoints"][:]:
+            if not isinstance(bp, (TraceMallocBreakpoint, TraceReallocBreakpoint, TraceFreeBreakpoint)):
+                continue
+            if bp.is_valid():
+                bp.delete()
+            state["breakpoints"].remove(bp)
+
+        setup_breakpoints(TraceMallocBreakpoint, "malloc")
+
+        setup_breakpoints(TraceFreeBreakpoint, "free")
+
+        setup_breakpoints(TraceReallocBreakpoint, "realloc")
+        setup_breakpoints(TraceReallocBreakpoint, "reallocarray")
+
+        setup_breakpoints(TraceMallocBreakpoint, "calloc")
+
+        setup_breakpoints(TraceMallocBreakpoint, "aligned_alloc")
+        setup_breakpoints(TraceMallocBreakpoint, "memalign")
+        setup_breakpoints(TraceMallocBreakpoint, "posix_memalign")
+        setup_breakpoints(TraceMallocBreakpoint, "valloc")
+        setup_breakpoints(TraceMallocBreakpoint, "pvalloc")
+
+        return
+
+    def setup(self):
         self.clean(None)
         if not GlibcHeapTracerCommand.heap_states:
             EventHooking.gef_on_exit_hook(self.clean)
+            gdb.events.new_objfile.connect(self.on_new_objfile)
         inferior = gdb.selected_inferior()
         GlibcHeapTracerCommand.heap_states[inferior] = self.get_state(inferior)
+        self.set_breakpoints(verbose=True)
+        return
 
-        ok("Tracking malloc()")
-        setup_breakpoints(TraceMallocBreakpoint, "malloc")
-
-        ok("Tracking free()")
-        setup_breakpoints(TraceFreeBreakpoint, "free")
-
-        ok("Tracking realloc()")
-        setup_breakpoints(TraceReallocBreakpoint, "realloc")
-        ok("Tracking reallocarray()")
-        setup_breakpoints(TraceReallocBreakpoint, "reallocarray")
-
-        ok("Tracking calloc()")
-        setup_breakpoints(TraceMallocBreakpoint, "calloc")
-
-        ok("Tracking aligned_alloc()")
-        setup_breakpoints(TraceMallocBreakpoint, "aligned_alloc")
-        ok("Tracking memalign()")
-        setup_breakpoints(TraceMallocBreakpoint, "memalign")
-        ok("Tracking posix_memalign()")
-        setup_breakpoints(TraceMallocBreakpoint, "posix_memalign")
-        ok("Tracking valloc()")
-        setup_breakpoints(TraceMallocBreakpoint, "valloc")
-
+    def on_new_objfile(self, event):
+        if gdb.selected_inferior() not in GlibcHeapTracerCommand.heap_states:
+            return
+        # exec replaces the program, so the breakpoints and the tracked chunks are stale.
+        # gdb loads the new program of exec before it reports the stop, so the thread is still running.
+        objfile = event.new_objfile
+        if objfile.filename == objfile.progspace.filename:
+            thread = gdb.selected_thread()
+            if thread is not None and thread.is_running():
+                self.clean(None)
+                return
+        self.set_breakpoints(verbose=False)
         return
 
     def clean(self, event):
@@ -5747,11 +6078,13 @@ class GlibcHeapTracerCommand(GenericCommand):
 
         if not GlibcHeapTracerCommand.heap_states:
             EventHooking.gef_on_exit_unhook(self.clean)
+            gdb.events.new_objfile.disconnect(self.on_new_objfile)
         return
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.dump_current_list:
             self.dump_tracked_allocations()
@@ -5769,7 +6102,10 @@ class GlibcHeapTracerCommand(GenericCommand):
             self.output_filename = ""
 
         self.setup()
+        if self.output_filename:
+            info("Heap trace log: {:s}".format(os.path.abspath(self.output_filename)))
         return
+
 
 
 class TraceFreeRetBreakpoint(gdb.FinishBreakpoint):
