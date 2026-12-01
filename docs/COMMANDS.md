@@ -8018,14 +8018,17 @@ command:
 
 ## pagewalk arm
 
-Dump page tables for ARM32 Cortex-A. PL2 pagewalk is unsupported.
+Dump page tables for ARM32 Cortex-A PL1 or PL2.
 
 - Alias: `pagewalk arm32`
 
 ### Syntax
 
 ```text
-usage: pagewalk arm [-h] [-S | -s] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-D] [-c] [-n] [-q]
+usage: pagewalk arm [-h] [-S | -s] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [--ttbr0 USER_SPECIFIED_TTBR0] [--ttbcr USER_SPECIFIED_TTBCR] [-D] [-c] [-n] [-q] [TARGET_PL]
+
+positional arguments:
+  TARGET_PL             target privilege level (default: current PL)
 
 options:
   -h, --help            show this help message and exit
@@ -8041,6 +8044,10 @@ options:
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --optee               show the secure world memory maps if used OP-TEE.
+  --ttbr0 USER_SPECIFIED_TTBR0
+                        use specified value as TTBR0.
+  --ttbcr USER_SPECIFIED_TTBCR
+                        use specified value as TTBCR.
   -D, --disable-color   disable RWX colored output
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.

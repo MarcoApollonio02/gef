@@ -9882,9 +9882,8 @@ class PageTableArm32(PageTable):
     mapping_cache_fields = ("ttbr0_mappings", "ttbr1_mappings", "httbr_mappings")
 
     def get_system_register(self, name):
-        user_specified_ttbcr = getattr(self.args, "user_specified_ttbcr", None)
-        if name == "TTBCR" and user_specified_ttbcr is not None:
-            return user_specified_ttbcr
+        if name == "TTBCR" and self.args.user_specified_ttbcr is not None:
+            return self.args.user_specified_ttbcr
         aliases = {"SCTLR": "SCTLR_EL1", "TTBCR": "TCR_EL1", "ID_MMFR0": "ID_MMFR0_EL1"}
         value = get_register("${}{}".format(name, self.suffix))
         if value is None and name in aliases:

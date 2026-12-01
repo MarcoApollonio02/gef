@@ -582,13 +582,15 @@ class PagewalkX64Command(PagewalkCommand):
 
 @register_command
 class PagewalkArmCommand(PagewalkCommand):
-    """Dump page tables for ARM32 Cortex-A. PL2 pagewalk is unsupported."""
+    """Dump page tables for ARM32 Cortex-A PL1 or PL2."""
 
     _cmdline_ = "pagewalk arm"
     _category_ = "06-a. Qemu-system/KGDB Cooperation - Memory Map"
     _aliases_ = ["pagewalk arm32"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("target_pl", metavar="TARGET_PL", nargs="?", type=int, choices=(1, 2),
+                        help="target privilege level (default: current PL)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-S", dest="force_prefix_s", action="store_const", const=True,
                        help="use TTBRn_ELm_S to parse start.")
@@ -607,6 +609,10 @@ class PagewalkArmCommand(PagewalkCommand):
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--optee", action="store_true", help="show the secure world memory maps if used OP-TEE.")
+    parser.add_argument("--ttbr0", dest="user_specified_ttbr0", type=AddressUtil.parse_address,
+                        help="use specified value as TTBR0.")
+    parser.add_argument("--ttbcr", dest="user_specified_ttbcr", type=AddressUtil.parse_address,
+                        help="use specified value as TTBCR.")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -619,7 +625,13 @@ class PagewalkArmCommand(PagewalkCommand):
     @only_if_specific_arch(arch=("ARM32",))
     def do_invoke(self, args):
         self.page_table = PageTableArm32()
+        if args.target_pl == 2 and args.force_prefix_s is not None:
+            err("Unsupported -S and -s options for PL2")
+            return
         if args.optee and is_qemu_system():
+            if args.target_pl == 2:
+                err("Unsupported --optee option for PL2")
+                return
             self.page_table.arm32_optee_exact_pagewalk(args)
             return
 

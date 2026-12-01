@@ -2,6 +2,7 @@
 """Focused parity checks for the base, x86, and ARM page-table walkers."""
 
 import os
+import inspect
 import sys
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
 from gef.core import pagewalk  # noqa: E402
+from gef.commands.kernel import pagewalk as pagewalk_command  # noqa: E402
 
 Gef.main()
 
@@ -100,6 +102,7 @@ def test_arm_walkers_accept_new_privilege_and_vhe_modes():
     try:
         arm32 = bare(pagewalk.PageTableArm32)
         arm32.suffix = ""
+        arm32.args.user_specified_ttbcr = None
         pagewalk.get_register = lambda name, **kwargs: 0x1234 if name == "$TTBCR" else None
         assert arm32.get_system_register("TTBCR") == 0x1234
 
@@ -108,6 +111,56 @@ def test_arm_walkers_accept_new_privilege_and_vhe_modes():
         assert pagewalk.PageTableArm64.is_vhe_host() is True
     finally:
         pagewalk.get_register = saved_register
+
+
+def test_arm32_public_parser_and_pl2_validation():
+    parser = pagewalk_command.PagewalkArmCommand.parser
+    ordinary = parser.parse_args([])
+    assert ordinary.target_pl is None
+    assert ordinary.user_specified_ttbr0 is None
+    assert ordinary.user_specified_ttbcr is None
+
+    user_walk = parser.parse_args(["1", "--ttbr0", "0x4000", "--ttbcr", "0x80000000"])
+    assert (user_walk.target_pl, user_walk.user_specified_ttbr0, user_walk.user_specified_ttbcr) == (
+        1, 0x4000, 0x80000000,
+    )
+
+    errors = []
+    walks = []
+    saved_err = pagewalk_command.err
+    saved_table = pagewalk_command.PageTableArm32
+    saved_qemu = pagewalk_command.is_qemu_system
+    try:
+        class FakeTable:
+            def __init__(self):
+                self.out = []
+
+            def arm32_optee_exact_pagewalk(self, args):
+                walks.append(("optee", args.target_pl))
+
+            def pagewalk(self, args):
+                walks.append(("walk", args.target_pl))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        pagewalk_command.err = errors.append
+        pagewalk_command.PageTableArm32 = FakeTable
+        pagewalk_command.is_qemu_system = lambda: True
+        invoke = inspect.unwrap(pagewalk_command.PagewalkArmCommand.do_invoke)
+        command = pagewalk_command.PagewalkArmCommand.__new__(pagewalk_command.PagewalkArmCommand)
+
+        invoke(command, parser.parse_args(["2", "-S"]))
+        invoke(command, parser.parse_args(["2", "--optee"]))
+        assert errors == ["Unsupported -S and -s options for PL2", "Unsupported --optee option for PL2"]
+        assert walks == []
+    finally:
+        pagewalk_command.err = saved_err
+        pagewalk_command.PageTableArm32 = saved_table
+        pagewalk_command.is_qemu_system = saved_qemu
 
 
 for _name, _fn in sorted(globals().items()):
