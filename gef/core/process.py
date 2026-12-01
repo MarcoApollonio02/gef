@@ -67,16 +67,20 @@ def is_core_file():
 # However, it cannot detect that traffic is being redirected to another host.
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_normal_run():
     """GDB mode determination function for normal running."""
+    if not is_alive():
+        return None
     ret = gdb.execute("info files", to_string=True)
     return "Using the running image of child" in ret
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_attach():
     """GDB mode determination function for attaching."""
+    if not is_alive():
+        return None
     try:
         return gdb.selected_inferior().was_attached
     except AttributeError:
@@ -84,9 +88,11 @@ def is_attach():
         return "Using the running image of attached" in ret
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_container_attach():
     """GDB mode determination function for attaching another namespace."""
+    if not is_alive():
+        return None
     filename = gdb.current_progspace().filename
     if filename and filename.startswith("target:"):
         return True
@@ -101,9 +107,11 @@ def is_container_attach():
     return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_pin():
     """GDB mode determination function for pin and SDE."""
+    if not is_alive():
+        return None
     if not is_remote_debug():
         return False
     try:
@@ -114,9 +122,11 @@ def is_pin():
     return "intel.name=" in response
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_qemu():
     """GDB mode determination function for qemu-user or qemu-system."""
+    if not is_alive():
+        return None
     if not is_remote_debug():
         return False
     try:
@@ -127,9 +137,11 @@ def is_qemu():
     return "ENABLE=" in response
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_qemu_user():
     """GDB mode determination function for qemu-user gdb stub."""
+    if not is_alive():
+        return None
     if is_qemu() is False:
         return False
     try:
@@ -140,9 +152,11 @@ def is_qemu_user():
     return "Text=" in response
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_qemu_system():
     """GDB mode determination function for qemu-system gdb stub."""
+    if not is_alive():
+        return None
     if is_qemu() is False:
         return False
     try:
@@ -153,17 +167,13 @@ def is_qemu_system():
     return 'received: ""' in response
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_over_serial():
     """GDB mode determination function for serial device."""
-    if not is_remote_debug():
-        return False
-    try:
-        dev = gdb.selected_inferior().connection.details
-        return dev.startswith(("/dev/ttyS", "/dev/ttyAMA", "/dev/ttyUSB"))
-    except AttributeError:
-        # before gdb 11.x: AttributeError: 'gdb.Inferior' object has no attribute 'connection'
-        return False
+    if not is_alive():
+        return None
+    from gef.core.utils import GefUtil
+    return bool(GefUtil.get_serial_device())
 
 
 @Cache.cache_this_session(cache_None=False, per_inferior=True)
@@ -183,9 +193,11 @@ def kgdb_has_system_registers():
     return Config.get_gef_setting("gef.kgdb_system_registers") is True
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_kdb():
     """GDB mode determination function for KDB (over KGDB)."""
+    if not is_alive():
+        return None
     if not is_kgdb():
         return False
     try:
@@ -196,9 +208,11 @@ def is_kdb():
     return bool(r)
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_vmware():
     """GDB mode determination function for VMware gdb stub."""
+    if not is_alive():
+        return None
     if not is_remote_debug():
         return False
     # The `monitor help` command takes a very long time in kgdb mode.
@@ -227,15 +241,23 @@ def is_qiling():
     return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_rr():
     """GDB mode determination function for rr."""
+    if not is_alive():
+        return None
+    if is_core_file():
+        return False
     return Pid.get_pid_from_tcp_session(filepath="rr") is not None
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_wine():
     """GDB mode determination function for winedbg."""
+    if not is_alive():
+        return None
+    if is_core_file():
+        return False
     return Pid.get_pid_from_tcp_session(filepath="wineserver") is not None
 
 
@@ -334,9 +356,11 @@ def is_in_secure():
     return (scr & 0b1) == 0
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_kvm_enabled():
     """GDB mode determination function for KVM."""
+    if not is_alive():
+        return None
     try:
         res = gdb.execute("monitor info kvm", to_string=True)
         return "enabled" in res
@@ -344,9 +368,11 @@ def is_kvm_enabled():
         return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_smp_enabled():
     """GDB mode determination function for smp."""
+    if not is_alive():
+        return None
     try:
         res = gdb.execute("monitor info cpus", to_string=True)
         return len(res.splitlines()) >= 2
