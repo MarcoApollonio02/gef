@@ -567,8 +567,10 @@ options:
 ```text
 Only when qemu-user or pin, the `c` command is redirected to `continue-for-qemu-user`.
 This setting is done only once, when hook_stop_handler is called for the first time.
-Nested `c` command causes a problem, so in that case gef executes the original continue command instead.
-Internally, SIGINT is monitored in a forked child process.
+An independent process monitors SIGINT and sends at most one SIGTRAP.
+Pin and SDE are given time to handle Ctrl+C before the monitor sends SIGTRAP.
+For qemu-user in a terminal, GEF enables GDB's disconnect confirmation during continue.
+GEF uses native continue when it cannot identify the local target or a monitor is already active.
 ```
 
 ## down
@@ -620,7 +622,7 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 
 ## nexti-for-qemu-user
 
-`ni` wrapper for specific architectures; COUNT is unsupported.
+Step over machine instructions with delay-slot handling for OpenRISC 1000 and CRIS under qemu-user.
 
 
 ### Syntax
@@ -629,7 +631,7 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 usage: nexti-for-qemu-user [-h] [COUNT]
 
 positional arguments:
-  COUNT       Unsupported. Run this command without COUNT to step once.
+  COUNT       Instruction count. Omit in qemu-user on OpenRISC 1000 or CRIS.
 
 options:
   -h, --help  show this help message and exit
@@ -638,18 +640,14 @@ options:
 ### Notes
 
 ```text
-Only when qemu-user with specific architecture, the `ni` command is redirected to `nexti-for-qemu-user`.
-This setting is done only once, when `hook_stop_handler` is called for the first time.
-COUNT arguments are not supported.
-
-Target architecture:
-  OpenRISC 1000: branch operations don't work well, so GEF uses breakpoints to simulate.
-  CRIS: si/ni commands don't work well. so GEF uses breakpoints to simulate.
+GEF redirects `ni` at the first stop if the target is OpenRISC 1000 or CRIS under qemu-user.
+On these targets, GEF uses breakpoints to handle delay slots. Run without COUNT.
+On other targets, COUNT is passed to GDB's `nexti` command.
 ```
 
 ## stepi-for-kgdb
 
-`si` wrapper for AArch64 KGDB that avoids stepping into pending IRQ handlers.
+`si` wrapper for ARM32/AArch64 KGDB that avoids stepping into pending IRQ handlers.
 
 
 ### Syntax
@@ -664,14 +662,16 @@ options:
 ### Notes
 
 ```text
-Only for AArch64 + kgdb.
+Only for ARM32/AArch64 + kgdb.
 Temporarily masks IRQ before `stepi`, then restores the original state
-unless the stepped instruction intentionally modified DAIF.I or entered an exception.
+unless the stepped instruction intentionally modified DAIF.I/CPSR.I or entered an exception.
+On ARM32, gdb steps by temporary breakpoints, which a pending IRQ handler may hit first.
+On ARM32, Thumb code is stepped without the mask.
 ```
 
 ## stepi-for-qemu-user
 
-`si` wrapper for specific architectures; COUNT is unsupported.
+Step into machine instructions with delay-slot handling for OpenRISC 1000 and CRIS under qemu-user.
 
 
 ### Syntax
@@ -680,7 +680,7 @@ unless the stepped instruction intentionally modified DAIF.I or entered an excep
 usage: stepi-for-qemu-user [-h] [COUNT]
 
 positional arguments:
-  COUNT       Unsupported. Run this command without COUNT to step once.
+  COUNT       Instruction count. Omit in qemu-user on OpenRISC 1000 or CRIS.
 
 options:
   -h, --help  show this help message and exit
@@ -689,13 +689,9 @@ options:
 ### Notes
 
 ```text
-Only when qemu-user with specific architecture, the `si` command is redirected to `stepi-for-qemu-user`.
-This setting is done only once, when `hook_stop_handler` is called for the first time.
-COUNT arguments are not supported.
-
-Target architecture:
-  OpenRISC 1000: branch operations don't work well, so GEF uses breakpoints to simulate.
-  CRIS: si/ni commands don't work well. so GEF uses breakpoints to simulate.
+GEF redirects `si` at the first stop if the target is OpenRISC 1000 or CRIS under qemu-user.
+On these targets, GEF uses breakpoints to handle delay slots. Run without COUNT.
+On other targets, COUNT is passed to GDB's `stepi` command.
 ```
 
 ## time
@@ -714,6 +710,41 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+```
+
+## timeout
+
+Abort the GDB command if it does not finish within the specified seconds.
+
+
+### Syntax
+
+```text
+usage: timeout [-h] SECONDS GDB_CMD [ARG ...]
+
+positional arguments:
+  SECONDS     the seconds to wait before aborting.
+  GDB_CMD     gdb command.
+  ARG         arguments of gdb command.
+
+options:
+  -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+timeout 3 continue           # interrupt the inferior after 3 seconds
+timeout 0.5 exec-until call  # abort the command after 0.5 seconds
+```
+
+### Notes
+
+```text
+If the command finishes earlier, nothing happens.
+While the inferior is running, it is stopped by `interrupt`; otherwise, KeyboardInterrupt is raised.
+Only when qemu-user or pin, SIGTRAP is sent instead of `interrupt`, as with `continue-for-qemu-user`.
+A command that resumes the inferior again (e.g., user-defined `c; c`) is interrupted at each resume.
 ```
 
 ## up
@@ -1368,12 +1399,14 @@ command:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## comment add
 
-Add a comment to specific address.
+Add a comment to a specific address.
 
 
 ### Syntax
@@ -1383,7 +1416,7 @@ usage: comment add [-h] LOCATION COMMENT
 
 positional arguments:
   LOCATION    the address for comment.
-  COMMENT     the comment to print when hit.
+  COMMENT     the comment to display next to the instruction in the code pane.
 
 options:
   -h, --help  show this help message and exit
@@ -1392,7 +1425,9 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## comment clear
@@ -1412,7 +1447,9 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## comment list
@@ -1432,7 +1469,9 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## comment remove
@@ -1456,12 +1495,14 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## extra
 
-The base command to add, remove, list or clear user specified command to `context extra`.
+The base command to add, remove, list or clear user-specified commands of `context extra`.
 
 
 ### Syntax
@@ -1478,16 +1519,17 @@ command:
 
 ## extra add
 
-Add user specified command to execute when each step.
+Add a user-specified command to execute each time the context is displayed.
 
 
 ### Syntax
 
 ```text
-usage: extra add [-h] CMD [CMD ...]
+usage: extra add [-h] GDB_CMD [ARG ...]
 
 positional arguments:
-  CMD         the command to execute when each step.
+  GDB_CMD     gdb command.
+  ARG         arguments of gdb command.
 
 options:
   -h, --help  show this help message and exit
@@ -1495,7 +1537,7 @@ options:
 
 ## extra clear
 
-Clear all user specified commands to execute when each step.
+Clear all user-specified commands to execute each time the context is displayed.
 
 
 ### Syntax
@@ -1509,7 +1551,7 @@ options:
 
 ## extra list
 
-List user specified command to execute when each step.
+List user-specified commands to execute each time the context is displayed.
 
 
 ### Syntax
@@ -1523,7 +1565,7 @@ options:
 
 ## extra remove
 
-Remove user specified command to execute when each step.
+Remove a user-specified command to execute each time the context is displayed.
 
 
 ### Syntax
@@ -1532,7 +1574,7 @@ Remove user specified command to execute when each step.
 usage: extra remove [-h] INDEX
 
 positional arguments:
-  INDEX       the index of command to remove from automatically execution each step.
+  INDEX       the index of the command to remove from the automatic execution.
 
 options:
   -h, --help  show this help message and exit
@@ -1566,8 +1608,8 @@ Add a match to the highlight table.
 usage: highlight add [-h] MATCH COLOR [COLOR ...]
 
 positional arguments:
-  MATCH       the keyword phrase to highlight.
-  COLOR       the color used to highlight.
+  MATCH       text or regex pattern to highlight.
+  COLOR       colors or styles to apply.
 
 options:
   -h, --help  show this help message and exit
@@ -1582,7 +1624,8 @@ highlight add "call   rcx" bold yellow
 ### Notes
 
 ```text
-use config `gef config highlight.regex true` if need regex.
+Use `gef config highlight.regex true` to enable regex matching.
+Enclose regex patterns in double quotes and double each backslash (e.g., "\\d+").
 ```
 
 ## highlight clear
@@ -1615,7 +1658,7 @@ options:
 
 ## highlight remove
 
-Remove a match in the highlight table.
+Remove a match from the highlight table.
 
 
 ### Syntax
@@ -1624,7 +1667,7 @@ Remove a match in the highlight table.
 usage: highlight remove [-h] MATCH
 
 positional arguments:
-  MATCH       the keyword phrase to remove from highlight.
+  MATCH       the match to remove from the highlight table.
 
 options:
   -h, --help  show this help message and exit
@@ -1655,7 +1698,7 @@ command:
 
 ## memory list
 
-List all watchpoints to display in context layout.
+List all memory watches shown in context.
 
 
 ### Syntax
@@ -1669,7 +1712,7 @@ options:
 
 ## memory reset
 
-Remove all watchpoints.
+Remove all memory watches.
 
 
 ### Syntax
@@ -1692,7 +1735,7 @@ Remove address ranges from the memory view.
 usage: memory unwatch [-h] ADDRESS
 
 positional arguments:
-  ADDRESS     the memory address to deregister for display in `context memory`.
+  ADDRESS     the memory address to deregister for display in `context mem_watch`.
 
 options:
   -h, --help  show this help message and exit
@@ -1716,7 +1759,7 @@ Add address ranges to the memory view.
 usage: memory watch [-h] ADDRESS [COUNT] [{byte,word,dword,qword,pointers}]
 
 positional arguments:
-  ADDRESS               the memory address to register for display in `context memory`.
+  ADDRESS               the memory address to register for display in `context mem_watch`.
   COUNT                 the number of pointers, or bytes for byte/word/dword/qword. (default: 16)
   {byte,word,dword,qword,pointers}
                         the size of unit. (default: pointers)
@@ -2255,20 +2298,21 @@ options:
 
 ## format-string-helper
 
-The helper to search for exploitable format strings.
+Continue until a writable format string or another stop, then remove helper breakpoints.
 
 - Alias: `fmtstr-helper`
 
 ### Syntax
 
 ```text
-usage: format-string-helper [-h] [-r] [-v]
+usage: format-string-helper [-h] [-r] [-v] [--setup-only]
 
 options:
   -h, --help            show this help message and exit
   -r, --remove-breakpoint
                         remove the format-string-helper related breakpoints.
   -v, --verbose         display target functions of breakpoint.
+  --setup-only          set current breakpoints without continuing or automatic cleanup.
 ```
 
 ## onegadget
@@ -2279,12 +2323,14 @@ Invoke `one_gadget`.
 ### Syntax
 
 ```text
-usage: onegadget [-h] [-s]
+usage: onegadget [-h] [-s] [-o FORMAT]
 
 options:
   -h, --help            show this help message and exit
   -s, --apply-smart-filter
                         filter valid gadgets for the current register and memory values (x64 only).
+  -o, --output-format FORMAT
+                        pass the output format to one_gadget (e.g. raw).
 ```
 
 ## ropper
@@ -2298,7 +2344,7 @@ Invoke ropper to search rop gadgets.
 usage: ropper [-h] [ROPPER_OPTIONS ...]
 
 positional arguments:
-  ROPPER_OPTIONS  An array of arguments to pass as is to the ropper command. (default: None)
+  ROPPER_OPTIONS  An array of arguments to pass as is to the ropper command. (default: --file <debuggee>)
 
 options:
   -h, --help      show this help message and exit
@@ -2321,7 +2367,7 @@ Invoke rp++ (v2) command to search rop gadgets (x64/x86 only).
 ### Syntax
 
 ```text
-usage: rp [-h] (--bin | --libc | --file FILE | --kernel) [-f FILTER] [-r ROP_N] [-a] [-n] [--no-print]
+usage: rp [-h] (--bin | --libc | --file FILE | --kernel) [-f FILTER] [-r ROP_N] [-a] [--rescan] [-n] [--no-print]
 
 options:
   -h, --help            show this help message and exit
@@ -2332,6 +2378,7 @@ options:
   -f, --filter FILTER   REGEXP filter.
   -r, --rop ROP_N       the max length of rop gadget. (default: 3)
   -a, --allow-branches  enable --allow-branches.
+  --rescan              do not use cache.
   -n, --no-pager        do not use the pager.
   --no-print            run rp, create a temporary file, but don't display it.
 ```
@@ -2354,20 +2401,26 @@ Invoke `ceccomp` or `seccomp-tools`.
 ### Syntax
 
 ```text
-usage: seccomp [-h] [-c | -s]
+usage: seccomp [-h] [-c | -s] ...
+
+positional arguments:
+  argv                  arguments for a new target process (after --).
 
 options:
   -h, --help            show this help message and exit
-  -c, --force-ceccomp   force use ceccomp.
+  -c, --force-ceccomp   force using ceccomp.
   -s, --force-seccomp-tools
-                        force use seccomp-tools.
+                        force using seccomp-tools.
 ```
 
 ### Notes
 
 ```text
-Default: Search `ceccomp` -> `seccomp-tools`, and use found one.
+Default: Search `ceccomp` -> `seccomp-tools`, and use the one found.
 With `-c` or `-s`: Forces GEF to use the specified one.
+The tool starts a new process with `show args`; use `-- ARGS` to replace them, or `--` for no arguments.
+The process also uses `show environment` and `show cwd`, as `run` does.
+`ceccomp probe` emulates the syscalls with the first filter only.
 ```
 
 # 02-a. Process Information - General
