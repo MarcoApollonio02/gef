@@ -19,7 +19,6 @@ from gef.commands.base import (
     register_command,
     require_arch_set,
     switch_to_intel_syntax,
-    switch_to_intel_syntax,
 )
 from gef.core import runtime
 from gef.core.address import AddressUtil
@@ -2988,7 +2987,7 @@ class DereferenceCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
-                        help="the memory address to dump. (default: runtime.current_arch.sp)")
+                        help="the memory address to dump. (default: current_arch.sp)")
     parser.add_argument("nb_lines", metavar="NB_LINES", nargs="?", type=AddressUtil.parse_address,
                         help="the count of lines.")
     parser.add_argument("-a", "--is-addr", action="store_true",

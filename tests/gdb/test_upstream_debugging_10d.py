@@ -70,6 +70,7 @@ def test_unknown_branch_and_late_bound_architecture():
             "context_code.show_opcodes_size_x64_x86": 0,
             "theme.context_code_past": "",
             "theme.context_code_future": "",
+            "theme.context_title_line": "",
             "context_code.use_capstone": False,
             "context_code.peek_conditional_branch": True,
         }

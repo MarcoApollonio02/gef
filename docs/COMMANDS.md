@@ -281,7 +281,7 @@ Dereference recursively from an address and display information.
 usage: dereference [-h] [-a] [-A] [-P PERM] [-z] [-Z] [-m MASK [VALUE ...]] [-M MASK [VALUE ...]] [-t IDX TAG] [-T TAG_OFFSET] [-v] [-r] [-f] [-u] [-i INTERVAL] [-d DEPTH] [-D DEPTH_NB_LINES] [-p] [-l] [-s] [-S] [-q] [-Q] [-n] [LOCATION] [NB_LINES]
 
 positional arguments:
-  LOCATION              the memory address to dump. (default: runtime.current_arch.sp)
+  LOCATION              the memory address to dump. (default: current_arch.sp)
   NB_LINES              the count of lines.
 
 options:
@@ -6714,8 +6714,8 @@ options:
 ### Notes
 
 ```text
-In-use chunks are displayed alternately in dark gray and light gray.
-Freed chunks are displayed alternately in muted red and muted yellow.
+[4mIn-use chunks[0m are displayed alternately in [38;2;125;125;125mdark gray[0m and [38;2;212;217;223mlight gray[0m.
+[4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
 In both cases, the color is determined by whether the chunk's position from the beginning
 is odd-numbered or even-numbered.
 
