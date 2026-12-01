@@ -35,13 +35,16 @@ from gef.core.memory import is_valid_addr, read_cstring_from_memory, read_int_fr
 from gef.core.registers import get_register
 
 
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_remote_debug():
     """GDB mode determination function for remote debugging."""
+    if not is_alive():
+        return None
     try:
         connection = gdb.selected_inferior().connection
         if connection is None:
             return False
-        return connection and connection.type == "remote"
+        return connection and connection.type in ("remote", "extended-remote")
     except AttributeError:
         # before gdb 11.x: AttributeError: 'gdb.Inferior' object has no attribute 'connection'
         res = gdb.execute("maintenance print target-stack", to_string=True)
@@ -227,15 +230,19 @@ def is_vmware():
         return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_qiling():
     """GDB mode determination function for qiling framework gdb stub."""
+    if not is_alive():
+        return None
     if not is_remote_debug():
+        return False
+    if is_qemu():
         return False
     pid = Pid.get_pid(remote=True)
     if pid is None or pid < 42000:
         return False
-    for m in ProcessMap.get_process_maps():
+    for m in ProcessMap.get_process_maps_linux(pid, remote=True, with_thread_info=False):
         if m.path == "[hook_mem]":
             return True
     return False
@@ -329,29 +336,38 @@ def is_in_kernel():
     return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_support_secure_world():
+    if not is_alive():
+        return None
     if not is_arm32() and not is_arm64():
         return False
     if not is_qemu_system():
         return False
-    ret = gdb.execute("monitor info mtree -f", to_string=True)
-    return ".secure-ram" in ret
+    from gef.core.qemu import QemuMonitor
+    return any(".secure-ram" in name for _, _, _, name in QemuMonitor.get_mtree_regions())
 
 
-@Cache.cache_until_next
 def is_in_secure():
-    """GDB mode determination function for secure world."""
+    """GDB mode determination function for secure world.
+    Read the current CPU registers even while commands step with the stop hook disabled."""
     if not is_support_secure_world():
         return False
+    cpsr = get_register(runtime.current_arch.flag_register)
     if is_arm32():
+        if cpsr is not None and (cpsr & 0b11111) == 0b10110:
+            return True
+        if cpsr is not None and (cpsr & 0b11111) == 0b11010:
+            return False
         scr = get_register("$SCR")
     elif is_arm64():
+        if cpsr is not None and (cpsr & 0b11100) == 0b01100:
+            return True
         scr = get_register("$SCR_EL3")
     # In environments without a secure world:
     # Older qemu versions did not have the SCR register. (return None)
     # Newer qemu versions always return 0.
-    if not scr:
+    if scr is None:
         return False
     return (scr & 0b1) == 0
 
@@ -663,12 +679,13 @@ ARCH_CHECKERS = {
 }
 
 
-@Cache.cache_until_next
+@Cache.cache_until_next(per_inferior=True)
 def get_arch():
     """Return the binary's architecture."""
     if is_alive():
         try:
-            arch = gdb.selected_frame().architecture()
+            from gef.core.utils import GefUtil
+            arch = GefUtil.get_architecture()
             name = arch.name()
             # check i386 or i8086
             if name != "i386":
@@ -760,7 +777,17 @@ def set_arch(arch_str=None):
     Return the selected arch, or raise an OSError."""
     from gef.arch.mips import MIPS64
 
+    set_current_arch(None)
     runtime.current_arch_context = get_arch_context()
+    Cache.reset_gef_caches(all=True)
+
+    def find_arch(key):
+        if isinstance(key, str):
+            return ArchRegistry.find(key)
+        for cls in ArchRegistry.all():
+            if key in cls.load_condition:
+                return cls
+        return None
 
     # Determined from the specified arch string
     if arch_str:
@@ -771,48 +798,36 @@ def set_arch(arch_str=None):
         # bare-metal `target remote`) there is no ELF to ask, and asking would
         # only report a path error that cannot be acted on.
         elf = Elf.get_elf() if Path.get_filepath() else None
-        if elf is None or not elf.is_valid():
-            # No ELF is loaded (e.g. a bare-metal qemu-system target such as OVMF):
-            # fall back to the architecture GDB reports for the target. Raising here
-            # would abort the stop handler before `context` runs and leave GEF without
-            # an architecture, so nothing would work on such a target.
+        ambiguous_machines = [Elf.EM_MIPS, Elf.EM_RISCV, Elf.EM_PARISC]
+        if (elf is not None and elf.is_valid() and find_arch(elf.e_machine) is not None
+                and elf.e_machine not in ambiguous_machines):
+            key = elf.e_machine
+        elif (elf is not None and elf.is_valid() and elf.e_machine == Elf.EM_MIPS
+              and getattr(elf, "e_class", None) == Elf.ELF_64_BITS):
+            key = "MIPS64"
+        else:
+            # With no usable ELF (including bare-metal targets), or when e_machine
+            # cannot determine the ABI, use the architecture reported by GDB.
             try:
                 key = get_arch().upper()
             except (gdb.error, RuntimeError):
                 raise OSError("Could not determine architecture.")
 
-        elif elf.e_machine not in [Elf.EM_MIPS, Elf.EM_RISCV, Elf.EM_PARISC]:
-            key = elf.e_machine
-
-        else:
-            # On some architectures, it is not possible to determine whether it is 32-bit or 64-bit
-            # from the ELF header e_machine. so we use the detection result of gdb.
-            key = get_arch().upper()
-
     # Even if it is determined to be MIPS64, if it is in 32-bit mode, it is n32.
     if key in MIPS64.load_condition and is_32bit():
         key = "MIPSN32"
 
-    if isinstance(key, str):
-        arch_cls = ArchRegistry.find(key)
-    else:
-        # ArchRegistry.find() normalizes to a string key; integer keys (ELF
-        # e_machine) are matched here against the classes' load_condition lists
-        # exactly as the monolith's `arches = {}` dict lookup did.
-        arch_cls = None
-        for cls in ArchRegistry.all():
-            if key in cls.load_condition:
-                arch_cls = cls
-                break
+    arch_cls = find_arch(key)
 
     if arch_cls is None:
         err("Specified arch {!s} is not supported".format(key))
         info("A generic mode with minimal functionality will be applied")
-        return
+        return None
 
-    set_current_arch(arch_cls())
+    selected = arch_cls()
+    set_current_arch(selected)
     Cache.reset_gef_caches(all=True)
-    return
+    return selected
 
 
 @Cache.cache_this_session
