@@ -11895,6 +11895,110 @@ log_end is a byte counter; its position in the buffer is log_end % log_buf_len.
 log_buf points to active storage, which may differ from the initial __log_buf.
 ```
 
+## kepitem
+
+Display the epitems of the epoll instances, and the counters of the watched eventfd and timerfd.
+
+
+### Syntax
+
+```text
+usage: kepitem [-h] [-hh] [-t {auto,eventpoll,epitem,file}] [-p PID] [-T TASK_FILTER] [-f FILTER] [--meta] [-n] [-q] [ADDRESS]
+
+positional arguments:
+  ADDRESS               the address of struct eventpoll, epitem or file.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -t, --type {auto,eventpoll,epitem,file}
+                        the type of ADDRESS. (default: auto)
+  -p, --pid PID         select epoll instances owned by this pid.
+  -T, --task-filter TASK_FILTER
+                        select epoll instances owned by this task_struct address.
+  -f, --filter FILTER   comm string REGEXP filter.
+  --meta                display layout and discovery information.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+kepitem
+kepitem --pid 1337
+kepitem --filter systemd
+kepitem --type epitem 0xffff888012340000
+```
+
+### Notes
+
+```text
+eventpoll is found from file->private_data of an epoll fd, and its epitems from rbr.
+DWARF is used when available. Without it, the layout is validated with the back pointers.
+ADDRESS with `--type eventpoll` or `--type epitem` skips the fd scan.
+`ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.
+The watched eventfd and timerfd are read from wqh that eppoll_entry->whead points to,
+and `kobj WHEAD` shows eventfd_ctx or timerfd_ctx containing it.
+`expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.
+
+Simplified epoll structure:
+
++-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+
+| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |
+| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+
+| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |
++-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |
+                                                                                                 |
++------------------------------------------------------------------------------------------------+
+|
+|  +-eventpoll---+     +->+-epitem----------------+
++->| mtx         |     |  | rbn                   |--->epitem (the children, sorted by ffd)
+   | wq          |     |  | rdllink               |--->eventpoll.rdllist (while ready)
+   | poll_wait   |     |  | next                  |
+   | rdllist     |     |  | ffd                   |
+   | lock        |     |  |   file                |--->file (the watched one)
+   | rbr         |-----+  |   fd                  |
+   | ovflist     |        | pwqlist               |--------------------------------+
+   | ws          |        | ep                    |--->eventpoll (back pointer)    |
+   | user        |        | fllink                |                                |
+   | file        |        | ws                    |                                |
+   | ...         |        | event                 |                                |
+   +-------------+        |   events              |                                |
+                          |   data                |                                |
+                          +-----------------------+                                |
+                                                                                   |
+   +-------------------------------------------------------------------------------+
+   |
+   |  +-eppoll_entry-------+
+   +->| llink (~v5.10)     |--->eppoll_entry (the next one)
+      | next (v5.11~)      |--->eppoll_entry (the next one)
+      | base               |--->epitem (back pointer)
+      | wait               |
+      |   flags            |
+      |   private          |
+      |   func             |--->ep_poll_callback
+      |   entry            |
+      | whead              |--+
+      +--------------------+  |
+                              |
+      +-----------------------+---------------+
+      |                                       |
+      |  +-eventfd_ctx-+                      |  +-timerfd_ctx-------+
+      |  | kref        |                      |  | t                 |
+      +->| wqh         |                      |  |   tmr (hrtimer)   |
+         | count       |                      |  |     ...           |
+         | ...         |                      |  |     _softexpires  |
+         +-------------+                      |  |     function      |--->timerfd_tmrproc
+                                              |  | tintv             |
+                                              |  | moffs             |
+                                              +->| wqh               |
+                                                 | ticks             |
+                                                 | clockid           |
+                                                 | ...               |
+                                                 +-------------------+
+```
+
 ## kfilesystems
 
 Dump filesystems.
@@ -12211,6 +12315,84 @@ keys.root ---> assoc_array_ptr (tagged)
 
 A keyring leaf may itself be another keyring, so the command walks child keys recursively.
 The request-key authorisation key held by an upcall helper is shown as the `request` root.
+```
+
+## kkvm
+
+Display the KVM virtual machines, vcpus, VMCS (VMCB) and EPT (NPT) roots of the L1 kernel.
+
+
+### Syntax
+
+```text
+usage: kkvm [-h] [-hh] [-p PID] [-w] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -p, --pid PID       select VMs owned by this pid.
+  -w, --walk          pass the EPT (NPT) root of each VM to pagewalk.
+  --meta              display layout and discovery information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kkvm
+kkvm --pid 1337
+kkvm --walk
+```
+
+### Notes
+
+```text
+The VMs and vcpus are found from file->private_data of the fds of KVM (anon_inode:kvm-vm and kvm-vcpu).
+DWARF is used when available. Without it, the layout is validated with the back pointers.
+The EPT (NPT) root translates the guest physical addresses to the physical addresses of this (L1) kernel.
+It is `-` until the vcpu runs. `--walk` passes it to `pagewalk` (with `--ept` for EPT).
+Only the address of the VMCS is shown, since the processor keeps its contents in its own format.
+`shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.
+A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.
+
+Simplified KVM structure:
+
++-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+
+| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |
+| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+
+| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |
++-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |
+                                                                                                 |
+   +-------------------(anon_inode:kvm-vm)-------------------+------(anon_inode:kvm-vcpu:N)------+
+   |                                                         |
+   |  +-kvm--------+     +-vcpu_vmx------------------------+ |     +-vcpu_svm-------------+
+   +->| mmu_lock   |<-+  | vcpu (struct kvm_vcpu)          |<+---->| vcpu                 |
+      | slots_lock |  +--|   kvm                           |       |   ...                |
+      | mm         |     |   vcpu_id                       |       | vmcb                 |--->VMCB
+      | ...        |     |   arch                          |       | ...                  |    nested_cr3 (NPT root)
+      +------------+     |     root_mmu (mmu ~v4.19)       |       +----------------------+
+                         |       root.hpa (root_hpa ~v5.17)|--->EPT root (physical)
+                         |   ...                           |
+                         | vmcs01                          |<-+
+                         |   vmcs                          |--|--->VMCS
+                         |   ...                           |  |
+                         | loaded_vmcs                     |--+ (vmcs02 for the nested guest)
+                         | ...                             |
+                         +---------------------------------+
+
+The root is validated with the back pointer from its kvm_mmu_page:
+
+EPT root (physical)
+  |
+  |  +-page----+     +-kvm_mmu_page-+
+  +->| ...     |  +->| link         |
+     | private |--+  | ...          |
+     | ...     |     | role         | (level: 4 or 5)
+     +---------+     | gfn          |
+                     | spt          |--->the root table (virtual address)
+                     | ...          |
+                     +--------------+
 ```
 
 ## klsm
@@ -13237,6 +13419,84 @@ Simplified hrtimer structure (per-cpu):
 - hrtimers are sorted by `expires`, since they are listed in the order of the rbtree.
 - The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.
   They are verified by `timer_base.cpu` and `hrtimer_clock_base.cpu_base` and `index`.
+```
+
+## kuffd
+
+Display the kernel-side userfaultfd object graph.
+
+
+### Syntax
+
+```text
+usage: kuffd [-h] [-hh] [-t {auto,ctx,file}] [-p PID] [--meta] [-n] [-q] [ADDRESS]
+
+positional arguments:
+  ADDRESS               the address of struct userfaultfd_ctx or file.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -t, --type {auto,ctx,file}
+                        the type of ADDRESS. (default: auto)
+  -p, --pid PID         select contexts owned by this pid.
+  --meta                display layout and discovery information.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+kuffd
+kuffd --pid 1337
+kuffd --type ctx 0xffff888012340000
+```
+
+### Notes
+
+```text
+userfaultfd first appeared in Linux v4.3. Older kernels are detected without scanning.
+DWARF is used when available. Without it, the layout is validated with the back pointers.
+ADDRESS with `--type ctx` skips the fd scan.
+The wait queues are transient and may be incomplete while another CPU is running.
+Only page faults are listed. The waiters of the other events (fork, remap, remove, unmap) on event_wqh are not.
+A registered range with neither MISSING nor WP is shown as MINOR, so MINOR combined with them is not shown.
+
+Simplified userfaultfd structure:
+
++-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+
+| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |
+| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+
+| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |
++-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |
+                                                                                                 |
++------------------------------------------------------------------------------------------------+
+|
+|  +-userfaultfd_ctx------+     +->+-userfaultfd_wait_queue--+
++->| fault_pending_wqh    |     |  | msg                     |
+   |   lock               |     |  |   event                 |
+   |   head (unread)      |-----+  |   arg.pagefault.flags   |
+   | fault_wqh            |     |  |   arg.pagefault.address |
+   |   lock               |     |  | wq                      |
+   |   head (read)        |-----+  |   flags                 |
+   | fd_wqh               |        |   private               |--->task_struct (faulting thread)
+   | event_wqh (v4.11~)   |        |   func                  |
+   | refile_seq           |        |   entry                 |--->next userfaultfd_wait_queue
+   | refcount             |        | ctx                     |--->userfaultfd_ctx (back pointer)
+   | ...                  |        +-------------------------+
+   | mm                   |--+
+   +----------------------+  |
+                             |
+   +-------------------------+
+   |
+   |  +-mm_struct-------+     +->+-vm_area_struct-----+
+   +->| ...             |     |  | vm_start           |
+      | mmap (~v6.0)    |-----+  | vm_end             |
+      | mm_mt (v6.1~)   |        | vm_flags           |
+      | ...             |        | ...                |
+      +-----------------+        | vm_userfaultfd_ctx |--->userfaultfd_ctx (registered range)
+                                 +--------------------+
 ```
 
 ## kvfs

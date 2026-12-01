@@ -8865,15 +8865,14 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}",
         "{0:s} --pid 1337 --fd 4",
         "{0:s} --type ctx 0xffff888012340000",
         "{0:s} --type request 0xffff888056780000 -v",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "`iouring-dump` dumps userland io_uring mappings; this command follows kernel objects.",
         "io_uring first appeared in Linux v5.1. Older kernels are detected without scanning.",
         "DWARF is used when available. Without it, ring discovery uses open fd paths and validated ring metadata.",
@@ -8899,432 +8898,23 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         "  |                                   +-- file / buffer node",
         "  |                                   +-- callback / linked request",
         "  +-- submitter / sq thread ------> task_struct",
-    ]
-    _note_ = "\n".join(_note_)
-
-    MAX_FDS = 0x10000
-    MAX_RESOURCES = 0x10000
-    MAX_REQUESTS = 0x10000
-
-    OPCODES = [
-        "NOP", "READV", "WRITEV", "FSYNC", "READ_FIXED", "WRITE_FIXED", "POLL_ADD",
-        "POLL_REMOVE", "SYNC_FILE_RANGE", "SENDMSG", "RECVMSG", "TIMEOUT", "TIMEOUT_REMOVE",
-        "ACCEPT", "ASYNC_CANCEL", "LINK_TIMEOUT", "CONNECT", "FALLOCATE", "OPENAT", "CLOSE",
-        "FILES_UPDATE", "STATX", "READ", "WRITE", "FADVISE", "MADVISE", "SEND", "RECV",
-        "OPENAT2", "EPOLL_CTL", "SPLICE", "PROVIDE_BUFFERS", "REMOVE_BUFFERS", "TEE",
-        "SHUTDOWN", "RENAMEAT", "UNLINKAT", "MKDIRAT", "SYMLINKAT", "LINKAT", "MSG_RING",
-        "FSETXATTR", "SETXATTR", "FGETXATTR", "GETXATTR", "SOCKET", "URING_CMD", "SEND_ZC",
-        "SENDMSG_ZC", "READ_MULTISHOT", "WAITID", "FUTEX_WAIT", "FUTEX_WAKE", "FUTEX_WAITV",
-        "FIXED_FD_INSTALL", "FTRUNCATE", "BIND", "LISTEN", "RECV_ZC", "EPOLL_WAIT",
-        "READV_FIXED", "WRITEV_FIXED", "PIPE", "NOP128", "URING_CMD128",
-    ]
-
-    def eval_value(self, type_name, address, member):
-        try:
-            return gdb.parse_and_eval("(({:s} *){:#x})->{:s}".format(type_name, address, member))
-        except (gdb.error, RuntimeError):
-            return None
-
-    def eval_unsigned(self, type_name, address, member):
-        value = self.eval_value(type_name, address, member)
-        if value is None:
-            return None
-        try:
-            value_type = value.type.strip_typedefs()
-            if value_type.code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_ARRAY):
-                return to_unsigned_long(value)
-            return int(value) & ((1 << (value_type.sizeof * 8)) - 1)
-        except (gdb.error, RuntimeError, TypeError):
-            return None
-
-    def eval_first(self, type_name, address, members):
-        for member in members:
-            value = self.eval_unsigned(type_name, address, member)
-            if value is not None:
-                return value, member
-        return None, None
-
-    @staticmethod
-    def is_ring_path(path):
-        return path == "anon_inode:[io_uring]" or path == "[io_uring]" or path.endswith(":[io_uring]")
-
-    @staticmethod
-    def is_power_of_two(value):
-        return value != 0 and value & (value - 1) == 0
-
-    # struct io_uring { u32 head ____cacheline_aligned_in_smp; u32 tail ____cacheline_aligned_in_smp; }
-    # places head/tail at each cacheline (32/64/128 bytes, in u32 units here) on CONFIG_SMP=y,
-    # or back to back on CONFIG_SMP=n and v7.0 or later.
-    RING_STRIDES = (1, 8, 16, 32)
-
-    def read_ring_words(self, ring):
-        # the rings are mapped to the userland, so they start at a page boundary
-        if not is_valid_addr(ring) or ring & 0xfff:
-            return None
-        data = read_memory(ring, 0x300, safe=True)
-        if data is None:
-            return None
-        try:
-            return slice_unpack(data, 4)
-        except struct.error:
-            return None
-
-    @staticmethod
-    def is_ring_padding(words, stride, count):
-        """Return True if the padding between `count` cacheline aligned u32 fields is zero."""
-        return all(words[i] == 0 for i in range(stride * count) if i % stride)
-
-    def ring_memory_layout(self, rings):
-        """Recognize and decode the combined io_rings (v5.4~) in memory."""
-        words = self.read_ring_words(rings)
-        if words is None:
-            return None
-        for stride in self.RING_STRIDES:
-            # sq.head, sq.tail, cq.head and cq.tail are followed by the masks and the entries
-            index = stride * 4
-            sq_mask, cq_mask, sq_entries, cq_entries = words[index:index + 4]
-            if not self.is_power_of_two(sq_entries) or not self.is_power_of_two(cq_entries):
-                continue
-            # the CQ is never smaller than the SQ (twice as large by default)
-            if sq_entries > 0x100000 or cq_entries > 0x200000 or cq_entries < sq_entries:
-                continue
-            if sq_mask + 1 != sq_entries or cq_mask + 1 != cq_entries:
-                continue
-            if not self.is_ring_padding(words, stride, 4):
-                continue
-            sq_head, sq_tail, cq_head, cq_tail = (words[stride * i] for i in range(4))
-            if (sq_tail - sq_head) & 0xffff_ffff > sq_entries or (cq_tail - cq_head) & 0xffff_ffff > cq_entries:
-                continue
-            result = {
-                "address": rings, "heuristic": True,
-                "sq_head": sq_head, "sq_tail": sq_tail, "cq_head": cq_head, "cq_tail": cq_tail,
-                "sq_mask": sq_mask, "cq_mask": cq_mask,
-                "sq_entries": sq_entries, "cq_entries": cq_entries,
-                "dropped": words[index + 4], "sq_flags": words[index + 5],
-                "cq_flags": None, "overflow": None,
-            }
-            if self.kversion >= "5.8":
-                result["cq_flags"] = words[index + 6]
-                result["overflow"] = words[index + 7]
-            else:
-                result["overflow"] = words[index + 6]
-            return result
-        return None
-
-    def single_ring_layout(self, ring):
-        """Recognize and decode io_sq_ring or io_cq_ring (v5.1~v5.3), each having its own head and tail."""
-        words = self.read_ring_words(ring)
-        if words is None:
-            return None
-        for stride in self.RING_STRIDES:
-            index = stride * 2
-            mask, entries = words[index:index + 2]
-            if not self.is_power_of_two(entries) or entries > 0x200000 or mask + 1 != entries:
-                continue
-            if not self.is_ring_padding(words, stride, 2):
-                continue
-            head, tail = words[0], words[stride]
-            if (tail - head) & 0xffff_ffff > entries:
-                continue
-            # io_sq_ring has dropped and flags, and io_cq_ring has overflow after them
-            return {"address": ring, "head": head, "tail": tail, "mask": mask, "entries": entries,
-                    "extra": words[index + 2:index + 4]}
-        return None
-
-    def find_rings_heuristic(self, ctx):
-        """Return the ring metadata found from the pointers in io_ring_ctx, or None."""
-        if not is_valid_addr(ctx) or ctx & (runtime.current_arch.ptrsize - 1):
-            return None
-        pointers = read_memory(ctx, 0x400, safe=True)
-        if pointers is None:
-            return None
-        try:
-            pointers = slice_unpack(pointers, runtime.current_arch.ptrsize)
-        except struct.error:
-            return None
-        singles = []
-        for pointer in pointers:
-            layout = self.ring_memory_layout(pointer)
-            if layout is not None:
-                return layout
-            if self.kversion < "5.4" and pointer not in [x["address"] for x in singles]:
-                layout = self.single_ring_layout(pointer)
-                if layout is not None:
-                    singles.append(layout)
-        # io_ring_ctx has sq_ring before cq_ring
-        pairs = [(sq, cq) for i, sq in enumerate(singles) for cq in singles[i + 1:] if cq["entries"] >= sq["entries"]]
-        if not pairs:
-            return None
-        sq, cq = pairs[0]
-        return {
-            "address": sq["address"], "cq_address": cq["address"], "heuristic": True,
-            "sq_head": sq["head"], "sq_tail": sq["tail"], "cq_head": cq["head"], "cq_tail": cq["tail"],
-            "sq_mask": sq["mask"], "cq_mask": cq["mask"], "sq_entries": sq["entries"], "cq_entries": cq["entries"],
-            "dropped": sq["extra"][0], "sq_flags": sq["extra"][1], "cq_flags": None, "overflow": cq["extra"][0],
-        }
-
-    def context_score(self, ctx):
-        if not is_valid_addr(ctx) or ctx & (runtime.current_arch.ptrsize - 1):
-            return 0
-        rings = self.eval_unsigned("struct io_ring_ctx", ctx, "rings")
-        if rings is not None and is_valid_addr(rings):
-            if self.ring_stats(ctx) is not None:
-                return 10
-            return 0
-        sq_ring = self.eval_unsigned("struct io_ring_ctx", ctx, "sq_ring")
-        cq_ring = self.eval_unsigned("struct io_ring_ctx", ctx, "cq_ring")
-        if is_valid_addr(sq_ring) and is_valid_addr(cq_ring):
-            if self.ring_stats(ctx) is not None:
-                return 10
-            return 0
-        if self.find_rings_heuristic(ctx) is not None:
-            return 3
-        return 0
-
-    def context_from_file(self, file):
-        ctx = self.eval_unsigned("struct file", file, "private_data")
-        if ctx is not None and self.context_score(ctx):
-            return ctx, "debug information"
-
-        # struct file is randomized in old kernels and was reordered in v6.5/v7.0.
-        # Restrict the fallback to a known io_uring fd, then validate the target as a ring context.
-        pointers = read_memory(file, 0x200, safe=True)
-        if pointers is None:
-            return None, None
-        try:
-            pointers = slice_unpack(pointers, runtime.current_arch.ptrsize)
-        except struct.error:
-            return None, None
-        candidates = []
-        for index, pointer in enumerate(pointers):
-            score = self.context_score(pointer)
-            if score:
-                candidates.append((score, index, pointer))
-        if not candidates:
-            return None, None
-        score, index, ctx = max(candidates)
-        return ctx, "validated file member +{:#x}".format(index * runtime.current_arch.ptrsize)
-
-    def get_task_command(self):
-        """Return the task resolver initialized for the fd scan, or None. It is resolved on first use,
-        so a ctx/request given by ADDRESS does not depend on the task layout."""
-        if self.task_command is False:
-            self.task_command = Kernel.task()
-            task_ready = self.task_command.initialize(files=True)
-            self.meta.extend(Kernel.export_meta(self, self.task_command.meta))
-            if not task_ready:
-                self.task_command = None
-            if self.task_command is not None and (self.task_command.offset_files is None or self.task_command.offset_fdt is None):
-                self.meta.append((self.quiet_err, "Could not find task_struct->files->fdt"))
-                self.task_command = None
-        return self.task_command
-
-    def get_kpath(self):
-        """Return the VFS resolver, or None. It is resolved on first use like get_task_command()."""
-        if self.kpath is False:
-            self.kpath = Kernel.path()
-            if not self.kpath.initialized:
-                self.meta.append((self.quiet_err, "Could not resolve the VFS object layout"))
-                self.kpath = None
-        return self.kpath
-
-    def task_info(self, task):
-        command = self.get_task_command()
-        if command is None:
-            return None, "???"
-        try:
-            pid = read_int32_from_memory(task + command.offset_pid)
-            comm = read_cstring_from_memory(task + command.offset_comm) or "???"
-        except (gdb.MemoryError, OverflowError):
-            return None, "???"
-        return pid, comm
-
-    def task_label(self, task):
-        if not is_valid_addr(task):
-            return "{:#x}".format(task or 0)
-        pid, comm = self.task_info(task)
-        if pid is None:
-            return "{:#x}".format(task)
-        return "{:#x} {:s}[{:d}]".format(task, comm, pid)
-
-    def iter_task_files(self, task):
-        command = self.get_task_command()
-        try:
-            files = read_int_from_memory(task + command.offset_files)
-            fdt = read_int_from_memory(files + command.offset_fdt)
-            max_fds = read_int32_from_memory(fdt)
-            array = read_int_from_memory(fdt + runtime.current_arch.ptrsize)
-        except (gdb.MemoryError, OverflowError):
-            return
-        if not is_valid_addr(array) or max_fds <= 0:
-            return
-        for fd in range(min(max_fds, self.MAX_FDS)):
-            file = read_int_from_memory(array + runtime.current_arch.ptrsize * fd, safe=True)
-            if file:
-                yield fd, file
-        return
-
-    def find_ring_files(self):
-        command = self.get_task_command()
-        kpath = self.get_kpath()
-        if command is None or kpath is None:
-            return None
-        tasks = KernelTask.get_task_list(command.init_task, command.offset_tasks)
-        rings = []
-        for task in tasks:
-            pid, comm = self.task_info(task)
-            if pid is None or self.args.pid is not None and pid != self.args.pid:
-                continue
-            for fd, file in self.iter_task_files(task):
-                if self.args.fd is not None and fd != self.args.fd:
-                    continue
-                try:
-                    path = kpath.get_file_path(file)
-                except (gdb.MemoryError, OverflowError, RuntimeError):
-                    continue
-                if not self.is_ring_path(path):
-                    continue
-                ctx, source = self.context_from_file(file)
-                rings.append({
-                    "task": task, "pid": pid, "comm": comm, "fd": fd, "file": file,
-                    "path": path, "ctx": ctx, "ctx_source": source,
-                })
-        return rings
-
-    def path_for_file(self, file):
-        if not is_valid_addr(file) or self.get_kpath() is None:
-            return ""
-        try:
-            return self.kpath.get_file_path(file)
-        except (gdb.MemoryError, OverflowError, RuntimeError):
-            return ""
-
-    def ring_stats(self, ctx):
-        rings = self.eval_unsigned("struct io_ring_ctx", ctx, "rings")
-        if rings is not None and is_valid_addr(rings):
-            names = ["sq.head", "sq.tail", "cq.head", "cq.tail", "sq_ring_mask", "cq_ring_mask",
-                     "sq_ring_entries", "cq_ring_entries", "sq_dropped", "sq_flags.counter",
-                     "sq_flags", "cq_flags", "cq_overflow"]
-            values = {}
-            for name in names:
-                value = self.eval_unsigned("struct io_rings", rings, name)
-                if value is not None:
-                    values[name] = value
-            sq_flags = values.get("sq_flags.counter", values.get("sq_flags"))
-            return {
-                "address": rings,
-                "sq_head": values.get("sq.head"), "sq_tail": values.get("sq.tail"),
-                "cq_head": values.get("cq.head"), "cq_tail": values.get("cq.tail"),
-                "sq_mask": values.get("sq_ring_mask"), "cq_mask": values.get("cq_ring_mask"),
-                "sq_entries": values.get("sq_ring_entries"), "cq_entries": values.get("cq_ring_entries"),
-                "dropped": values.get("sq_dropped"), "sq_flags": sq_flags,
-                "cq_flags": values.get("cq_flags"), "overflow": values.get("cq_overflow"),
-            }
-
-        sq = self.eval_unsigned("struct io_ring_ctx", ctx, "sq_ring")
-        cq = self.eval_unsigned("struct io_ring_ctx", ctx, "cq_ring")
-        if is_valid_addr(sq) and is_valid_addr(cq):
-            return {
-                "address": sq,
-                "sq_head": self.eval_unsigned("struct io_sq_ring", sq, "r.head"),
-                "sq_tail": self.eval_unsigned("struct io_sq_ring", sq, "r.tail"),
-                "cq_head": self.eval_unsigned("struct io_cq_ring", cq, "r.head"),
-                "cq_tail": self.eval_unsigned("struct io_cq_ring", cq, "r.tail"),
-                "sq_mask": self.eval_unsigned("struct io_sq_ring", sq, "ring_mask"),
-                "cq_mask": self.eval_unsigned("struct io_cq_ring", cq, "ring_mask"),
-                "sq_entries": self.eval_unsigned("struct io_sq_ring", sq, "ring_entries"),
-                "cq_entries": self.eval_unsigned("struct io_cq_ring", cq, "ring_entries"),
-                "dropped": self.eval_unsigned("struct io_sq_ring", sq, "dropped"),
-                "sq_flags": self.eval_unsigned("struct io_sq_ring", sq, "flags"),
-                "cq_flags": None, "overflow": self.eval_unsigned("struct io_cq_ring", cq, "overflow"),
-                "cq_address": cq,
-            }
-
-        return self.find_rings_heuristic(ctx)
+    ])
 
     def format_optional(self, value):
         if value is None:
             return "?"
         return "{:#x}".format(value)
 
-    def resource_nodes(self, ctx, table):
-        nr = self.eval_unsigned("struct io_ring_ctx", ctx, table + ".nr")
-        nodes = self.eval_unsigned("struct io_ring_ctx", ctx, table + ".nodes")
-        if nr is None or nodes is None:
-            return None
-        result = []
-        for index in range(min(nr, self.MAX_RESOURCES)):
-            node = read_int_from_memory(nodes + index * runtime.current_arch.ptrsize, safe=True)
-            result.append(node or 0)
-        return nr, nodes, result
+    def task_label(self, task):
+        if not is_valid_addr(task):
+            return "{:#x}".format(task or 0)
+        pid, comm = self.kio.task_info(task)
+        if pid is None:
+            return "{:#x}".format(task)
+        return "{:#x} {:s}[{:d}]".format(task, comm, pid)
 
     def dump_registered_files(self, ctx):
-        files = []
-        total = None
-        source = None
-
-        resources = self.resource_nodes(ctx, "file_table.data")
-        if resources is not None:
-            total, root, nodes = resources
-            source = "file_table.data.nodes={:#x}".format(root)
-            for index, node in enumerate(nodes):
-                if node:
-                    file = self.eval_unsigned("struct io_rsrc_node", node, "file_ptr")
-                else:
-                    file = 0
-                files.append((index, (file or 0) & ~3, node))
-        else:
-            total, _count_member = self.eval_first("struct io_ring_ctx", ctx, ["nr_user_files", "file_table.data.nr"])
-            if total is not None:
-                candidates = [
-                    ("file_table.files", "struct io_fixed_file", "file_ptr"),
-                    ("file_data->table", None, None),
-                    ("user_files", None, None),
-                ]
-                for member, element_type, element_member in candidates:
-                    base = self.eval_unsigned("struct io_ring_ctx", ctx, member)
-                    if base is None:
-                        continue
-                    source = member + "={:#x}".format(base)
-                    if not base:
-                        break
-                    two_level = False
-                    if element_type:
-                        table_type = self.eval_value("struct io_ring_ctx", ctx, member).type.strip_typedefs()
-                        two_level = table_type.target().strip_typedefs().code == gdb.TYPE_CODE_PTR
-                    for index in range(min(total, self.MAX_RESOURCES)):
-                        if element_type:
-                            if two_level:
-                                block = read_int_from_memory(base + (index >> 9) * runtime.current_arch.ptrsize, safe=True)
-                                if block:
-                                    slot = block + (index & 511) * runtime.current_arch.ptrsize
-                                else:
-                                    slot = 0
-                            else:
-                                slot = base + index * runtime.current_arch.ptrsize
-                            if slot:
-                                file = self.eval_unsigned(element_type, slot, element_member)
-                            else:
-                                file = 0
-                            mask = ~(runtime.current_arch.ptrsize - 1)
-                        else:
-                            if member != "user_files":
-                                block_member = "file_data->table[{:d}].files".format(index >> 9)
-                                block = self.eval_unsigned("struct io_ring_ctx", ctx, block_member)
-                                if block:
-                                    slot = block + (index & 511) * runtime.current_arch.ptrsize
-                                else:
-                                    slot = 0
-                            else:
-                                slot = base + index * runtime.current_arch.ptrsize
-                            if slot:
-                                file = read_int_from_memory(slot, safe=True)
-                            else:
-                                file = 0
-                            mask = -1
-                        files.append((index, (file or 0) & mask, None))
-                    break
-
+        total, source, files = self.kio.get_registered_files(ctx)
         if total is None:
             self.out.append("  registered files : unavailable (layout information is required)")
             return
@@ -9336,54 +8926,23 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
                 suffix = " node={:#x}".format(node)
             else:
                 suffix = ""
-            path = self.path_for_file(file)
+            path = self.kio.path_for_file(file)
             self.out.append("    [{:<4d}] file={:#x}{:s} {:s}".format(index, file, suffix, path).rstrip())
-        if total > self.MAX_RESOURCES:
-            self.warn_add_out("Registered file table truncated at {:d} entries".format(self.MAX_RESOURCES))
+        if total > self.kio.MAX_RESOURCES:
+            self.warn_add_out("Registered file table truncated at {:d} entries".format(self.kio.MAX_RESOURCES))
         return
 
     def buffer_description(self, buffer):
-        if not is_valid_addr(buffer):
+        info = self.kio.get_mapped_buffer(buffer)
+        if info is None:
             return "buffer={:#x}".format(buffer or 0)
-        ubuf = self.eval_unsigned("struct io_mapped_ubuf", buffer, "ubuf")
-        length, member = self.eval_first("struct io_mapped_ubuf", buffer, ["len", "ubuf_end"])
-        if member == "ubuf_end" and ubuf is not None and length is not None:
-            length -= ubuf
-        nr_bvecs = self.eval_unsigned("struct io_mapped_ubuf", buffer, "nr_bvecs")
         return "buffer={:#x} addr={:s} len={:s} nr_bvecs={:s}".format(
-            buffer, self.format_optional(ubuf), self.format_optional(length), self.format_optional(nr_bvecs),
+            buffer, self.format_optional(info["ubuf"]), self.format_optional(info["len"]),
+            self.format_optional(info["nr_bvecs"]),
         )
 
     def dump_registered_buffers(self, ctx):
-        buffers = []
-        total = None
-        source = None
-        resources = self.resource_nodes(ctx, "buf_table")
-        if resources is not None:
-            total, root, nodes = resources
-            source = "buf_table.nodes={:#x}".format(root)
-            for index, node in enumerate(nodes):
-                if node:
-                    buffer = self.eval_unsigned("struct io_rsrc_node", node, "buf")
-                else:
-                    buffer = 0
-                buffers.append((index, buffer or 0, node))
-        else:
-            total = self.eval_unsigned("struct io_ring_ctx", ctx, "nr_user_bufs")
-            base = self.eval_unsigned("struct io_ring_ctx", ctx, "user_bufs")
-            if total is not None and base is not None:
-                source = "user_bufs={:#x}".format(base)
-                pointer_array = self.kversion >= "5.13"
-                element_size = GefUtil.type_size("struct io_mapped_ubuf")
-                for index in range(min(total, self.MAX_RESOURCES)):
-                    if pointer_array:
-                        buffer = read_int_from_memory(base + index * runtime.current_arch.ptrsize, safe=True)
-                    elif element_size is not None:
-                        buffer = base + index * element_size
-                    else:
-                        buffer = 0
-                    buffers.append((index, buffer or 0, None))
-
+        total, source, buffers = self.kio.get_registered_buffers(ctx)
         if total is None:
             self.out.append("  registered bufs  : unavailable (layout information is required)")
             return
@@ -9396,135 +8955,9 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             else:
                 suffix = ""
             self.out.append("    [{:<4d}] {:s}{:s}".format(index, self.buffer_description(buffer), suffix))
-        if total > self.MAX_RESOURCES:
-            self.warn_add_out("Registered buffer table truncated at {:d} entries".format(self.MAX_RESOURCES))
+        if total > self.kio.MAX_RESOURCES:
+            self.warn_add_out("Registered buffer table truncated at {:d} entries".format(self.kio.MAX_RESOURCES))
         return
-
-    def request_context(self, request):
-        return self.eval_unsigned("struct io_kiocb", request, "ctx")
-
-    def walk_request_list(self, ctx, ctx_member, req_member, state):
-        head_offset = GefUtil.offsetof("struct io_ring_ctx", ctx_member)
-        req_offset = GefUtil.offsetof("struct io_kiocb", req_member)
-        if head_offset is None or req_offset is None:
-            return []
-        head = ctx + head_offset
-        requests = []
-        try:
-            for request in KernelListHead(head, req_offset).iter_entries():
-                if len(requests) >= self.MAX_REQUESTS:
-                    break
-                if self.request_context(request) != ctx:
-                    break
-                requests.append((request, state))
-        except (gdb.MemoryError, OverflowError):
-            pass
-        return requests
-
-    def walk_request_slist(self, ctx, ctx_member, req_member, state):
-        first = self.eval_unsigned("struct io_ring_ctx", ctx, ctx_member + ".first")
-        req_offset = GefUtil.offsetof("struct io_kiocb", req_member)
-        if first is None or req_offset is None:
-            return []
-        requests = []
-        seen = set()
-        node = first
-        while node and node not in seen and len(requests) < self.MAX_REQUESTS:
-            seen.add(node)
-            request = node - req_offset
-            if self.request_context(request) != ctx:
-                break
-            requests.append((request, state))
-            node = read_int_from_memory(node, safe=True)
-        return requests
-
-    def walk_request_container_list(self, ctx, ctx_member, container_type, list_member, request_member, state):
-        head_offset = GefUtil.offsetof("struct io_ring_ctx", ctx_member)
-        list_offset = GefUtil.offsetof(container_type, list_member)
-        if head_offset is None or list_offset is None:
-            return []
-        requests = []
-        try:
-            for container in KernelListHead(ctx + head_offset, list_offset).iter_entries():
-                if len(requests) >= self.MAX_REQUESTS:
-                    break
-                if request_member is None:
-                    request = container
-                else:
-                    request = self.eval_unsigned(container_type, container, request_member)
-                if not request or self.request_context(request) != ctx:
-                    break
-                requests.append((request, state))
-        except (gdb.MemoryError, OverflowError):
-            pass
-        return requests
-
-    def collect_requests(self, ctx):
-        found = []
-        if self.kversion < "5.5":
-            for field, state in [("defer_list", "deferred"), ("timeout_list", "timeout"),
-                                 ("poll_list", "poll"), ("cancel_list", "cancel")]:
-                found += self.walk_request_list(ctx, field, "list", state)
-        elif self.kversion < "5.16":
-            found += self.walk_request_list(ctx, "iopoll_list", "inflight_entry", "iopoll")
-            found += self.walk_request_list(ctx, "inflight_list", "inflight_entry", "inflight")
-            if self.kversion < "5.9":
-                found += self.walk_request_list(ctx, "defer_list", "list", "deferred")
-                found += self.walk_request_list(ctx, "timeout_list", "list", "timeout")
-        elif self.kversion < "7.0":
-            found += self.walk_request_slist(ctx, "iopoll_list", "comp_list", "iopoll")
-        else:
-            found += self.walk_request_list(ctx, "iopoll_list", "iopoll_node", "iopoll")
-
-        if self.kversion >= "5.9":
-            found += self.walk_request_container_list(ctx, "defer_list", "struct io_defer_entry", "list", "req", "deferred")
-            for field, state in [("timeout_list", "timeout"), ("ltimeout_list", "linked-timeout")]:
-                found += self.walk_request_container_list(ctx, field, "struct io_timeout", "list", None, state)
-
-        requests = []
-        seen = set()
-        for request, state in found:
-            if request in seen:
-                continue
-            seen.add(request)
-            requests.append((request, state))
-            link = self.eval_unsigned("struct io_kiocb", request, "link")
-            while link and link not in seen and len(requests) < self.MAX_REQUESTS:
-                if self.request_context(link) != ctx:
-                    break
-                seen.add(link)
-                requests.append((link, "linked"))
-                link = self.eval_unsigned("struct io_kiocb", link, "link")
-        return requests
-
-    def opcode_name(self, opcode):
-        if opcode is None:
-            return "?"
-        if opcode < len(self.OPCODES):
-            return self.OPCODES[opcode]
-        return "OP_{:d}".format(opcode)
-
-    def request_info(self, request, state):
-        opcode, opcode_member = self.eval_first("struct io_kiocb", request, ["opcode", "submit.sqe->opcode"])
-        file = self.eval_unsigned("struct io_kiocb", request, "file")
-        buffer, buffer_member = self.eval_first("struct io_kiocb", request, ["imu", "kbuf", "buf_node"])
-        refs, refs_member = self.eval_first("struct io_kiocb", request, ["refs.counter", "refs.refs.counter", "refs"])
-        flags = self.eval_unsigned("struct io_kiocb", request, "flags")
-        user_data, user_member = self.eval_first("struct io_kiocb", request, ["cqe.user_data", "user_data", "submit.sqe.user_data"])
-        callback, callback_member = self.eval_first(
-            "struct io_kiocb", request, ["io_task_work.func", "task_work.func", "work.func"],
-        )
-        if callback is None:
-            callback_text = "?"
-        else:
-            callback_text = Symbol.format(callback, show_address=True, nocolor=True)
-        return {
-            "address": request, "state": state, "opcode": opcode, "file": file,
-            "buffer": buffer, "buffer_member": buffer_member, "refs": refs,
-            "refs_member": refs_member, "flags": flags, "user_data": user_data,
-            "user_member": user_member, "opcode_member": opcode_member,
-            "callback": callback_text, "callback_member": callback_member,
-        }
 
     def dump_requests(self, requests):
         self.out.append("  requests         : {:d}".format(len(requests)))
@@ -9533,30 +8966,31 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         fmt = "    {:18s} {:10s} {:20s} {:18s} {:18s} {:7s} {:s}"
         self.out.append(GefUtil.make_legend(fmt.format("io_kiocb", "state", "opcode", "file", "buffer", "refs", "callback")))
         for request, state in requests:
-            info = self.request_info(request, state)
+            info = self.kio.request_info(request, state)
             if info["opcode"] is not None:
-                opcode = "{:d}:{:s}".format(info["opcode"], self.opcode_name(info["opcode"]))
+                opcode = "{:d}:{:s}".format(info["opcode"], self.kio.opcode_name(info["opcode"]))
             else:
                 opcode = "?"
+            file_text = self.format_optional(info["file"])
+            buffer_text = self.format_optional(info["buffer"])
+            if info["refs"] is None:
+                refs_text = "?"
+            else:
+                refs_text = str(info["refs"])
             self.out.append(fmt.format(
                 "{:#x}".format(request), state, opcode,
-                self.format_optional(info["file"]), self.format_optional(info["buffer"]),
-                "?" if info["refs"] is None else str(info["refs"]), info["callback"],
+                file_text, buffer_text, refs_text, info["callback"],
             ))
             if self.args.verbose:
-                path = self.path_for_file(info["file"])
+                path = self.kio.path_for_file(info["file"])
                 self.out.append("      flags={:s} user_data={:s} file_path={:s}".format(
                     self.format_optional(info["flags"]), self.format_optional(info["user_data"]), path or "?",
                 ))
         return
 
     def dump_workers(self, ctx, owners):
-        workers = []
-        for member in ["submitter_task", "sqo_task", "sqo_thread", "sq_data.thread"]:
-            task = self.eval_unsigned("struct io_ring_ctx", ctx, member)
-            if task:
-                workers.append((member, task))
-        io_wq = self.eval_unsigned("struct io_ring_ctx", ctx, "io_wq")
+        workers = self.kio.get_workers(ctx)
+        io_wq = self.kio.get_io_wq(ctx)
         if io_wq:
             self.out.append("  io_wq            : {:#x} (ctx)".format(io_wq))
 
@@ -9566,18 +9000,15 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             if not task or task in seen_tasks:
                 continue
             seen_tasks.add(task)
-            tctx = self.eval_unsigned("struct task_struct", task, "io_uring")
-            if not tctx:
+            tctx = self.kio.get_task_context(task)
+            if tctx is None:
                 continue
-            task_wq = self.eval_unsigned("struct io_uring_task", tctx, "io_wq")
-            last = self.eval_unsigned("struct io_uring_task", tctx, "last")
             self.out.append("  task io_uring    : {:#x} owner={:s} last={:s} io_wq={:s}".format(
-                tctx, self.task_label(task), self.format_optional(last), self.format_optional(task_wq),
+                tctx["address"], self.task_label(task), self.format_optional(tctx["last"]),
+                self.format_optional(tctx["io_wq"]),
             ))
-            for index in range(16):
-                ring_file = self.eval_unsigned("struct io_uring_task", tctx, "registered_rings[{:d}]".format(index))
-                if ring_file:
-                    self.out.append("    registered_rings[{:<2d}]={:#x}".format(index, ring_file))
+            for index, ring_file in tctx["registered_rings"]:
+                self.out.append("    registered_rings[{:<2d}]={:#x}".format(index, ring_file))
 
         for member, task in workers:
             self.out.append("  {:16s}: {:s}".format(member, self.task_label(task)))
@@ -9597,14 +9028,15 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             if owner.get("file") and owner.get("ctx_source"):
                 self.out.append("  private_data     : {:s}".format(owner["ctx_source"]))
 
-        flags = self.eval_unsigned("struct io_ring_ctx", ctx, "flags")
-        int_flags = self.eval_unsigned("struct io_ring_ctx", ctx, "int_flags")
-        self.out.append("  flags            : {:s}{:s}".format(
-            self.format_optional(flags),
-            " int_flags={:s}".format(self.format_optional(int_flags)) if int_flags is not None else "",
-        ))
+        flags, int_flags = self.kio.get_flags(ctx)
+        flags_text = self.format_optional(flags)
+        if int_flags is not None:
+            int_flags_text = " int_flags={:s}".format(self.format_optional(int_flags))
+        else:
+            int_flags_text = ""
+        self.out.append("  flags            : {:s}{:s}".format(flags_text, int_flags_text))
 
-        stats = self.ring_stats(ctx)
+        stats = self.kio.ring_stats(ctx)
         if stats is None:
             self.out.append("  rings            : unavailable")
         else:
@@ -9632,30 +9064,34 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
         self.dump_registered_files(ctx)
         self.dump_registered_buffers(ctx)
         if not self.args.no_requests:
-            if GefUtil.type_size("struct io_ring_ctx") is None or GefUtil.type_size("struct io_kiocb") is None:
+            if not self.kio.has_request_layout():
                 self.out.append("  requests         : unavailable (layout information is required)")
             else:
-                self.dump_requests(self.collect_requests(ctx))
+                self.dump_requests(self.kio.collect_requests(ctx))
         return
 
     def detect_address_type(self, address):
-        if self.context_score(address):
+        if self.kio.context_score(address):
             return "ctx"
-        if self.request_context(address) and self.context_score(self.request_context(address)):
+        if self.kio.request_context(address) and self.kio.context_score(self.kio.request_context(address)):
             return "request"
-        if self.is_ring_path(self.path_for_file(address)):
+        if self.kio.is_anon_inode_path(self.kio.path_for_file(address), "io_uring"):
             return "file"
         return None
 
     def print_meta(self):
-        self.quiet_info("kernel version: {!s}".format(self.kversion))
-        for type_name in ["struct file", "struct io_ring_ctx", "struct io_kiocb", "struct io_uring_task",
-                          "struct io_mapped_ubuf", "struct io_rsrc_node"]:
+        self.quiet_info("kernel version: {!s}".format(self.kio.kversion))
+        for type_name in [
+            "struct file", "struct io_ring_ctx", "struct io_kiocb", "struct io_uring_task",
+            "struct io_mapped_ubuf", "struct io_rsrc_node"
+        ]:
             size = GefUtil.type_size(type_name)
-            self.quiet_info("sizeof({:s}): {:s}".format(
-                type_name.replace("struct ", ""),
-                "unavailable" if size is None else "{:#x}".format(size),
-            ))
+            type_label = type_name.replace("struct ", "")
+            if size is None:
+                size_text = "unavailable"
+            else:
+                size_text = "{:#x}".format(size)
+            self.quiet_info("sizeof({:s}): {:s}".format(type_label, size_text))
         for type_name, member in [
             ("struct file", "private_data"), ("struct io_ring_ctx", "rings"),
             ("struct io_ring_ctx", "file_table"), ("struct io_ring_ctx", "buf_table"),
@@ -9664,27 +9100,21 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             ("struct task_struct", "io_uring"),
         ]:
             offset = GefUtil.offsetof(type_name, member)
-            self.quiet_info("offsetof({:s}, {:s}): {:s}".format(
-                type_name.replace("struct ", ""), member,
-                "unavailable" if offset is None else "{:#x}".format(offset),
-            ))
+            type_label = type_name.replace("struct ", "")
+            if offset is None:
+                offset_text = "unavailable"
+            else:
+                offset_text = "{:#x}".format(offset)
+            self.quiet_info("offsetof({:s}, {:s}): {:s}".format(type_label, member, offset_text))
         return
-
-    def initialize(self):
-        self.meta = []
-        self.kversion = Kernel.version()
-        if self.kversion is None:
-            self.meta.append((self.quiet_err, "Could not find Linux kernel"))
-            return None
-        # the task list and the VFS are needed only to find the rings from the fds
-        self.task_command = False
-        self.kpath = False
-        return True
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.args = args
@@ -9695,20 +9125,24 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             err("FD must not be negative")
             return
         self.quiet_info("Wait for memory scan")
-        if not self.initialize():
-            for func, line in self.meta:
+        self.kio = Kernel.io_uring()
+        if not self.kio.initialize():
+            for func, line in Kernel.export_meta(self, self.kio.meta):
                 func(line)
             self.quiet_err("Failed to initialize")
             return
-        if self.kversion < "5.1":
+        if self.kio.kversion < "5.1":
             self.quiet_warn("This kernel predates io_uring, which first appeared in mainline v5.1")
             return
         if args.meta:
-            fd_scan = self.get_task_command() is not None and self.get_kpath() is not None
-            for func, line in self.meta:
+            fd_scan = self.kio.get_task_command() is not None and self.kio.get_kpath() is not None
+            for func, line in Kernel.export_meta(self, self.kio.meta):
                 func(line)
             self.print_meta()
-            self.quiet_info("ring discovery from fds: {:s}".format("available" if fd_scan else "unavailable"))
+            if fd_scan:
+                self.quiet_info("ring discovery from fds: {:s}".format("available"))
+            else:
+                self.quiet_info("ring discovery from fds: {:s}".format("unavailable"))
             return
 
         self.out = []
@@ -9718,25 +9152,25 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             else:
                 address_type = self.detect_address_type(args.address)
             if address_type == "request":
-                ctx = self.request_context(args.address)
-                if not self.context_score(ctx):
+                ctx = self.kio.request_context(args.address)
+                if not self.kio.context_score(ctx):
                     self.err_add_out("Could not validate request->ctx for {:#x}".format(args.address))
                 else:
                     self.dump_context(ctx, [])
                     self.dump_requests([(args.address, "selected")])
             elif address_type == "file":
-                path = self.path_for_file(args.address)
-                ctx, source = self.context_from_file(args.address)
-                if self.kpath is None:
-                    for func, line in self.meta:
+                path = self.kio.path_for_file(args.address)
+                ctx, source = self.kio.context_from_file(args.address)
+                if self.kio.kpath is None:
+                    for func, line in Kernel.export_meta(self, self.kio.meta):
                         func(line)
                     self.err_add_out("An io_uring file cannot be verified without the VFS object layout")
-                elif not self.is_ring_path(path) or ctx is None:
+                elif not self.kio.is_anon_inode_path(path, "io_uring") or ctx is None:
                     self.err_add_out("Could not interpret {:#x} as an io_uring file".format(args.address))
                 else:
                     self.dump_context(ctx, [{"file": args.address, "path": path, "ctx_source": source}])
             elif address_type == "ctx":
-                if not self.context_score(args.address):
+                if not self.kio.context_score(args.address):
                     self.err_add_out("Could not validate io_ring_ctx at {:#x}".format(args.address))
                 else:
                     self.dump_context(args.address, [])
@@ -9745,9 +9179,9 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             self.print_output(check_terminal_size=True)
             return
 
-        ring_files = self.find_ring_files()
+        ring_files = self.kio.find_ring_files(args.pid, args.fd)
         if ring_files is None:
-            for func, line in self.meta:
+            for func, line in Kernel.export_meta(self, self.kio.meta):
                 func(line)
             self.quiet_err("Failed to initialize the fd scan (ADDRESS with --type ctx/request does not need it)")
             return
@@ -9768,6 +9202,910 @@ class KernelIoUringCommand(GenericCommand, BufferingOutput):
             self.warn_add_out("No open io_uring file descriptors found")
         self.print_output(check_terminal_size=True)
         return
+
+
+@register_command
+class KernelUserfaultfdCommand(GenericCommand, BufferingOutput):
+    """Display the kernel-side userfaultfd object graph."""
+
+    _cmdline_ = "kuffd"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("address", nargs="?", metavar="ADDRESS", type=AddressUtil.parse_address,
+                        help="the address of struct userfaultfd_ctx or file.")
+    parser.add_argument("-t", "--type", choices=["auto", "ctx", "file"], default="auto",
+                        help="the type of ADDRESS. (default: %(default)s)")
+    parser.add_argument("-p", "--pid", type=int, help="select contexts owned by this pid.")
+    parser.add_argument("--meta", action="store_true", help="display layout and discovery information.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}",
+        "{0:s} --pid 1337",
+        "{0:s} --type ctx 0xffff888012340000",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "userfaultfd first appeared in Linux v4.3. Older kernels are detected without scanning.",
+        "DWARF is used when available. Without it, the layout is validated with the back pointers.",
+        "ADDRESS with `--type ctx` skips the fd scan.",
+        "The wait queues are transient and may be incomplete while another CPU is running.",
+        "Only page faults are listed. The waiters of the other events (fork, remap, remove, unmap) on event_wqh are not.",
+        "A registered range with neither MISSING nor WP is shown as MINOR, so MINOR combined with them is not shown.",
+        "",
+        "Simplified userfaultfd structure:",
+        "",
+        "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+",
+        "| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |",
+        "| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+",
+        "| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |",
+        "+-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |",
+        "                                                                                                 |",
+        "+------------------------------------------------------------------------------------------------+",
+        "|",
+        "|  +-userfaultfd_ctx------+     +->+-userfaultfd_wait_queue--+",
+        "+->| fault_pending_wqh    |     |  | msg                     |",
+        "   |   lock               |     |  |   event                 |",
+        "   |   head (unread)      |-----+  |   arg.pagefault.flags   |",
+        "   | fault_wqh            |     |  |   arg.pagefault.address |",
+        "   |   lock               |     |  | wq                      |",
+        "   |   head (read)        |-----+  |   flags                 |",
+        "   | fd_wqh               |        |   private               |--->task_struct (faulting thread)",
+        "   | event_wqh (v4.11~)   |        |   func                  |",
+        "   | refile_seq           |        |   entry                 |--->next userfaultfd_wait_queue",
+        "   | refcount             |        | ctx                     |--->userfaultfd_ctx (back pointer)",
+        "   | ...                  |        +-------------------------+",
+        "   | mm                   |--+",
+        "   +----------------------+  |",
+        "                             |",
+        "   +-------------------------+",
+        "   |",
+        "   |  +-mm_struct-------+     +->+-vm_area_struct-----+",
+        "   +->| ...             |     |  | vm_start           |",
+        "      | mmap (~v6.0)    |-----+  | vm_end             |",
+        "      | mm_mt (v6.1~)   |        | vm_flags           |",
+        "      | ...             |        | ...                |",
+        "      +-----------------+        | vm_userfaultfd_ctx |--->userfaultfd_ctx (registered range)",
+        "                                 +--------------------+",
+    ])
+
+    PAGEFAULT_FLAGS = {
+        0x1: "WRITE",
+        0x2: "WP",
+        0x4: "MINOR",
+    }
+    # vm_area_struct->vm_flags bits (stable across v4.x~v6.x); MINOR varies, so it is inferred.
+    VM_UFFD_FLAGS = {
+        0x0200: "MISSING",
+        0x1000: "WP",
+    }
+
+    def task_name(self, task):
+        info = self.kuffd.task_infos.get(task)
+        if info is None:
+            return "?"
+        return "{:s}[{:d}]".format(info["comm"], info["pid"])
+
+    def task_columns(self, task):
+        """Return the task, pid and task->comm cells like ktask."""
+        info = self.kuffd.task_infos.get(task)
+        if info is None:
+            return "{:#018x}".format(task or 0), "?", "?"
+        return "{:#018x}".format(task), str(info["pid"]), info["comm"]
+
+    def dump_context(self, ctx, owners):
+        # each ctx gets a bold title like the per-task sections of ktask, and each registered range a plain one
+        self.out.append(titlify("userfaultfd_ctx {:#x}".format(ctx), color="bold", msg_color="bold"))
+
+        mm = self.kuffd.find_ctx_mm(ctx)
+        if mm is None:
+            mm_text = "?"
+        else:
+            mm_text = "{:#018x}".format(mm)
+        fmt = "{:18s} {:7s} {:16s} {:4s} {:18s} {:s}"
+        legend = ["owner task", "pid", "task->comm", "fd", "file", "mm"]
+        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        # an extra owner of the same ctx (a passed or inherited fd) gets its own row
+        for index, owner in enumerate(owners or [{}]):
+            if owner.get("task") is None:
+                task_text, pid_text, comm_text, fd_text = "-", "-", "-", "-"
+            else:
+                task_text, pid_text, comm_text = self.task_columns(owner["task"])
+                fd_text = str(owner["fd"])
+            if owner.get("file") is None:
+                file_text = "-"
+            else:
+                file_text = "{:#018x}".format(owner["file"])
+            if index == 0:
+                row_mm_text = mm_text
+            else:
+                row_mm_text = ""
+            self.out.append(fmt.format(task_text, pid_text, comm_text, fd_text, file_text, row_mm_text).rstrip())
+
+        offset_head = self.kuffd.find_pending_head(ctx)
+        if offset_head is None:
+            faults = None
+        else:
+            pending, fault = self.kuffd.collect_waiters(ctx, offset_head)
+            for waiter in pending:
+                waiter["state"] = "unread"
+            for waiter in fault:
+                waiter["state"] = "read"
+            faults = pending + fault
+
+        ranges = self.kuffd.registered_ranges(ctx, mm)
+        for message in Kernel.mm().pop_warnings():
+            self.quiet_warn(message)
+        sections = []
+        for entry in ranges or []:
+            start = entry["start"] or 0
+            end = entry["end"] or 0
+            if entry["flags"] is None:
+                mode = "?"
+            else:
+                names, _ = GefUtil.flags_to_names(entry["flags"], self.VM_UFFD_FLAGS)
+                # VM_UFFD_MINOR varies by version (bit 37/38/41); a registered VMA with neither classic bit is MINOR
+                mode = "|".join(names) or "MINOR"
+            title = "registered range: {:#018x}-{:#018x} / {:s}".format(start, end, mode)
+            waiters = [waiter for waiter in faults or [] if start <= (waiter["address"] or 0) < end]
+            sections.append((title, waiters))
+        # a fault outside every listed VMA (or any fault, when the VMAs cannot be read) is still shown
+        listed = [id(waiter) for _, waiters in sections for waiter in waiters]
+        rest = [waiter for waiter in faults or [] if id(waiter) not in listed]
+        if ranges is None:
+            sections.append(("registered range: unavailable (mm layout is required)", rest))
+        elif rest:
+            sections.append(("registered range: unknown", rest))
+        elif not ranges:
+            self.out.append(titlify("registered range: none"))
+            return
+
+        fmt = "  {:6s} {:18s} {:7s} {:16s} {:18s} {:s}"
+        legend = ["fault", "task", "pid", "task->comm", "address", "flags"]
+        for title, waiters in sections:
+            self.out.append(titlify(title))
+            if faults is None:
+                self.out.append("  faults: unavailable (ctx layout is required)")
+                continue
+            if not waiters:
+                self.out.append("  faults: none")
+                continue
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+            for waiter in waiters:
+                if waiter["flags"] is None:
+                    flags_text = "?"
+                else:
+                    names, _ = GefUtil.flags_to_names(waiter["flags"], self.PAGEFAULT_FLAGS)
+                    flags_text = "|".join(names) or "-"
+                task_text, pid_text, comm_text = self.task_columns(waiter["task"])
+                address_text = "{:#018x}".format(waiter["address"] or 0)
+                self.out.append(fmt.format(waiter["state"], task_text, pid_text, comm_text, address_text, flags_text))
+        return
+
+    def detect_address_type(self, address):
+        if self.kuffd.context_score(address):
+            return "ctx"
+        if self.kuffd.is_anon_inode_path(self.kuffd.path_for_file(address), "userfaultfd"):
+            return "file"
+        return None
+
+    def print_meta(self):
+        self.quiet_info("kernel version: {!s}".format(self.kuffd.kversion))
+        for type_name in ["userfaultfd_ctx", "userfaultfd_wait_queue", "uffd_msg"]:
+            size = GefUtil.type_size("struct " + type_name)
+            if size is None:
+                size_text = "unavailable"
+            else:
+                size_text = "{:#x}".format(size)
+            self.quiet_info("sizeof({:s}): {:s}".format(type_name, size_text))
+        for type_name, member in [
+            ("file", "private_data"), ("userfaultfd_ctx", "fault_pending_wqh.head"), ("userfaultfd_ctx", "mm"),
+            ("vm_area_struct", "vm_userfaultfd_ctx"),
+        ]:
+            offset = GefUtil.offsetof(type_name, member)
+            if offset is None:
+                offset_text = "unavailable"
+            else:
+                offset_text = "{:#x}".format(offset)
+            self.quiet_info("offsetof({:s}, {:s}): {:s}".format(type_name, member, offset_text))
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.quiet_info("Wait for memory scan")
+        self.kuffd = Kernel.userfaultfd()
+        if not self.kuffd.initialize():
+            for func, line in Kernel.export_meta(self, self.kuffd.meta):
+                func(line)
+            self.quiet_err("Failed to initialize")
+            return
+        if self.kuffd.kversion < "4.3":
+            self.quiet_warn("This kernel predates userfaultfd, which first appeared in mainline v4.3")
+            return
+
+        if args.meta:
+            for func, line in Kernel.export_meta(self, self.kuffd.meta):
+                func(line)
+            self.print_meta()
+            if self.kuffd.get_kpath() is None:
+                self.quiet_info("ctx discovery from fds: unavailable")
+                return
+            self.quiet_info("ctx discovery from fds: available")
+            # how file->private_data was resolved, shown for the first open userfaultfd file
+            for owner in self.kuffd.find_uffd_files(args.pid):
+                if owner["ctx_source"]:
+                    self.quiet_info("file->private_data: {:s} (fd {:d} of {:s})".format(
+                        owner["ctx_source"], owner["fd"], self.task_name(owner["task"])))
+                    break
+            return
+
+        self.out = []
+        if args.address is not None:
+            if args.type != "auto":
+                address_type = args.type
+            else:
+                address_type = self.detect_address_type(args.address)
+            if address_type == "file":
+                path = self.kuffd.path_for_file(args.address)
+                ctx, _ = self.kuffd.context_from_file(args.address)
+                if self.kuffd.get_kpath() is None:
+                    for func, line in Kernel.export_meta(self, self.kuffd.meta):
+                        func(line)
+                    self.err_add_out("A userfaultfd file cannot be verified without the VFS object layout")
+                elif not self.kuffd.is_anon_inode_path(path, "userfaultfd") or ctx is None:
+                    self.err_add_out("Could not interpret {:#x} as a userfaultfd file".format(args.address))
+                else:
+                    self.dump_context(ctx, [{"file": args.address}])
+            elif address_type == "ctx":
+                if not self.kuffd.context_score(args.address):
+                    self.err_add_out("Could not validate userfaultfd_ctx at {:#x}".format(args.address))
+                else:
+                    self.dump_context(args.address, [])
+            else:
+                self.err_add_out("Could not identify {:#x} as userfaultfd_ctx or userfaultfd file".format(args.address))
+            self.print_output(check_terminal_size=True)
+            return
+
+        uffd_files = self.kuffd.find_uffd_files(args.pid)
+        if uffd_files is None:
+            for func, line in Kernel.export_meta(self, self.kuffd.meta):
+                func(line)
+            self.quiet_err("Failed to initialize the fd scan (ADDRESS with --type ctx does not need it)")
+            return
+        contexts = collections.OrderedDict()
+        unresolved = []
+        for owner in uffd_files:
+            if owner["ctx"] is None:
+                unresolved.append(owner)
+            else:
+                contexts.setdefault(owner["ctx"], []).append(owner)
+        for ctx, owners in contexts.items():
+            self.dump_context(ctx, owners)
+        for owner in unresolved:
+            self.warn_add_out("Found {:s} (task: {:#x}, fd: {:d}, file: {:#x}), but private_data is unresolved".format(
+                self.task_name(owner["task"]), owner["task"], owner["fd"], owner["file"]))
+        if not uffd_files:
+            self.warn_add_out("No open userfaultfd file descriptors found")
+        self.print_output(check_terminal_size=True)
+        return
+
+
+@register_command
+class KernelEpitemCommand(GenericCommand, BufferingOutput):
+    """Display the epitems of the epoll instances, and the counters of the watched eventfd and timerfd."""
+
+    _cmdline_ = "kepitem"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("address", nargs="?", metavar="ADDRESS", type=AddressUtil.parse_address,
+                        help="the address of struct eventpoll, epitem or file.")
+    parser.add_argument("-t", "--type", choices=["auto", "eventpoll", "epitem", "file"], default="auto",
+                        help="the type of ADDRESS. (default: %(default)s)")
+    parser.add_argument("-p", "--pid", type=int, help="select epoll instances owned by this pid.")
+    parser.add_argument("-T", "--task-filter", action="append", type=AddressUtil.parse_address, default=[],
+                        help="select epoll instances owned by this task_struct address.")
+    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
+    parser.add_argument("--meta", action="store_true", help="display layout and discovery information.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}",
+        "{0:s} --pid 1337",
+        "{0:s} --filter systemd",
+        "{0:s} --type epitem 0xffff888012340000",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "eventpoll is found from file->private_data of an epoll fd, and its epitems from rbr.",
+        "DWARF is used when available. Without it, the layout is validated with the back pointers.",
+        "ADDRESS with `--type eventpoll` or `--type epitem` skips the fd scan.",
+        "`ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.",
+        "The watched eventfd and timerfd are read from wqh that eppoll_entry->whead points to,",
+        "and `kobj WHEAD` shows eventfd_ctx or timerfd_ctx containing it.",
+        "`expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.",
+        "",
+        "Simplified epoll structure:",
+        "",
+        "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+",
+        "| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |",
+        "| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+",
+        "| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |",
+        "+-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |",
+        "                                                                                                 |",
+        "+------------------------------------------------------------------------------------------------+",
+        "|",
+        "|  +-eventpoll---+     +->+-epitem----------------+",
+        "+->| mtx         |     |  | rbn                   |--->epitem (the children, sorted by ffd)",
+        "   | wq          |     |  | rdllink               |--->eventpoll.rdllist (while ready)",
+        "   | poll_wait   |     |  | next                  |",
+        "   | rdllist     |     |  | ffd                   |",
+        "   | lock        |     |  |   file                |--->file (the watched one)",
+        "   | rbr         |-----+  |   fd                  |",
+        "   | ovflist     |        | pwqlist               |--------------------------------+",
+        "   | ws          |        | ep                    |--->eventpoll (back pointer)    |",
+        "   | user        |        | fllink                |                                |",
+        "   | file        |        | ws                    |                                |",
+        "   | ...         |        | event                 |                                |",
+        "   +-------------+        |   events              |                                |",
+        "                          |   data                |                                |",
+        "                          +-----------------------+                                |",
+        "                                                                                   |",
+        "   +-------------------------------------------------------------------------------+",
+        "   |",
+        "   |  +-eppoll_entry-------+",
+        "   +->| llink (~v5.10)     |--->eppoll_entry (the next one)",
+        "      | next (v5.11~)      |--->eppoll_entry (the next one)",
+        "      | base               |--->epitem (back pointer)",
+        "      | wait               |",
+        "      |   flags            |",
+        "      |   private          |",
+        "      |   func             |--->ep_poll_callback",
+        "      |   entry            |",
+        "      | whead              |--+",
+        "      +--------------------+  |",
+        "                              |",
+        "      +-----------------------+---------------+",
+        "      |                                       |",
+        "      |  +-eventfd_ctx-+                      |  +-timerfd_ctx-------+",
+        "      |  | kref        |                      |  | t                 |",
+        "      +->| wqh         |                      |  |   tmr (hrtimer)   |",
+        "         | count       |                      |  |     ...           |",
+        "         | ...         |                      |  |     _softexpires  |",
+        "         +-------------+                      |  |     function      |--->timerfd_tmrproc",
+        "                                              |  | tintv             |",
+        "                                              |  | moffs             |",
+        "                                              +->| wqh               |",
+        "                                                 | ticks             |",
+        "                                                 | clockid           |",
+        "                                                 | ...               |",
+        "                                                 +-------------------+",
+    ])
+
+    EPOLL_EVENTS = {
+        0x0000_0001: "IN",
+        0x0000_0002: "PRI",
+        0x0000_0004: "OUT",
+        0x0000_0008: "ERR",
+        0x0000_0010: "HUP",
+        0x0000_0020: "NVAL",
+        0x0000_0040: "RDNORM",
+        0x0000_0080: "RDBAND",
+        0x0000_0100: "WRNORM",
+        0x0000_0200: "WRBAND",
+        0x0000_0400: "MSG",
+        0x0000_2000: "RDHUP",
+        0x0800_0000: "URING_WAKE",
+        0x1000_0000: "EXCLUSIVE",
+        0x2000_0000: "WAKEUP",
+        0x4000_0000: "ONESHOT",
+        0x8000_0000: "ET",
+    }
+
+    def format_watched(self, watched):
+        if watched is None:
+            return "-"
+        if watched["type"] == "eventfd":
+            if watched["count"] is None:
+                return "eventfd: count=?"
+            return "eventfd: count={:d}".format(watched["count"])
+        texts = []
+        for name in ["ticks", "interval", "expires", "clockid"]:
+            value = watched[name]
+            if value is None:
+                texts.append("{:s}=?".format(name))
+            elif name == "clockid":
+                texts.append("{:s}={:s}".format(name, KernelTimerCommand.clockid_dict.get(value, str(value))))
+            elif name == "ticks":
+                texts.append("{:s}={:d}".format(name, value))
+            else:
+                # ktime_t is in nanoseconds
+                texts.append("{:s}={:d}.{:09d}s".format(name, value // 1_000_000_000, value % 1_000_000_000))
+        return "timerfd: " + ", ".join(texts)
+
+    def dump_epitems(self, ep):
+        layout = self.kepoll.get_layout(ep)
+        if layout is None:
+            self.out.append(titlify("epitem: none"))
+            return
+        items = self.kepoll.read_epitems(ep, layout)
+        if not items:
+            self.out.append(titlify("epitem: none"))
+            return
+
+        fmt = "{:18s} {:4s} {:18s} {:5s} {:18s} {:20s} {:s}"
+        legend = ["epitem", "fd", "file", "ready", "data", "events", "path"]
+        self.out.append(titlify("epitem"))
+        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        wait_fmt = "{:18s} {:4s} {:18s} {:18s} {:s}"
+        waits = []
+        for item in items:
+            epitem_text = "{:#018x}".format(item["epitem"])
+            if item["fd"] is None:
+                fd_text = "?"
+            else:
+                fd_text = str(item["fd"])
+            if item["file"] is None:
+                file_text = "?"
+            else:
+                file_text = "{:#018x}".format(item["file"])
+            if item["ready"] is None:
+                ready_text = "?"
+            elif item["ready"]:
+                ready_text = "yes"
+            else:
+                ready_text = "no"
+            if item["events"] is None:
+                data_text, events_text = "?", "?"
+            else:
+                data_text = "{:#018x}".format(item["data"] or 0)
+                names, _ = GefUtil.flags_to_names(item["events"], self.EPOLL_EVENTS)
+                events_text = "|".join(names) or "-"
+            self.out.append(fmt.format(
+                epitem_text, fd_text, file_text, ready_text, data_text, events_text, item["path"] or "?",
+            ).rstrip())
+
+            # the watched file usually has one wait queue, but some have more (e.g., a tty for read and write)
+            if item["pwqs"] is None:
+                waits.append(wait_fmt.format(epitem_text, fd_text, "?", "?", "?"))
+                continue
+            if not item["pwqs"]:
+                waits.append(wait_fmt.format(epitem_text, fd_text, "-", "-", "-"))
+                continue
+            for index, pwq in enumerate(item["pwqs"]):
+                if index == 0:
+                    watched_text = self.format_watched(item["watched"])
+                else:
+                    watched_text = ""
+                whead_text = "{:#018x}".format(pwq["whead"] or 0)
+                waits.append(wait_fmt.format(
+                    epitem_text, fd_text, "{:#018x}".format(pwq["pwq"]), whead_text, watched_text,
+                ).rstrip())
+
+        self.out.append(titlify("wait queue"))
+        legend = ["epitem", "fd", "eppoll_entry", "whead", "watched"]
+        self.out.append(GefUtil.make_legend(wait_fmt.format(*legend)))
+        self.out.extend(waits)
+        return
+
+    def dump_eventpoll(self, ep, owners):
+        # each eventpoll gets a bold title like kuffd, and its epitems and their wait queues get plain ones
+        self.out.append(titlify("eventpoll {:#x}".format(ep), color="bold", msg_color="bold"))
+        fmt = "{:18s} {:7s} {:16s} {:4s} {:s}"
+        legend = ["owner task", "pid", "task->comm", "fd", "file"]
+        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        # without the fd scan, ep->file is shown instead
+        if not owners:
+            owners = [{"file": self.kepoll.find_ep_file(ep)}]
+        # an extra owner of the same eventpoll (a passed or inherited fd) gets its own row
+        for owner in owners:
+            if owner.get("task") is None:
+                task_text, pid_text, comm_text, fd_text = "-", "-", "-", "-"
+            else:
+                task_text = "{:#018x}".format(owner["task"])
+                pid_text, comm_text, fd_text = str(owner["pid"]), owner["comm"], str(owner["fd"])
+            if owner.get("file") is None:
+                file_text = "-"
+            else:
+                file_text = "{:#018x}".format(owner["file"])
+            self.out.append(fmt.format(task_text, pid_text, comm_text, fd_text, file_text))
+        self.dump_epitems(ep)
+        return
+
+    def resolve_address(self, address, address_type):
+        """Return (the eventpoll of ADDRESS, its owners), or (None, None) after adding the error."""
+        if address_type == "auto":
+            if self.kepoll.context_score(address):
+                address_type = "eventpoll"
+            elif self.kepoll.is_anon_inode_path(self.kepoll.path_for_file(address), "eventpoll"):
+                address_type = "file"
+            elif self.kepoll.epitem_context(address) is not None:
+                address_type = "epitem"
+            else:
+                self.err_add_out("Could not identify {:#x} as eventpoll, epitem or epoll file".format(address))
+                return None, None
+
+        if address_type == "eventpoll":
+            if not self.kepoll.context_score(address):
+                self.err_add_out("Could not validate eventpoll at {:#x}".format(address))
+                return None, None
+            return address, []
+
+        if address_type == "epitem":
+            ep = self.kepoll.epitem_context(address)
+            if ep is None:
+                self.err_add_out("Could not find the eventpoll of epitem {:#x}".format(address))
+                return None, None
+            return ep, []
+
+        if self.kepoll.get_kpath() is None:
+            for func, line in Kernel.export_meta(self, self.kepoll.meta):
+                func(line)
+            self.err_add_out("An epoll file cannot be verified without the VFS object layout")
+            return None, None
+        if not self.kepoll.is_anon_inode_path(self.kepoll.path_for_file(address), "eventpoll"):
+            self.err_add_out("Could not interpret {:#x} as an epoll file".format(address))
+            return None, None
+        # private_data is resolved with the files of the processes, and only with ADDRESS if they have no epoll file
+        self.kepoll.find_epoll_files()
+        self.kepoll.resolve_private_data([address], [])
+        ep = self.kepoll.file_private_data(address)
+        if not ep or not self.kepoll.context_score(ep):
+            self.err_add_out("Could not find the eventpoll of the epoll file {:#x}".format(address))
+            return None, None
+        return ep, [{"file": address}]
+
+    def print_meta(self, args):
+        for func, line in Kernel.export_meta(self, self.kepoll.meta):
+            func(line)
+        self.quiet_info("kernel version: {!s}".format(self.kepoll.kversion))
+        for type_name in ["eventpoll", "epitem", "eppoll_entry", "eventfd_ctx", "timerfd_ctx"]:
+            size = GefUtil.type_size("struct " + type_name)
+            if size is None:
+                size_text = "unavailable"
+            else:
+                size_text = "{:#x}".format(size)
+            self.quiet_info("sizeof({:s}): {:s}".format(type_name, size_text))
+
+        epoll_files = self.kepoll.find_epoll_files(args.pid, args.task_filter, args.filter)
+        if epoll_files is None:
+            self.quiet_info("eventpoll discovery from fds: unavailable")
+            return
+        self.quiet_info("eventpoll discovery from fds: available")
+        # how the layout was resolved, shown for the first epoll instance that has an epitem
+        for owner in epoll_files:
+            if owner["ep"] is None:
+                continue
+            layout = self.kepoll.get_layout(owner["ep"])
+            if layout is None:
+                continue
+            self.quiet_info("file->private_data: {:s} (fd {:d} of {:s}[{:d}])".format(
+                owner["ep_source"], owner["fd"], owner["comm"], owner["pid"]))
+            for key, type_name, member in [
+                ("rbr", "eventpoll", "rbr"), ("ep", "epitem", "ep"), ("pwqlist", "epitem", "pwqlist"),
+                ("events", "epitem", "event"), ("whead", "eppoll_entry", "whead"),
+            ]:
+                if layout[key] is None:
+                    offset_text = "unavailable"
+                else:
+                    offset_text = "{:#x} ({:s})".format(layout[key], layout["source"])
+                self.quiet_info("offsetof({:s}, {:s}): {:s}".format(type_name, member, offset_text))
+            return
+        self.quiet_info("layout: unavailable (no epoll instance has an epitem)")
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.quiet_info("Wait for memory scan")
+        self.kepoll = Kernel.epoll()
+        if not self.kepoll.initialize():
+            for func, line in Kernel.export_meta(self, self.kepoll.meta):
+                func(line)
+            self.quiet_err("Failed to initialize")
+            return
+
+        if args.meta:
+            self.print_meta(args)
+            return
+
+        self.out = []
+        if args.address is not None:
+            ep, owners = self.resolve_address(args.address, args.type)
+            if ep is not None:
+                self.dump_eventpoll(ep, owners)
+            self.print_output(check_terminal_size=True)
+            return
+
+        epoll_files = self.kepoll.find_epoll_files(args.pid, args.task_filter, args.filter)
+        if epoll_files is None:
+            for func, line in Kernel.export_meta(self, self.kepoll.meta):
+                func(line)
+            self.quiet_err("Failed to initialize the fd scan (ADDRESS with --type eventpoll does not need it)")
+            return
+        eventpolls = collections.OrderedDict()
+        unresolved = []
+        for owner in epoll_files:
+            if owner["ep"] is None:
+                unresolved.append(owner)
+            else:
+                eventpolls.setdefault(owner["ep"], []).append(owner)
+        for ep, owners in eventpolls.items():
+            self.dump_eventpoll(ep, owners)
+        for owner in unresolved:
+            self.warn_add_out("Found {:s}[{:d}] fd={:d} file={:#x}, but private_data is unresolved".format(
+                owner["comm"], owner["pid"], owner["fd"], owner["file"]))
+        if not epoll_files:
+            self.warn_add_out("No open epoll file descriptors found")
+        self.print_output(check_terminal_size=True)
+        return
+
+
+@register_command
+class KernelKvmCommand(GenericCommand, BufferingOutput):
+    """Display the KVM virtual machines, vcpus, VMCS (VMCB) and EPT (NPT) roots of the L1 kernel."""
+
+    _cmdline_ = "kkvm"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-p", "--pid", type=int, help="select VMs owned by this pid.")
+    parser.add_argument("-w", "--walk", action="store_true", help="pass the EPT (NPT) root of each VM to pagewalk.")
+    parser.add_argument("--meta", action="store_true", help="display layout and discovery information.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}",
+        "{0:s} --pid 1337",
+        "{0:s} --walk",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "The VMs and vcpus are found from file->private_data of the fds of KVM (anon_inode:kvm-vm and kvm-vcpu).",
+        "DWARF is used when available. Without it, the layout is validated with the back pointers.",
+        "The EPT (NPT) root translates the guest physical addresses to the physical addresses of this (L1) kernel.",
+        "It is `-` until the vcpu runs. `--walk` passes it to `pagewalk` (with `--ept` for EPT).",
+        "Only the address of the VMCS is shown, since the processor keeps its contents in its own format.",
+        "`shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.",
+        "A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.",
+        "",
+        "Simplified KVM structure:",
+        "",
+        "+-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+",
+        "| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |",
+        "| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+",
+        "| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |",
+        "+-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |",
+        "                                                                                                 |",
+        "   +-------------------(anon_inode:kvm-vm)-------------------+------(anon_inode:kvm-vcpu:N)------+",
+        "   |                                                         |",
+        "   |  +-kvm--------+     +-vcpu_vmx------------------------+ |     +-vcpu_svm-------------+",
+        "   +->| mmu_lock   |<-+  | vcpu (struct kvm_vcpu)          |<+---->| vcpu                 |",
+        "      | slots_lock |  +--|   kvm                           |       |   ...                |",
+        "      | mm         |     |   vcpu_id                       |       | vmcb                 |--->VMCB",
+        "      | ...        |     |   arch                          |       | ...                  |    nested_cr3 (NPT root)",
+        "      +------------+     |     root_mmu (mmu ~v4.19)       |       +----------------------+",
+        "                         |       root.hpa (root_hpa ~v5.17)|--->EPT root (physical)",
+        "                         |   ...                           |",
+        "                         | vmcs01                          |<-+",
+        "                         |   vmcs                          |--|--->VMCS",
+        "                         |   ...                           |  |",
+        "                         | loaded_vmcs                     |--+ (vmcs02 for the nested guest)",
+        "                         | ...                             |",
+        "                         +---------------------------------+",
+        "",
+        "The root is validated with the back pointer from its kvm_mmu_page:",
+        "",
+        "EPT root (physical)",
+        "  |",
+        "  |  +-page----+     +-kvm_mmu_page-+",
+        "  +->| ...     |  +->| link         |",
+        "     | private |--+  | ...          |",
+        "     | ...     |     | role         | (level: 4 or 5)",
+        "     +---------+     | gfn          |",
+        "                     | spt          |--->the root table (virtual address)",
+        "                     | ...          |",
+        "                     +--------------+",
+    ])
+
+    def dump_vm(self, kvm, owners, vcpus):
+        self.out.append(titlify("kvm {:#x}".format(kvm), color="bold", msg_color="bold"))
+        fmt = "{:18s} {:7s} {:16s} {:4s} {:18s} {:s}"
+        legend = ["owner task", "pid", "task->comm", "fd", "file", "mm"]
+        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        mm = self.kkvm.find_kvm_mm(kvm)
+        if mm is None:
+            mm_text = "?"
+        else:
+            mm_text = "{:#018x}".format(mm)
+        if not owners:
+            # only the vcpu fds are open
+            self.out.append(fmt.format("-", "-", "-", "-", "-", mm_text))
+        # an extra owner of the same VM (a passed or inherited fd) gets its own row
+        for index, owner in enumerate(owners):
+            if index == 0:
+                row_mm_text = mm_text
+            else:
+                row_mm_text = ""
+            row = [
+                "{:#018x}".format(owner["task"]), str(owner["pid"]), owner["comm"], str(owner["fd"]),
+                "{:#018x}".format(owner["file"]), row_mm_text,
+            ]
+            self.out.append(fmt.format(*row).rstrip())
+
+        if not vcpus:
+            self.out.append("vcpus: none")
+            return
+        vendor = None
+        for info in vcpus:
+            if info["vendor"] is not None:
+                vendor = info["vendor"]
+                break
+        if vendor == "SVM":
+            control_name, root_name = "VMCB", "NPT root"
+        elif vendor == "VMX":
+            control_name, root_name = "VMCS", "EPT root"
+        else:
+            control_name, root_name = "VMCS/VMCB", "root"
+        fmt = "{:6s} {:4s} {:18s} {:18s} {:18s} {:18s} {:s}"
+        legend = ["vcpu", "fd", "kvm_vcpu", control_name, control_name + " (phys)", root_name + " (phys)", "mode"]
+        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        commands = []
+        for info in vcpus:
+            if info["vcpu_id"] is None:
+                vcpu_id_text = "?"
+            else:
+                vcpu_id_text = str(info["vcpu_id"])
+            if info["control"] is None:
+                control_text, phys_text = "?", "?"
+            else:
+                control_text = "{:#018x}".format(info["control"])
+                phys_text = "{:#018x}".format(info["control"] - self.kkvm.page_offset)
+            if info["root"] is None:
+                root_text = "-"
+            else:
+                root_text = "{:#018x}".format(info["root"])
+                # the root of NPT and the shadow paging is in the format of the paging of this kernel
+                if is_x86_64():
+                    command = "pagewalk x64"
+                else:
+                    command = "pagewalk x86"
+                if info["mode"] == "EPT":
+                    command += " --ept"
+                    if info["levels"] is not None:
+                        command += " --ept-levels {:d}".format(info["levels"])
+                command += " --cr3 {:#x}".format(info["root"])
+                if command not in commands:
+                    commands.append(command)
+            if info["mode"] is None:
+                mode_text = "-"
+            elif info["mode"] == "EPT" and info["levels"] is not None:
+                mode_text = "EPT ({:d}-level)".format(info["levels"])
+            else:
+                mode_text = info["mode"]
+            vcpu_text = "{:#018x}".format(info["vcpu"])
+            row = [vcpu_id_text, str(info["fd"]), vcpu_text, control_text, phys_text, root_text, mode_text]
+            self.out.append(fmt.format(*row))
+        for command in commands:
+            if not self.args.walk:
+                self.quiet_info_add_out("Walk the root with `{:s}`".format(command))
+                continue
+            self.out.append(titlify(command))
+            # the output is captured, so the pager and the progress bars (in the output) are disabled
+            try:
+                result = gdb.execute(command + " -q -n", to_string=True)
+            except gdb.error as e:
+                self.err_add_out("{}".format(e))
+                continue
+            self.out.append(result.rstrip("\n"))
+        return
+
+    def print_meta(self, vm_files, vcpu_files):
+        self.quiet_info("kernel version: {!s}".format(self.kkvm.kversion))
+        for owner in vm_files + vcpu_files:
+            if owner["source"] is not None:
+                self.quiet_info("file->private_data: {:s} (fd {:d} of {:s}[{:d}])".format(
+                    owner["source"], owner["fd"], owner["comm"], owner["pid"]))
+                break
+        # the layout of the first vcpu
+        for owner in vcpu_files:
+            if owner["vcpu"] is None:
+                continue
+            info = self.kkvm.get_vcpu_info(owner["vcpu"])
+            self.quiet_info("vcpu: {:#x} (size {:#x})".format(info["vcpu"], info["size"]))
+            if info["vendor"] == "SVM":
+                member = "vcpu_svm->vmcb"
+            else:
+                member = "vcpu_vmx->loaded_vmcs"
+            for name, offset in [(member, info["offset_control"]), ("root of the MMU", info["offset_root"])]:
+                if offset is None:
+                    self.quiet_info("offset of {:s}: unavailable".format(name))
+                else:
+                    self.quiet_info("offset of {:s}: {:#x}".format(name, offset))
+            if info["root"] is not None:
+                sp, offset_spt = self.kkvm.shadow_page(info["root"])
+                if sp is not None:
+                    self.quiet_info("kvm_mmu_page of the root: {:#x} (spt: +{:#x})".format(sp, offset_spt))
+            return
+        self.quiet_info("layout: unavailable (no vcpu is found)")
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=("x86_32", "x86_64"))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.quiet_info("Wait for memory scan")
+        self.kkvm = Kernel.kvm()
+        if not self.kkvm.initialize():
+            for func, line in Kernel.export_meta(self, self.kkvm.meta):
+                func(line)
+            self.quiet_err("Failed to initialize")
+            return
+
+        vm_files, vcpu_files = self.kkvm.find_kvm_files(args.pid)
+        if vm_files is None:
+            for func, line in Kernel.export_meta(self, self.kkvm.meta):
+                func(line)
+            self.quiet_err("Failed to initialize the fd scan")
+            return
+        if args.meta:
+            for func, line in Kernel.export_meta(self, self.kkvm.meta):
+                func(line)
+            self.print_meta(vm_files, vcpu_files)
+            return
+
+        self.out = []
+        vms = collections.OrderedDict()
+        for owner in vm_files:
+            if owner["kvm"] is None:
+                self.warn_add_out("Found {:s}[{:d}] fd={:d} file={:#x}, but private_data is unresolved".format(
+                    owner["comm"], owner["pid"], owner["fd"], owner["file"]))
+                continue
+            vms.setdefault(owner["kvm"], ([], collections.OrderedDict()))[0].append(owner)
+        for owner in vcpu_files:
+            if owner["kvm"] is None:
+                self.warn_add_out("Found {:s}[{:d}] fd={:d} file={:#x}, but the vcpu is unresolved".format(
+                    owner["comm"], owner["pid"], owner["fd"], owner["file"]))
+                continue
+            _, vcpus = vms.setdefault(owner["kvm"], ([], collections.OrderedDict()))
+            # a dup()'ed fd shares the vcpu
+            if owner["vcpu"] not in vcpus:
+                info = self.kkvm.get_vcpu_info(owner["vcpu"])
+                info["fd"] = owner["fd"]
+                vcpus[owner["vcpu"]] = info
+        for kvm, (owners, vcpus) in vms.items():
+            self.dump_vm(kvm, owners, list(vcpus.values()))
+        if not vm_files and not vcpu_files:
+            self.warn_add_out("No open KVM file descriptors found")
+        self.print_output(check_terminal_size=True)
+        return
+
+
 
 
 
