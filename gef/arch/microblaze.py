@@ -120,39 +120,37 @@ class MICROBLAZE(Architecture):
             taken, reason = v0 < 0, "{:s}<0".format(ops[0])
         return taken, reason
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
             key = reg
             return key, val
         else:
-            sp = runtime.current_arch.sp
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
-            loc = sp + (i * sz)
+            loc = sp + ((i + 1) * sz)
             val = read_int_from_memory(loc)
-            key = "[sp + {:#x}]".format(i * sz)
+            key = "[sp + {:#x}]".format((i + 1) * sz)
             return key, val
 
     def get_ra(self, insn, frame):
         ra = None
         try:
             if self.is_ret(insn):
-                ra = get_register("$r15")
+                ops = [x.split()[0] for x in insn.operands]
+                ra = get_register("$" + ops[0])
+                if ra is not None:
+                    ra = (ra + int(ops[1], 0)) & 0xffff_ffff
             elif frame.older():
                 ra = frame.older().pc()
-        except gdb.error:
+        except (gdb.error, IndexError, ValueError):
             pass
         return ra
 
     def get_tls(self):
         return get_register("$r21")
-
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
 
     def decode_cookie_legacy(self, value, cookie):
         return value

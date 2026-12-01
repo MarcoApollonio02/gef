@@ -153,12 +153,6 @@ class NIOS2(Architecture):
         tls = get_register("$r23")
         return adjust_offset(tls)
 
-    def decode_cookie(self, value, cookie):
-        return value ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return value ^ cookie
-
     def decode_cookie_legacy(self, value, cookie):
         return value ^ cookie
 

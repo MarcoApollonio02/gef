@@ -118,13 +118,13 @@ class LOONGARCH64(Architecture):
 
         v0 = get_register(alias_inverse.get(ops[0], ops[0]))
         if v0 is None:
-            return False
+            return False, ""
         v0s = u2i(v0)
 
         if mnemo not in ["beqz", "bnez"]:
             v1 = get_register(alias_inverse.get(ops[1], ops[1]))
             if v1 is None:
-                return False
+                return False, ""
             v1s = u2i(v1)
 
         taken, reason = False, ""
@@ -159,12 +159,6 @@ class LOONGARCH64(Architecture):
 
     def get_tls(self):
         return get_register("$r2")
-
-    def decode_cookie(self, value, cookie):
-        return value ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return value ^ cookie
 
     def decode_cookie_legacy(self, value, cookie):
         return value ^ cookie
