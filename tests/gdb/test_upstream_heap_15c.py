@@ -13,7 +13,9 @@ gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
 from gef.commands.heap import other  # noqa: E402
-from gef.commands.heap.other import TcmallocHeapDumpCommand, UclibcNgHeapDumpCommand  # noqa: E402
+from gef.commands.heap import uclibc_ng  # noqa: E402
+from gef.commands.heap.other import TcmallocHeapDumpCommand  # noqa: E402
+from gef.commands.heap.uclibc_ng import UclibcNgHeapDumpCommand  # noqa: E402
 
 Gef.main()
 
@@ -38,11 +40,11 @@ def test_tcmalloc_layout_candidates_cover_legacy_and_current_freelists():
 
 def test_uclibc_heap_base_rejects_corrupt_chunk_before_unbounded_walk():
     command = UclibcNgHeapDumpCommand.__new__(UclibcNgHeapDumpCommand)
-    original_valid = other.is_valid_addr
-    original_err = other.err
+    original_valid = uclibc_ng.is_valid_addr
+    original_err = uclibc_ng.err
     try:
-        other.is_valid_addr = lambda _address: False
-        other.err = lambda _message: None
+        uclibc_ng.is_valid_addr = lambda _address: False
+        uclibc_ng.err = lambda _message: None
         malloc_state = type("MallocState", (), {
             "top": 0x5000,
             "smallbins": ((0x6000, 0x6000),),
@@ -52,8 +54,8 @@ def test_uclibc_heap_base_rejects_corrupt_chunk_before_unbounded_walk():
         })()
         assert command.check_heap_base(malloc_state) is False
     finally:
-        other.is_valid_addr = original_valid
-        other.err = original_err
+        uclibc_ng.is_valid_addr = original_valid
+        uclibc_ng.err = original_err
 
 
 failed = False

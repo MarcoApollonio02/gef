@@ -7516,6 +7516,144 @@ options:
 ```
 
 # 05-b. Heap - uClibc-ng
+## uclibc-ng-arena
+
+Display information on the malloc_state for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-arena [-h] [--malloc_state MALLOC_STATE] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -n, --no-pager        do not use the pager.
+```
+
+## uclibc-ng-bins-simple
+
+Simply display information on the bins for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-bins-simple [-h] [--malloc_state MALLOC_STATE] [--skip-size] [-s] [-v]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  --skip-size           skip size information.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -v, --verbose         display empty bins.
+```
+
+## uclibc-ng-chunk
+
+Display information on a heap chunk for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-chunk [-h] [--malloc_state MALLOC_STATE] [-b] [-s] LOCATION
+
+positional arguments:
+  LOCATION              the address to interpret as a chunk.
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -b, --as-base         use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+```
+
+## uclibc-ng-chunks
+
+Display information on all heap chunks for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-chunks [-h] [--malloc_state MALLOC_STATE] [-b NB_BYTE] [-o PEEK_OFFSET] [-s] [-n] [LOCATION]
+
+positional arguments:
+  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -b, --nb-byte NB_BYTE
+                        hexdump N first byte(s) from the chunk base.
+  -o, --peek-offset PEEK_OFFSET
+                        the offset to start dumping from when using --nb-byte.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+about the annotation:
+  - "fastbins[idx=2,sz=0x20][1/2]"
+    - idx: 0-origin index.
+    - sz : the size of the chunk including metadata.
+    - 1/ : a position in the free-list.
+    -  /2: parsed free-list length up to a corrupted link.
+  - "largebins[idx=32,sz=0x100-0x140][1/1]"
+    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - sz : the size range of the chunk including metadata.
+```
+
+## uclibc-ng-dump-image
+
+Visualize chunks on a heap as composition image for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-dump-image [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-t] [-p] [-S SCALE] [-s] [-n] [LOCATION]
+
+positional arguments:
+  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
+  -t, --include-top     include top chunk.
+  -p, --save-as-png     save as png.
+  -S, --scale SCALE     magnification to enlarge or reduce the image.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+[4mIn-use chunks[0m are displayed alternately in [38;2;125;125;125mdark gray[0m and [38;2;212;217;223mlight gray[0m.
+[4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
+In both cases, the color is determined by whether the chunk's position from the beginning
+is odd-numbered or even-numbered.
+[4mCorrupted chunks[0m are displayed in [31mred[0m.
+
+The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
+and then resized to the terminal; small chunks may disappear.
+```
+
 ## uclibc-ng-heap-dump
 
 uclibc-ng (libc/stdlib/malloc-standard) heap reusable chunks viewer.
@@ -7550,6 +7688,119 @@ Links are plain by default. Use -s for builds with Safe-Linking, including uClib
 Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
 Since the final version of uclibc (not uclibc-ng) uses the same structure,
 this command should also be usable with uclibc.
+```
+
+## uclibc-ng-parse
+
+Display information on all heap chunks as Pwngdb style for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-parse [-h] [--malloc_state MALLOC_STATE] [-s] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+about the annotation:
+  - "fastbins[idx=2,sz=0x20][1/2]"
+    - idx: 0-origin index.
+    - sz : the size of the chunk including metadata.
+    - 1/ : a position in the free-list.
+    -  /2: parsed free-list length up to a corrupted link.
+  - "largebins[idx=32,sz=0x100-0x140][1/1]"
+    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - sz : the size range of the chunk including metadata.
+```
+
+## uclibc-ng-snapshot
+
+Take a snapshot of heap for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-snapshot [-h] [--malloc_state MALLOC_STATE] [-s]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links to mark freed chunks (default: plain links).
+```
+
+### Notes
+
+```text
+The snapshot can be compared by `uclibc-ng-snapshot-compare`, or by `heap snapshot-compare` with 2 files.
+```
+
+## uclibc-ng-snapshot-compare
+
+Compare current heap with a previously saved uclibc-ng-snapshot.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-snapshot-compare [-h] [--malloc_state MALLOC_STATE] [-e] [-f] [-s] [-n] [-q] [FILE_PATH] [FILE_PATH2]
+
+positional arguments:
+  FILE_PATH             the filepath to compare (default: last dumped file).
+  FILE_PATH2            the filepath to compare.
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -e, --extra           display extra chunk info.
+  -f, --full            display after `top` chunk.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           quiet execution.
+```
+
+### Examples
+
+```gdb
+uclibc-ng-snapshot-compare /path/to/snapshot1                     # compare the current memory and file1
+uclibc-ng-snapshot-compare /path/to/snapshot1 /path/to/snapshot2  # compare file1 and file2
+```
+
+### Notes
+
+```text
+Please specify the file obtained by the `uclibc-ng-snapshot` command.
+Usually, it is saved in /tmp/gef/uclibc-ng-heap-ss-...
+```
+
+## uclibc-ng-top
+
+Display heap top chunk for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-top [-h] [--malloc_state MALLOC_STATE]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
 ```
 
 ## uclibc-ng-visual-heap
