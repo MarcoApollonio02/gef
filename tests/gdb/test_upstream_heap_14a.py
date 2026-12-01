@@ -2,7 +2,7 @@
 
 import sys
 import traceback
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -42,24 +42,26 @@ def test_arenas_stops_on_corrupt_cycle():
 
 def test_top_uses_arena_value_and_rejects_bad_target_read():
     arena = SimpleNamespace(addr=0x2000, heap_base=0x3000, top=0x4000)
-    with (
-        patch.object(glibc.GlibcHeap, "get_arena", return_value=arena),
-        patch.object(glibc, "is_valid_addr", return_value=True),
-        patch.object(glibc.runtime, "current_arch", SimpleNamespace(ptrsize=8)),
-        patch.object(glibc.GlibcHeap, "GlibcChunk", side_effect=gdb.MemoryError("bad top")),
-        captured_prints() as lines,
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(glibc.GlibcHeap, "get_arena", return_value=arena))
+        stack.enter_context(patch.object(glibc, "is_valid_addr", return_value=True))
+        stack.enter_context(patch.object(glibc.runtime, "current_arch", SimpleNamespace(ptrsize=8)))
+        stack.enter_context(
+            patch.object(glibc.GlibcHeap, "GlibcChunk", side_effect=gdb.MemoryError("bad top"))
+        )
+        lines = stack.enter_context(captured_prints())
         undecorated(glibc.GlibcHeapTopCommand.do_invoke)(object(), SimpleNamespace(arena_addr=None))
     assert any("Invalid address" in line for line in lines), lines
 
 
 def test_chunk_reports_mmap_before_uninitialized_arena():
     chunk = SimpleNamespace(has_m_bit=lambda: True, psprint=lambda: "MMAP CHUNK")
-    with (
-        patch.object(glibc.GlibcHeap, "GlibcChunk", return_value=chunk),
-        patch.object(glibc.GlibcHeap, "get_arena", side_effect=AssertionError("arena must not be read")),
-        captured_prints() as lines,
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(glibc.GlibcHeap, "GlibcChunk", return_value=chunk))
+        stack.enter_context(
+            patch.object(glibc.GlibcHeap, "get_arena", side_effect=AssertionError("arena must not be read"))
+        )
+        lines = stack.enter_context(captured_prints())
         undecorated(glibc.GlibcHeapChunkCommand.do_invoke)(
             object(), SimpleNamespace(location=0x5000, as_base=False, arena_addr=None)
         )
@@ -79,14 +81,19 @@ def test_visual_heap_corrupt_read_is_safe_and_bounded():
         get_bins_info=lambda _addr: [],
     )
     chunk = SimpleNamespace(size=0, arena=arena, address=0x1010, chunk_base_address=0x1000)
-    with (
-        patch.object(glibc.ProcessMap, "process_lookup_address", return_value=SimpleNamespace(page_end=0x1100)),
-        patch.object(glibc.GlibcHeap, "GlibcChunk", return_value=chunk),
-        patch.object(glibc.runtime, "current_arch", SimpleNamespace(ptrsize=8)),
-        patch.object(glibc, "read_memory", return_value=b"" ) as read,
-        patch.object(command, "generate_visual_chunk") as render,
-        patch.object(glibc, "ProgressBar"),
-    ):
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(
+                glibc.ProcessMap,
+                "process_lookup_address",
+                return_value=SimpleNamespace(page_end=0x1100),
+            )
+        )
+        stack.enter_context(patch.object(glibc.GlibcHeap, "GlibcChunk", return_value=chunk))
+        stack.enter_context(patch.object(glibc.runtime, "current_arch", SimpleNamespace(ptrsize=8)))
+        read = stack.enter_context(patch.object(glibc, "read_memory", return_value=b""))
+        render = stack.enter_context(patch.object(command, "generate_visual_chunk"))
+        stack.enter_context(patch.object(glibc, "ProgressBar"))
         glibc.GlibcHeapVisualHeapCommand.generate_visual_heap(command, arena, 0x1000, 0x1000, None)
     read.assert_called_once_with(0x1000, 0x10, safe=True)
     render.assert_called_once_with(chunk, 0, 0x1000)
