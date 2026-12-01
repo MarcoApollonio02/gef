@@ -6472,7 +6472,7 @@ Disable `-enable-kvm` option for qemu-system.
 
 ## fpu
 
-Display fpu registers (x86/x64:x87-fpu, ARM/ARM64:vfp-d16).
+Display fpu registers (x86/x64: x87 FPU, ARM/ARM64: VFP/NEON).
 
 
 ### Syntax
@@ -6556,15 +6556,14 @@ Edit flags in a human friendly way.
 ### Syntax
 
 ```text
-usage: edit-flags [-h] [-v] [[FLAGNAME(+|-|~) ...] ...]
+usage: edit-flags [-h] [-v] [FLAGNAME(+|-|~) ...]
 
 positional arguments:
-  [FLAGNAME(+|-|~) ...]
-                        the flag name to edit.
+  FLAGNAME(+|-|~)  the flag name to edit.
 
 options:
-  -h, --help            show this help message and exit
-  -v, --verbose         show the bit information of the flag register.
+  -h, --help       show this help message and exit
+  -v, --verbose    show the bit information of the flag register.
 ```
 
 ### Examples
@@ -6576,6 +6575,12 @@ edit-flags direction-  # unset DIRECTION flag
 edit-flags sign~       # toggle SIGN flag
 edit-flags z+ c-       # a unique prefix of the flag name is also accepted
 edit-flags -v          # verbose output
+```
+
+### Notes
+
+```text
+Place -v before or after all flag names; it cannot appear between flag names.
 ```
 
 ## mmxset
@@ -6609,7 +6614,7 @@ Disable `-enable-kvm` option for qemu-system.
 
 ## xmmset
 
-Simply set the value to xmm or ymm register.
+Simply set the value to xmm, ymm or zmm register.
 
 
 ### Syntax
