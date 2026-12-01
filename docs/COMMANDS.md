@@ -14297,7 +14297,7 @@ or linked to vmap_purge_list (v5.4~v5.10), purge_vmap_area_list (v5.11~v6.8) or 
 # 06-i. Qemu-system/KGDB Cooperation - Linux Dynamic Inspection
 ## kmalloc-allocated-by
 
-Call predefined system-calls and print kmalloc-N chunks allocated and freed (x64 only).
+Call predefined system-calls and print kmalloc-N chunks allocated and freed.
 
 
 ### Syntax
@@ -14308,7 +14308,7 @@ usage: kmalloc-allocated-by [-h] [-f FILTER] [-N] [-t] [-d] [--meta]
 options:
   -h, --help           show this help message and exit
   -f, --filter FILTER  filter specified name (e.g., kmalloc-XX)
-  -N, --print-null     display free(NULL).
+  -N, --print-null     display kfree(NULL).
   -t, --backtrace      display backtrace.
   -d, --dump-chunk     dump the first 0x40 bytes of each chunk.
   --meta               display offset information.
@@ -14318,7 +14318,7 @@ options:
 
 ```gdb
 kmalloc-allocated-by       # simple output
-kmalloc-allocated-by -dtv  # useful output
+kmalloc-allocated-by -dt   # useful output
 ```
 
 ### Notes
@@ -14332,7 +14332,7 @@ This command requires CONFIG_RANDSTRUCT=n.
 
 ## kmalloc-tracer
 
-Collect and display information when kmalloc/kfree.
+Collect and display information when kmalloc/kfree is called.
 
 
 ### Syntax
@@ -14345,11 +14345,11 @@ options:
   -f, --filter FILTER   filter specified slab name (e.g., kmalloc-XX)
   -T, --task-name TASK_NAME
                         filter specified task name (e.g., sh)
-  -N, --print-null      display free(NULL).
+  -N, --print-null      display kfree(NULL).
   -t, --backtrace       display backtrace.
   -d, --dump-chunk      dump the first 0x40 bytes of each chunk.
   -p, --enable-page-allocator-trace
-                        in addition to kmalloc and kfree, it also monitors __alloc_pages and __free_pages.
+                        in addition to kmalloc and kfree, it also monitors the page allocator.
   --meta                display offset information.
 ```
 
@@ -14357,7 +14357,7 @@ options:
 
 ```gdb
 kmalloc-tracer       # simple output
-kmalloc-tracer -dtv  # useful output
+kmalloc-tracer -dt   # useful output
 ```
 
 ### Notes
@@ -14365,7 +14365,7 @@ kmalloc-tracer -dtv  # useful output
 ```text
 Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Append `tsc=unstable` option for kernel cmdline.
-Tracing `kmem_cache_alloc` type is not supported.
+The objects of the caches other than kmalloc-* (e.g., by kmem_cache_alloc) are not traced.
 This command requires CONFIG_RANDSTRUCT=n.
 ```
 
@@ -14486,7 +14486,7 @@ This command requires CONFIG_RANDSTRUCT=n.
 
 ## thunk-tracer
 
-Collect and display the thunk addresses that are called automatically (x64/x86 only).
+Collect and display the callers and targets of the indirect call thunks (x64/x86 only).
 
 
 ### Syntax
@@ -14500,7 +14500,7 @@ options:
 
 ## usermodehelper-tracer
 
-Collect and display information that is executed by call_usermodehelper_setup.
+Collect and display the usermode helpers (path and argv) started via call_usermodehelper_setup.
 
 
 ### Syntax
