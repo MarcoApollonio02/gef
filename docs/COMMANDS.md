@@ -10694,7 +10694,7 @@ A clear mismatch is not loaded without `--force`.
 
 ## kmod-load
 
-Load the kernel module without a load address.
+Load the symbols of a kernel module file at the addresses of the loaded module.
 
 
 ### Syntax
@@ -10703,7 +10703,7 @@ Load the kernel module without a load address.
 usage: kmod-load [-h] [--force] [--meta] [-n] [-q] name path
 
 positional arguments:
-  name            name of the loaded module to search for by `kmod`.
+  name            name of the loaded module (as shown by `kmod`).
   path            path to compiled kernel module.
 
 options:
@@ -10745,20 +10745,20 @@ Resolve kernel symbols from kallsyms table.
 usage: ksymaddr-remote [-h] [-t TYPE] [-e] [-r] [-s] [-V FILE | -M FILE] [-I] [-C] [-n] [-v] [-q] [KEYWORD ...]
 
 positional arguments:
-  KEYWORD               filter by specific symbol name.
+  KEYWORD               filter by a substring of the line (address, type or symbol name), or by name with -e.
 
 options:
   -h, --help            show this help message and exit
-  -t, --type TYPE       filter by symbol type.
+  -t, --type TYPE       filter by symbol type (case-insensitive).
   -e, --exact           use exact match.
   -r, --rescan          do not use cache.
-  -s, --smart           filter __pfx_*, __ksymtab_*, etc.
+  -s, --smart           filter out __pfx_*, __ksymtab_*, etc.
   -V, --vmlinux-file FILE
-                        force use your vmlinux file which includes symbols.
+                        use this vmlinux file with symbols.
   -M, --system-map FILE
                         read and relocate symbols from a System.map file.
   -I, --ignore-loaded-vmlinux
-                        force skip parsing loaded vmlinux.
+                        do not use the loaded vmlinux.
   -C, --print-saved-config
                         print saved (cached) config contents.
   -n, --no-pager        do not use the pager.
@@ -10805,7 +10805,7 @@ options:
 
 ## ktypes
 
-Display kernel type information from /sys/kernel/btf/vmlinux.
+Display kernel type information from scanning kernel memory.
 
 
 ### Syntax
@@ -10822,13 +10822,13 @@ options:
 ### Notes
 
 ```text
-This command requires CONFIG_DEBUG_INFO_BTF=y.
+This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
 ```
 
 ## ktypes-load
 
-Load kernel type information from /sys/kernel/btf/vmlinux.
+Load kernel type information from scanning kernel memory.
 
 - Alias: `kt-load`
 
@@ -10845,13 +10845,13 @@ options:
 ### Notes
 
 ```text
-This command requires CONFIG_DEBUG_INFO_BTF=y.
+This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
 ```
 
 ## vmlinux-to-elf-apply
 
-Apply symbol from kallsyms in memory using vmlinux-to-elf.
+Apply symbols from kallsyms in memory using vmlinux-to-elf.
 
 
 ### Syntax

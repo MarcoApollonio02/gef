@@ -34,21 +34,13 @@ from gef.core.cache import Cache
 from gef.core.color import err, gef_print, info, titlify, warn
 from gef.core.config import Config
 from gef.core.elf import Elf
-from gef.core.kernel import Kernel, KernelLayout, Ksym
+from gef.core.kernel import Kernel, KernelLayout, KernelVersion, Ksym
 from gef.core.memory import (
-    is_ascii_string,
     is_valid_addr,
-    p16,
-    p32,
-    p64,
-    read_cstring_from_memory,
-    read_int_from_memory,
     read_memory,
-    u32,
 )
 from gef.core.pagewalk import KernelAddressHeuristicFinder
 from gef.core.process import (
-    get_pagesize,
     get_pagesize_mask_high,
     get_pagesize_mask_low,
     is_32bit,
@@ -56,16 +48,23 @@ from gef.core.process import (
     is_arm32,
     is_arm64,
     is_in_kernel,
+    is_loongarch64,
+    is_mips,
+    is_mips32,
+    is_mips64,
+    is_ppc32,
+    is_ppc64,
+    is_riscv,
     is_riscv32,
     is_riscv64,
+    is_s390x,
+    is_sparc32,
     is_x86,
     is_x86_32,
     is_x86_64,
 )
-from gef.core.registers import to_unsigned_long
 from gef.core.strings import String
-from gef.core.symbols import Symbol
-from gef.core.utils import GEF_TEMP_DIR, GefUtil, align, slice_unpack, slicer
+from gef.core.utils import GEF_TEMP_DIR, GefUtil, align, slicer
 
 
 @register_command
@@ -77,10 +76,11 @@ class KernelLoadCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("path", metavar="VMLINUX_PATH", type=str, help="path of the vmlinux.")
-    parser.add_argument("-f", "--force", action="store_true", help="load the vmlinux even if it does not match the running kernel.")
+    parser.add_argument("-f", "--force", action="store_true",
+                        help="load the vmlinux even if it does not match the running kernel.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "The KASLR offset is resolved in the following order and applied to all sections.",
         "  1. The address of `linux_banner` in memory and in the vmlinux (this also checks that they match)",
         "  2. The address of `_stext` in kallsyms and in the vmlinux",
@@ -93,8 +93,7 @@ class KernelLoadCommand(GenericCommand):
         "  - the linux_banner",
         "  - the addresses of sampled global functions in kallsyms",
         "A clear mismatch is not loaded without `--force`.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     KALLSYMS_SAMPLES = 64
 
@@ -103,44 +102,11 @@ class KernelLoadCommand(GenericCommand):
         return
 
     @staticmethod
-    def get_elf_symbols(elf, names):
-        symtab = elf.read_shdr(".symtab")
-        strtab = elf.read_shdr(".strtab")
-        if not symtab or not strtab:
-            return {}
-
-        # A name may be the tail of a longer string, so do not require a preceding NUL
-        name_offsets = {}
-        for name in names:
-            needle = String.str2bytes(name) + b"\0"
-            pos = strtab.find(needle)
-            while pos != -1:
-                name_offsets[pos] = name
-                pos = strtab.find(needle, pos + 1)
-
-        if elf.e_endianness == Elf.LITTLE_ENDIAN:
-            endian = "<"
-        else:
-            endian = ">"
-        if elf.e_class == Elf.ELF_64_BITS:
-            # Elf64_Sym: st_name, st_info, st_other, st_shndx, st_value, st_size
-            fmt, index_shndx, index_value = "IBBHQQ", 3, 4
-        else:
-            # Elf32_Sym: st_name, st_value, st_size, st_info, st_other, st_shndx
-            fmt, index_shndx, index_value = "IIIBBH", 5, 1
-        ret = {}
-        for sym in struct.iter_unpack(endian + fmt, symtab):
-            name = name_offsets.get(sym[0])
-            if name and sym[index_shndx] and name not in ret: # skip SHN_UNDEF
-                ret[name] = sym[index_value]
-        return ret
-
-    @staticmethod
     def is_valid_slide(slide):
         return slide & get_pagesize_mask_low() == 0
 
     def get_slide_from_banner(self, elf):
-        kversion = Kernel.version()
+        kversion = KernelVersion.detect()
         if kversion is None or not kversion.address:
             return None
         shdr = elf.get_shdr(".rodata")
@@ -161,7 +127,7 @@ class KernelLoadCommand(GenericCommand):
         stext = Ksym.get_addr("_stext")
         if stext is None:
             return None
-        elf_stext = self.get_elf_symbols(elf, ["_stext"]).get("_stext")
+        elf_stext = elf.get_symbol_values(["_stext"]).get("_stext")
         if elf_stext is None:
             return None
         slide = stext - elf_stext
@@ -176,7 +142,10 @@ class KernelLoadCommand(GenericCommand):
         if (elf.e_class == Elf.ELF_64_BITS) != is_64bit():
             mismatches.append("{:d}-bit".format(elf.get_bits()))
         if (elf.e_endianness == Elf.LITTLE_ENDIAN) != Endian.is_little_endian():
-            mismatches.append("{:s}-endian".format("little" if elf.e_endianness == Elf.LITTLE_ENDIAN else "big"))
+            if elf.e_endianness == Elf.LITTLE_ENDIAN:
+                mismatches.append("{:s}-endian".format("little"))
+            else:
+                mismatches.append("{:s}-endian".format("big"))
         if is_x86_64():
             expected = Elf.EM_X86_64
         elif is_x86_32():
@@ -185,7 +154,7 @@ class KernelLoadCommand(GenericCommand):
             expected = Elf.EM_AARCH64
         elif is_arm32():
             expected = Elf.EM_ARM
-        elif is_riscv32() or is_riscv64():
+        elif is_riscv():
             expected = Elf.EM_RISCV
         else:
             expected = None
@@ -237,7 +206,11 @@ class KernelLoadCommand(GenericCommand):
             # STB_GLOBAL, STT_FUNC, not SHN_UNDEF/SHN_ABS
             if sym[index_info] != 0x12 or sym[index_shndx] in (0, 0xfff1) or not sym[index_value]:
                 continue
-            functions.append((sym[index_value], sym[0]))
+            value = sym[index_value]
+            # a Thumb function (CONFIG_THUMB2_KERNEL=y) has bit 0, which kallsyms drops like `nm`
+            if elf.e_machine == Elf.EM_ARM:
+                value &= ~1
+            functions.append((value, sym[0]))
         functions.sort()
         step = max(1, len(functions) // count)
         samples = {}
@@ -266,7 +239,7 @@ class KernelLoadCommand(GenericCommand):
                 results.append(("build ID", "mismatch", "{:s} in the vmlinux, {:s} in memory".format(desc.hex(), actual.hex())))
 
         # linux_banner
-        kversion = Kernel.version()
+        kversion = KernelVersion.detect()
         rodata = elf.read_shdr(".rodata")
         if kversion is None or not kversion.address or rodata is None:
             results.append(("linux_banner", "unknown", "not found"))
@@ -275,8 +248,12 @@ class KernelLoadCommand(GenericCommand):
         else:
             results.append(("linux_banner", "mismatch", "another build or version"))
 
-        # kallsyms
+        # kallsyms; it is checked once here, since Ksym.get_addr() parses it again at each call if it is unavailable
+        # (e.g., CONFIG_KALLSYMS=n)
         samples = self.get_elf_function_samples(elf, self.KALLSYMS_SAMPLES)
+        kallsyms = Ksym.get_kallsyms(quiet=True)
+        if kallsyms is None:
+            samples = {}
         matched = compared = 0
         for name, value in samples.items():
             addr = Ksym.get_addr(name)
@@ -285,7 +262,9 @@ class KernelLoadCommand(GenericCommand):
             compared += 1
             if addr == AddressUtil.normalize_address(value + slide):
                 matched += 1
-        if compared < 8:
+        if kallsyms is None:
+            results.append(("kallsyms", "unknown", "not found"))
+        elif compared < 8:
             results.append(("kallsyms", "unknown", "{:d} of {:d} sampled functions found".format(compared, len(samples))))
         elif matched * 10 >= compared * 9:
             results.append(("kallsyms", "match", "{:d}/{:d} sampled functions".format(matched, compared)))
@@ -311,22 +290,45 @@ class KernelLoadCommand(GenericCommand):
             names = ["vector_swi"]
         elif is_arm64():
             names = ["vectors"]
-        elif is_riscv32() or is_riscv64():
+        elif is_riscv():
             names = ["handle_exception"]
         else:
             return None
-        elf_symbols = self.get_elf_symbols(elf, names)
+        elf_symbols = elf.get_symbol_values(names)
         for name in names:
             if name not in elf_symbols:
                 continue
             slide = hint - elf_symbols[name]
-            if self.is_valid_slide(slide):
-                return slide
+            if not self.is_valid_slide(slide):
+                continue
+            if is_arm64():
+                # VBAR is the trampoline of KPTI at EL0 (TRAMP_VALIAS + SZ_2K * slot), whose distance may be a multiple of
+                # the page size. Its EL1 entries are empty, unlike the first entry of `vectors`, which is not patched.
+                offset = elf.vaddr_to_offset(elf_symbols[name])
+                actual = read_memory(hint, 0x410, safe=True)
+                if offset is None or actual is None:
+                    continue
+                with open(elf.filename, "rb") as fd:
+                    fd.seek(elf.seek_init_offset + offset)
+                    expected = fd.read(0x410)
+                if expected[:0x10] != actual[:0x10]:
+                    continue
+                # VBAR is also __bp_harden_el1_vectors + SZ_2K * slot with Spectre-BHB. Its EL1 entries are the same as
+                # `vectors`, but its EL0 entries are tramp_ventry. Before the Spectre-BHB series (v5.17 and the stable
+                # backports), the alternative of KPTI patches the EL0 entries of `vectors`, so they are compared only
+                # when the vmlinux has __bp_harden_el1_vectors.
+                if elf.get_symbol_values(["__bp_harden_el1_vectors"]) and expected[0x400:] != actual[0x400:]:
+                    continue
+            return slide
         return None
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     def do_invoke(self, args):
         if not os.path.exists(args.path):
             err("Invalid path")
@@ -373,7 +375,10 @@ class KernelLoadCommand(GenericCommand):
 
         results, mismatched = self.verify(elf, slide)
         for source, result, remark in results:
-            info("{:s}: {:s}{:s}".format(source, result, " ({:s})".format(remark) if remark else ""))
+            if remark:
+                info("{:s}: {:s}{:s}".format(source, result, " ({:s})".format(remark)))
+            else:
+                info("{:s}: {:s}{:s}".format(source, result, ""))
         summary = {source: result for source, result, _remark in results}
         if mismatched:
             if not args.force:
@@ -384,9 +389,22 @@ class KernelLoadCommand(GenericCommand):
         elif summary["build ID"] == "match" or (summary["linux_banner"] == "match" and summary["kallsyms"] != "partial"):
             info("Confidence: high")
         elif summary["kallsyms"] == "match":
-            info("Confidence: medium{:s}".format(" (another build, but the sampled symbols match)" if summary["build ID"] == "mismatch" else ""))
+            if summary["build ID"] == "mismatch":
+                info("Confidence: medium (another build, but the sampled symbols match)")
+            else:
+                info("Confidence: medium")
         else:
             warn("Confidence: low (nothing but the KASLR offset shows that the vmlinux matches)")
+
+        # gdb looks up the objfiles in order, so the old one of the same file (e.g., before a reboot with KASLR) wins
+        for objfile in gdb.objfiles():
+            if os.path.realpath(objfile.filename) != os.path.realpath(args.path):
+                continue
+            if objfile.filename == objfile.progspace.filename:
+                warn("The main symbol file is the same vmlinux without the KASLR offset, whose symbols are found too")
+                info("Discard it by `symbol-file`, or `break` also gets the locations without the offset")
+                continue
+            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
 
         cmd = "add-symbol-file {:s} -o {:#x}".format(GefUtil.quote_gdb_argument(args.path), slide)
         for shdr in elf.shdrs:
@@ -398,15 +416,16 @@ class KernelLoadCommand(GenericCommand):
 
 
 
+
 @register_command
 class KernelModuleLoadCommand(GenericCommand):
-    """Load the kernel module without a load address."""
+    """Load the symbols of a kernel module file at the addresses of the loaded module."""
 
     _cmdline_ = "kmod-load"
     _category_ = "06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("name", type=str, help="name of the loaded module to search for by `kmod`.")
+    parser.add_argument("name", type=str, help="name of the loaded module (as shown by `kmod`).")
     parser.add_argument("path", type=str, help="path to compiled kernel module.")
     parser.add_argument("--force", action="store_true", help="load even if the file does not match the loaded module.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
@@ -414,12 +433,11 @@ class KernelModuleLoadCommand(GenericCommand):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} sample /path/to/sample.ko",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n, CONFIG_KALLSYMS=y and CONFIG_SYSFS=y (module->sect_attrs).",
         "It is useful if you have a kernel module with debuginfo at hand.",
         "",
@@ -428,8 +446,7 @@ class KernelModuleLoadCommand(GenericCommand):
         "- The allocated section names",
         "- The .note.gnu.build-id section in memory, or the symbol addresses of the module kallsyms if it is unavailable",
         "A clear mismatch is rejected unless --force is specified.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def get_module_kallsyms(self, module):
         if not self.kmod.initialize_kallsyms(self.module_addrs):
@@ -442,8 +459,6 @@ class KernelModuleLoadCommand(GenericCommand):
     def verify_file(self, module, sections):
         # Returns (mismatches, verified_by)
         elf = Elf.get_elf(self.args.path)
-        if elf is None or not elf.is_valid() or not elf.shdrs:
-            return ["It is not a valid ELF"], None
 
         # architecture
         if is_x86_64():
@@ -454,14 +469,30 @@ class KernelModuleLoadCommand(GenericCommand):
             machine = Elf.EM_AARCH64
         elif is_arm32():
             machine = Elf.EM_ARM
-        else:
+        elif is_riscv():
             machine = Elf.EM_RISCV
+        elif is_mips():
+            machine = Elf.EM_MIPS
+        elif is_ppc32():
+            machine = Elf.EM_PPC
+        elif is_ppc64():
+            machine = Elf.EM_PPC64
+        elif is_s390x():
+            machine = Elf.EM_S390
+        elif is_loongarch64():
+            machine = Elf.EM_LOONGARCH
+        else:
+            machine = Elf.EM_SPARC
         mismatches = []
         if elf.e_type != Elf.ET_REL:
             mismatches.append("e_type is {:#x}, not ET_REL".format(elf.e_type))
         if elf.e_machine != machine:
             mismatches.append("e_machine is {:#x}, but the target is {:#x}".format(elf.e_machine, machine))
-        if elf.e_class != (Elf.ELF_64_BITS if is_64bit() else Elf.ELF_32_BITS):
+        if is_64bit():
+            expected_class = Elf.ELF_64_BITS
+        else:
+            expected_class = Elf.ELF_32_BITS
+        if elf.e_class != expected_class:
             mismatches.append("ELF class does not match the pointer size of the target")
         if (elf.e_endianness == Elf.BIG_ENDIAN) != Endian.is_big_endian():
             mismatches.append("ELF endianness does not match the target")
@@ -475,7 +506,9 @@ class KernelModuleLoadCommand(GenericCommand):
             mismatches.append("sections not found in the file: {:s}".format(", ".join(missing)))
         file_sections = [s.sh_name for s in elf.shdrs if s.sh_flags & Elf.Shdr.SHF_ALLOC and s.sh_size]
         dropped = [name for name in file_sections if name not in runtime_sections]
-        dropped = [name for name in dropped if name not in (".modinfo", "__versions", ".data..percpu")]
+        # __version_ext_* are of CONFIG_EXTENDED_MODVERSIONS (v6.14~), dropped like __versions
+        unloaded = (".modinfo", "__versions", "__version_ext_crcs", "__version_ext_names", ".data..percpu")
+        dropped = [name for name in dropped if name not in unloaded]
         if dropped:
             self.quiet_warn("Sections not loaded (GDB uses the address in the file): {:s}".format(", ".join(dropped)))
 
@@ -527,7 +560,9 @@ class KernelModuleLoadCommand(GenericCommand):
             else:
                 different.append(name)
         if different:
-            names = ", ".join(different[:5]) + (", ..." if len(different) > 5 else "")
+            names = ", ".join(different[:5])
+            if len(different) > 5:
+                names += ", ..."
             mismatches.append("{:d} symbols differ from the module kallsyms: {:s}".format(len(different), names))
             return mismatches, None
         if matched:
@@ -544,6 +579,11 @@ class KernelModuleLoadCommand(GenericCommand):
         if not sections:
             self.quiet_err("module->sect_attrs of {:s} is NULL or invalid".format(self.args.name))
             return
+        # PPC64 renames ".init" in the section names to "_init" (e.g., `_init.text`) in module_frob_arch_sections() (~v5.17)
+        if is_ppc64():
+            elf = Elf.get_elf(self.args.path)
+            names = {s.sh_name.replace(".init", "_init"): s.sh_name for s in elf.shdrs}
+            sections = [(names.get(name, name), addr) for name, addr in sections]
         for name, addr in sections:
             self.quiet_info("name={:s}, addr={:#x}".format(name, addr))
             # unneeded, but for convenience
@@ -555,7 +595,11 @@ class KernelModuleLoadCommand(GenericCommand):
             self.quiet_err("Mismatch: {:s}".format(mismatch))
         if mismatches:
             if not self.args.force:
-                self.quiet_err("{:s} does not match the loaded module {:s} (use --force to load anyway)".format(self.args.path, self.args.name))
+                self.quiet_err(
+                    "{:s} does not match the loaded module {:s} (use --force to load anyway)".format(
+                        self.args.path, self.args.name,
+                    )
+                )
                 return
         elif verified_by:
             self.quiet_info("Verified by {:s}".format(verified_by))
@@ -578,19 +622,36 @@ class KernelModuleLoadCommand(GenericCommand):
         if not loaded:
             self.quiet_err("Could not find loaded module sections")
             return
-        command = " ".join(['-s {:s} {:#x}'.format(GefUtil.quote_gdb_argument(name), addr)
-                            for name, addr in loaded])
+        # gdb looks up the objfiles in order, so the old one of the same file (e.g., before reloading the module) wins
+        for objfile in gdb.objfiles():
+            if os.path.realpath(objfile.filename) != os.path.realpath(self.args.path):
+                continue
+            # the main symbol file cannot be removed
+            if objfile.filename == objfile.progspace.filename:
+                continue
+            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
+
+        arguments = ['-s {:s} {:#x}'.format(GefUtil.quote_gdb_argument(name), addr) for name, addr in loaded]
+        command = " ".join(arguments)
         gdb.execute("add-symbol-file {:s} {:s}".format(GefUtil.quote_gdb_argument(self.args.path), command))
         return
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if not os.path.exists(args.path):
             self.quiet_err("Could not find {:s}".format(args.path))
+            return
+        # e.g., a compressed module (.ko.zst and .ko.xz), which GDB cannot read even with --force
+        elf = Elf.get_elf(args.path)
+        if elf is None or not elf.is_valid() or not elf.shdrs:
+            self.quiet_err("{:s} is not a valid ELF (decompress it if it is compressed)".format(args.path))
             return
 
         kversion = Kernel.version()
@@ -640,9 +701,10 @@ class KernelModuleLoadCommand(GenericCommand):
 
 
 
+
 @register_command
 class KtypesCommand(GenericCommand, BufferingOutput):
-    """Display kernel type information from /sys/kernel/btf/vmlinux."""
+    """Display kernel type information from scanning kernel memory."""
 
     _cmdline_ = "ktypes"
     _category_ = "06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type"
@@ -652,52 +714,37 @@ class KtypesCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
-        "This command requires CONFIG_DEBUG_INFO_BTF=y.",
+    _note_ = "\n".join([
+        "This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.",
         "CONFIG_KALLSYMS_ALL=y is not required.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def check_command(self):
         try:
             GefUtil.which("bpftool")
-            if is_x86():
-                GefUtil.which("gcc")
-            elif is_arm64():
-                GefUtil.which("aarch64-linux-gnu-gcc")
-            elif is_arm32():
-                GefUtil.which("arm-linux-gnueabihf-gcc")
         except FileNotFoundError as e:
             err("{}".format(e))
             return False
         return True
 
-    def get_base_name(self):
-        if not hasattr(runtime.CommandRegistry.instances["ksymaddr-remote"], "kernel_version"):
-            gdb.execute("ksymaddr-remote --no-pager GEF_DUMMY_STRING", to_string=True)
-            if not hasattr(runtime.CommandRegistry.instances["ksymaddr-remote"], "kernel_version"):
-                err("Could not find kernel version")
-                return None
-
-        ks = runtime.CommandRegistry.instances["ksymaddr-remote"]
-        h = hashlib.sha256(String.str2bytes(ks.version_string)).hexdigest()[-16:]
-        major, minor, patch = ks.kernel_version
-        base_name = os.path.join(GEF_TEMP_DIR, "ktypes-{:d}.{:d}.{:d}-{:s}".format(major, minor, patch, h))
-        return base_name
-
-    def get_btf_addr(self):
-        start = Symbol.get_ksymaddr("__start_BTF")
-        if start is None:
-            return None
-        end = Symbol.get_ksymaddr("__stop_BTF")
-        return start, end - start
+    def get_base_name(self, content):
+        abi = "{}-{}-{}-{}".format(runtime.current_arch.arch, runtime.current_arch.mode, runtime.current_arch.ptrsize, Endian.arrow_str())
+        h = hashlib.sha256(abi.encode() + content).hexdigest()
+        return os.path.join(GEF_TEMP_DIR, "ktypes-" + h)
 
     def build_header_file(self):
-        base_path = self.get_base_name()
-        if base_path is None:
+        addr_size = Kernel.get_btf_addr()
+        if addr_size is None:
+            # v5.2~v5.3 have .BTF only in the vmlinux file (SHF_ALLOC and __start_BTF are since v5.4)
+            warn("Could not find a valid BTF range; this kernel may be CONFIG_DEBUG_INFO_BTF=n")
             return None
 
-        raw_path = base_path + ".raw"
+        content = read_memory(*addr_size, safe=True)
+        if content is None:
+            err("Memory read error")
+            return None
+
+        base_path = self.get_base_name(content)
         header_path = base_path + ".h"
 
         # use cache
@@ -705,37 +752,38 @@ class KtypesCommand(GenericCommand, BufferingOutput):
             if os.path.exists(header_path) and os.path.getsize(header_path) > 0:
                 return header_path
 
-        # get address of /sys/kernel/btf/vmlinux
-        addr_size = self.get_btf_addr()
-        if addr_size is None:
-            err("Could not find /sys/kernel/btf/vmlinux")
-            return None
-
-        # read /sys/kernel/btf/vmlinux
-        try:
-            content = read_memory(*addr_size)
-        except gdb.MemoryError:
-            err("Memory read error")
-            return None
-
-        # save it
-        open(raw_path, "wb").write(content)
-
-        # raw -> vmlinux.h
-        os.system("{!r} btf dump file {!r} format c > {!r}".format(GefUtil.which("bpftool"), raw_path, header_path))
+        with tempfile.TemporaryDirectory(dir=GEF_TEMP_DIR) as directory:
+            raw_path = os.path.join(directory, "vmlinux.btf")
+            temp_header = os.path.join(directory, "vmlinux.h")
+            with open(raw_path, "wb") as file:
+                file.write(content)
+            cmd = [GefUtil.which("bpftool"), "btf", "dump", "file", raw_path, "format", "c"]
+            try:
+                header = GefUtil.gef_execute_external(cmd)
+            except subprocess.CalledProcessError as e:
+                err("Failed to convert BTF: {:s}".format(String.bytes2str(e.output).strip()))
+                return None
+            if not re.search(r"^(struct|union|enum|typedef)\s", header, re.MULTILINE):
+                err("BTF contains no type declarations")
+                return None
+            with open(temp_header, "w") as file:
+                file.write(header)
+            os.replace(temp_header, header_path)
         return header_path
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     def do_invoke(self, args):
         if not self.check_command():
             return
 
         header_path = self.build_header_file()
         if header_path is None:
-            warn("This kernel may be CONFIG_DEBUG_INFO_BTF=n")
             return
 
         content = open(header_path, "r").read()
@@ -746,9 +794,10 @@ class KtypesCommand(GenericCommand, BufferingOutput):
         return
 
 
+
 @register_command
 class KtypesLoadCommand(KtypesCommand):
-    """Load kernel type information from /sys/kernel/btf/vmlinux."""
+    """Load kernel type information from scanning kernel memory."""
 
     _cmdline_ = "ktypes-load"
     _category_ = "06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type"
@@ -775,6 +824,27 @@ class KtypesLoadCommand(KtypesCommand):
                     return GefUtil.which("riscv32-linux-gnu-gcc"), []
                 except FileNotFoundError:
                     return GefUtil.which("riscv64-linux-gnu-gcc"), ["-march=rv32imac", "-mabi=ilp32"]
+            if is_mips32() and Endian.is_big_endian():
+                return GefUtil.which("mips-linux-gnu-gcc"), []
+            if is_mips32():
+                return GefUtil.which("mipsel-linux-gnu-gcc"), []
+            if is_mips64() and Endian.is_big_endian():
+                return GefUtil.which("mips64-linux-gnuabi64-gcc"), []
+            if is_mips64():
+                return GefUtil.which("mips64el-linux-gnuabi64-gcc"), []
+            if is_ppc32():
+                return GefUtil.which("powerpc-linux-gnu-gcc"), []
+            if is_ppc64() and Endian.is_big_endian():
+                return GefUtil.which("powerpc64-linux-gnu-gcc"), []
+            if is_ppc64():
+                return GefUtil.which("powerpc64le-linux-gnu-gcc"), []
+            if is_s390x():
+                return GefUtil.which("s390x-linux-gnu-gcc"), []
+            if is_loongarch64():
+                return GefUtil.which("loongarch64-linux-gnu-gcc"), []
+            if is_sparc32():
+                # there is no cross compiler for 32-bit SPARC in Debian
+                return GefUtil.which("sparc64-linux-gnu-gcc"), ["-m32"]
         except FileNotFoundError as e:
             err("{}".format(e))
         return None
@@ -805,7 +875,7 @@ class KtypesLoadCommand(KtypesCommand):
                 file.write(content)
             cmd = options + [source_path, "-o", temp_obj]
             info(" ".join(shlex.quote(arg) for arg in cmd))
-            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             if result.returncode != 0:
                 err("Failed to compile kernel types: {:s}".format(result.stdout.strip()))
                 return None
@@ -819,7 +889,10 @@ class KtypesLoadCommand(KtypesCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     def do_invoke(self, args):
         if not self.check_command():
             return
@@ -834,9 +907,20 @@ class KtypesLoadCommand(KtypesCommand):
             return
 
         info(obj_path)
-        gdb.execute("file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
+        # `file` replaces the main symbol file (e.g., vmlinux whose debug info is stripped), so the types are added to it
+        main_path = gdb.current_progspace().filename
+        if main_path is None or os.path.basename(main_path).startswith("ktypes-"):
+            gdb.execute("file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
+        else:
+            # gdb looks up the objfiles in order, so the types of the previous one win
+            for objfile in gdb.objfiles():
+                if not os.path.basename(objfile.filename or "").startswith("ktypes-"):
+                    continue
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
+            gdb.execute("add-symbol-file {:s}".format(GefUtil.quote_gdb_argument(obj_path)), to_string=True)
         info("Kernel types are loaded successfully")
         return
+
 
 
 
@@ -849,30 +933,30 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
     _aliases_ = ["ks"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("keyword", metavar="KEYWORD", nargs="*", help="filter by specific symbol name.")
-    parser.add_argument("-t", "--type", action="append", default=[], help="filter by symbol type.")
+    parser.add_argument("keyword", metavar="KEYWORD", nargs="*",
+                        help="filter by a substring of the line (address, type or symbol name), or by name with -e.")
+    parser.add_argument("-t", "--type", action="append", default=[], help="filter by symbol type (case-insensitive).")
     parser.add_argument("-e", "--exact", action="store_true", help="use exact match.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
-    parser.add_argument("-s", "--smart", action="store_true", help="filter __pfx_*, __ksymtab_*, etc.")
+    parser.add_argument("-s", "--smart", action="store_true", help="filter out __pfx_*, __ksymtab_*, etc.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-V", "--vmlinux-file", metavar="FILE",
-                       help="force use your vmlinux file which includes symbols.")
+                       help="use this vmlinux file with symbols.")
     group.add_argument("-M", "--system-map", metavar="FILE",
                        help="read and relocate symbols from a System.map file.")
-    parser.add_argument("-I", "--ignore-loaded-vmlinux", action="store_true", help="force skip parsing loaded vmlinux.")
+    parser.add_argument("-I", "--ignore-loaded-vmlinux", action="store_true", help="do not use the loaded vmlinux.")
     parser.add_argument("-C", "--print-saved-config", action="store_true", help="print saved (cached) config contents.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="enable verbose mode.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} commit_creds prepare_kernel_cred  # OR search",
         "{0:s} --system-map /boot/System.map commit_creds",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "GEF caches offset information for parsing kallsyms to speed up this command.",
         "Each cache is used based on kernel version strings, so kernels of the same version",
         "share one cache even if the CONFIG is different. GEF checks the cached offsets",
@@ -881,8 +965,7 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
         "`--system-map` and `--vmlinux-file` check the KASLR offset against the exception entry and linux_banner.",
         "With only one anchor, it warns that the kernel build could not be verified.",
         "Absolute symbols and symbols linked outside the kernel image are not relocated.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def print_kallsyms(self, kallsyms, keywords, types, smart):
         if is_32bit():
@@ -967,7 +1050,10 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     def do_invoke(self, args):
         if args.print_saved_config:
             self.print_saved_config()
@@ -991,9 +1077,10 @@ class KsymaddrRemoteCommand(GenericCommand, BufferingOutput):
 
 
 
+
 @register_command
 class VmlinuxToElfApplyCommand(GenericCommand):
-    """Apply symbol from kallsyms in memory using vmlinux-to-elf."""
+    """Apply symbols from kallsyms in memory using vmlinux-to-elf."""
 
     _cmdline_ = "vmlinux-to-elf-apply"
     _category_ = "06-e. Qemu-system/KGDB Cooperation - Linux Symbol/Type"
@@ -1005,97 +1092,159 @@ class VmlinuxToElfApplyCommand(GenericCommand):
 
     @staticmethod
     def dump_kernel_elf(rescan=False):
-        """Dump the kernel from the memory, then apply vmlinux-to-elf to create symboled ELF."""
+        """Dump the kernel from the memory, then apply vmlinux-to-elf to create symbolized ELF."""
         # check
         try:
             vmlinux2elf = GefUtil.which("vmlinux-to-elf")
+            # check it before vmlinux-to-elf that takes a long time
+            if is_riscv():
+                objcopy = GefUtil.which(Config.get("gef.objcopy_command"))
         except FileNotFoundError as e:
             err("{}".format(e))
             return None
 
         # resolve text_base, ro_base
+        # The mapping may start before `_text` (e.g., KERNBASE of SPARC32, where QEMU leaves the ELF header of zImage that
+        # vmlinux-to-elf takes for the input ELF). The layout is refined by kallsyms, which is reset by a new symbol file.
+        Ksym.get_kallsyms(quiet=True)
         klayout = Kernel.layout()
         if None in (klayout.text_base, klayout.text_size, klayout.ro_base, klayout.ro_size):
-            err("Failed to resolve")
+            err("Failed to resolve the kernel layout")
             return None
         gef_print("kernel base:   {:#x}-{:#x} ({:#x} bytes)".format(klayout.text_base, klayout.text_end, klayout.text_size))
         gef_print("kernel rodata: {:#x}-{:#x} ({:#x} bytes)".format(klayout.ro_base, klayout.ro_end, klayout.ro_size))
 
-        info("Start memory dump")
-        # rodata size detection may be inaccurate on kernels with RWX attribute regions.
-        # Since they tend to be very large, we put a size cap on the rodata to make it faster.
-        if klayout.rwx:
-            # The number 0x400000 has no basis.
-            fixed_ro_base_size = min(0x40_0000, klayout.ro_size)
+        # KASLR relocates the absolute addresses in the dump, so the key is made from the symbol offsets from the base (as
+        # ks-apply). The ELF made at another KASLR offset is relocated by its `.kernel` section.
+        h = Ksym.symbol_cache_key()
+        if h is None:
+            return None
+        if is_riscv():
+            elf_suffix = "-riscv1"
         else:
-            fixed_ro_base_size = klayout.ro_size
-
-        fd, dumped_mem_file = GefUtil.mkstemp(prefix="dump-memory-", suffix=".raw")
-        os.close(fd)
-
-        # dump text
-        start = klayout.text_base
-        end = start + klayout.text_size
-        gef_print("Dumping .text area:   {:#x} - {:#x}".format(start, end))
-        data = read_memory(start, end - start, safe=True)
-        if data is None:
-            err("Memory read error. Make sure the context is in supervisor mode / Ring-0")
-            os.unlink(dumped_mem_file)
-            return None
-        with open(dumped_mem_file, "wb") as output:
-            output.write(data)
-        del data
-
-        # dump sparse
-        text_end = klayout.text_end
-        unmapped_size = klayout.ro_base - text_end
-        if unmapped_size:
-            gef_print("Non-mapping area:     {:#x} - {:#x} (ZERO fill)".format(text_end, klayout.ro_base))
-            with open(dumped_mem_file, "ab") as output:
-                output.write(b"\0" * unmapped_size)
-
-        # dump rodata
-        start = klayout.ro_base
-        end = start + fixed_ro_base_size
-        gef_print("Dumping .rodata area: {:#x} - {:#x}".format(start, end))
-        data = read_memory(start, end - start, safe=True)
-        if data is None:
-            err("Memory read error. Make sure the context is in supervisor mode / Ring-0")
-            os.unlink(dumped_mem_file)
-            return None
-        with open(dumped_mem_file, "ab") as output:
-            output.write(data)
-        del data
-
-        with open(dumped_mem_file, "rb") as source:
-            digest = hashlib.sha256(source.read())
-        digest.update("{:x}".format(klayout.text_base).encode())
-        h = digest.hexdigest()
-        saved_mem_file = os.path.join(GEF_TEMP_DIR, "dump-memory-{:s}.raw".format(h))
-        symboled_vmlinux_file = os.path.join(GEF_TEMP_DIR, "dump-memory-{:s}.elf".format(h))
-        os.replace(dumped_mem_file, saved_mem_file)
-        dumped_mem_file = saved_mem_file
-        gef_print("Dumped to {:s}".format(dumped_mem_file))
+            elf_suffix = ""
+        symboled_vmlinux_file = os.path.join(GEF_TEMP_DIR, "dump-memory-{:s}{:s}.elf".format(h, elf_suffix))
         if not rescan and os.path.exists(symboled_vmlinux_file) and os.path.getsize(symboled_vmlinux_file) > 0:
             info("A previously used file found, will be reused")
             return symboled_vmlinux_file
         if os.path.exists(symboled_vmlinux_file):
             os.unlink(symboled_vmlinux_file)
 
-        # apply vmlinux-to-elf
-        cmd = "{:s} {:s} {:s} --base-address={:#x}".format(
-            shlex.quote(vmlinux2elf), shlex.quote(dumped_mem_file), shlex.quote(symboled_vmlinux_file), klayout.text_base,
-        )
-        warn("Execute `{:s}`".format(cmd))
-        if GefUtil.os_system(cmd):
-            if os.path.exists(symboled_vmlinux_file):
-                os.unlink(symboled_vmlinux_file)
-            err("vmlinux-to-elf failed")
-            return None
+        info("Start memory dump")
+        # rodata size detection may be inaccurate on kernels with RWX attribute regions.
+        # Since they tend to be very large, we put a size cap on the rodata to make it faster.
+        if klayout.rwx:
+            # The number 0x400000 has no basis. It covers kallsyms, which is found within `Ksym.ro_size` (e.g., after 11MB
+            # of .rodata on LoongArch).
+            fixed_ro_base_size = min(max(0x40_0000, Ksym.ro_size), klayout.ro_size)
+        else:
+            fixed_ro_base_size = klayout.ro_size
 
-        # Error
-        if not os.path.exists(symboled_vmlinux_file) or os.path.getsize(symboled_vmlinux_file) == 0:
-            return None
+        fd, dumped_mem_file = GefUtil.mkstemp(prefix="dump-memory-", suffix=".raw")
+        os.close(fd)
+        # The ELF is created under a temporary name, so that one stopped halfway (e.g., by Ctrl-C) is not reused.
+        # The dump is used only by vmlinux-to-elf, and it is not reused since KASLR changes it.
+        fd, tmp_vmlinux_file = GefUtil.mkstemp(prefix="dump-memory-", suffix=".elf.tmp")
+        os.close(fd)
+        try:
+            # dump text
+            start = klayout.text_base
+            end = start + klayout.text_size
+            gef_print("Dumping .text area:   {:#x} - {:#x}".format(start, end))
+            data = read_memory(start, end - start, safe=True)
+            if data is None:
+                err("Memory read error. Make sure the context is in supervisor mode / Ring-0")
+                return None
+            with open(dumped_mem_file, "wb") as output:
+                output.write(data)
+            del data
+
+            # dump sparse
+            text_end = klayout.text_end
+            unmapped_size = klayout.ro_base - text_end
+            if unmapped_size:
+                gef_print("Non-mapping area:     {:#x} - {:#x} (ZERO fill)".format(text_end, klayout.ro_base))
+                with open(dumped_mem_file, "ab") as output:
+                    output.write(b"\0" * unmapped_size)
+
+            # dump rodata
+            start = klayout.ro_base
+            end = start + fixed_ro_base_size
+            gef_print("Dumping .rodata area: {:#x} - {:#x}".format(start, end))
+            data = read_memory(start, end - start, safe=True)
+            if data is None:
+                err("Memory read error. Make sure the context is in supervisor mode / Ring-0")
+                return None
+            with open(dumped_mem_file, "ab") as output:
+                output.write(data)
+            del data
+            gef_print("Dumped to {:s}".format(dumped_mem_file))
+
+            # apply vmlinux-to-elf
+            cmd = "{:s} {:s} {:s} --base-address={:#x}".format(
+                shlex.quote(vmlinux2elf), shlex.quote(dumped_mem_file), shlex.quote(tmp_vmlinux_file), klayout.text_base,
+            )
+            # vmlinux-to-elf guesses the architecture from the function prologues, but it does not know RISC-V, s390x
+            # and LoongArch, and takes PPC64 for 32-bit PPC
+            e_machine = None
+            if is_riscv():
+                e_machine = Elf.EM_RISCV
+            elif is_mips():
+                e_machine = Elf.EM_MIPS
+            elif is_ppc32():
+                e_machine = Elf.EM_PPC
+            elif is_ppc64():
+                e_machine = Elf.EM_PPC64
+            elif is_s390x():
+                e_machine = Elf.EM_S390
+            elif is_loongarch64():
+                e_machine = Elf.EM_LOONGARCH
+            elif is_sparc32():
+                e_machine = Elf.EM_SPARC
+            if e_machine is not None:
+                cmd += " --e-machine={:d} --bit-size={:d}".format(e_machine, runtime.current_arch.ptrsize * 8)
+            warn("Execute `{:s}`".format(cmd))
+            if GefUtil.os_system(cmd):
+                err("vmlinux-to-elf failed")
+                return None
+
+            # Error
+            if not os.path.exists(tmp_vmlinux_file) or os.path.getsize(tmp_vmlinux_file) == 0:
+                return None
+
+            if is_riscv():
+                ret = Ksym.get_kallsyms()
+                if ret is None:
+                    err("Could not read kallsyms")
+                    return None
+                kallsyms = ret[0]
+                try:
+                    subprocess.check_output([objcopy, "--strip-all", tmp_vmlinux_file])
+                    commands = []
+                    for address, name, symbol_type in kallsyms:
+                        if address < klayout.text_base:
+                            continue
+                        if symbol_type in ("T", "t", "W", None):
+                            kind = "function"
+                        else:
+                            kind = "object"
+                        if symbol_type and symbol_type.islower():
+                            binding = "local"
+                        else:
+                            binding = "global"
+                        commands.extend(("--add-symbol", "{:s}=.kernel:{:#x},{:s},{:s}".format(
+                            name, address - klayout.text_base, binding, kind,
+                        )))
+                    for batch in slicer(commands, 20000):
+                        subprocess.check_output([objcopy] + list(batch) + [tmp_vmlinux_file])
+                except (FileNotFoundError, subprocess.CalledProcessError) as exception:
+                    err("Failed to embed RISC-V symbols: {:s}".format(str(exception)))
+                    return None
+            os.replace(tmp_vmlinux_file, symboled_vmlinux_file)
+        finally:
+            os.unlink(dumped_mem_file)
+            if os.path.exists(tmp_vmlinux_file):
+                os.unlink(tmp_vmlinux_file)
 
         # Success
         return symboled_vmlinux_file
@@ -1103,20 +1252,30 @@ class VmlinuxToElfApplyCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel
     def do_invoke(self, args):
         info("Wait for memory scan")
-
-        text_base = Kernel.layout().text_base
-        if text_base is None:
-            err("Failed to resolve kbase")
-            return
 
         symboled_vmlinux_file = self.dump_kernel_elf(args.rescan)
         if symboled_vmlinux_file is None:
             err("Failed to create kernel ELF")
             return
+        # the same base as the dump, which is refined by kallsyms
+        text_base = Kernel.layout().text_base
+
+        # gdb looks up the objfiles in order, so the ELF of the previous boot (another KASLR offset) would win.
+        # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs.
+        temp_dir = os.path.realpath(GEF_TEMP_DIR)
+        for objfile in gdb.objfiles():
+            if os.path.dirname(objfile.filename or "") != temp_dir:
+                continue
+            if not re.fullmatch(r"dump-memory-[\w-]+\.elf", os.path.basename(objfile.filename)):
+                continue
+            gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(objfile.filename)), to_string=True)
 
         # load symbol
         info("Adding symbol")
@@ -1131,6 +1290,7 @@ class VmlinuxToElfApplyCommand(GenericCommand):
         warn("Execute `{:s}`".format(cmd))
         gdb.execute(cmd)
         return
+
 
 
 
@@ -1149,79 +1309,62 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
 
     def create_symboled_elf(self, sym_elf_path):
         # get .kernel range
-        from gef.commands.debugging.other import AddSymbolTemporaryCommand
-        text_base = Symbol.get_ksymaddr("_stext")
+        text_base = Ksym.get_text_base()
         if text_base is None:
-            err("Failed to get kernel base (_stext)")
+            err("Failed to get kernel base (_text/_stext)")
             return False
-        res = gdb.execute("ksymaddr-remote --quiet --no-pager", to_string=True)
-        text_end = int(res.splitlines()[-1].split()[0], 16)
+        ret = Ksym.get_kallsyms()
+        if ret is None:
+            err("Failed to parse kallsyms")
+            return False
+        kallsyms, _kallsyms_map = ret
+        text_end = max(addr for addr, name, typ in kallsyms if addr >= text_base and (typ or "").lower() != "a") + 1
 
         # make blank ELF
         text_base &= get_pagesize_mask_high()
-        blank_elf = AddSymbolTemporaryCommand.create_blank_elf(text_base, text_end)
+        blank_elf = GefUtil.create_blank_elf(text_base, text_end)
         if blank_elf is None:
             err("Failed to create blank ELF")
             return False
 
         # parse kernel symbol
-        cmd_string_arr = []
-        for line in res.splitlines():
-            addr, typ, func_name = line.split()
-            addr = int(addr, 16)
-
+        symbols = []
+        for addr, func_name, typ in kallsyms:
             if addr < text_base:
                 # lower address is percpu-relative. It is meaningless to import the address, so it is skipped.
                 continue
+            symbols.append((addr, typ, func_name))
 
-            if typ in ["T", "t", "W", None]:
-                type_flag = "function"
-            else:
-                type_flag = "object"
-            if typ and typ in "abcdefghijklmnopqrstuvwxyz":
-                global_flag = "local"
-            else:
-                global_flag = "global"
-
-            # higher address needs relative
-            relative_addr = addr - text_base
-            cmd_string_arr.append("--add-symbol")
-            cmd_string_arr.append("{:s}=.text:{:#x},{:s},{:s}".format(func_name, relative_addr, global_flag, type_flag))
-
-        self.quiet_info("{:d} entries will be added".format(len(cmd_string_arr) // 2))
+        self.quiet_info("{:d} entries will be added".format(len(symbols)))
 
         # embedding symbols
-        objcopy = GefUtil.which(Config.get_gef_setting("gef.objcopy_command"))
-        processed_count = 0
-        for cmd_string_arr_sliced in slicer(cmd_string_arr, 10000 * 2):
-            subprocess.check_output([objcopy] + cmd_string_arr_sliced + [blank_elf])
-            processed_count += len(cmd_string_arr_sliced) // 2
-
-            # debug print
-            if processed_count and processed_count % 10000 == 0:
-                self.quiet_info("{:d} entries were processed".format(processed_count))
-
-        self.quiet_info("{:d} entries were processed".format(processed_count))
+        for processed_count in GefUtil.embed_symbols(blank_elf, text_base, symbols):
+            self.quiet_info("{:d} entries were processed".format(processed_count))
         os.rename(blank_elf, sym_elf_path)
         return True
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel
     def do_invoke(self, args):
         try:
-            GefUtil.which(Config.get_gef_setting("gef.objcopy_command"))
+            GefUtil.which(Config.get("gef.objcopy_command"))
         except FileNotFoundError as e:
             err("{}".format(e))
             return
 
         self.quiet_info("Wait for memory scan")
 
-        # resolve kversion for saved file name
-        kversion = Kernel.kernel_version()
-        h = hashlib.sha256(String.str2bytes(kversion.version_string)).hexdigest()[-16:]
+        if Ksym.get_kallsyms(rescan=args.rescan) is None:
+            return
+        h = Ksym.symbol_cache_key()
+        if h is None:
+            return
         sym_elf_path = os.path.join(GEF_TEMP_DIR, "ks-apply-{:s}.elf".format(h))
         if (not args.rescan) and os.path.exists(sym_elf_path) and os.path.getsize(sym_elf_path) > 0:
             self.quiet_info("A previously used file found, will be reused")
@@ -1233,8 +1376,13 @@ class KsymaddrRemoteApplyCommand(GenericCommand):
                 return
 
         # add symbol to gdb
-        text_base = Symbol.get_ksymaddr("_stext") & get_pagesize_mask_high()
-        cmd = "add-symbol-file {:s} {:#x}".format(sym_elf_path, text_base)
+        text_base = Ksym.get_text_base() & get_pagesize_mask_high()
+        # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs
+        real_path = os.path.realpath(sym_elf_path)
+        for objfile in gdb.objfiles():
+            if objfile.filename == real_path:
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(real_path)), to_string=True)
+        cmd = "add-symbol-file {:s} {:#x}".format(GefUtil.quote_gdb_argument(sym_elf_path), text_base)
         self.quiet_warn("Execute `{:s}`".format(cmd))
         gdb.execute(cmd)
         return
