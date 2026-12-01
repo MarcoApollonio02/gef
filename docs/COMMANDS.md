@@ -4235,7 +4235,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --phys                treat LOCATION as a physical address (qemu-system only).
+  --phys                treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
   -r, --reverse         display in reverse order line by line.
   -f, --full            display the same line without omitting.
   -s, --symbol          display the symbol.
@@ -4259,7 +4259,7 @@ positional arguments:
 
 options:
   -h, --help         show this help message and exit
-  --phys             treat LOCATION as a physical address (qemu-system only).
+  --phys             treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
   -t, --tag IDX TAG  display with tags.
   -n, --no-pager     do not use the pager.
 ```
@@ -4376,7 +4376,7 @@ Display stack values for sigreturn syscall.
 usage: sigreturn [-h] [-r] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm. (default: current_arch.sp)
+  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm/SPARC64. (default: from current_arch.sp at the handler entry or at the sigreturn syscall)
 
 options:
   -h, --help      show this help message and exit
@@ -4399,15 +4399,24 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  -m, --mcontext  interpret LOCATION as mcontext_t (e.g. &uc->uc_mcontext, struct sigcontext).
+  -m, --mcontext  interpret LOCATION as mcontext_t (e.g. &uc->uc_mcontext).
   -n, --no-pager  do not use the pager.
 ```
 
 ### Examples
 
 ```gdb
-ucontext $rdx                 # the 3rd argument of a SA_SIGINFO handler, setcontext, etc.
-ucontext -m 0x7fffffffd9e8    # struct sigcontext
+ucontext $rdx                 # the 3rd argument of a SA_SIGINFO handler
+ucontext $rdi                 # the 1st argument of getcontext, setcontext, makecontext and swapcontext
+ucontext -m 0x7fffffffd9e8    # struct sigcontext of x86-64, which is the same as mcontext_t
+```
+
+### Notes
+
+```text
+struct sigcontext is not mcontext_t on PPC32, s390x, m68k and SPARC64, and -m cannot read it there.
+uc_mcontext of PPC32 is a union of pointers, so give its uc_regs, which points to mcontext_t, to -m.
+SPARC64 passes &sf->info to the 3rd argument of a SA_SIGINFO handler, which is not ucontext_t.
 ```
 
 ## xc
@@ -4475,7 +4484,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  --phys          treat LOCATION as a physical address (qemu-system only).
+  --phys          treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
   -r, --reverse   display in reverse order line by line.
   -f, --full      display the same line without omitting.
   -s, --symbol    display the symbol.
