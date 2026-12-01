@@ -56,11 +56,61 @@ def test_smc_service_dump_stops_after_failed_secure_read():
     command = SimpleNamespace()
     args = SimpleNamespace(verbose=False)
     with patch.object(trustzone.SecureMemory, "get_area", return_value=area), patch.object(
-        trustzone.SecureMemory, "read", return_value=None
+        trustzone.SecureMemory, "read_all", return_value=None
     ), patch.object(trustzone, "err", side_effect=errors.append):
         unwrap(trustzone.OpteeSmcServiceDumpCommand.do_invoke)(command, args)
     assert errors == ["Memory read error ({:s})".format(trustzone.SecureMemory.PRIVILEGE_HINT)]
     assert not hasattr(command, "out")
+
+
+def test_smc_service_dump_parses_recorded_secure_memory():
+    runtime.current_arch = SimpleNamespace(ptrsize=8)
+    area = SimpleNamespace(sm_base=0xE000000, sm_size=0x200, size=0x200)
+    recorded = bytearray(area.sm_size)
+
+    def put_word(offset, value):
+        recorded[offset:offset + 8] = value.to_bytes(8, "little")
+
+    # Representative TF-A rt_svc_desc records captured in their in-memory
+    # layout: four pointer-sized words per descriptor, followed by C strings.
+    put_word(0x20, 0x00000302)  # start_oen=2, end_oen=3, fast call
+    put_word(0x28, area.sm_base + 0x100)
+    put_word(0x30, area.sm_base + 0x180)
+    put_word(0x38, area.sm_base + 0x188)
+    put_word(0x40, 0x00013232)  # start_oen=end_oen=50, yielding call
+    put_word(0x48, area.sm_base + 0x110)
+    put_word(0x50, 0)
+    put_word(0x58, area.sm_base + 0x190)
+    recorded[0x100:0x10B] = b"sip_service"
+    recorded[0x10B] = 0
+    recorded[0x110:0x11B] = b"opteed_fast"
+    recorded[0x11B] = 0
+    recorded = bytes(recorded)
+
+    command = SimpleNamespace()
+    command.find_service = lambda sm, data: trustzone.OpteeSmcServiceDumpCommand.find_service(
+        command, sm, data
+    )
+    command.dump_service = lambda services: trustzone.OpteeSmcServiceDumpCommand.dump_service(
+        command, services
+    )
+    rendered = []
+    command.print_output = lambda check_terminal_size: rendered.extend(command.out)
+    args = SimpleNamespace(verbose=False)
+
+    parsed = command.find_service(area, recorded)
+    assert [(s.address, s.start_oen, s.end_oen, s.call_type, s.name_string) for s in parsed] == [
+        (area.sm_base + 0x20, 2, 3, 0, "sip_service"),
+        (area.sm_base + 0x40, 50, 50, 1, "opteed_fast"),
+    ]
+
+    with patch.object(trustzone.SecureMemory, "get_area", return_value=area), patch.object(
+        trustzone.SecureMemory, "read_all", return_value=recorded
+    ):
+        unwrap(trustzone.OpteeSmcServiceDumpCommand.do_invoke)(command, args)
+
+    assert any("sip_service" in line and "0x0e000180" in line for line in rendered)
+    assert any("opteed_fast" in line and "0x0e000190" in line for line in rendered)
 
 
 def test_ta_breakpoint_waits_then_stops_and_disables():
@@ -97,6 +147,7 @@ def run_checks():
     test_owned_command_registrations()
     test_xsm_uses_bounded_secure_memory_read()
     test_smc_service_dump_stops_after_failed_secure_read()
+    test_smc_service_dump_parses_recorded_secure_memory()
     test_ta_breakpoint_waits_then_stops_and_disables()
     test_ta_breakpoint_arms_once_and_deletes_itself()
 
