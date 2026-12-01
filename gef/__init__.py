@@ -67,6 +67,7 @@ _REEXPORTS = {
         "cperf", "get_libc_version", "perf", "rol", "ror", "slice_unpack", "slicer",
         "switch_to_intel_syntax", "timeout", "xor",
     ),
+    "gef.commands.base": ("ContextManager", "Decorator", "GenericCommand"),
     "gef.bootstrap": ("Gef",),
 }
 
@@ -110,6 +111,12 @@ def __getattr__(name):
     module = _NAME_SOURCE.get(name)
     if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if module == "gef.commands.base":
+        import sys
+
+        gdb_module = sys.modules.get("gdb")
+        if gdb_module is None or not hasattr(gdb_module, "Command"):
+            return _LazyProxy(module, name)
     import importlib
 
     try:

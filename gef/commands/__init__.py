@@ -7,6 +7,8 @@ gef.bootstrap.
 
 from gef.commands.base import (
     BufferingOutput,
+    ContextManager,
+    Decorator,
     GenericCommand,
     exclude_specific_arch,
     exclude_specific_gdb_mode,
@@ -29,6 +31,8 @@ from gef.commands.base import (
 
 __all__ = [
     "BufferingOutput",
+    "ContextManager",
+    "Decorator",
     "GenericCommand",
     "exclude_specific_arch",
     "exclude_specific_gdb_mode",

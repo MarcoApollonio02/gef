@@ -74,3 +74,12 @@ def test_discover_records_failures():
     finally:
         _cleanup(d, "stubbad")
         rt.missing_modules.clear()
+
+
+def test_command_framework_public_exports_stay_lazy_without_gdb():
+    import gef
+
+    assert "GenericCommand" in gef.__all__
+    assert "Decorator" in gef.__all__
+    assert repr(gef.GenericCommand) == "<lazy gef.GenericCommand (loads inside GDB)>"
+    assert repr(gef.Decorator) == "<lazy gef.Decorator (loads inside GDB)>"
