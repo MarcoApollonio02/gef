@@ -33,7 +33,7 @@ def test_integer_patch_rejects_out_of_range_value():
     check(not PatchCommand.get_history(), "out-of-range patch entered history")
 
 
-def test_undo_warns_when_memory_changed_after_patch():
+def test_undo_and_redo_warn_when_memory_changed():
     reset_history()
     address = int(gdb.parse_and_eval("$sp"))
     before = bytes(read_memory(address, 1))
@@ -43,6 +43,13 @@ def test_undo_warns_when_memory_changed_after_patch():
     check("Memory at {:#x} was changed after the patch".format(address) in output, output)
     check(bytes(read_memory(address, 1)) == before, "undo did not restore pre-patch memory")
     check(len(PatchCommand.get_history(redo=True)) == 1, "undo did not preserve redo history")
+
+    gdb.execute("set {unsigned char}$sp = 0x43")
+    output = gdb.execute("patch redo", to_string=True)
+    check("Memory at {:#x} was changed after the undo".format(address) in output, output)
+    check(bytes(read_memory(address, 1)) == b"\x41", "redo did not restore patched memory")
+    check(len(PatchCommand.get_history()) == 1, "redo did not restore patch history")
+    check(not PatchCommand.get_history(redo=True), "redo left a stale redo-history entry")
 
 
 def test_unreadable_target_does_not_create_history():
@@ -54,7 +61,7 @@ def test_unreadable_target_does_not_create_history():
 
 tests = [
     test_integer_patch_rejects_out_of_range_value,
-    test_undo_warns_when_memory_changed_after_patch,
+    test_undo_and_redo_warn_when_memory_changed,
     test_unreadable_target_does_not_create_history,
 ]
 
