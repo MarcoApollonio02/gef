@@ -10475,7 +10475,7 @@ options:
   -h, --help     show this help message and exit
   -S             ARMv7: use TTBRn_ELm_S to parse start. ARMv8: heuristic search the memory of qemu-system.
   -s             ARMv7/v8: use TTBRn_ELm to parse start.
-  -v, --verbose  verbose output (for arm64 secure memory).
+  -v, --verbose  verbose output and a full alias walk in KGDB.
 ```
 
 ### Examples
@@ -10666,6 +10666,7 @@ options:
 
 ```text
 One page may correspond to multiple virtual addresses.
+In x86_64/AArch64 KGDB, known linear-map and kernel-image aliases are preferred. Use p2v -v for a full walk.
 ```
 
 ## pageinfo
@@ -10750,12 +10751,12 @@ CONFIG_SLAB_VIRTUAL=y (mitigated kernel):
            |         | slab       |
            |         +------------+
     SLAB_META_SIZE   | slab       | <-- meta entry size: STRUCT_SLAB_SIZE               # v6.1~v6.1.55
-           |         +------------+                      or sizeof(struct slab)         # v6.1.56~v6.6, v6.12~
-           |         | ...        |                      or sizeof(struct virtual_slab) # v6.6~v6.12
+           |         +------------+                      or sizeof(struct slab)         # v6.1.56~v6.5, v6.12~
+           |         | ...        |                      or sizeof(struct virtual_slab) # v6.6~v6.11
            v         +------------+ 
   [slab_data area]
-                     +------------+ SLAB_DATA_BASE_ADDR (=0xfffffe8800000000)
-                     | virt       | 
+                     +------------+ SLAB_DATA_BASE_ADDR (=0xfffffe8800000000, or 0xfffffe8600000000 on v6.1~v6.1.55)
+                     | virt       | <-- the index of v6.1~v6.1.55 is counted from SLAB_BASE_ADDR
                      +------------+
                      | virt       | <-- size: 0x1000
                      +------------+
@@ -12562,6 +12563,74 @@ Supported structure:
   proc_ops, regulator_ops, seq_operations, smp_operations,
   super_operations, tty_ldisc_ops, tty_operations, tty_port_operations,
   ucsi_operations, vm_operations_struct,
+```
+
+## kpagecache
+
+Dump the cached contents of a file from its inode.
+
+
+### Syntax
+
+```text
+usage: kpagecache [-h] [-hh] [-o FILE] [-d | -t] [-s SIZE] [--head-offset HEAD_OFFSET] [--meta] [-n] [-q] INODE
+
+positional arguments:
+  INODE                 the address of struct inode.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -o, --output FILE     save cached bytes to this file on the GDB host.
+  -d, --dump            also show the cached bytes as an xxd dump.
+  -t, --text            show the cached bytes as UTF-8 text.
+  -s, --size SIZE       override inode->i_size.
+  --head-offset HEAD_OFFSET
+                        offsetof(address_space, i_pages.xa_head, i_pages.rnode or page_tree.rnode).
+  --meta                display offset information.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+kpagecache 0xffff888003b0a000
+kpagecache 0xffff888003b0a000 -d
+kpagecache 0xffff888003b0a000 -t
+kpagecache 0xffff888003b0a000 -o /tmp/cached-file.bin
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+Without debug information, automatic i_size resolution requires v3.10 or later; otherwise pass --size.
+Only resident, uptodate pages are read. Shadow, swap and DAX entries are skipped.
+Uncached or unreadable ranges are reported and left as holes (read as zero) in the output file.
+A hole in the output does not prove that the original file contains zeros there.
+The output keeps file offsets and is truncated to i_size. No guest code or disk reads are performed.
+
+Simplified page cache structure:
+
++-inode-----+     +-address_space----------+
+| ...       |  +->| host                   |--->inode
+| i_mapping |--+  | i_pages (v4.20~)       |
+| i_size    |     |   xa_head              |--+
+| ...       |     | page_tree / i_pages    |  |
++-----------+     |   rnode                |--+
+                  | ...                    |  |
+                  +------------------------+  |
+                                              v
+                         xarray / radix_tree entries
+                                              |
+                                              v
+                                       +-page / folio-+
+                                       | flags        |
+                                       | mapping      |--->address_space
+                                       | index        |--->file offset / PAGE_SIZE
+                                       | ...          |
+                                       +--------------+
 ```
 
 ## kpath
