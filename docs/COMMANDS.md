@@ -3772,7 +3772,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -b, --nb-insns-before NB_INSNS_BEFORE
-                        the number of previous lines when print syscall instruction.
+                        the number of previous instructions when printing syscall instruction.
   -s, --max-region-size MAX_REGION_SIZE
                         maximum search region size. (default: 0x10000000; 0: infinity)
   -n, --no-pager        do not use the pager.
@@ -3782,9 +3782,16 @@ options:
 
 ```gdb
 find-syscall libc                   # search syscall from libc .text
-find-syscall binary                 # 'binary' means the area executable itself (usermode only)
+find-syscall binary                 # 'binary' means the area of the executable itself
 find-syscall 0x400000-0x404000      # search syscall from specific range
 find-syscall 0x400000 0x4000        # another valid format
+```
+
+### Notes
+
+```text
+x86 searches `int 0x80`, `syscall` and `sysenter`, ARM32 searches both ARM and Thumb `svc #0`,
+and SH4 searches `trapa #0x10`-`#0x1f`.
 ```
 
 ## scan-section
@@ -3796,14 +3803,15 @@ Find memory addresses mapped across different regions.
 ### Syntax
 
 ```text
-usage: scan-section [-h] [HAYSTACK] [NEEDLE]
+usage: scan-section [-h] [-s STRIDE] [HAYSTACK] [NEEDLE]
 
 positional arguments:
-  HAYSTACK    where to search for the needle.
-  NEEDLE      what to search for.
+  HAYSTACK             where to search for the needle. (default: any)
+  NEEDLE               what to search for. (default: any)
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help           show this help message and exit
+  -s, --stride STRIDE  number of bytes between pointer candidates (default: pointer size).
 ```
 
 ### Examples
@@ -3817,6 +3825,13 @@ scan-section 0x555555772000-0x555555774000 libc  # support address range
 scan-section any any
 ```
 
+### Notes
+
+```text
+HAYSTACK and NEEDLE are `any`, `binary` (or `bin`), a region name (e.g., `heap`, `stack`, `libc`), or `START-END`.
+`START-END` is a range of hexadecimal addresses with 0x, excluding END.
+```
+
 ## search-cfi-gadgets
 
 Search for CFI-valid, controllable gadgets in the executable area.
@@ -3825,12 +3840,16 @@ Search for CFI-valid, controllable gadgets in the executable area.
 ### Syntax
 
 ```text
-usage: search-cfi-gadgets [-h] [-r] [-n]
+usage: search-cfi-gadgets [-h] [-r] [-n] [-s START] [-l LENGTH] [-m MAX_SCAN_SIZE]
 
 options:
-  -h, --help      show this help message and exit
-  -r, --rescan    do not use cache.
-  -n, --no-pager  do not use the pager.
+  -h, --help            show this help message and exit
+  -r, --rescan          do not use cache.
+  -n, --no-pager        do not use the pager.
+  -s, --start START     start address of the search.
+  -l, --length LENGTH   length of the search.
+  -m, --max-scan-size MAX_SCAN_SIZE
+                        maximum number of bytes to scan (0: unlimited).
 ```
 
 ## search-pattern
@@ -3863,14 +3882,14 @@ options:
                         the interval to skip searching from the last found position within the same section.
   -l, --limit LIMIT     the limit of the search result.
   -s, --max-region-size MAX_REGION_SIZE
-                        maximum search region size. (default: 0x10000000; 0: infinity)
-  --phys                treat START_ADDR as a physical address (available in qemu-system).
+                        maximum search region size, also for --hex-regex ranges. (default: 0x10000000; 0: infinity)
+  --phys                treat START_ADDR as a physical address (available in qemu-system, vmware and kgdb).
   -k, --kernel-only     search from kernel area (available in qemu-system).
   -u, --user-only       search from user area (available in qemu-system).
-  -v, --verbose         shows the section currently being searched.
+  -v, --verbose         show the section currently being searched.
   -q, --quiet           suppress warnings.
   -Q, --quiet-region    suppress region information.
-  -S, --quiet-symbol    not shown even if symbol exists.
+  -S, --quiet-symbol    do not show symbols even if they exist.
 ```
 
 ### Examples
@@ -3883,7 +3902,7 @@ search-pattern --hex-regex "4[0-9]424344"  # hex regex search
 search-pattern 0x44434241                  # search for 0x44434241 (='ABCD') from whole memory
 search-pattern 0x555555554000 stack        # search for 0x555555554000 (6byte) from stack
 search-pattern 0x0000555555554000 stack    # search for 0x0000555555554000 (8byte) from stack
-search-pattern AAAA binary                 # 'binary' means the area executable itself (usermode only)
+search-pattern AAAA binary                 # 'binary' means the area of the executable itself (usermode only)
 search-pattern AAAA 0x400000-0x404000      # search for 'AAAA' from specific range
 search-pattern AAAA 0x400000 0x4000        # another valid format
 search-pattern AAAA heap --aligned 16      # search for 'AAAA' with 16-byte alignment
@@ -3912,7 +3931,7 @@ usage: strings [-h] [-f FILTER] [-e EXCLUDE] [-d DEPTH] [-r RANGE] [-s] [-m MINL
 
 positional arguments:
   LOCATION              the start location to search for. (default: all userland regions)
-  END_LOCATION          the end location to search for. (default: end of region or LOCATION+0x1000)
+  END_LOCATION          the end location to search for. (default: end of region or LOCATION+pagesize)
 
 options:
   -h, --help            show this help message and exit
@@ -3920,9 +3939,9 @@ options:
   -e, --exclude EXCLUDE
                         REGEXP exclude filter.
   -d, --depth DEPTH     recursive depth. (default: 0)
-  -r, --range RANGE     search range for recursively. (default: 64)
+  -r, --range RANGE     search range for the recursive search. (default: 64)
   -s, --skip-save       do not save the output.
-  -m, --minlen MINLEN   minimum string length (default: 7)
+  -m, --minlen MINLEN   minimum string length. (default: 7)
   -n, --no-pager        do not use the pager.
   -q, --quiet           disable the progress bar.
 ```
@@ -3936,6 +3955,208 @@ strings 0x00007ffffffde000                                # guess the search end
 strings -m 10 0x00007ffffffde000 0x00007ffffffff000       # filter by length
 strings -d 1 0x00007ffffffde000 0x00007ffffffff000        # if an address is found, it will be followed up
 strings -f "GLIBC" 0x00007ffffffde000 0x00007ffffffff000  # filter by keywords (-f, -e). need double-escape
+```
+
+## value-scan
+
+The base command to narrow down the addresses by the value.
+
+
+### Syntax
+
+```text
+usage: value-scan [-h] {new,next,undo,list,reset} ...
+
+options:
+  -h, --help            show this help message and exit
+
+command:
+  {new,next,undo,list,reset}
+```
+
+### Examples
+
+```gdb
+value-scan new 100          # search writable memory for the dword value 100
+value-scan next 99          # keep only the candidates that became 99
+value-scan next changed     # keep only the candidates changed since the last scan
+value-scan next increased   # keep only the candidates that increased since the last scan
+value-scan undo             # cancel the last `next`
+value-scan list             # show the remaining candidates
+value-scan reset            # discard the candidates
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan list
+
+Display the remaining candidates.
+
+
+### Syntax
+
+```text
+usage: value-scan list [-h] [-l LIMIT] [-n]
+
+options:
+  -h, --help         show this help message and exit
+  -l, --limit LIMIT  the limit of the displayed candidates. (default: 0x40; 0: infinity)
+  -n, --no-pager     do not use the pager.
+```
+
+### Examples
+
+```gdb
+value-scan list         # show the first 0x40 candidates
+value-scan list -l 0    # show all candidates
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan new
+
+Search writable memory for the value to start a new scan.
+
+
+### Syntax
+
+```text
+usage: value-scan new [-h] [-t {byte,word,dword,qword,float,double}] [--signed] [-a ALIGNED] [-s MAX_REGION_SIZE] VALUE
+
+positional arguments:
+  VALUE                 the value to search for.
+
+options:
+  -h, --help            show this help message and exit
+  -t, --type {byte,word,dword,qword,float,double}
+                        the type of the value. (default: dword)
+  --signed              treat the integer as signed for increased, decreased and display.
+  -a, --aligned ALIGNED
+                        alignment unit. (default: the ABI alignment of the type)
+  -s, --max-region-size MAX_REGION_SIZE
+                        maximum search region size. (default: 0x10000000; 0: infinity)
+```
+
+### Examples
+
+```gdb
+value-scan new 100              # search for the dword value 100
+value-scan new -t byte -1       # search for the byte value 0xff
+value-scan new -t float 1.5     # search for the float value 1.5
+value-scan new -a 1 0x1234      # search for the dword value 0x1234 at any alignment
+value-scan new -t word -- -0x10 # `--` is needed for a negative value other than decimal
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan next
+
+Narrow down the candidates by the current value.
+
+
+### Syntax
+
+```text
+usage: value-scan next [-h] CONDITION
+
+positional arguments:
+  CONDITION   the value to keep, or "changed", "unchanged", "increased" or "decreased".
+
+options:
+  -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+value-scan next 99           # keep only the candidates that became 99
+value-scan next changed      # keep only the candidates changed since the last scan
+value-scan next unchanged    # keep only the candidates not changed since the last scan
+value-scan next increased    # keep only the candidates that increased since the last scan
+value-scan next decreased    # keep only the candidates that decreased since the last scan
+value-scan next -- -0x10     # `--` is needed for a negative value other than decimal
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan reset
+
+Discard the candidates.
+
+
+### Syntax
+
+```text
+usage: value-scan reset [-h]
+
+options:
+  -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+value-scan new 100          # search writable memory for the dword value 100
+value-scan next 99          # keep only the candidates that became 99
+value-scan next changed     # keep only the candidates changed since the last scan
+value-scan next increased   # keep only the candidates that increased since the last scan
+value-scan undo             # cancel the last `next`
+value-scan list             # show the remaining candidates
+value-scan reset            # discard the candidates
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan undo
+
+Undo the last `value-scan next`.
+
+
+### Syntax
+
+```text
+usage: value-scan undo [-h]
+
+options:
+  -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+value-scan new 100          # search writable memory for the dword value 100
+value-scan next 99          # keep only the candidates that became 99
+value-scan next changed     # keep only the candidates changed since the last scan
+value-scan next increased   # keep only the candidates that increased since the last scan
+value-scan undo             # cancel the last `next`
+value-scan list             # show the remaining candidates
+value-scan reset            # discard the candidates
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
 ```
 
 ## xref-telescope
