@@ -27,7 +27,6 @@ from gef.commands.base import (
     register_command,
     require_arch_set,
 )
-from gef.commands.debugging.context import ContextCodeCommand
 from gef.core import runtime
 from gef.core.address import AddressUtil, Endian, Permission
 from gef.core.cache import Cache
@@ -1405,6 +1404,7 @@ class FutureCallsCommand(GenericCommand, BufferingOutput):
                         target = fault["address"]
                     else:
                         try:
+                            from gef.commands.debugging.context import ContextCodeCommand
                             target = ContextCodeCommand.get_branch_addr(insn, use_regs=False)
                         except Exception:
                             target = None
