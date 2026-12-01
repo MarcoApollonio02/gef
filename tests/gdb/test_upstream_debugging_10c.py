@@ -18,6 +18,7 @@ gdb.execute("set confirm off")
 Gef.main()
 
 from gef.core import runtime
+from gef.core.instruction import get_insn
 from gef.core.process import is_alive
 
 
@@ -33,6 +34,15 @@ def reset_sleep(seconds):
         breakpoint.delete()
     gdb.execute("file /bin/sleep")
     gdb.execute("set args {}".format(seconds))
+    gdb.execute("start", to_string=True)
+
+
+def reset_true():
+    if is_alive():
+        gdb.execute("kill", to_string=True)
+    for breakpoint in gdb.breakpoints() or ():
+        breakpoint.delete()
+    gdb.execute("file /bin/true")
     gdb.execute("start", to_string=True)
 
 
@@ -86,6 +96,15 @@ def test_interrupt_after_cancels_on_early_stop():
     assert time.monotonic() - started < 1
     assert is_alive()
     assert_no_new_threads(before)
+
+
+def test_exec_until_steps_with_and_without_skip_lib():
+    for option in ("", " -N"):
+        reset_true()
+        output = gdb.execute("exec-until call{}".format(option), to_string=True)
+        assert "not defined" not in output, output
+        assert is_alive(), output
+        assert runtime.current_arch.is_call(get_insn()), (option, get_insn(), output)
 
 
 failures = []

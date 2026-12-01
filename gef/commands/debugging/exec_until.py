@@ -621,6 +621,8 @@ class ExecUntilCommand(GenericCommand):
         return stop is None or not stop["stepped"]
 
     def exec_step(self, command, insn=None):
+        from gef.commands.debugging.other import TimeoutCommand
+
         if insn and command in ("si", "ni") and self.requires_continue(insn):
             command = "xuntil"
         self.stop_event = None
@@ -633,6 +635,8 @@ class ExecUntilCommand(GenericCommand):
         return ExecUntilCommand.is_user_stop(self.stop_event)
 
     def exec_next(self):
+        from gef.commands.debugging.context import ContextCodeCommand
+
         self.err = None
 
         prev_addr = -1
