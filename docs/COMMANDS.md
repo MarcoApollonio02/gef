@@ -7813,6 +7813,56 @@ Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be 
 ```
 
 # 05-d. Heap - Other
+## dlmalloc-heap-dump
+
+dlmalloc heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: dlmalloc-heap-dump [-h] [-hh] [--mstate MSTATE] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --mstate MSTATE     use specific address for malloc_state (e.g. the return value of create_mspace()).
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty bins, trim_check and release_checks.
+```
+
+### Notes
+
+```text
+Simplified dlmalloc structure:
+
++-malloc_state (_gm_ or mspace)-+         +-chunk-----+   +-chunk-----+
+| smallmap, treemap             |         | prev_foot |   | prev_foot |
+| dvsize, topsize               |         | head      |   | head      |
+| least_addr, dv, top           |    +--->| fd        |-->| fd        |-->smallbins[i]
+| magic                         |    |    | bk        |<--| bk        |
+| smallbins[i] (fd, bk)         |----+    +-----------+   +-----------+
+| treebins[i]                   |----+
+| footprint, max_footprint      |    |    +-tree chunk-+   +-tree chunk-+
+| mflags                        |    +--->| prev_foot  |   | prev_foot  |
+| seg                           |         | head       |   | head       |
+|   base, size, next, sflags    |         | fd, bk     |<->| fd, bk     |<->... (same size)
++-------------------------------+         | child[0]   |-->tree chunk (next bit is 0)
+                                          | child[1]   |-->tree chunk (next bit is 1)
+                                          | parent     |
+                                          | index      |
+                                          +------------+
+
+* Free chunks smaller than 0x100 bytes are in smallbins by exact size, and the others are in treebins.
+* An emptied smallbin keeps stale fd and bk, so smallbins are listed by smallmap.
+* dv is the remainder of the last chunk split for a small request, and is used before top.
+* Chunks larger than the mmap threshold (0x40000 by default) are mmapped directly and are not listed.
+* Addresses are of chunks. malloc() returns the chunk + sizeof(size_t) * 2.
+* Without symbols, `_gm_` is found by smallbins[0] and [1], which are never used and point to themselves.
+* Use `--mstate` for mspaces, or when the scan rejects a corrupted malloc_state.
+* Supported versions are 2.8.0 to 2.8.6 (the latest). 2.7.x and older use a different structure.
+```
+
 ## go-heap-dump
 
 Go mheap dumper.
@@ -8435,6 +8485,68 @@ Simplified scalloc structure:
 * Layouts use debug types when available, otherwise the upstream field order and target pointer size.
 ```
 
+## scudo-heap-dump
+
+Scudo (the standalone allocator of LLVM) heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: scudo-heap-dump [-h] [-hh] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -a, --all           dump the local caches of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified Scudo structure (64-bit):
+
++-TSD (thread_local or shared)-+
+| Cache                        |
+|   PerClassArray[ClassId]     |
+|     Count, MaxCount          |
+|     ClassSize                |
+|     Chunks[Count]            |---> free block (the last one is used first)
+|   Stats                      |
+|   Allocator                  |--+
++------------------------------+  |
+                                  |
++-Allocator (static)------------+ |
+| Cookie                        | |
+| Stats                         | |
+| Primary                       |<+
+|   RegionInfoArray[ClassId]    |   +-BatchGroup----------+   +-Batch---------+
+|     RegionBeg                 |   | Next                |   | Next          |---> Batch ...
+|     FreeList (BlockList)      |-->| CompactPtrGroupBase |   | Count         |
+|     MappedUser, AllocatedUser |   | Batches             |-->| Blocks[Count] |---> free block
+| Secondary                     |   +---------------------+   +---------------+
+|   Cache.Entries[]             |---> cached large block (CommitBase, CommitSize, BlockBegin)
+| Quarantine                    |
+| TSDRegistry                   |
++-------------------------------+
+
+* The blocks of each size class are carved from its region (64-bit), or from PossibleRegions (32-bit).
+* When Count reaches MaxCount, a half of Chunks are moved to the free list of the primary as a batch.
+  Before LLVM 16, the free list is a list of TransferBatch.
+* On 64-bit, a block in Chunks and Blocks is (block - RegionBeg) >> CompactPtrScale since LLVM 17,
+  or since LLVM 13 with u32 CompactPtrT (e.g., AndroidConfig).
+* malloc() returns the block + 0x10 (64-bit) or + 0x8 (32-bit), just after the chunk header.
+* The quarantine (disabled by default) is not displayed.
+* Symbols are not used. The exclusive TSD is found by scanning the TLS for the pointer to Primary,
+  and the shared TSD (e.g., Android) by the TLS slot pointing to TSDs[] of the registry.
+  -a also dumps TSDs[] that no thread uses now.
+* Supported versions are LLVM 11 to 23 and main (2026/10). Officially, Scudo supports x86 and x86_64,
+  ARM32, ARM64, MIPS32, MIPS64 and PPC64 (LLVM 13~), LoongArch64 (LLVM 16~), RISC-V64 (LLVM 17~)
+  and S390X (LLVM 22~).
+```
+
 ## sfmalloc-heap-dump
 
 SFMalloc heap free-list viewer (x64 only).
@@ -8681,6 +8793,65 @@ Simplified StreamFlow structure:
 * The HEADERS build prepends a sizeof(void*) header to each object, and malloc() returns the address after it.
 * `queue.both.top` keeps only 46 bits, so StreamFlow itself truncates pageblocks above 0x400000000000.
 * Supported architectures are x86, x86_64 and PPC64, as upstream.
+```
+
+## supermalloc-heap-dump
+
+SuperMalloc heap free-list viewer (x64 only).
+
+
+### Syntax
+
+```text
+usage: supermalloc-heap-dump [-h] [-hh] [--cache CACHE] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --cache CACHE       use specific address for cache_for_thread (-a is ignored).
+  -a, --all           dump cache_for_thread of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists, stale lists of global_cache, and full and uncommitted folios.
+```
+
+### Notes
+
+```text
+Simplified SuperMalloc structure:
+
++-cache_for_thread (TLS)-+  +-cache_for_cpu[cpu]-+  +-global_cache.gb[bin]-+
+| cb[bin].co[2]          |  | cb[bin].co[2]      |  | n_nonempty_caches    |
+|   bytecount            |  |   bytecount        |  | co[8]                |
+|   head, tail           |  |   head, tail       |  |   bytecount          |
++------------------------+  +--------------------+  |   head, tail         |
+                                                    +----------------------+
+   +-object-+   +-object-+
+-->| next   |-->| next   |-->NULL
+   +--------+   +--------+
+
++-dsbi--------------------------+         +-per_folio (in chunk header)-+
+| lists.b[offset(bin) + nfree]  |-------->| next, prev                  |<->per_folio<->...
+| fullest_offset[bin]           |         | inuse_bitmap[32]            |
++-------------------------------+         +-----------------------------+
+
++-free_large_objects[bin - 40]-+         +-chunk (2MiB aligned)----------+
+| head                         |-------->| cell[] (next or footprint)    |
++------------------------------+         | objects[]                     |
+                                         +-------------------------------+
+
++-free_chunks[k]-+       +-chunk_infos[chunk number]-+
+| chunk number   |------>| next chunk number         |-->...
++----------------+       +---------------------------+
+
+* Allocation pops cache_for_thread first, then cache_for_cpu of the current CPU, then global_cache.
+* When the caches are empty, small objects come from the fullest folio, and large ones from free_large_objects.
+* Frees fill the caches in the same order, and only the overflow returns to folios or free_large_objects.
+* The last list of dsbi holds empty folios released by madvise().
+* Objects larger than 0xff000 bytes use whole chunks. Free ones are linked to free_chunks[log2(chunks)].
+* malloc() of large and huge objects returns the object (or the chunk) + a random multiple of 0x40 within a page.
+* The official build uses LTO, so static variables are found from `lea` and GOT loads, not from DWARF.
+* Without symbols, they are found by scanning, and empty ones cannot be found. `--cache` overrides the scan.
+* Supported version is the latest commit (2017/10/25) on x86_64 only, as upstream.
 ```
 
 ## tbbmalloc-heap-dump
