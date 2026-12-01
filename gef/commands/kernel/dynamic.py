@@ -641,6 +641,37 @@ class KmallocTracerCommand(GenericCommand):
         "This command requires CONFIG_RANDSTRUCT=n.",
     ])
 
+    # Temporary compatibility façade for the not-yet-ported kuaf-watch and
+    # kpage-watch families. Tasks 18D2/D3 move those callers to the canonical
+    # helpers directly and can remove this bridge.
+    @staticmethod
+    def get_return_address():
+        return Kernel.get_return_address()
+
+    @staticmethod
+    def get_ith_parameter(index):
+        return Kernel.get_ith_parameter(index)[1]
+
+    @staticmethod
+    def get_task():
+        return KernelAllocTracer.get_task()
+
+    @staticmethod
+    def clear_disabled_breakpoints(name, force=False, owner=None):
+        return KernelAllocTracer.clear_disabled_breakpoints(name, force=force, owner=owner)
+
+    @staticmethod
+    def virt2name_and_size(address):
+        return KernelAllocTracer.virt2name_and_size(address)
+
+    @staticmethod
+    def print_backtrace(enabled):
+        return KernelAllocTracerOutput.print_backtrace(enabled)
+
+    @staticmethod
+    def get_kmalloc_kfree_syms():
+        return KernelAllocTracer.get_kmalloc_kfree_syms()
+
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system",))
