@@ -10,7 +10,6 @@ import argparse
 import binascii
 import codecs
 import re
-import struct
 import sys
 
 import gdb
@@ -22,7 +21,8 @@ from gef.commands.base import (
     parse_args,
     register_command,
 )
-from gef.core.address import AddressUtil
+from gef.core import runtime
+from gef.core.address import AddressUtil, Endian
 from gef.core.color import Color, err, gef_print, titlify, warn
 from gef.core.memory import (
     is_valid_addr,
@@ -35,9 +35,10 @@ from gef.core.memory import (
     u16,
     u32,
     u64,
+    u128,
 )
-from gef.core.process import ProcessMap
-from gef.core.utils import GefUtil, byteswap, slicer
+from gef.core.process import ProcessMap, is_alive
+from gef.core.utils import GefUtil, align, byteswap, slicer, u2i
 
 
 @register_command
@@ -51,19 +52,17 @@ class U2dCommand(GenericCommand):
     parser.add_argument("value", metavar="VALUE", help="an integer (decimal/hex) or floating-point value.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xdeadbeef",
         "{0:s} 0.12345",
         "{0:s} 1.2345e-1",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Supports 32-bit float/uint and 64-bit double/ull (not 80-bit or 128-bit).",
         "Integer inputs use their low 64/32 bits; use a decimal point or exponent for floating-point input.",
         "Integer round trips outside the unsigned range are marked <out of range>.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def convert_from_float(self, n):
         gef_print(titlify("double -> unsigned long long"))
@@ -118,6 +117,9 @@ class U2dCommand(GenericCommand):
         try:
             n = int(args.value, 0)
         except ValueError:
+            if re.fullmatch(r"[+-]?0(?:_?[0-9])+", args.value):
+                self.convert_from_int(int(args.value, 10))
+                return
             try:
                 n = float(args.value)
             except ValueError:
@@ -138,14 +140,19 @@ class UnsignedCommand(GenericCommand):
     _category_ = "07-a. Misc - Conversion"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("value", metavar="VALUE", type=AddressUtil.parse_address,
+    # the unsigned parse makes a negative register positive in the pointer width (e.g., `$eax` = -0xa0 of i386)
+    parser.add_argument("value", metavar="VALUE", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the value to convert.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} -- -0xa0",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "In each width, a positive VALUE that fits with the MSB clear is taken as the absolute value of a negative number,",
+        "and the others are masked to the width.",
+    ])
 
     @parse_args
     def do_invoke(self, args):
@@ -155,21 +162,14 @@ class UnsignedCommand(GenericCommand):
             shift = (2 ** i) * 8
 
             msb_mask = 1 << (shift - 1)
-            if (1 << shift) > args.value and args.value & msb_mask == 0:
+            if args.value > 0 and (1 << shift) > args.value and args.value & msb_mask == 0:
                 value = args.value * -1
             else:
                 value = args.value
 
             mask = (1 << shift) - 1
             unsigned = value & mask
-            if i == 0:
-                signed = struct.unpack("<b", struct.pack("<B", unsigned))[0]
-            elif i == 1:
-                signed = struct.unpack("<h", struct.pack("<H", unsigned))[0]
-            elif i == 2:
-                signed = struct.unpack("<i", struct.pack("<I", unsigned))[0]
-            elif i == 3:
-                signed = struct.unpack("<q", struct.pack("<Q", unsigned))[0]
+            signed = u2i(unsigned, shift)
             gef_print("{:d} byte unsigned: {:#x} ({:#x})".format(2 ** i, unsigned, signed))
         return
 
@@ -187,25 +187,29 @@ class AddressifyCommand(GenericCommand):
     parser.add_argument("value", metavar="VALUE", nargs="+", help="the string to convert.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         '{0:s} "00 30 e0 f7 ff 7f"',
         "{0:s} 00 30 e0 f7 ff 7f",
         "{0:s} --byte-order big 7f ff f7 e0 30 00",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     @parse_args
     def do_invoke(self, args):
         hex_value = ""
         for value in args.value:
-            for c in value.lower().replace("0x", ""):
-                if c in "0123456789abcdef":
-                    hex_value += c
+            # a byte of 1 digit (e.g., `0x0 0x5 0xe0` by hex()) is padded to keep the byte boundary
+            for digits in re.split(r"[^0-9a-f]+", value.lower().replace("0x", "")):
+                if len(digits) == 1:
+                    digits = "0" + digits
+                hex_value += digits
         if hex_value == "":
             err("No hex digits found in input")
             return
         if len(hex_value) % 2 != 0:
             err("Hex value length is odd")
+            return
+        if len(hex_value) // 2 > runtime.current_arch.ptrsize:
+            err("Hex value is longer than the pointer size")
             return
 
         hex_values = slicer(hex_value, 2)
@@ -217,7 +221,8 @@ class AddressifyCommand(GenericCommand):
         address = ProcessMap.lookup(address)
 
         gef_print("Byte order: {:s}".format(args.byte_order))
-        if address.valid and address.section.path:
+        # the section is unknown before the process runs, and in qemu-system, KGDB and VMware
+        if is_alive() and address.valid and address.section and address.section.path:
             gef_print("{!s} @ {:s}".format(address, address.section.path))
         elif is_valid_addr(address.value):
             gef_print("{!s} (valid)".format(address))
@@ -229,14 +234,14 @@ class AddressifyCommand(GenericCommand):
 
 @register_command
 class ConvertCommand(GenericCommand, BufferingOutput):
-    """The base command to convert values to various."""
+    """The base command to convert values to various formats."""
 
     _cmdline_ = "convert"
     _category_ = "07-a. Misc - Conversion"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
@@ -259,7 +264,10 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("pack64:         {!s}".format(p64(value & 0xffff_ffff_ffff_ffff)))
             low = value & 0xffff_ffff_ffff_ffff
             high = (value >> 64) & 0xffff_ffff_ffff_ffff
-            val128 = p64(low) + p64(high)
+            if Endian.is_little_endian():
+                val128 = p64(low) + p64(high)
+            else:
+                val128 = p64(high) + p64(low)
             self.out.append("pack128:        {!s}".format(val128))
         except ValueError:
             pass
@@ -275,23 +283,32 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("pack64-hex:     {!s}".format(p64(value & 0xffff_ffff_ffff_ffff).hex()))
             low = value & 0xffff_ffff_ffff_ffff
             high = (value >> 64) & 0xffff_ffff_ffff_ffff
-            val128 = p64(low) + p64(high)
+            if Endian.is_little_endian():
+                val128 = p64(low) + p64(high)
+            else:
+                val128 = p64(high) + p64(low)
             self.out.append("pack128-hex:    {!s}".format(val128.hex()))
         except ValueError:
             pass
         return
 
-    def unpack(self, value):
+    def unpack(self, value, zero_padding):
         try:
-            value = codecs.escape_decode(value)[0] + b"\0" * 16
+            value = codecs.escape_decode(value)[0]
+            if zero_padding:
+                value += b"\0" * 16
             self.out.append(titlify("unpack"))
             self.out.append("unpack8:        {:#04x}".format(u8(value[:1])))
-            self.out.append("unpack16:       {:#06x}".format(u16(value[:2])))
-            self.out.append("unpack32:       {:#010x}".format(u32(value[:4])))
-            self.out.append("unpack64:       {:#018x}".format(u64(value[:8])))
-            low, high = value[:8], value[8:16]
-            self.out.append("unpack128:      {:#034x}".format((u64(high) << 64) | u64(low)))
-        except binascii.Error:
+            # without the padding, the widths beyond the value are not shown
+            if len(value) >= 2:
+                self.out.append("unpack16:       {:#06x}".format(u16(value[:2])))
+            if len(value) >= 4:
+                self.out.append("unpack32:       {:#010x}".format(u32(value[:4])))
+            if len(value) >= 8:
+                self.out.append("unpack64:       {:#018x}".format(u64(value[:8])))
+            if len(value) >= 16:
+                self.out.append("unpack128:      {:#034x}".format(u128(value[:16])))
+        except (binascii.Error, ValueError):
             pass
         return
 
@@ -303,13 +320,13 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("tohex:          {!s}".format(hexed))
             hexed_null = b"00".join(slicer(hexed, 2)) + b"00"
             self.out.append("tohex w/NULL:   {!s}".format(hexed_null))
-        except binascii.Error:
+        except (binascii.Error, ValueError):
             pass
         return
 
     def unhex(self, value):
         try:
-            if value.startswith("0x"):
+            if value.startswith(("0x", "0X")):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
@@ -351,7 +368,7 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("bit-reverse16:  {:#06x}".format(br16))
             self.out.append("bit-reverse32:  {:#010x}".format(br32))
             self.out.append("bit-reverse64:  {:#018x}".format(br64))
-            bl = (value.bit_length() + 3) // 4 * 4
+            bl = align(value.bit_length(), 4)
             if bl > 64:
                 brN = bit_reverse(value, bl)
                 self.out.append("bit-reverse:    {:#0{:d}x}".format(brN, bl // 4 + 2))
@@ -368,7 +385,7 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             self.out.append("oct:            {:#o}".format(value))
             self.out.append("bin:            {:#b}".format(value))
             out = ""
-            x = value
+            x = abs(value)
             while x:
                 if x & 1:
                     out = "1" + out
@@ -377,22 +394,30 @@ class ConvertCommand(GenericCommand, BufferingOutput):
                 if (len(out) + 1) % 5 == 0:
                     out = "_" + out
                 x >>= 1
-            splitted_value = "0b" + out.lstrip("_")
+            if value < 0:
+                splitted_value = "-0b" + (out.lstrip("_") or "0")
+            else:
+                splitted_value = "0b" + (out.lstrip("_") or "0")
             self.out.append("bin w/sep:      {:s}".format(splitted_value))
         except ValueError:
             pass
         return
 
     def signed(self, value):
-        pQ = lambda a: struct.pack("<Q", a & 0xffff_ffff_ffff_ffff)
-        uq = lambda a: struct.unpack("<q", a)[0]
-        p = lambda a: struct.pack("<I", a & 0xffff_ffff)
-        ui = lambda a: struct.unpack("<i", a)[0]
         try:
             value = int(value, 0)
             self.out.append(titlify("signed"))
-            self.out.append("u2i-64:         {:#018x}".format(uq(pQ(value))))
-            self.out.append("u2i-32:         {:#010x}".format(ui(p(value))))
+            # pad the absolute value, since the sign takes a digit of the zero padding
+            signed64 = u2i(value)
+            if signed64 < 0:
+                self.out.append("u2i-64:         -{:#018x}".format(-signed64))
+            else:
+                self.out.append("u2i-64:         {:#018x}".format(signed64))
+            signed32 = u2i(value, 32)
+            if signed32 < 0:
+                self.out.append("u2i-32:         -{:#010x}".format(-signed32))
+            else:
+                self.out.append("u2i-32:         {:#010x}".format(signed32))
         except ValueError:
             pass
         return
@@ -411,8 +436,9 @@ class ConvertCommand(GenericCommand, BufferingOutput):
     def url_encode(self, value):
         try:
             import urllib.parse
-            s = urllib.parse.quote(value)
-            if s != value:
+            value = codecs.escape_decode(value)[0]
+            s = urllib.parse.quote_from_bytes(value)
+            if s.encode() != value:
                 self.out.append(titlify("URL-encode"))
                 self.out.append("URL-encode:     {:s}".format(s))
         except Exception:
@@ -422,17 +448,19 @@ class ConvertCommand(GenericCommand, BufferingOutput):
     def url_decode(self, value):
         try:
             import urllib.parse
-            s = urllib.parse.unquote(value)
+            value = codecs.escape_decode(value)[0]
+            # bytes, since the result may be NUL, a control character or not UTF-8
+            s = urllib.parse.unquote_to_bytes(value)
             if s != value:
                 self.out.append(titlify("URL-decode"))
-                self.out.append("URL-decode:     {:s}".format(s))
+                self.out.append("URL-decode:     {!s}".format(s))
         except Exception:
             pass
         return
 
     def unhex_xor(self, value):
         try:
-            if value.startswith("0x"):
+            if value.startswith(("0x", "0X")):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
@@ -449,7 +477,7 @@ class ConvertCommand(GenericCommand, BufferingOutput):
 
     def unhex_add(self, value):
         try:
-            if value.startswith("0x"):
+            if value.startswith(("0x", "0X")):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
@@ -466,7 +494,7 @@ class ConvertCommand(GenericCommand, BufferingOutput):
 
     def unhex_rol_for_each_byte(self, value):
         try:
-            if value.startswith("0x"):
+            if value.startswith(("0x", "0X")):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
@@ -480,7 +508,7 @@ class ConvertCommand(GenericCommand, BufferingOutput):
 
     def unhex_rol_whole(self, value):
         try:
-            if value.startswith("0x"):
+            if value.startswith(("0x", "0X")):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
@@ -500,7 +528,7 @@ class ConvertCommand(GenericCommand, BufferingOutput):
 
     def unhex_caesar(self, value):
         try:
-            if value.startswith("0x"):
+            if value.startswith(("0x", "0X")):
                 value = binascii.unhexlify(value[2:])
             else:
                 value = binascii.unhexlify(value)
@@ -605,16 +633,27 @@ class ConvertCommand(GenericCommand, BufferingOutput):
             pass
         return
 
-    def convert(self, value, args):
-        self.pack(value)
-        self.pack_hex(value)
-        self.unpack(value)
+    def convert(self, value, args, numeric_value=None, zero_padding=True):
+        # `set endian` does not clear the cached byte order, while it is often used to convert without a process
+        for func in [Endian.get_endian, Endian.arrow_str, Endian.endian_str, p16, p32, p64, u16, u32, u64, u128]:
+            Cache.clear_cache_for(func)
+        # Python 3.11+ limits the conversion between int and decimal str to 4300 digits by default
+        try:
+            sys.set_int_max_str_digits(0)
+        except AttributeError:
+            pass
+
+        if numeric_value is None:
+            numeric_value = value
+        self.pack(numeric_value)
+        self.pack_hex(numeric_value)
+        self.unpack(value, zero_padding)
         self.tohex(value)
         self.unhex(value)
-        self.byteswap(value)
-        self.bit_reverse(value)
-        self.integer(value)
-        self.signed(value)
+        self.byteswap(numeric_value)
+        self.bit_reverse(numeric_value)
+        self.integer(numeric_value)
+        self.signed(numeric_value)
         self.string(value)
         self.url_encode(value)
         self.url_decode(value)
@@ -640,24 +679,23 @@ class ConvertCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class ConvertMemoryCommand(ConvertCommand):
-    """Convert memory values to various."""
+    """Convert memory values to various formats."""
 
     _cmdline_ = "convert memory"
     _category_ = "07-a. Misc - Conversion"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="start address for hash calculation.")
+                        help="start address to convert.")
     parser.add_argument("size", metavar="SIZE", type=AddressUtil.parse_address,
-                        help="the size for hash calculation.")
+                        help="the size to convert.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="enable verbose mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} $rsp 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -666,21 +704,24 @@ class ConvertMemoryCommand(ConvertCommand):
     @parse_args
     @only_if_gdb_running
     def do_invoke(self, args):
-        try:
-            value = read_memory(args.location, args.size)
-        except (gdb.MemoryError, MemoryError):
+        if args.size <= 0:
+            err("Invalid size")
+            return
+        value = read_memory(args.location, args.size, safe=True)
+        if value is None:
             err("Memory read error")
             return
-        value = str(value)[2:-1]
+        # the same form as `convert value --hex`, so that the bytes are not taken as a number or hex digits
+        value = GefUtil.fromhex_ignore_invalid(value.hex(), to_str=True)
         self.out = []
-        self.convert(value, args)
+        self.convert(value, args, zero_padding=False)
         self.print_output()
         return
 
 
 @register_command
 class ConvertValueCommand(ConvertCommand):
-    """Convert values to various."""
+    """Convert values to various formats."""
 
     _cmdline_ = "convert value"
     _category_ = "07-a. Misc - Conversion"
@@ -692,12 +733,12 @@ class ConvertValueCommand(ConvertCommand):
     parser.add_argument("-v", "--verbose", action="store_true", help="enable verbose mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xdeadbeef",
         '{0:s} "\\\\x41\\\\x42\\\\x43\\\\x44" -v',
         '{0:s} --hex "41 42 43 44" -v',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+        "{0:s} -- -0x10  # `--` is needed for a negative value other than decimal",
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False)
@@ -707,12 +748,23 @@ class ConvertValueCommand(ConvertCommand):
     def do_invoke(self, args):
         if args.hex: # "41414141" -> "\x41\x41\x41\x41"
             value = GefUtil.fromhex_ignore_invalid(args.value, to_str=True)
-            if not value:
+            if value is None:
                 return
         else:
             value = args.value
+        if not value:
+            err("Value must not be empty")
+            return
+        numeric_value = value
+        # a leading zero means octal, as GDB and `convert memory` take it (int(x, 0) rejects it)
+        if re.fullmatch(r"[+-]?0(?:_?[0-9])+", value):
+            try:
+                numeric_value = str(int(value, 8))
+            except ValueError:
+                err("Invalid numeric value")
+                return
         self.out = []
-        self.convert(value, args)
+        self.convert(value, args, numeric_value)
         self.print_output()
         return
 
@@ -730,15 +782,14 @@ class CppMangleCommand(GenericCommand):
     parser.add_argument("name", metavar="NAME", nargs="+", help="the demangled name to mangle.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 'ns::Foo::bar(int, char const*) const'",
         "{0:s} 'std::vector<int, std::allocator<int> >::push_back(int const&)'",
         "{0:s} 'vtable for ns::Foo'",
         "{0:s} -t 'ns::Foo*'",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Uses the Itanium C++ ABI (Linux GCC/Clang). NAME is written in the form printed by `cpp-demangle`.",
         "Typedefs and default template arguments are not expanded (e.g., write std::basic_string<...> instead of std::string).",
         "Constructors and destructors are encoded as the complete object variants (C1/D1).",
@@ -746,8 +797,7 @@ class CppMangleCommand(GenericCommand):
         "Template parameter references (T_), parameter packs and internal linkage are not recovered from the demangled form,",
         "so function templates and such symbols may differ from the compiler output.",
         "Lambdas, unnamed types and expressions in template arguments are unsupported.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     OPERATORS = {
         "new": "nw", "new[]": "na", "delete": "dl", "delete[]": "da",
@@ -755,13 +805,32 @@ class CppMangleCommand(GenericCommand):
         "=": "aS", "+=": "pL", "-=": "mI", "*=": "mL", "/=": "dV", "%=": "rM", "&=": "aN", "|=": "oR", "^=": "eO",
         "<<": "ls", ">>": "rs", "<<=": "lS", ">>=": "rS", "==": "eq", "!=": "ne", "<": "lt", ">": "gt",
         "<=": "le", ">=": "ge", "<=>": "ss", "!": "nt", "&&": "aa", "||": "oo", "++": "pp", "--": "mm",
-        ",": "cm", "->*": "pm", "->": "pt", "()": "cl", "[]": "ix",
+        ",": "cm", "->*": "pm", "->": "pt", "()": "cl", "[]": "ix", "co_await": "aw",
     }
     UNARY_OPERATORS = {"+": "ps", "-": "ng", "&": "ad", "*": "de"}
     BUILTINS = {
-        "void": "v", "bool": "b", "wchar_t": "w", "float": "f", "__float128": "g",
-        "char8_t": "Du", "char16_t": "Ds", "char32_t": "Di", "decimal32": "Df", "decimal64": "Dd", "decimal128": "De",
-        "_Float16": "DF16_", "_Float32": "DF32_", "_Float64": "DF64_", "_Float128": "DF128_", "_Float32x": "DF32x", "_Float64x": "DF64x",
+        "void": "v",
+        "bool": "b",
+        "wchar_t": "w",
+        "float": "f",
+        "__float128": "g",
+        "char8_t": "Du",
+        "char16_t": "Ds",
+        "char32_t": "Di",
+        "decimal32": "Df",
+        "decimal64": "Dd",
+        "decimal128": "De",
+        "half": "Dh",
+        "auto": "Da",
+        "_Float16": "DF16_",
+        "_Float32": "DF32_",
+        "_Float64": "DF64_",
+        "_Float128": "DF128_",
+        "_Float32x": "DF32x",
+        "_Float64x": "DF64x",
+        # the vendor extended types that are not substitution candidates (__bf16 of ARM, __ieee128 of PPC64)
+        "__bf16": "u6__bf16",
+        "__ieee128": "u9__ieee128",
     }
     INTEGER_WORDS = ("signed", "unsigned", "short", "long", "int", "char", "double", "__int128")
     ABBREVIATIONS = {
@@ -780,7 +849,10 @@ class CppMangleCommand(GenericCommand):
         "guard variable for ": "GV",
     }
     RE_TOKEN = re.compile(
-        r"\(anonymous namespace\)|\[abi:\w+\]|\.\.\.|::|->\*|->|<<=|>>=|<=>|<<|>>|<=|>=|==|!=|&&|\|\||\+\+|--|[-+*/%&|^]=|\w+|\S",
+        (
+            "\\(anonymous namespace\\)|\\[abi:\\w+\\]|\\.\\.\\.|::|->\\*|->|<<=|>>=|<=>|<<|>>|<=|>=|=="
+            "|!=|&&|\\|\\||\\+\\+|--|[-+*/%&|^]=|\\w+|\\S"
+        ),
     )
 
     def peek(self, n=0):
@@ -809,6 +881,9 @@ class CppMangleCommand(GenericCommand):
         if self.peek() == "::":
             self.pop()
         comps = [self.parse_component()]
+        # only the outermost `std` is St (e.g., not the one of `cuda::std::foo()`)
+        if comps[0]["kind"] == "id" and comps[0]["name"] == "std":
+            comps[0]["kind"] = "std"
         while self.peek() == "::" and self.peek(1) != "*":
             self.pop()
             comps.append(self.parse_component())
@@ -834,6 +909,11 @@ class CppMangleCommand(GenericCommand):
                 else:
                     token += "]"
                 self.expect(token[1])
+            elif token == '"':
+                # a literal operator, e.g., `operator"" _km`
+                self.expect('"')
+                token = self.pop()
+                comp["kind"] = "literal"
             elif token not in self.OPERATORS:
                 self.pos -= 1
                 comp["kind"] = "conv"
@@ -872,14 +952,20 @@ class CppMangleCommand(GenericCommand):
             t = self.parse_type()
             self.expect(")")
             negative = self.peek() == "-" and self.pop()
-            return ("L", t, ("n" if negative else "") + str(int(self.pop(), 0)))
+            if negative:
+                return ("L", t, "n" + str(int(self.pop(), 0)))
+            else:
+                return ("L", t, str(int(self.pop(), 0)))
         if token == "-" or re.fullmatch(r"\d\w*", token or ""):
             negative = token == "-" and self.pop()
             m = re.fullmatch(r"(0x[0-9a-f]+|\d+)(u?)(l{0,2})(u?)", self.pop(), re.I)
             if not m:
                 raise ValueError("Unsupported template argument")
             code = ["ij", "lm", "xy"][len(m.group(3))][bool(m.group(2) or m.group(4))]
-            return ("L", ("b", code), ("n" if negative else "") + str(int(m.group(1), 0)))
+            if negative:
+                return ("L", ("b", code), "n" + str(int(m.group(1), 0)))
+            else:
+                return ("L", ("b", code), str(int(m.group(1), 0)))
         return self.parse_type()
 
     def parse_type(self, allow_func=True):
@@ -898,9 +984,23 @@ class CppMangleCommand(GenericCommand):
             elif t is None and not words and token == "decltype":
                 self.pop()
                 self.expect("(")
-                self.expect("nullptr")
+                if self.peek() == "auto":
+                    self.pop()
+                    t = ("b", "Dc")
+                else:
+                    self.expect("nullptr")
+                    t = ("b", "Dn")
                 self.expect(")")
-                t = ("b", "Dn")
+                continue
+            elif t is None and not words and self.tokens[self.pos:self.pos + 3] == ["std", "::", "bfloat16_t"]:
+                # DF16b (e.g., __bf16 of x86) is printed as `std::bfloat16_t`
+                self.pos += 3
+                t = ("b", "DF16b")
+                continue
+            elif t is None and not words and re.fullmatch(r"__SV\w+_t", token or ""):
+                # the SVE types are the vendor extended types that are substitution candidates, unlike __bf16
+                self.pop()
+                t = ("u", ("b", "{:d}{:s}".format(len(token), token)))
                 continue
             elif t is None and not words and (token == "::" or self.is_identifier(token)):
                 t = ("n", self.parse_qualified_name())
@@ -956,9 +1056,18 @@ class CppMangleCommand(GenericCommand):
             if token == "*":
                 ops.append(("P",))
             elif token in ("&", "&&"):
-                ops.append(("R" if token == "&" else "O",))
+                if token == "&":
+                    ops.append(("R",))
+                else:
+                    ops.append(("O",))
             elif token in ("const", "volatile", "__restrict", "restrict"):
                 ops.append(("cv", {"const": "K", "volatile": "V"}.get(token, "r")))
+            elif token in ("_Complex", "_Imaginary"):
+                # C99, e.g., `float _Complex` is Cf
+                if token == "_Complex":
+                    ops.append(("C",))
+                else:
+                    ops.append(("G",))
             elif token == "::" or self.is_identifier(token):
                 saved = self.pos
                 comps = self.parse_qualified_name()
@@ -986,7 +1095,8 @@ class CppMangleCommand(GenericCommand):
         while True:
             if self.peek() == "(" and (allow_func or (inner and not suffixes)):
                 params = self.parse_params()
-                suffixes.append(("F", params) + self.parse_method_quals())
+                quals = self.parse_method_quals()
+                suffixes.append(("F", params) + quals)
             elif self.peek() == "[":
                 self.pop()
                 if self.peek() == "]":
@@ -1037,9 +1147,13 @@ class CppMangleCommand(GenericCommand):
     def parse_method_quals(self):
         quals = ""
         ref = ""
-        while self.peek() in ("const", "volatile", "&", "&&"):
+        exception = ""
+        # the demangler prints `noexcept` before the others, e.g., `void (Foo::*)(int) noexcept const`
+        while self.peek() in ("const", "volatile", "&", "&&", "noexcept"):
             token = self.pop()
-            if token in ("&", "&&"):
+            if token == "noexcept":
+                exception = "Do"
+            elif token in ("&", "&&"):
                 if token == "&":
                     ref = "R"
                 else:
@@ -1049,11 +1163,11 @@ class CppMangleCommand(GenericCommand):
                     quals += "K"
                 else:
                     quals += "V"
-        return "".join(q for q in "VK" if q in quals), ref
+        return "".join(q for q in "VK" if q in quals), ref, exception
 
     def unqualified(self, comp, encode_type):
         kind = comp["kind"]
-        if kind == "id" and comp["name"] == "std":
+        if kind == "std":
             return "St"
         if kind == "ctor":
             return "C1" + comp["tags"]
@@ -1063,6 +1177,8 @@ class CppMangleCommand(GenericCommand):
             return comp["code"] + comp["tags"]
         if kind == "conv":
             return "cv" + encode_type(comp["type"])
+        if kind == "literal":
+            return "li{:d}{:s}{:s}".format(len(comp["name"].encode("utf-8")), comp["name"], comp["tags"])
         if kind == "anon":
             return "12_GLOBAL__N_1"
         return "{:d}{:s}{:s}".format(len(comp["name"].encode("utf-8")), comp["name"], comp["tags"])
@@ -1093,7 +1209,7 @@ class CppMangleCommand(GenericCommand):
         if kind == "cv":
             return t[1] + self.type_key(t[2])
         if kind == "F":
-            return t[3] + "F" + "".join(self.type_key(x) for x in [t[1]] + t[2]) + t[4] + "E"
+            return t[3] + t[5] + "F" + "".join(self.type_key(x) for x in [t[1]] + t[2]) + t[4] + "E"
         if kind == "A":
             return "A" + t[1] + "_" + self.type_key(t[2])
         if kind == "M":
@@ -1126,7 +1242,10 @@ class CppMangleCommand(GenericCommand):
         if last["args"] is not None:
             out = self.encode_template_prefix(comps) + self.template_args(last["args"], self.encode_type)
         else:
-            out = (self.encode_prefix(comps[:-1]) if len(comps) > 1 else "") + self.unqualified(last, self.encode_type)
+            if len(comps) > 1:
+                out = self.encode_prefix(comps[:-1]) + self.unqualified(last, self.encode_type)
+            else:
+                out = self.unqualified(last, self.encode_type)
         if add:
             self.subs.append(key)
         return out
@@ -1135,7 +1254,10 @@ class CppMangleCommand(GenericCommand):
         key = self.name_key(comps[:-1]) + self.unqualified(comps[-1], self.type_key)
         if self.substitute(key):
             return self.substitute(key)
-        out = (self.encode_prefix(comps[:-1]) if len(comps) > 1 else "") + self.unqualified(comps[-1], self.encode_type)
+        if len(comps) > 1:
+            out = self.encode_prefix(comps[:-1]) + self.unqualified(comps[-1], self.encode_type)
+        else:
+            out = self.unqualified(comps[-1], self.encode_type)
         self.subs.append(key)
         return out
 
@@ -1145,11 +1267,15 @@ class CppMangleCommand(GenericCommand):
             return self.encode_prefix(comps, add=False)
         return "N" + quals + self.encode_prefix(comps, add=False) + "E"
 
-    def encode_type(self, t):
+    def encode_type(self, t, member_of=None):
         kind = t[0]
         if kind == "b":
             return t[1]
         key = self.type_key(t)
+        if kind == "F" and member_of is not None:
+            # A member function type is another substitution candidate than the plain one, for each class.
+            # e.g., `r(void (Foo::*)(int), void (*)(int))` is _Z1rM3FooFviEPFviE
+            key = self.type_key(member_of) + "::" + key
         if self.substitute(key):
             return self.substitute(key)
         if kind == "n":
@@ -1157,17 +1283,17 @@ class CppMangleCommand(GenericCommand):
         elif kind == "cv":
             out = t[1] + self.encode_type(t[2])
         elif kind == "F":
-            out = t[3] + "F" + "".join(self.encode_type(x) for x in [t[1]] + t[2]) + t[4] + "E"
+            out = t[3] + t[5] + "F" + "".join(self.encode_type(x) for x in [t[1]] + t[2]) + t[4] + "E"
         elif kind == "A":
             out = "A" + t[1] + "_" + self.encode_type(t[2])
         elif kind == "M":
-            out = "M" + self.encode_type(t[1]) + self.encode_type(t[2])
+            out = "M" + self.encode_type(t[1]) + self.encode_type(t[2], member_of=t[1])
         else:
             out = kind + self.encode_type(t[1])
         self.subs.append(key)
         return out
 
-    def encode_entity(self):
+    def encode_entity(self, scope=""):
         ret = None
         saved = self.pos
         try:
@@ -1179,22 +1305,25 @@ class CppMangleCommand(GenericCommand):
             ret = self.parse_type()
             comps = self.parse_qualified_name()
         if self.peek() != "(":
-            return self.encode_name(comps)
+            return scope + self.encode_name(comps)
 
         params = self.parse_params()
-        quals, ref = self.parse_method_quals()
+        # the exception specification of a function is not mangled in its name
+        quals, ref, _ = self.parse_method_quals()
         last = comps[-1]
         if last["kind"] == "op":
             count = len(params) - (params == [("b", "v")])
             if count + (len(comps) > 1 and count < 2) == 1 and last["name"] in self.UNARY_OPERATORS:
                 last["code"] = self.UNARY_OPERATORS[last["name"]]
-        out = self.encode_name(comps, quals + ref)
+        out = scope + self.encode_name(comps, quals + ref)
         if ret and last["args"] is not None:
             out += self.encode_type(ret)
         out += "".join(self.encode_type(p) for p in params)
+        # the whole encoding so far is the scope of the next entity,
+        # e.g., `f()::S::g()::z` is Z(Z(f())E(S::g()))E(z), not Z(f())E(Z(S::g())E(z))
         if self.peek() == "::":
             self.pop()
-            out = "Z" + out + "E" + self.encode_entity()
+            return self.encode_entity("Z" + out + "E")
         return out
 
     def mangle(self, name, is_type=False):
@@ -1239,7 +1368,12 @@ class CppMangleCommand(GenericCommand):
 
         gef_print("{:10s} {:s}".format("Mangled:", mangled))
         if mangled != name:
-            demangled = CppDemangleCommand.demangle(mangled, is_type=args.type)
+            # `vtable for` and such are mangled as symbols even with -t
+            if mangled.startswith("_Z"):
+                is_type = False
+            else:
+                is_type = args.type
+            demangled = CppDemangleCommand.demangle(mangled, is_type=is_type)
             if demangled is None:
                 warn("Failed to demangle the result")
             else:
@@ -1260,17 +1394,15 @@ class CppDemangleCommand(GenericCommand):
     parser.add_argument("name", metavar="NAME", nargs="+", help="the mangled name to demangle.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} _ZNK2ns3Foo3barEiPKc",
         "{0:s} _ZTV3Foo _ZTI3Foo",
         "{0:s} -t N2ns3FooE",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Uses the demangler of GDB (`demangle -l c++`).",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     @staticmethod
     def demangle(name, is_type=False):

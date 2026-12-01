@@ -45,16 +45,12 @@ class DistanceCommand(GenericCommand):
             gef_print("Offset:  {:#x}".format(offset))
             return
 
-        addr_a = ProcessMap.lookup_address(args.address_a)
-        if addr_a.section is None:
+        section = ProcessMap.lookup_file_section(args.address_a)
+        if section is None:
             err("Could not find the base address")
             return
 
-        if addr_a.section.path:
-            base_address = ProcessMap.get_section_base_address(addr_a.section.path)
-        else:
-            base_address = addr_a.section.page_start
-
+        base_address = ProcessMap.get_section_load_base_address(section)
         offset = args.address_a - base_address
         gef_print("Address: {:#x}".format(args.address_a))
         gef_print("Base:    {:#x}".format(base_address))
@@ -73,14 +69,14 @@ class Crc32revCommand(GenericCommand):
     parser.add_argument("-p", "--poly", type=lambda x: int(x, 16), help="generator polynomial in MSB form.")
     parser.add_argument("--poly-reflected", action="store_true",
                         help="treat --poly as already reflected (LSB form, e.g., 0xedb88320).")
-    parser.add_argument("-i", "--init-value", type=lambda x: int(x, 16), help="initial CRC register value.")
+    parser.add_argument("-i", "--init-value", type=lambda x: int(x, 16), help="initial CRC register value in MSB form.")
     parser.add_argument("-o", "--xorout", type=lambda x: int(x, 16), help="final XOR value applied after output reflection.")
     parser.add_argument("--refin", action="store_true", help="enable input reflection (LSB-first).")
     parser.add_argument("--no-refin", action="store_true", help="disable input reflection (MSB-first).")
     parser.add_argument("--refout", action="store_true", help="enable output reflection.")
     parser.add_argument("--no-refout", action="store_true", help="disable output reflection.")
     parser.add_argument("--preset", choices=[
-        "", "base", "ieee", "isohdlc", "adccp", "v42", "xz", "pkzip",
+        "", "base", "ieee", "isohdlc", "adccp", "v42", "xz", "pkzip", "ether",
         "aixm", "q",
         "autosar",
         "base91d", "d",
@@ -90,7 +86,7 @@ class Crc32revCommand(GenericCommand):
         "iscsi", "base91c", "castagnoli", "interlaken", "c", "nvme",
         "jamcrc",
         "mef",
-        "mpeg2", "ether",
+        "mpeg2",
         "xfer",
         "koopman", "k",
     ], default="", help="quick parameter presets, explicit flags override preset values.")
@@ -113,19 +109,17 @@ class Crc32revCommand(GenericCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} --list",
         "{0:s} 0x41414141",
         "{0:s} 0x41414141 --prefix AAAA --suffix BBBB",
         "{0:s} 0x41414141 --prefix flag{{ --suffix-hex 7d00 -b 8 -k 1 A -k 3 A",
         "{0:s} 0x41414141 --preset mpeg2",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "wanted_crc == crc(prefix + bridge + suffix).",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     preset_dic = {
         # https://reveng.sourceforge.io/crc-catalogue/all.htm
@@ -138,6 +132,7 @@ class Crc32revCommand(GenericCommand):
         "v42":         (0x04c1_1db7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
         "xz":          (0x04c1_1db7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
         "pkzip":       (0x04c1_1db7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
+        "ether":       (0x04c1_1db7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
         "aixm":        (0x8141_41ab, 0x0000_0000, 0x0000_0000, False, False,  False),
         "q":           (0x8141_41ab, 0x0000_0000, 0x0000_0000, False, False,  True),
         "autosar":     (0xf4ac_fb13, 0xffff_ffff, 0xffff_ffff, True,  True,   False),
@@ -159,7 +154,6 @@ class Crc32revCommand(GenericCommand):
         "jamcrc":      (0x04c1_1db7, 0xffff_ffff, 0x0000_0000, True,  True,   False),
         "mef":         (0x741b_8cd7, 0xffff_ffff, 0x0000_0000, True,  True,   False),
         "mpeg2":       (0x04c1_1db7, 0xffff_ffff, 0x0000_0000, False, False,  False),
-        "ether":       (0x04c1_1db7, 0xffff_ffff, 0x0000_0000, False, False,  True),
         "xfer":        (0x0000_00af, 0x0000_0000, 0x0000_0000, False, False,  False),
         "koopman":     (0x741b_8cd7, 0xffff_ffff, 0xffff_ffff, True,  True,   False),
         "k":           (0x741b_8cd7, 0xffff_ffff, 0xffff_ffff, True,  True,   True),
@@ -190,8 +184,14 @@ class Crc32revCommand(GenericCommand):
         # override from CLI
         if self.args.poly is not None:
             poly = self.args.poly & 0xffff_ffff
-        if self.args.poly_reflected:
-            poly = self.reflect32(poly)
+            if self.args.poly_reflected:
+                poly = self.reflect32(poly)
+        elif self.args.poly_reflected:
+            err("--poly-reflected requires --poly")
+            return False
+        if not (poly & 1):
+            err("Polynomial must have a nonzero constant term for reverse calculation")
+            return False
         rpoly = self.reflect32(poly)
         if self.args.init_value is not None:
             init_value = self.args.init_value & 0xffff_ffff
@@ -205,11 +205,16 @@ class Crc32revCommand(GenericCommand):
             refout = True
         if self.args.no_refout:
             refout = False
-        assert refin == refout
+        if refin != refout:
+            err("refin and refout must have the same value")
+            return False
+        # the init value is in MSB form, but the register of the reflected algorithm is in LSB form
+        if refin:
+            init_value = self.reflect32(init_value)
         # build
         CRC = collections.namedtuple("CRC", ["poly", "rpoly", "init_value", "xorout", "refin", "refout"])
         self.CRC = CRC(poly, rpoly, init_value, xorout, refin, refout)
-        return
+        return True
 
     def build_tables(self):
         """Build forward / reverse table and the inverse index used by backward steps."""
@@ -308,7 +313,11 @@ class Crc32revCommand(GenericCommand):
         """Build map from --known and --known-hex."""
         known_map = {}
         for raw_idx, raw_char in self.args.known or []:
-            idx = int(raw_idx, 0)
+            try:
+                idx = int(raw_idx, 0)
+            except ValueError:
+                err("Invalid known IDX")
+                return None
             if idx < 0:
                 err("known IDX must be >= 0")
                 return None
@@ -323,7 +332,11 @@ class Crc32revCommand(GenericCommand):
             known_map[idx] = b
 
         for raw_idx, hex_char in self.args.known_hex or []:
-            idx = int(raw_idx, 0)
+            try:
+                idx = int(raw_idx, 0)
+            except ValueError:
+                err("Invalid known IDX")
+                return None
             if idx < 0:
                 err("known IDX must be >= 0")
                 return None
@@ -342,25 +355,25 @@ class Crc32revCommand(GenericCommand):
         return known_map
 
     def build_known_constraints(self, bridge_length, charset, known_map):
-        """Return per-position choices for head and fixed-byte checks for tail."""
+        """Return per-position choices for head and tail."""
         tail_length = 4
         head_length = bridge_length - tail_length
         head_choices = [charset for _ in range(head_length)]
-        tail_checks = []
+        tail_choices = [charset for _ in range(tail_length)]
         for idx, b in known_map.items():
             if idx >= bridge_length:
                 return None
-            if b not in charset:
-                return None
+            # a known value is used even if it is not in the charset
             if idx < head_length:
                 head_choices[idx] = (b,)
             else:
-                tail_checks.append((idx - head_length, b))
-        return head_choices, tuple(tail_checks)
+                tail_choices[idx - head_length] = (b,)
+        return head_choices, tail_choices
 
     def find_reverse(self, prefix, suffix, lengths, charset, known_map):
         """Search charset-limited bridges of lengths."""
-        self.build_crc()
+        if not self.build_crc():
+            return
         self.build_tables()
 
         init_value = self.CRC.init_value
@@ -376,17 +389,14 @@ class Crc32revCommand(GenericCommand):
             constraints = self.build_known_constraints(bridge_length, charset, known_map)
             if constraints is None:
                 continue
-            head_choices, tail_checks = constraints
+            head_choices, tail_choices = constraints
 
             for head in itertools.product(*head_choices):
                 head = list(head)
                 new_prefix = prefix + head
                 tail = list(self.find_bridge_tail(init_value, wanted_crc, new_prefix, suffix))
 
-                if not all(c in charset for c in tail):
-                    continue
-
-                if not all(tail[pos] == b for pos, b in tail_checks):
+                if not all(c in choices for c, choices in zip(tail, tail_choices)):
                     continue
 
                 bridge = head + tail
@@ -429,6 +439,10 @@ class Crc32revCommand(GenericCommand):
             err("duplicate suffix")
             return
 
+        if not args.prefix.isascii() or not args.suffix.isascii():
+            err("prefix and suffix must be ASCII; use --prefix-hex or --suffix-hex for binary data")
+            return
+
         if args.prefix_hex:
             prefix = GefUtil.fromhex_ignore_invalid(args.prefix_hex)
             if prefix is None:
@@ -454,6 +468,9 @@ class Crc32revCommand(GenericCommand):
 
         known_map = self.build_known_map()
         if known_map is None:
+            return
+        if known_map and max(known_map) >= lengths[-1]:
+            err("known IDX must be < {:d}".format(lengths[-1]))
             return
 
         charset = tuple(String.str2bytes(self.args.charset))

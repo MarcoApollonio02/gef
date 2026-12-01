@@ -26,11 +26,10 @@ class ConstGrepCommand(GenericCommand):
                         help="header search directory (e.g. SYSROOT/usr/include; default: host /usr/include).")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} '__NR_*'",
         "{0:s} -r /path/to/sysroot/usr/include '__NR_*'",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def read_normalize(self, path):
         if not os.path.isfile(path):
@@ -44,13 +43,7 @@ class ConstGrepCommand(GenericCommand):
             return None
         content = content.replace(b"\\\n", b"GEF_MARKER")
         content = content.replace(b"\t", b" ")
-        for i in range(0x80, 0x100):
-            content = content.replace(bytes([i]), b"")
-        try:
-            content = content.decode("UTF-8")
-        except UnicodeDecodeError:
-            err("Decode error: " + path)
-            return None
+        content = content.decode("UTF-8", errors="replace")
         return content
 
     @parse_args
@@ -60,7 +53,8 @@ class ConstGrepCommand(GenericCommand):
             err("Could not find directory: {:s}".format(srcdir))
             return
         try:
-            pattern = re.compile(r"^\s*#\s*define\s+\S*" + args.pattern)
+            # enclose the pattern, or `|` in it would make #define optional
+            pattern = re.compile(r"^\s*#\s*define\s+\S*(?:" + args.pattern + ")")
         except re.error as e:
             err("Invalid pattern: {!s}".format(e))
             return
