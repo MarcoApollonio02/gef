@@ -29,8 +29,8 @@
 - [04-a. Register - View](#04-a-register---view)
 - [04-b. Register - Modify](#04-b-register---modify)
 - [05-a. Heap - Glibc](#05-a-heap---glibc)
+- [05-b. Heap - uClibc-ng](#05-b-heap---uclibc-ng)
 - [05-c. Heap - Chromium/V8](#05-c-heap---chromiumv8)
-- [05-c. Heap - Other](#05-c-heap---other)
 - [05-d. Heap - Other](#05-d-heap---other)
 - [06-a. Qemu-system/KGDB Cooperation - Memory Map](#06-a-qemu-systemkgdb-cooperation---memory-map)
 - [06-b. Qemu-system/KGDB Cooperation - Register](#06-b-qemu-systemkgdb-cooperation---register)
@@ -7515,6 +7515,68 @@ options:
   -n, --no-pager        do not use the pager.
 ```
 
+# 05-b. Heap - uClibc-ng
+## uclibc-ng-heap-dump
+
+uclibc-ng (libc/stdlib/malloc-standard) heap reusable chunks viewer.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-heap-dump [-h] [--malloc_state MALLOC_STATE] [-n] [-v] [-s]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         also dump empty bins and malloc_state fields.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+```
+
+### Notes
+
+```text
+The main structural differences between uclibc-ng (malloc-standard) and glibc are:
+- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
+- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
+The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
+Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
+Without __malloc_state symbols, non-x86 targets require --malloc_state.
+Static x86 ET_EXEC builds can also be detected without symbols.
+Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
+Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
+Since the final version of uclibc (not uclibc-ng) uses the same structure,
+this command should also be usable with uclibc.
+```
+
+## uclibc-ng-visual-heap
+
+Visualize chunks on a heap for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-visual-heap [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-f] [-d] [-s] [-n] [LOCATION]
+
+positional arguments:
+  LOCATION              the address of the first contiguous chunk (default: malloc_state.heap_base).
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -c MAX_COUNT          Maximum count to parse. It is used when there is a very large amount of chunks.
+  -f, --full            display the same line without omitting.
+  -d, --dark-color      use the dark color if chunk is allocated.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+```
+
 # 05-c. Heap - Chromium/V8
 ## cage
 
@@ -7748,253 +7810,6 @@ chromium: partition-alloc    | +-ro_space-----+ |
 
 For Chromium: this command needs `--no-sandbox` to bypass `seccomp`.
 Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be resolvable.
-```
-
-# 05-c. Heap - Other
-## ssmalloc-heap-dump
-
-SSMalloc heap free-list viewer (x64 only).
-
-
-### Syntax
-
-```text
-usage: ssmalloc-heap-dump [-h] [-hh] [--local_heap LOCAL_HEAP] [--global_pool GLOBAL_POOL] [-a] [-g] [--global-only] [-n] [-v]
-
-options:
-  -h, --help            show this help message and exit
-  -hh, --help-simple    show help without ASCII diagram.
-  --local_heap LOCAL_HEAP
-                        use specific address for local_heap.
-  --global_pool GLOBAL_POOL
-                        use specific address for global_pool.
-  -a, --all             dump all local_heap.
-  -g, --global          dump global_pool queues.
-  --global-only         dump only global_pool queues without inspecting TLS.
-  -n, --no-pager        do not use the pager.
-  -v, --verbose         display also empty freelists.
-```
-
-### Notes
-
-```text
-Simplified SSMalloc structure:
-
-+-lheap_t(local heap)------------------+
-| free_head (completely free dchunks)  |------> dchunk_t --> dchunk_t --> ...
-| foreground[] (active dchunk)         |---+
-| background[] (non-full dchunks)      |<--|--> dchunk_t <-> dchunk_t <-> ...
-| block_bufs[] (remote-free buffer)    |   |
-| need_gc[] (remote-free dchunks)      |   |
-+--------------------------------------+   |
-                                           |
-  +----------------------------------------+
-  |
-  v                                    [local free objects]
-+-dchunk_t-------------+               +-object-+  +-object-+
-| ...                  |       +------>| next   |->| next   |->...
-| size_cls             |       |       +--------+  +--------+
-| ...                  |       |
-| free_head            |-------+       [unused / bump area]
-| block_size           |               +-object-+  +-object-+
-| free_mem             |-------------->|        |  |        |...
-| remote_free_head     |-------+       +--------+  +--------+
-+----------------------+       |
-                               |       [remote free objects]
-                               |       +-object-+  +-object-+
-                               +------>| next   |->| next   |->...
-                                       +--------+  +--------+
-
-* `local_heap` is the per-thread entry point.
-* `lheap_t.free_head` is completely free chunks kept by the local heap.
-* `lheap_t.foreground[size_cls]` points to the active `dchunk_t` for that size class.
-* `lheap_t.background[size_cls]` is a doubly linked list of non-full dchunks.
-* `dchunk_t.free_head` is locally freed objects.
-* Allocation from a `dchunk_t` pops `free_head` first; if it is empty, allocation advances `free_mem`.
-```
-
-## tcmalloc-heap-dump
-
-tcmalloc (google-perftools/gperftools) free-list viewer.
-
-
-### Syntax
-
-```text
-usage: tcmalloc-heap-dump [-h] [-hh] [-c] [-f] [-n] [-q]
-
-options:
-  -h, --help            show this help message and exit
-  -hh, --help-simple    show help without ASCII diagram.
-  -c, --central         show central cache instead of thread caches.
-  -f, --force-heuristic
-                        use heuristic address detection.
-  -n, --no-pager        do not use the pager.
-  -q, --quiet           quiet mode.
-```
-
-### Examples
-
-```gdb
-tcmalloc-heap-dump            # print freelist of thread cache for all thread
-tcmalloc-heap-dump --central  # print freelist of central cache
-```
-
-### Notes
-
-```text
-Debug types are optional; without them, known gperftools layouts are validated against target memory.
-Without symbols, SizeMap and cache addresses are detected from writable memory and TLS.
-Google's separate google/tcmalloc allocator is not supported.
---central shows transfer-cache chains, not all free objects in spans.
-
-Simplified tcmalloc/gperftools heap structure:
-
-Static Area (Central Cache)
-+------------------------------+
-| Static::sizemap_             |
-|  class_to_size_[class]       |
-+------------------------------+
-| Static::central_cache_[N]    |
-|  CentralFreeList[class]      |
-|   empty_ / nonempty_         |
-|   tc_slots_[slot].head       |---> free obj -> free obj -> NULL
-|   used_slots_                |
-+------------------------------+
-| Static::pageheap_            |
-+------------------------------+
-
-Thread cache list
-+----------------------------+  +-->+-ThreadCache---------+       +-ThreadCache---------+
-| ThreadCache::thread_heaps_ |--+   | list_[N]            |    +->| list_[N]            |    +-> ...
-+----------------------------+      |  FreeList::list_    |--+ |  |  FreeList::list_    |--+ |
-                                    |  FreeList::length_  |  | |  |  FreeList::length_  |  | |
-                                    |  SizeMap[class]     |  | |  |  SizeMap[class ]    |  | |
-                                    | next_               |----+  | next_               |----+
-                                    | prev_               |  |    | prev_               |  |
-                                    +---------------------+  |    +---------------------+  |
-                                                             v                             v
-                                                         free obj -> free obj -> NULL     ...
-```
-
-## tlsf-heap-dump
-
-TLSF (Two-Level Segregated Fit) v2.4.6 free-list viewer (x64 only).
-
-
-### Syntax
-
-```text
-usage: tlsf-heap-dump [-h] [-hh] [--pool POOL] [-n] [-v]
-
-options:
-  -h, --help          show this help message and exit
-  -hh, --help-simple  show help without ASCII diagram.
-  --pool POOL         the address of memory pool.
-  -n, --no-pager      do not use the pager.
-  -v, --verbose       display also empty slots.
-```
-
-### Notes
-
-```text
-Simplified TLSF structure:
-
-+-TLSF_struct------+
-| tlsf_signature   |
-| lock             |
-| used_size        |
-| max_size         |     +-area_info_t-+    +-area_info_t-+
-| area_head        |---->| next        |--->| next        |->...
-| fl_bitmap        |     | end         |    | end         |
-| sl_bitmap[]      |     +-------------+    +-------------+
-| matrix[][]       |---+
-+------------------+   |
-                       | matrix[fl][sl]
-                       |
-                       +--->+-bhdr_t------+    +-bhdr_t------+
-                            | prev_hdr    |    | prev_hdr    |
-                            | size        |    | size        |
-                       ...<-| prev        |<---| prev        |
-                            | next        |--->| next        |->...
-                            +-------------+    +-------------+
-
-* `mp` is used as the default pool pointer.
-* `--pool` can be used to specify a TLSF pool (arena_info_t) manually.
-* `fl_bitmap` and `sl_bitmap[]` show which free-list classes are non-empty.
-* `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks.
-* Allocated chunks are not linked from `matrix[][]`, so this command dumps free chunks only.
-```
-
-## uclibc-ng-heap-dump
-
-uclibc-ng (libc/stdlib/malloc-standard) heap reusable chunks viewer (x64/x86 only).
-
-
-### Syntax
-
-```text
-usage: uclibc-ng-heap-dump [-h] [--malloc_state MALLOC_STATE] [-n] [-v] [-s]
-
-options:
-  -h, --help            show this help message and exit
-  --malloc_state MALLOC_STATE
-                        use specific address for malloc_context.
-  -n, --no-pager        do not use the pager.
-  -v, --verbose         also dump an empty active index.
-  -s, --safe-linking-decode
-                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
-```
-
-### Notes
-
-```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
-```
-
-## uclibc-ng-visual-heap
-
-Visualize chunks on a heap for uClibc-ng.
-
-
-### Syntax
-
-```text
-usage: uclibc-ng-visual-heap [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-f] [-d] [-s] [-n] [LOCATION]
-
-positional arguments:
-  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: [heap] of vmmap)
-
-options:
-  -h, --help            show this help message and exit
-  --malloc_state MALLOC_STATE
-                        use specific address for malloc_context.
-  -c MAX_COUNT          Maximum count to parse. It is used when there is a very large amount of chunks.
-  -f, --full            display the same line without omitting.
-  -d, --dark-color      use the dark color if chunk is allocated.
-  -s, --safe-linking-decode
-                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
-  -n, --no-pager        do not use the pager.
-```
-
-### Notes
-
-```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
 ```
 
 # 05-d. Heap - Other
@@ -8523,6 +8338,185 @@ This command dumps the following four categories:
 - laden: The set of all slabs and large allocations from this allocator that are full or almost full.
 - remote_alloc: Message queue for allocations being returned to this allocator.
     - Entries are message links; batched objects are not expanded. The queue retains its tail.
+```
+
+## ssmalloc-heap-dump
+
+SSMalloc heap free-list viewer (x64 only).
+
+
+### Syntax
+
+```text
+usage: ssmalloc-heap-dump [-h] [-hh] [--local_heap LOCAL_HEAP] [--global_pool GLOBAL_POOL] [-a] [-g] [--global-only] [-n] [-v]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --local_heap LOCAL_HEAP
+                        use specific address for local_heap.
+  --global_pool GLOBAL_POOL
+                        use specific address for global_pool.
+  -a, --all             dump all local_heap.
+  -g, --global          dump global_pool queues.
+  --global-only         dump only global_pool queues without inspecting TLS.
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         display also empty freelists.
+```
+
+### Notes
+
+```text
+Simplified SSMalloc structure:
+
++-lheap_t(local heap)------------------+
+| free_head (completely free dchunks)  |------> dchunk_t --> dchunk_t --> ...
+| foreground[] (active dchunk)         |---+
+| background[] (non-full dchunks)      |<--|--> dchunk_t <-> dchunk_t <-> ...
+| block_bufs[] (remote-free buffer)    |   |
+| need_gc[] (remote-free dchunks)      |   |
++--------------------------------------+   |
+                                           |
+  +----------------------------------------+
+  |
+  v                                    [local free objects]
++-dchunk_t-------------+               +-object-+  +-object-+
+| ...                  |       +------>| next   |->| next   |->...
+| size_cls             |       |       +--------+  +--------+
+| ...                  |       |
+| free_head            |-------+       [unused / bump area]
+| block_size           |               +-object-+  +-object-+
+| free_mem             |-------------->|        |  |        |...
+| remote_free_head     |-------+       +--------+  +--------+
++----------------------+       |
+                               |       [remote free objects]
+                               |       +-object-+  +-object-+
+                               +------>| next   |->| next   |->...
+                                       +--------+  +--------+
+
+* `local_heap` is the per-thread entry point.
+* `lheap_t.free_head` is completely free chunks kept by the local heap.
+* `lheap_t.foreground[size_cls]` points to the active `dchunk_t` for that size class.
+* `lheap_t.background[size_cls]` is a doubly linked list of non-full dchunks.
+* `dchunk_t.free_head` is locally freed objects.
+* Allocation from a `dchunk_t` pops `free_head` first; if it is empty, allocation advances `free_mem`.
+```
+
+## tcmalloc-heap-dump
+
+tcmalloc (google-perftools/gperftools) free-list viewer.
+
+
+### Syntax
+
+```text
+usage: tcmalloc-heap-dump [-h] [-hh] [-c] [-f] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -c, --central         show central cache instead of thread caches.
+  -f, --force-heuristic
+                        use heuristic address detection.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           quiet mode.
+```
+
+### Examples
+
+```gdb
+tcmalloc-heap-dump            # print freelist of thread cache for all threads
+tcmalloc-heap-dump --central  # print freelist of central cache
+```
+
+### Notes
+
+```text
+Debug types are optional; without them, known gperftools layouts are validated against target memory.
+Without symbols, SizeMap and cache addresses are detected from writable memory and TLS.
+Google's separate google/tcmalloc allocator is not supported.
+--central shows transfer-cache chains, not all free objects in spans.
+Versions up to 0.5 have no transfer cache.
+Versions up to 0.99.2 name these TCMalloc_ThreadCache, central_cache, thread_heaps and class_to_size.
+
+Simplified tcmalloc/gperftools heap structure:
+
+Static Area (Central Cache)
++------------------------------+
+| Static::sizemap_             |
+|  class_to_size_[class]       |
++------------------------------+
+| Static::central_cache_[N]    |
+|  CentralFreeList[class]      |
+|   empty_ / nonempty_         |
+|   tc_slots_[slot].head       |---> free obj -> free obj -> NULL
+|   used_slots_                |
++------------------------------+
+| Static::pageheap_            |
++------------------------------+
+
+Thread cache list
++----------------------------+  +-->+-ThreadCache---------+       +-ThreadCache---------+
+| ThreadCache::thread_heaps_ |--+   | list_[N]            |    +->| list_[N]            |    +-> ...
++----------------------------+      |  FreeList::list_    |--+ |  |  FreeList::list_    |--+ |
+                                    |  FreeList::length_  |  | |  |  FreeList::length_  |  | |
+                                    |  FreeList::size_    |  | |  |  FreeList::size_    |  | |
+                                    | next_               |----+  | next_               |----+
+                                    | prev_               |  |    | prev_               |  |
+                                    +---------------------+  |    +---------------------+  |
+                                                             v                             v
+                                                         free obj -> free obj -> NULL     ...
+```
+
+## tlsf-heap-dump
+
+TLSF (Two-Level Segregated Fit) v2.2.0 (2006/06/30) ~ v2.4.6 (2009/09/10) free-list viewer.
+
+
+### Syntax
+
+```text
+usage: tlsf-heap-dump [-h] [-hh] [--pool POOL] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --pool POOL         the address of memory pool.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty slots.
+```
+
+### Notes
+
+```text
+Simplified TLSF structure:
+
++-TLSF_struct------+
+| tlsf_signature   |
+| lock             |
+| used_size        |
+| max_size         |     +-area_info_t-+    +-area_info_t-+
+| area_head        |---->| end         | +->| end         |
+| fl_bitmap        |     | next        |-+  | next        |->...
+| sl_bitmap[]      |     +-------------+    +-------------+
+| matrix[][]       |---+
++------------------+   |
+                       | matrix[fl][sl]
+                       |
+                       +--->+-bhdr_t------+    +-bhdr_t------+
+                            | prev_hdr    |    | prev_hdr    |
+                            | size        |    | size        |
+                       ...<-| prev        |<---| prev        |
+                            | next        |--->| next        |->...
+                            +-------------+    +-------------+
+
+* `mp` is used as the default pool pointer.
+* `--pool` can be used to specify a TLSF pool (tlsf_t) manually.
+* `fl_bitmap` and `sl_bitmap[]` show which free-list classes are non-empty.
+* `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks.
+* Allocated chunks are not linked from `matrix[][]`, so this command dumps free chunks only.
+* `lock` (v2.3~) and `used_size`/`max_size` (v2.4.2~) are build options. v2.3.x always has `used_size` only.
+* `area_head` exists since v2.4. v2.2.x is 32-bit only and aligns chunks to 4 bytes.
 ```
 
 # 06-a. Qemu-system/KGDB Cooperation - Memory Map
