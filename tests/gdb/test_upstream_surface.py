@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import sys
 import traceback
 
@@ -42,6 +43,12 @@ def digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
+def normalize_help(value):
+    """Remove terminal styling and GDB wrapping while preserving help content."""
+    value = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
+    return " ".join(value.split())
+
+
 def main():
     Gef.main()
     classes = runtime.CommandRegistry.registered
@@ -61,19 +68,38 @@ def main():
     aliases = []
     for cls in classes:
         instance = instances[cls._cmdline_]
-        metadata = [
-            repr(getattr(instance, name))
-            for name in ("_cmdline_", "_category_", "_aliases_", "_syntax_", "_example_", "_note_")
-        ]
+        metadata = []
+        for name in ("_cmdline_", "_category_", "_aliases_", "_syntax_", "_example_", "_note_"):
+            value = getattr(instance, name)
+            metadata.append(normalize_help(value) if isinstance(value, str) else repr(value))
         surface.append(metadata)
         cls_aliases = cls._aliases_
         if isinstance(cls_aliases, str):
             aliases.append(cls_aliases)
         elif isinstance(cls_aliases, list):
             aliases.extend(cls_aliases)
-    assert digest(sorted(surface)) == "0123ea5c9c24c4e6a5b44386f89e4449935dc39f60cb877aff248b440f415cdd"
+    surface_digest = digest(sorted(surface))
+    assert surface_digest == "b849d809d526a65e99aeb3d94aa51375e37cb005932341abf2bff25dbc04cb3d"
     assert len(aliases) == len(set(aliases)) == 130
     assert set(aliases) == set(runtime.alias_instances)
+
+    for cmdline, instance in sorted(instances.items()):
+        help_text = gdb.execute("help {:s}".format(cmdline), to_string=True)
+        normalized_help = normalize_help(help_text)
+        assert normalized_help, "empty live help for {:s}".format(cmdline)
+        for label, value in (
+            ("syntax", instance._syntax_),
+            ("example", instance._example_),
+            ("note", instance._note_),
+        ):
+            if value:
+                assert normalize_help(value) in normalized_help, (
+                    "live help lacks effective {:s} metadata for {:s}".format(label, cmdline)
+                )
+        if instance._aliases_:
+            assert normalize_help(str(instance._aliases_)) in normalized_help, (
+                "live help lacks effective alias metadata for {:s}".format(cmdline)
+            )
 
     settings = []
     for key in sorted(Config.names()):
