@@ -30,7 +30,7 @@ from gef.core.display import BufferingOutput, ProgressBar
 from gef.core.memory import (MemoryCache, is_ascii_string, is_valid_addr, is_valid_addr_addr, p32, p64,
                              read_cstring_from_memory, read_int32_from_memory, read_int64_from_memory,
                              read_int8_from_memory, read_int_from_memory, read_memory, u32)
-from gef.core.process import (get_pagesize, is_32bit, is_64bit, is_arm32, is_arm64, is_in_kernel, is_in_smm,
+from gef.core.process import (get_pagesize, is_32bit, is_64bit, is_arm32, is_arm64, is_in_kernel, is_in_secure, is_in_smm,
                               is_kgdb, is_loongarch64, is_mips, is_ppc, is_qemu_system, is_riscv, is_s390x,
                               is_sparc32, is_support_secure_world, is_riscv32, is_riscv64, is_vmware, is_x86,
                               is_x86_16, is_x86_32, is_x86_64)
@@ -7972,8 +7972,10 @@ class PageTable(BufferingOutput):
     class Entry:
         """One page-table mapping."""
 
-        def __init__(self, vaddr, paddr, page_size, page_count, flags, vaddr_pattern=None, alias_starts=None,
-                     merged_entries=None):
+        def __init__(
+            self, vaddr, paddr, page_size, page_count, flags, vaddr_pattern=None, alias_starts=None,
+            merged_entries=None
+        ):
             """Initialize one virtual-to-physical mapping."""
             self.vaddr = vaddr
             self.paddr = paddr
@@ -8034,16 +8036,21 @@ class PageTable(BufferingOutput):
                 if set(groups) == set(digits):
                     first = suffixes[digits[0]]
                     if all(suffixes[digit].keys() == first.keys() for digit in digits[1:]):
-                        return {"*" + suffix: [start for digit in digits for start in suffixes[digit][suffix]]
-                                for suffix in first}
+                        merged = {}
+                        for suffix in first:
+                            merged["*" + suffix] = [start for digit in digits for start in suffixes[digit][suffix]]
+                        return merged
 
-                return {digit + suffix: starts for digit in sorted(suffixes)
-                        for suffix, starts in suffixes[digit].items()}
+                return {digit + suffix: starts for digit in sorted(suffixes) for suffix, starts in suffixes[digit].items()}
 
             first = entries[0]
             patterns = ["{:016x}".format(entry.vaddr) for entry in entries]
             merged = []
             for pattern, starts in merge_patterns(patterns).items():
+                if "*" in pattern:
+                    alias_starts = starts
+                else:
+                    alias_starts = None
                 merged.append(cls(
                     int(pattern.replace("*", "0"), 16),
                     first.paddr,
@@ -8051,7 +8058,7 @@ class PageTable(BufferingOutput):
                     first.page_count,
                     first.flags,
                     vaddr_pattern=pattern,
-                    alias_starts=starts if "*" in pattern else None,
+                    alias_starts=alias_starts,
                 ))
             return merged
 
@@ -8135,15 +8142,17 @@ class PageTable(BufferingOutput):
             """Apply the address theme selected by this entry's permissions."""
             color = None
             if is_x86():
-                if self.flags.startswith("R-- "):
+                # EPT and -Q may leave only the permission (e.g., "RWX")
+                perm = self.flags[:3]
+                if perm == "R--":
                     color = Config.get("theme.address_readonly")
-                elif re.search(r"^..X ", self.flags):
+                elif perm.endswith("X"):
                     color = Config.get("theme.address_code")
-                elif self.flags.startswith("RW- "):
+                elif perm == "RW-":
                     color = Config.get("theme.address_writable")
-                if self.flags.startswith("RWX "):
-                    color = Config.get("theme.address_rwx")
-            elif is_riscv32() or is_riscv64():
+                if perm == "RWX":
+                    color += " " + Config.get("theme.address_rwx")
+            elif is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
                 match = re.search(r"KERN/([RWX-]{3})", self.flags)
                 if match:
                     perm = match.group(1)
@@ -8154,16 +8163,16 @@ class PageTable(BufferingOutput):
                     elif perm == "RW-":
                         color = Config.get("theme.address_writable")
                     if perm == "RWX":
-                        color = Config.get("theme.address_rwx")
+                        color += " " + Config.get("theme.address_rwx")
             elif is_arm32():
-                if re.search(r"PL[01]/R--", self.flags):
+                if re.search(r"PL[012]/R--", self.flags):
                     color = Config.get("theme.address_readonly")
-                elif re.search(r"PL1/..X", self.flags):
+                elif re.search(r"PL[12]/..X", self.flags):
                     color = Config.get("theme.address_code")
-                elif "PL1/RW-" in self.flags:
+                elif re.search(r"PL[12]/RW-", self.flags):
                     color = Config.get("theme.address_writable")
-                if "PL1/RWX" in self.flags:
-                    color = Config.get("theme.address_rwx")
+                if re.search(r"PL[12]/RWX", self.flags):
+                    color += " " + Config.get("theme.address_rwx")
             elif is_arm64():
                 if re.search(r"EL[1-3]/R--", self.flags):
                     color = Config.get("theme.address_readonly")
@@ -8172,7 +8181,7 @@ class PageTable(BufferingOutput):
                 elif re.search(r"EL[1-3]/RW-", self.flags):
                     color = Config.get("theme.address_writable")
                 if re.search(r"EL[1-3]/RWX", self.flags):
-                    color = Config.get("theme.address_rwx")
+                    color += " " + Config.get("theme.address_rwx")
             if color is not None:
                 return Color.colorify(text, color)
             return text
@@ -8188,6 +8197,8 @@ class PageTable(BufferingOutput):
         # __enter__ and __exit__ must operate on the same context manager object.
         self.physical_mode_context = None
         self.physical = False
+        self.trace_only = False
+        self.secure_read_warned = False
         cached = PageTable.mapping_cache.get(type(self), {})
         self.mapping_sources = cached.get("sources", {}).copy()
         for field in self.mapping_cache_fields:
@@ -8195,6 +8206,8 @@ class PageTable(BufferingOutput):
         return
 
     def save_mapping_cache(self):
+        if self.trace_only:
+            return
         PageTable.mapping_cache[type(self)] = {field: getattr(self, field) for field in self.mapping_cache_fields}
         PageTable.mapping_cache[type(self)]["sources"] = self.mapping_sources.copy()
         return
@@ -8206,10 +8219,15 @@ class PageTable(BufferingOutput):
                 "simple", "no_merge", "include_aliased_pages", "user_pt", "ept", "ept_levels", "force_prefix_s",
             ) if hasattr(self.args, name)
         }
+        register_parts = []
+        for name, value in registers.items():
+            if isinstance(value, int):
+                register_parts.append("{}={:#x}".format(name, value))
+            else:
+                register_parts.append("{}={}".format(name, value))
         source = "inferior={:d}, pid={:d}, connection={}, CPU(thread)={}, {}, options={!r}".format(
             inferior.num, inferior.pid, getattr(inferior, "connection_num", None), Cache.cpu_context(),
-            ", ".join("{}={:#x}".format(name, value) if isinstance(value, int) else "{}={}".format(name, value)
-                      for name, value in registers.items()), options,
+            ", ".join(register_parts), options,
         )
         if not self.args.use_cache or not getattr(self, field):
             self.mapping_sources[field] = source
@@ -8222,6 +8240,7 @@ class PageTable(BufferingOutput):
 
     def prepare_pagewalk(self, args):
         self.args = args
+        self.trace_only = bool(args.trace and not args.vrange and is_kgdb() and (is_x86() or is_arm64()))
         if args.trace:
             self.vrange = args.vrange + args.trace
             args.print_each_level = True
@@ -8259,6 +8278,20 @@ class PageTable(BufferingOutput):
             out = SecureMemory.read(paddr - secure.sm_base, size)
             if out is not None and len(out) == size:
                 return out
+            secure_unreadable = True
+        elif is_qemu_system() and (is_arm32() or is_arm64()):
+            # get_area() fails when qemu-system is not found (e.g., on another host)
+            secure_unreadable = False
+            for start, end, _, name in QemuMonitor.get_mtree_regions():
+                if ".secure-ram" in name and start <= paddr < end:
+                    secure_unreadable = True
+                    break
+        else:
+            secure_unreadable = False
+        # the normal physical read answers unrelated bytes (e.g., 0) for the secure memory
+        if secure_unreadable and not self.secure_read_warned:
+            self.warn_add_out("Could not read the secure memory at {:#x} ({:s})".format(paddr, SecureMemory.PRIVILEGE_HINT))
+            self.secure_read_warned = True
 
         # In SMM, QEMU can expose SMRAM through the current CPU address space.
         in_smm = is_x86() and is_in_smm()
@@ -8278,7 +8311,7 @@ class PageTable(BufferingOutput):
         return MemoryCache.read(paddr, size, reader=self.read_memory_uncached, namespace=namespace)
 
     def read_memory_uncached(self, paddr, size):
-        """Fetch physical bytes for ``MemoryCache.read``; callers normally use ``read_memory``."""
+        """Fetch physical bytes for `MemoryCache.read`; callers normally use `read_memory`."""
         if self.physical:
             try:
                 return MemoryCache.read_raw(paddr, size)
@@ -8334,10 +8367,17 @@ class PageTable(BufferingOutput):
         self.mappings = sorted(self.mappings)
 
         if not self.args.no_merge:
-            if is_x86_64():
+            if is_x86_64() and self.LMA:
                 self.mappings = self.merge_virtual_aliases(self.mappings)
-                if not self.args.include_aliased_pages:
-                    self.mappings = [entry for entry in self.mappings if not entry.has_wildcard]
+                # EPT maps many guest-physical addresses to the same page as they are, so keep them
+                if not self.args.include_aliased_pages and not self.args.ept:
+                    mappings = []
+                    for entry in self.mappings:
+                        # keep the aliases of an address of -t or -v
+                        if not entry.has_wildcard or any(entry.contains_virtual(address) for address in self.vrange):
+                            mappings.append(entry)
+                    self.quiet_info_add_out("Aliased pages (skipped): {:d}".format(len(self.mappings) - len(mappings)))
+                    self.mappings = mappings
                 self.quiet_info_add_out("PT Entry (merged similar pages that refer the same physpage): {:d}".format(
                     len(self.mappings),
                 ))
@@ -8374,10 +8414,13 @@ class PageTable(BufferingOutput):
 
         filtered_mappings = mappings.copy()
         if walk_disabled:
-            filtered_mappings = [PageTable.Entry(
-                entry.vaddr, entry.paddr, entry.page_size, entry.page_count, entry.flags + " WALK-DISABLED",
-                vaddr_pattern=entry.vaddr_pattern, alias_starts=entry.alias_starts, merged_entries=entry.merged_entries,
-            ) for entry in filtered_mappings]
+            disabled_mappings = []
+            for entry in filtered_mappings:
+                disabled_mappings.append(PageTable.Entry(
+                    entry.vaddr, entry.paddr, entry.page_size, entry.page_count, entry.flags + " WALK-DISABLED",
+                    vaddr_pattern=entry.vaddr_pattern, alias_starts=entry.alias_starts, merged_entries=entry.merged_entries,
+                ))
+            filtered_mappings = disabled_mappings
 
         # filter by virtual address range
         if self.vrange != []:
@@ -8393,7 +8436,12 @@ class PageTable(BufferingOutput):
                 len(filtered_mappings),
             ))
 
-        formatted = [(entry, entry.format(simple=True) if self.args.simple else str(entry)) for entry in filtered_mappings]
+        formatted = []
+        for entry in filtered_mappings:
+            if self.args.simple:
+                formatted.append((entry, entry.format(simple=True)))
+            else:
+                formatted.append((entry, str(entry)))
 
         # filter by keyword
         if self.args.filter != []:
@@ -8427,11 +8475,19 @@ class PageTable(BufferingOutput):
         self.out.extend(lines)
         return
 
+    def read_table_entries(self, address, count, size, va_base, shift, reader):
+        if self.trace_only:
+            # The upper x86 address bits are sign-extended before testing the resulting range.
+            indices = sorted({((target - va_base) >> shift) & (count - 1) for target in self.args.trace})
+            unpack = GefUtil.get_unpack(size)
+            return indices, [unpack(reader(address + index * size, size)) for index in indices]
+        return range(count), slice_unpack(reader(address, count * size), size)
+
     def is_not_trace_target(self, va_start, va_end):
         if self.args.trace == []:
             return False
         for tr in self.args.trace:
-            if va_start <= tr and tr < va_end:
+            if va_start <= tr < va_end:
                 return False
         return True
 
@@ -8442,6 +8498,52 @@ class PageTable(BufferingOutput):
             if re_pattern.search(line):
                 return False
         return True
+
+    @staticmethod
+    def execute_monitor(command):
+        """Execute a monitor command for the CPU selected by GDB."""
+        return QemuMonitor.execute_monitor(command)
+
+    def add_level_line(self, level, addr, entry, va, va_end, entry_type, flags=""):
+        self.level_counts[level] = self.level_counts.get(level, 0) + 1
+        if self.args.print_each_level:
+            self.level_lines.setdefault(level, []).append((addr, entry, va, va_end, entry_type, flags))
+        return
+
+    def add_leaf(self, level, addr, entry, va, paddr, size, flags):
+        if size >= 0x4000_0000:
+            entry_type = "{:d}GB-PAGE".format(size >> 30)
+        elif size >= 0x10_0000:
+            entry_type = "{:d}MB-PAGE".format(size >> 20)
+        else:
+            entry_type = "{:d}KB-PAGE".format(size >> 10)
+        self.PTE.append(PageTable.Entry(va, paddr, size, 1, flags))
+        self.add_level_line(level, addr, entry, va, va + size, entry_type, flags)
+        return
+
+    def make_level_out(self):
+        for level in sorted(self.level_counts, reverse=True):
+            self.quiet_add_out(titlify("Level {:d} Entry".format(level)))
+            for addr, entry, va, va_end, entry_type, flags in self.level_lines.get(level, []):
+                if self.is_not_trace_target(va, va_end):
+                    continue
+                fmt = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}"
+                line = fmt.format(addr, entry, va, va_end, entry_type, flags).rstrip()
+                if self.is_not_filter_target(line):
+                    continue
+                self.out.append(line)
+            if self.args.print_each_level:
+                self.out.append(titlify(""))
+            self.quiet_info_add_out("Valid entries: {:d}".format(self.level_counts[level]))
+        return
+
+    def finish_pagewalk(self):
+        self.make_level_out()
+        self.quiet_add_out(titlify("Total"))
+        self.quiet_info_add_out("PT Entry (Total): {:d}".format(len(self.PTE)))
+        self.mappings = self.PTE
+        self.merge_mappings()
+        return
 
 
 
@@ -8462,30 +8564,30 @@ class PageTableX64(PageTable):
             perm += ["R", "-"]["NO_R" in flag_info]
             perm += ["W", "-"]["NO_W" in flag_info]
             perm += ["X", "-"]["NO_X" in flag_info]
-            flags += [perm]
+            flags.append(perm)
         else:
             if "NO_RW" in flag_info:
                 if "XD" in flag_info:
-                    flags += ["R--"]
+                    flags.append("R--")
                 else:
-                    flags += ["R-X"]
+                    flags.append("R-X")
             else:
                 if "XD" in flag_info:
-                    flags += ["RW-"]
+                    flags.append("RW-")
                 else:
-                    flags += ["RWX"]
+                    flags.append("RWX")
             if "NO_US" in flag_info:
-                flags += ["KERN"]
+                flags.append("KERN")
             else:
-                flags += ["USER"]
+                flags.append("USER")
 
         if not self.args.simple:
             if "A" in flag_info:
-                flags += ["ACCESSED"]
+                flags.append("ACCESSED")
             if "D" in flag_info:
-                flags += ["DIRTY"]
+                flags.append("DIRTY")
             if "G" in flag_info:
-                flags += ["GLOBAL"]
+                flags.append("GLOBAL")
 
         flag_string = " ".join(flags)
         self.flags_strings_cache[flag_info_key] = flag_string
@@ -8497,12 +8599,13 @@ class PageTableX64(PageTable):
         return (entry & 1) != 0
 
     def is_aliased_table(self, va_base, entries, bit_shift):
-        if self.args.include_aliased_pages or self.args.ept or not is_x86_64():
+        if self.args.include_aliased_pages or self.args.ept or not self.LMA:
             return False
         if len({entry & 0x000f_ffff_ffff_f001 for entry in entries}) != 1 or not entries[0] & 1:
             return False
         va_end = va_base + (len(entries) << bit_shift)
-        return not any(va_base <= address < va_end for address in self.args.trace)
+        # keep the table of an address of -t or -v
+        return not any(va_base <= address < va_end for address in self.vrange)
 
     def is_user_pgd(self, pgd):
         user_pgd = pgd + get_pagesize()
@@ -8518,6 +8621,10 @@ class PageTableX64(PageTable):
 
     def pagewalk_PML5T(self):
         self.quiet_add_out(titlify("PML5E: Page Map Level 5 Entry"))
+
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         PML5E = []
         COUNT = 0
         bit_shift = sum([
@@ -8528,10 +8635,11 @@ class PageTableX64(PageTable):
             self.bits["OFFSET"],
         ])
         for va_base, table_base, parent_flags in ProgressBar(self.TABLES, desc="PML5E", disable=self.args.quiet):
-            entries = self.read_memory(table_base, 2 ** self.bits["PML5T_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
+            indices, entries = self.read_table_entries(
+                table_base, 2 ** self.bits["PML5T_BITS"], self.bits["ENTRY_SIZE"], va_base, bit_shift, self.read_memory,
+            )
             COUNT += len(entries)
-            for i, entry in enumerate(entries):
+            for i, entry in zip(indices, entries):
                 # present flag
                 if not self.is_present_entry(entry):
                     continue
@@ -8544,32 +8652,36 @@ class PageTableX64(PageTable):
                 new_va = va_base + (sign_ext | (i << bit_shift))
                 new_va_end = new_va + (1 << bit_shift)
 
+                if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                    continue
+
                 # calc flags
                 flags = parent_flags.copy()
                 if self.args.ept:
-                    if ((entry >> 0) & 1) == 0:
+                    if not is_bit_set(entry, 0):
                         flags.append("NO_R")
-                    if ((entry >> 1) & 1) == 0:
+                    if not is_bit_set(entry, 1):
                         flags.append("NO_W")
-                    if ((entry >> 2) & 1) == 0:
+                    if not is_bit_set(entry, 2):
                         flags.append("NO_X")
-                    if ((entry >> 8) & 1) == 1:
+                    if is_bit_set(entry, 8):
                         flags.append("A")
                 else:
-                    if ((entry >> 1) & 1) == 0:
+                    if not is_bit_set(entry, 1):
                         flags.append("NO_RW")
-                    if ((entry >> 2) & 1) == 0:
+                    if not is_bit_set(entry, 2):
                         flags.append("NO_US")
-                    if ((entry >> 5) & 1) == 1:
+                    if is_bit_set(entry, 5):
                         flags.append("A")
-                    if ((entry >> 63) & 1) == 1:
+                    if self.NXE and is_bit_set(entry, 63):
                         flags.append("XD")
 
                 # calc next table (drop the flag bits)
                 next_level_table = entry & 0x000f_ffff_ffff_f000
 
                 # make entry
-                PML5E.append([new_va, next_level_table, flags])
+                # A of a table is not that of the pages under it
+                PML5E.append([new_va, next_level_table, [x for x in flags if x != "A"]])
                 entry_type = "TABLE"
 
                 # dump
@@ -8578,7 +8690,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
+                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -8595,6 +8707,10 @@ class PageTableX64(PageTable):
 
     def pagewalk_PML4T(self):
         self.quiet_add_out(titlify("PML4E: Page Map Level 4 Entry"))
+
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         PML4E = []
         COUNT = 0
         SKIPPED = 0
@@ -8605,13 +8721,14 @@ class PageTableX64(PageTable):
             self.bits["OFFSET"],
         ])
         for va_base, table_base, parent_flags in ProgressBar(self.TABLES, desc="PML4E", disable=self.args.quiet):
-            entries = self.read_memory(table_base, 2 ** self.bits["PML4T_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
-            if self.is_aliased_table(va_base, entries, bit_shift):
+            indices, entries = self.read_table_entries(
+                table_base, 2 ** self.bits["PML4T_BITS"], self.bits["ENTRY_SIZE"], va_base, bit_shift, self.read_memory,
+            )
+            if not self.trace_only and self.is_aliased_table(va_base, entries, bit_shift):
                 SKIPPED += 1
                 continue
             COUNT += len(entries)
-            for i, entry in enumerate(entries):
+            for i, entry in zip(indices, entries):
                 # present flag
                 if not self.is_present_entry(entry):
                     continue
@@ -8628,32 +8745,36 @@ class PageTableX64(PageTable):
                     new_va = va_base + (sign_ext | (i << bit_shift))
                     new_va_end = new_va + (1 << bit_shift)
 
+                if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                    continue
+
                 # calc flags
                 flags = parent_flags.copy()
                 if self.args.ept:
-                    if ((entry >> 0) & 1) == 0:
+                    if not is_bit_set(entry, 0):
                         flags.append("NO_R")
-                    if ((entry >> 1) & 1) == 0:
+                    if not is_bit_set(entry, 1):
                         flags.append("NO_W")
-                    if ((entry >> 2) & 1) == 0:
+                    if not is_bit_set(entry, 2):
                         flags.append("NO_X")
-                    if ((entry >> 8) & 1) == 1:
+                    if is_bit_set(entry, 8):
                         flags.append("A")
                 else:
-                    if ((entry >> 1) & 1) == 0:
+                    if not is_bit_set(entry, 1):
                         flags.append("NO_RW")
-                    if ((entry >> 2) & 1) == 0:
+                    if not is_bit_set(entry, 2):
                         flags.append("NO_US")
-                    if ((entry >> 5) & 1) == 1:
+                    if is_bit_set(entry, 5):
                         flags.append("A")
-                    if ((entry >> 63) & 1) == 1:
+                    if self.NXE and is_bit_set(entry, 63):
                         flags.append("XD")
 
                 # calc next table (drop the flag bits)
                 next_level_table = entry & 0x000f_ffff_ffff_f000
 
                 # make entry
-                PML4E.append([new_va, next_level_table, flags])
+                # A of a table is not that of the pages under it
+                PML4E.append([new_va, next_level_table, [x for x in flags if x != "A"]])
                 entry_type = "TABLE"
 
                 # dump
@@ -8662,7 +8783,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
+                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -8681,8 +8802,8 @@ class PageTableX64(PageTable):
     def pagewalk_PDPT(self):
         self.quiet_add_out(titlify("PDPE: Page Directory Pointer Entry"))
 
-        def is_set_PS(entry):
-            return ((entry >> 7) & 1) == 1
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
 
         PDPTE = []
         PTE = []
@@ -8693,14 +8814,16 @@ class PageTableX64(PageTable):
             self.bits["PT_BITS"],
             self.bits["OFFSET"],
         ])
+        is_64bit = self.args.ept or self.LMA # not 32bit PAE
         for va_base, table_base, parent_flags in ProgressBar(self.TABLES, desc="PDPE", disable=self.args.quiet):
-            entries = self.read_memory(table_base, 2 ** self.bits["PDPT_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
-            if self.is_aliased_table(va_base, entries, bit_shift):
+            indices, entries = self.read_table_entries(
+                table_base, 2 ** self.bits["PDPT_BITS"], self.bits["ENTRY_SIZE"], va_base, bit_shift, self.read_memory,
+            )
+            if not self.trace_only and self.is_aliased_table(va_base, entries, bit_shift):
                 SKIPPED += 1
                 continue
             COUNT += len(entries)
-            for i, entry in enumerate(entries):
+            for i, entry in zip(indices, entries):
                 # present flag
                 if not self.is_present_entry(entry):
                     continue
@@ -8709,44 +8832,50 @@ class PageTableX64(PageTable):
                 new_va = va_base + (i << bit_shift)
                 new_va_end = new_va + (1 << bit_shift)
 
+                if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                    continue
+
+                # PS flag (the entry maps a page)
+                PS = is_bit_set(entry, 7)
+
                 # calc flags
                 flags = parent_flags.copy()
-                if self.args.ept or is_x86_64():
+                if is_64bit:
                     if self.args.ept:
-                        if ((entry >> 0) & 1) == 0:
+                        if not is_bit_set(entry, 0):
                             flags.append("NO_R")
-                        if ((entry >> 1) & 1) == 0:
+                        if not is_bit_set(entry, 1):
                             flags.append("NO_W")
-                        if ((entry >> 2) & 1) == 0:
+                        if not is_bit_set(entry, 2):
                             flags.append("NO_X")
-                        if ((entry >> 8) & 1) == 1:
+                        if is_bit_set(entry, 8):
                             flags.append("A")
-                        if is_set_PS(entry) and ((entry >> 9) & 1) == 1:
+                        if PS and is_bit_set(entry, 9):
                             flags.append("D")
                     else:
-                        if ((entry >> 1) & 1) == 0:
+                        if not is_bit_set(entry, 1):
                             flags.append("NO_RW")
-                        if ((entry >> 2) & 1) == 0:
+                        if not is_bit_set(entry, 2):
                             flags.append("NO_US")
-                        if ((entry >> 5) & 1) == 1:
+                        if is_bit_set(entry, 5):
                             flags.append("A")
-                        if is_set_PS(entry) and ((entry >> 6) & 1) == 1:
+                        if PS and is_bit_set(entry, 6):
                             flags.append("D")
-                        if is_set_PS(entry) and ((entry >> 8) & 1) == 1:
+                        if PS and is_bit_set(entry, 8):
                             flags.append("G")
-                        if ((entry >> 63) & 1) == 1:
+                        if self.NXE and is_bit_set(entry, 63):
                             flags.append("XD")
                 else: # x86_32 and PAE
                     pass
 
                 # calc next table (drop the flag bits)
-                if (self.args.ept or is_x86_64()) and is_set_PS(entry):
+                if is_64bit and PS:
                     next_level_table = entry & 0x000f_ffff_ffff_e000
                 else:
                     next_level_table = entry & 0x000f_ffff_ffff_f000
 
                 # make entry
-                if is_set_PS(entry):
+                if PS:
                     virt_addr = new_va
                     phys_addr = next_level_table
                     page_size = 1 * 1024 * 1024 * 1024
@@ -8754,7 +8883,8 @@ class PageTableX64(PageTable):
                     PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
                     entry_type = "1GB-PAGE"
                 else:
-                    PDPTE.append([new_va, next_level_table, flags])
+                    # A of a table is not that of the pages under it
+                    PDPTE.append([new_va, next_level_table, [x for x in flags if x != "A"]])
                     entry_type = "TABLE"
 
                 # dump
@@ -8763,7 +8893,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
+                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -8784,8 +8914,8 @@ class PageTableX64(PageTable):
     def pagewalk_PDT(self):
         self.quiet_add_out(titlify("PDE: Page Directory Entry"))
 
-        def is_set_PS(entry):
-            return ((entry >> 7) & 1) == 1
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
 
         PDE = []
         PTE = []
@@ -8796,14 +8926,15 @@ class PageTableX64(PageTable):
             self.bits["OFFSET"],
         ])
         for va_base, table_base, parent_flags in ProgressBar(self.TABLES, desc="PDE", disable=self.args.quiet):
-            entries = self.read_memory(table_base, 2 ** self.bits["PDT_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
-            if self.is_aliased_table(va_base, entries, bit_shift):
+            indices, entries = self.read_table_entries(
+                table_base, 2 ** self.bits["PDT_BITS"], self.bits["ENTRY_SIZE"], va_base, bit_shift, self.read_memory,
+            )
+            if not self.trace_only and self.is_aliased_table(va_base, entries, bit_shift):
                 SKIPPED += 1
                 continue
             COUNT += len(entries)
 
-            for i, entry in enumerate(entries):
+            for i, entry in zip(indices, entries):
                 # present flag
                 if not self.is_present_entry(entry):
                     continue
@@ -8812,45 +8943,52 @@ class PageTableX64(PageTable):
                 new_va = va_base + (i << bit_shift)
                 new_va_end = new_va + (1 << bit_shift)
 
+                if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                    continue
+
+                # PS flag (the entry maps a page), which non-PAE paging ignores without CR4.PSE
+                PS = is_bit_set(entry, 7) and (self.PAE or self.PSE)
+
                 # calc flags
                 flags = parent_flags.copy()
                 if self.args.ept:
-                    if ((entry >> 0) & 1) == 0:
+                    if not is_bit_set(entry, 0):
                         flags.append("NO_R")
-                    if ((entry >> 1) & 1) == 0:
+                    if not is_bit_set(entry, 1):
                         flags.append("NO_W")
-                    if ((entry >> 2) & 1) == 0:
+                    if not is_bit_set(entry, 2):
                         flags.append("NO_X")
-                    if ((entry >> 8) & 1) == 1:
+                    if is_bit_set(entry, 8):
                         flags.append("A")
-                    if is_set_PS(entry) and ((entry >> 9) & 1) == 1:
+                    if PS and is_bit_set(entry, 9):
                         flags.append("D")
                 else:
-                    if ((entry >> 1) & 1) == 0:
+                    if not is_bit_set(entry, 1):
                         flags.append("NO_RW")
-                    if ((entry >> 2) & 1) == 0:
+                    if not is_bit_set(entry, 2):
                         flags.append("NO_US")
-                    if ((entry >> 5) & 1) == 1:
+                    if is_bit_set(entry, 5):
                         flags.append("A")
-                    if is_set_PS(entry) and ((entry >> 6) & 1) == 1:
+                    if PS and is_bit_set(entry, 6):
                         flags.append("D")
-                    if is_set_PS(entry) and ((entry >> 8) & 1) == 1:
+                    if PS and is_bit_set(entry, 8):
                         flags.append("G")
-                    if self.PAE and ((entry >> 63) & 1) == 1:
+                    if self.PAE and self.NXE and is_bit_set(entry, 63):
                         flags.append("XD")
 
                 # calc next table (drop the flag bits)
-                if self.PAE and is_set_PS(entry):
+                if self.PAE and PS:
                     next_level_table = entry & 0x000f_ffff_ffff_e000
-                elif is_x86_32() and is_set_PS(entry):
-                    high = (entry >> 13) & 0xf
+                elif PS:
+                    # PSE-36 (and PSE-40 of MAXPHYADDR 40) puts PA[39:32] in bits 20:13, as QEMU uses `pde & 0x1fe000`
+                    high = (entry >> 13) & 0xff
                     low = (entry >> 22) & 0x3ff
                     next_level_table = ((high << 10) | low) << 22
                 else:
                     next_level_table = entry & 0x000f_ffff_ffff_f000
 
                 # make entry
-                if is_set_PS(entry):
+                if PS:
                     virt_addr = new_va
                     phys_addr = next_level_table
                     if self.PAE:
@@ -8862,7 +9000,8 @@ class PageTableX64(PageTable):
                     page_count = 1
                     PTE.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags(flags)))
                 else:
-                    PDE.append([new_va, next_level_table, flags])
+                    # A of a table is not that of the pages under it
+                    PDE.append([new_va, next_level_table, [x for x in flags if x != "A"]])
                     entry_type = "TABLE"
 
                 # dump
@@ -8871,7 +9010,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags),
+                        addr, entry, new_va, new_va_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -8882,7 +9021,10 @@ class PageTableX64(PageTable):
 
         self.quiet_info_add_out("Number of entries: {:d}".format(COUNT))
         self.quiet_info_add_out("PD Entry: {:d}".format(len(PDE)))
-        self.quiet_info_add_out("PT Entry ({:d}MB): {:d}".format(2 if self.PAE else 4, len(PTE)))
+        if self.PAE:
+            self.quiet_info_add_out("PT Entry ({:d}MB): {:d}".format(2, len(PTE)))
+        else:
+            self.quiet_info_add_out("PT Entry ({:d}MB): {:d}".format(4, len(PTE)))
         self.quiet_info_add_out("Aliased tables (skipped): {:d}".format(SKIPPED))
         self.quiet_info_add_out("Invalid entries: {:d}".format(COUNT - len(PDE) - len(PTE)))
         self.TABLES = PDE
@@ -8891,6 +9033,10 @@ class PageTableX64(PageTable):
 
     def pagewalk_PT(self):
         self.quiet_add_out(titlify("PTE: Page Table Entry"))
+
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         PTE = []
         COUNT = 0
         SKIPPED = 0
@@ -8898,14 +9044,15 @@ class PageTableX64(PageTable):
         flag_cache = {}
 
         for va_base, table_base, parent_flags in ProgressBar(self.TABLES, desc="PTE", disable=self.args.quiet):
-            entries = self.read_memory(table_base, 2 ** self.bits["PT_BITS"] * self.bits["ENTRY_SIZE"])
-            entries = slice_unpack(entries, self.bits["ENTRY_SIZE"])
-            if self.is_aliased_table(va_base, entries, bit_shift):
+            indices, entries = self.read_table_entries(
+                table_base, 2 ** self.bits["PT_BITS"], self.bits["ENTRY_SIZE"], va_base, bit_shift, self.read_memory,
+            )
+            if not self.trace_only and self.is_aliased_table(va_base, entries, bit_shift):
                 SKIPPED += 1
                 continue
             COUNT += len(entries)
 
-            for i, entry in enumerate(entries):
+            for i, entry in zip(indices, entries):
                 # present flag
                 if not self.is_present_entry(entry):
                     continue
@@ -8914,18 +9061,21 @@ class PageTableX64(PageTable):
                 virt_addr = va_base + (i << bit_shift)
                 virt_addr_end = virt_addr + (1 << bit_shift)
 
+                if self.trace_only and self.is_not_trace_target(virt_addr, virt_addr_end):
+                    continue
+
                 # calc flags
                 flags = parent_flags.copy()
                 if self.args.ept:
-                    if ((entry >> 0) & 1) == 0:
+                    if not is_bit_set(entry, 0):
                         flags.append("NO_R")
-                    if ((entry >> 1) & 1) == 0:
+                    if not is_bit_set(entry, 1):
                         flags.append("NO_W")
-                    if ((entry >> 2) & 1) == 0:
+                    if not is_bit_set(entry, 2):
                         flags.append("NO_X")
-                    if ((entry >> 8) & 1) == 1:
+                    if is_bit_set(entry, 8):
                         flags.append("A")
-                    if ((entry >> 9) & 1) == 1:
+                    if is_bit_set(entry, 9):
                         flags.append("D")
                 else:
                     # This route passes many times, so make a memo
@@ -8935,17 +9085,17 @@ class PageTableX64(PageTable):
                         flags.extend(x)
                     else:
                         flags_tmp = []
-                        if ((entry >> 1) & 1) == 0:
+                        if not is_bit_set(entry, 1):
                             flags_tmp.append("NO_RW")
-                        if ((entry >> 2) & 1) == 0:
+                        if not is_bit_set(entry, 2):
                             flags_tmp.append("NO_US")
-                        if ((entry >> 5) & 1) == 1:
+                        if is_bit_set(entry, 5):
                             flags_tmp.append("A")
-                        if ((entry >> 6) & 1) == 1:
+                        if is_bit_set(entry, 6):
                             flags_tmp.append("D")
-                        if ((entry >> 8) & 1) == 1:
+                        if is_bit_set(entry, 8):
                             flags_tmp.append("G")
-                        if self.PAE and ((entry >> 63) & 1) == 1:
+                        if self.PAE and self.NXE and is_bit_set(entry, 63):
                             flags_tmp.append("XD")
                         flag_cache[entry_flags_key] = flags_tmp
                         flags.extend(flags_tmp)
@@ -8965,7 +9115,7 @@ class PageTableX64(PageTable):
                         continue
                     addr = table_base + i * self.bits["ENTRY_SIZE"]
                     line = "{:#018x}: {:#018x} (virt:{:#018x}-{:#018x},type:{:s}) {:s}".format(
-                        addr, entry, virt_addr, virt_addr_end, entry_type, " ".join(flags),
+                        addr, entry, virt_addr, virt_addr_end, entry_type, " ".join(flags[len(parent_flags):]),
                     )
                     if self.is_not_filter_target(line):
                         continue
@@ -8986,7 +9136,6 @@ class PageTableX64(PageTable):
         return
 
     def pagewalk(self, args):
-        from gef.commands.base import ContextManager
         self.prepare_pagewalk(args)
         # `info tlb` on qemu-monitor returns pagetable without intermediate pagetable information.
         # for printing it, we will pagewalk manually.
@@ -9010,12 +9159,35 @@ class PageTableX64(PageTable):
                 self.err_add_out("Failed to resolve cr4")
             return
 
-        if is_x86_64() and self.args.user_pt and not self.args.ept:
-            if not self.is_user_pgd(cr3 & 0x000f_ffff_ffff_f000):
+        # The gdbstub of qemu-system-x86_64 sends the registers of x86-64 even for a 32-bit guest,
+        # so the walk follows EFER.LMA unless --cr4 is given (e.g., a walk of a handmade table).
+        efer = None
+        if not self.args.ept and self.args.user_specified_cr4 is None:
+            efer = get_register("efer", use_monitor=True)
+        if efer is not None:
+            self.LMA = bool(efer & (1 << 10))
+            self.NXE = bool(efer & (1 << 11)) # bit 63 is reserved without EFER.NXE
+        else:
+            self.LMA = is_x86_64()
+            self.NXE = True
+        self.PSE = bool(cr4 & (1 << 4))
+
+        if self.args.user_specified_cr3 is None and not self.args.ept:
+            cr0 = get_register("cr0", use_monitor=True, use_mbed_exec=True)
+            if cr0 is not None and not cr0 & (1 << 31):
+                self.quiet_info_add_out("Paging is disabled (CR0.PG=0)")
+                return
+
+        if self.LMA and self.args.user_pt and not self.args.ept:
+            if self.is_user_pgd(cr3 & 0x000f_ffff_ffff_f000):
+                cr3 += get_pagesize()
+            elif cr3 & get_pagesize() and self.is_user_pgd((cr3 & 0x000f_ffff_ffff_f000) - get_pagesize()):
+                # e.g., stopped at the head of entry_SYSCALL_64
+                self.quiet_info_add_out("cr3 already points to the KPTI user page table")
+            else:
                 if not self.args.quiet:
                     self.err_add_out("Could not find the KPTI user page table next to cr3")
                 return
-            cr3 += get_pagesize()
         self.quiet_info_add_out("cr3: {:#018x}".format(cr3))
         if self.args.ept:
             self.quiet_info_add_out("EPT walk length: {:d}".format(self.args.ept_levels))
@@ -9026,7 +9198,7 @@ class PageTableX64(PageTable):
         va_base = 0
 
         # pagewalk base is from CR3 register
-        if is_x86_64(): # 64bit
+        if self.args.ept or self.LMA: # 64bit
             pagewalk_base = cr3 & 0x000f_ffff_ffff_f000
         elif ((cr4 >> 5) & 1) == 1: # 32bit PAE
             pagewalk_base = cr3 & ~0x1f
@@ -9040,7 +9212,7 @@ class PageTableX64(PageTable):
         self.PTE = []
         self.TABLES = [(va_base, pagewalk_base, flags)]
         self.flags_strings_cache = {}
-        if self.args.ept or is_x86_64():
+        if self.args.ept or self.LMA:
             if (self.args.ept and self.args.ept_levels == 5) or (not self.args.ept and (cr4 >> 12) & 1): # PML5T check
                 # 64bit 5-level(4KB): 9,9,9,9,9,12
                 # 64bit 5-level(2MB): 9,9,9,9,0,21
@@ -9076,7 +9248,7 @@ class PageTableX64(PageTable):
                     self.pagewalk_PDT()
                     self.pagewalk_PT()
                     self.merge_mappings()
-        elif is_x86_32() or is_x86_16():
+        elif is_x86_64() or is_x86_32() or is_x86_16():
             if (cr4 >> 5) & 1: # PAE check
                 # 32bit PAE(4KB): 2,9,9,12 (PTE Size: 64bit)
                 # 32bit PAE(2MB): 2,9,0,21 (PTE Size: 64bit)
@@ -9705,15 +9877,24 @@ class PageTableRiscv(PageTable):
 
 
 class PageTableArm32(PageTable):
-    """Dump pagetable for ARM Cortex-A. PL2 pagewalk is unsupported."""
+    """Dump pagetables for ARM Cortex-A PL1 and PL2."""
 
-    mapping_cache_fields = ("ttbr0_mappings", "ttbr1_mappings")
+    mapping_cache_fields = ("ttbr0_mappings", "ttbr1_mappings", "httbr_mappings")
 
     def get_system_register(self, name):
+        user_specified_ttbcr = getattr(self.args, "user_specified_ttbcr", None)
+        if name == "TTBCR" and user_specified_ttbcr is not None:
+            return user_specified_ttbcr
         aliases = {"SCTLR": "SCTLR_EL1", "TTBCR": "TCR_EL1", "ID_MMFR0": "ID_MMFR0_EL1"}
         value = get_register("${}{}".format(name, self.suffix))
         if value is None and name in aliases:
             value = get_register("${}{}".format(aliases[name], self.suffix))
+        # old qemu-system-arm has no system registers in gdbstub, so read them by MRC, which needs PL1 or higher.
+        # MRC reads the bank of the current security state, so it is not for `_S`.
+        if value is None and self.suffix == "":
+            cpsr = get_register("$cpsr")
+            if cpsr is not None and (cpsr & 0x1f) != 0x10:
+                value = get_register("${}".format(name), use_mbed_exec=True)
         return value
 
     def format_flags_short(self, flag_info):
@@ -9903,6 +10084,24 @@ class PageTableArm32(PageTable):
         NS |= "NSTable2" in flag_info
         NS |= "NSTable1" in flag_info
 
+        if getattr(self, "PL2", False):
+            writable = not (AP & 0b10)
+            executable = not (XN or (writable and self.WXN))
+            if writable:
+                write_flag = "W"
+            else:
+                write_flag = "-"
+            if executable:
+                execute_flag = "X"
+            else:
+                execute_flag = "-"
+            flags.append("PL2/R{}{}".format(write_flag, execute_flag))
+            if not self.args.simple and "AF" in flag_info:
+                flags.append("ACCESSED")
+            flag_string = " ".join(flags)
+            self.flags_strings_cache[flag_info_key] = flag_string
+            return flag_string
+
         # AP[2:1] access permissions model
         if AP == 0b00:
             if XN is False and PXN is False:
@@ -9964,13 +10163,28 @@ class PageTableArm32(PageTable):
             return (entry & 0b11) in [0b10, 0b11] and ((entry >> 18) & 1) == 0
 
         def is_super_section(entry):
-            return self.XP and (entry & 0b11) in [0b10, 0b11] and ((entry >> 18) & 1) == 1
+            # XP=0 also has it on ARMv6 and XScale3
+            return (entry & 0b11) in [0b10, 0b11] and ((entry >> 18) & 1) == 1
+
+        def subpage_ap_flag(ap):
+            # XP=0 (ARMv5, ARMv6 subpages) has no APX, and AP=00 follows SCTLR.S and SCTLR.R.
+            # So express each AP by the code of the AP[2:0] model of the same permission.
+            if ap == 0b00:
+                return {(0, 0): "AP=000", (1, 0): "AP=101", (0, 1): "AP=111", (1, 1): "AP=100"}[(self.SCTLR_S, self.SCTLR_R)]
+            return "AP={:03b}".format(ap)
 
         def is_large_page(entry):
             return (entry & 0b11) == 0b01
 
         def is_small_page(entry):
             return (entry & 0b11) in [0b10, 0b11]
+
+        def add_subpages(subpages, virt_addr, phys_addr, page_size, flags, aps):
+            size = page_size // 4
+            for j, ap in enumerate(aps):
+                subpage_flags = self.format_flags_short(flags + [subpage_ap_flag(ap)])
+                subpages.append(PageTable.Entry(virt_addr + size * j, phys_addr + size * j, size, 1, subpage_flags))
+            return
 
         # 1st level parse
         self.quiet_add_out(titlify("LEVEL 1"))
@@ -10012,7 +10226,9 @@ class PageTableArm32(PageTable):
                     flags.append("XN")
                 flags.append("domain={:#x}".format((entry >> 5) & 0b1111))
                 ap = (((entry >> 15) & 1) << 2) + ((entry >> 10) & 0b11)
-                if self.AFE: # AP[2:1] access permissions model # codespell:ignore
+                if not self.XP:
+                    flags.append(subpage_ap_flag(ap & 0b11))
+                elif self.AFE: # AP[2:1] access permissions model # codespell:ignore
                     flags.append("AP={:02b}".format(ap >> 1))
                 else: # AP[2:0] access permissions model
                     flags.append("AP={:03b}".format(ap))
@@ -10030,19 +10246,21 @@ class PageTableArm32(PageTable):
                     flags.append("B")
                 if ((entry >> 3) & 1) == 1:
                     flags.append("C")
-                if ((entry >> 4) & 1) == 1:
+                if self.XP and ((entry >> 4) & 1) == 1:
                     flags.append("XN")
                 ap = (((entry >> 15) & 1) << 2) + ((entry >> 10) & 0b11)
-                if self.AFE: # AP[2:1] access permissions model # codespell:ignore
+                if not self.XP:
+                    flags.append(subpage_ap_flag(ap & 0b11))
+                elif self.AFE: # AP[2:1] access permissions model # codespell:ignore
                     flags.append("AP={:02b}".format(ap >> 1))
                 else: # AP[2:0] access permissions model
                     flags.append("AP={:03b}".format(ap))
                 flags.append("TEX={:#x}".format((entry >> 12) & 0b111))
-                if ((entry >> 16) & 1) == 1:
+                if self.XP and ((entry >> 16) & 1) == 1:
                     flags.append("S")
-                if ((entry >> 17) & 1) == 1:
+                if self.XP and ((entry >> 17) & 1) == 1:
                     flags.append("nG")
-                if ((entry >> 19) & 1) == 1:
+                if self.XP and ((entry >> 19) & 1) == 1:
                     flags.append("NS")
             else:
                 raise ValueError("Unsupported descriptor: {:#x}".format(entry))
@@ -10073,7 +10291,10 @@ class PageTableArm32(PageTable):
                 phys_addr = next_level_table
                 group_start = i & ~15
                 repeated = all(value == entry for value in entries[group_start:group_start + 16])
-                page_size = (16 if repeated else 1) * 1024 * 1024
+                if repeated:
+                    page_size = 16 * 1024 * 1024
+                else:
+                    page_size = 1 * 1024 * 1024
                 page_count = 1
                 if repeated:
                     virt_addr &= ~0xff_ffff
@@ -10116,6 +10337,7 @@ class PageTableArm32(PageTable):
         self.quiet_add_out(titlify("LEVEL 2"))
         LARGE = []
         SMALL = []
+        SUBPAGE = []
         COUNT = 0
 
         for va_base, table_base, parent_flags in ProgressBar(LEVEL1, desc="LEVEL 2", disable=self.args.quiet):
@@ -10133,7 +10355,22 @@ class PageTableArm32(PageTable):
 
                 # calc flags
                 flags = parent_flags.copy()
-                if is_large_page(entry):
+                subpage_aps = None
+                if not self.XP:
+                    # XP=0 has AP3-AP0 in bits[11:4] (one per 1/4 page) without APX, S, nG and XN,
+                    # and the extended small page (0b11) has one AP in bits[5:4] and TEX in bits[8:6]
+                    if ((entry >> 2) & 1) == 1:
+                        flags.append("B")
+                    if ((entry >> 3) & 1) == 1:
+                        flags.append("C")
+                    if (entry & 0b11) == 0b11:
+                        flags.append("TEX={:#x}".format((entry >> 6) & 0b111))
+                        subpage_aps = [(entry >> 4) & 0b11] * 4
+                    else:
+                        if is_large_page(entry):
+                            flags.append("TEX={:#x}".format((entry >> 12) & 0b111))
+                        subpage_aps = [(entry >> (4 + 2 * j)) & 0b11 for j in range(4)]
+                elif is_large_page(entry):
                     if ((entry >> 2) & 1) == 1:
                         flags.append("B")
                     if ((entry >> 3) & 1) == 1:
@@ -10175,16 +10412,28 @@ class PageTableArm32(PageTable):
                     phys_addr = entry & 0xffff_f000
 
                 # make entry
+                # XP=0 lets each 1/4 of the page have its own AP
+                split_subpages = subpage_aps is not None and len(set(subpage_aps)) > 1
+                if subpage_aps is not None and not split_subpages:
+                    flags.append(subpage_ap_flag(subpage_aps[0]))
                 if is_large_page(entry):
                     group_start = i & ~15
                     repeated = all(value == entry for value in entries[group_start:group_start + 16])
-                    page_size = (64 if repeated else 4) * 1024
+                    if repeated:
+                        page_size = 64 * 1024
+                    else:
+                        page_size = 4 * 1024
                     page_count = 1
                     if repeated:
                         virt_addr &= ~0xffff
                     else:
                         phys_addr += virt_addr & 0xffff
-                    if not repeated or i == group_start:
+                    if split_subpages and not repeated:
+                        # this 4KB of a broken large page is in one subpage
+                        flags.append(subpage_ap_flag(subpage_aps[(i & 15) >> 2]))
+                    if split_subpages and repeated and i == group_start:
+                        add_subpages(SUBPAGE, virt_addr, phys_addr, page_size, flags, subpage_aps)
+                    elif not repeated or i == group_start:
                         LARGE.append(PageTable.Entry(
                             virt_addr, phys_addr, page_size, page_count, self.format_flags_short(flags),
                         ))
@@ -10192,7 +10441,12 @@ class PageTableArm32(PageTable):
                 elif is_small_page(entry):
                     page_size = 4 * 1024
                     page_count = 1
-                    SMALL.append(PageTable.Entry(virt_addr, phys_addr, page_size, page_count, self.format_flags_short(flags)))
+                    if split_subpages:
+                        add_subpages(SUBPAGE, virt_addr, phys_addr, page_size, flags, subpage_aps)
+                    else:
+                        SMALL.append(PageTable.Entry(
+                            virt_addr, phys_addr, page_size, page_count, self.format_flags_short(flags),
+                        ))
                     entry_type = "SMALL"
 
                 virt_addr_end = virt_addr + page_size
@@ -10215,17 +10469,19 @@ class PageTableArm32(PageTable):
         self.quiet_info_add_out("Number of entries: {:d}".format(COUNT))
         self.quiet_info_add_out("PT Entry (large; 64KB): {:d}".format(len(LARGE)))
         self.quiet_info_add_out("PT Entry (small; 4KB): {:d}".format(len(SMALL)))
+        if SUBPAGE:
+            self.quiet_info_add_out("PT Entry (subpage; 16KB/1KB): {:d}".format(len(SUBPAGE)))
         self.quiet_info_add_out("Invalid entries: {:d}".format(
-            COUNT - sum(entry.total_size >> 12 for entry in LARGE) - len(SMALL),
+            COUNT - sum(entry.total_size >> 12 for entry in LARGE) - len(SMALL) - (sum(e.total_size for e in SUBPAGE) >> 12),
         ))
-        self.mappings += LARGE + SMALL
+        self.mappings += LARGE + SMALL + SUBPAGE
 
         self.quiet_add_out(titlify("Total"))
         self.quiet_info_add_out("PT Entry (Total): {:d}".format(len(self.mappings)))
         self.mappings = sorted(self.mappings)
         return
 
-    def do_pagewalk_long(self, table_base, va_base=0):
+    def do_pagewalk_long(self, table_base, va_base=0, range_end=None):
         self.mappings = []
 
         def has_next_level(entry):
@@ -10256,9 +10512,12 @@ class PageTableArm32(PageTable):
                 new_va = va_base | (i << 30)
                 new_va_end = new_va + (1 << 30)
 
+                if range_end is not None and new_va >= range_end:
+                    continue
+
                 # calc flags
                 flags = []
-                if has_next_level(entry):
+                if has_next_level(entry) and not (getattr(self, "PL2", False) and getattr(self, "HPD", False)):
                     if ((entry >> 59) & 1) == 1:
                         flags.append("PXNTable1")
                     if ((entry >> 60) & 1) == 1:
@@ -10348,9 +10607,12 @@ class PageTableArm32(PageTable):
                 new_va = va_base | (i << 21)
                 new_va_end = new_va + (1 << 21)
 
+                if range_end is not None and new_va >= range_end:
+                    continue
+
                 # calc flags
                 flags = parent_flags.copy()
-                if has_next_level(entry):
+                if has_next_level(entry) and not (getattr(self, "PL2", False) and getattr(self, "HPD", False)):
                     if ((entry >> 59) & 1) == 1:
                         flags.append("PXNTable2")
                     if ((entry >> 60) & 1) == 1:
@@ -10487,16 +10749,17 @@ class PageTableArm32(PageTable):
     def pagewalk_short(self):
         self.out.append(titlify("$TTBR0_EL1{}".format(self.suffix), color="bold", msg_color="bold"))
 
-        TTBR0_EL1 = get_register("$TTBR0_EL1{}".format(self.suffix))
-        if TTBR0_EL1 is None:
+        if self.args.user_specified_ttbr0 is not None:
+            TTBR0_EL1 = self.args.user_specified_ttbr0
+        else:
+            TTBR0_EL1 = get_register("$TTBR0_EL1{}".format(self.suffix))
+        if TTBR0_EL1 is None and self.suffix == "":
             TTBR0_EL1 = get_register("$TTBR0", use_mbed_exec=True)
         if TTBR0_EL1 is None:
             self.err_add_out("Could not find $TTBR0_EL1{}".format(self.suffix))
             return
 
         TTBCR = self.get_system_register("TTBCR")
-        if TTBCR is None:
-            TTBCR = get_register("$TTBCR", use_mbed_exec=True)
         if TTBCR is None:
             self.err_add_out("Could not find $TTBCR{}".format(self.suffix))
             return
@@ -10526,7 +10789,7 @@ class PageTableArm32(PageTable):
         self.out.append(titlify("$TTBR1_EL1{}".format(self.suffix), color="bold", msg_color="bold"))
 
         TTBR1_EL1 = get_register("$TTBR1_EL1{}".format(self.suffix))
-        if TTBR1_EL1 is None:
+        if TTBR1_EL1 is None and self.suffix == "":
             TTBR1_EL1 = get_register("$TTBR1", use_mbed_exec=True)
         if TTBR1_EL1 is None:
             self.err_add_out("Could not find $TTBR1_EL1{}".format(self.suffix))
@@ -10565,16 +10828,20 @@ class PageTableArm32(PageTable):
     def pagewalk_long(self):
         self.out.append(titlify("$TTBR0_EL1{}".format(self.suffix), color="bold", msg_color="bold"))
 
-        TTBR0_EL1 = get_register("$TTBR0_EL1{}".format(self.suffix))
-        if TTBR0_EL1 is None:
-            TTBR0_EL1 = get_register("$TTBR0", use_mbed_exec=True)
+        # TTBR of LPAE is 64-bit (BADDR[39:x] and ASID[55:48]), and `$TTBR0_EL1` is its low 32 bits read by MRC
+        if self.args.user_specified_ttbr0 is not None:
+            TTBR0_EL1 = self.args.user_specified_ttbr0
+        else:
+            TTBR0_EL1 = get_register("$TTBR0{}".format(self.suffix), full_width=True)
+            if TTBR0_EL1 is None:
+                TTBR0_EL1 = get_register("$TTBR0_EL1{}".format(self.suffix))
+        if TTBR0_EL1 is None and self.suffix == "":
+            TTBR0_EL1 = get_register("$TTBR0", use_mbed_exec=True, full_width=True)
         if TTBR0_EL1 is None:
             self.err_add_out("Could not find $TTBR0_EL1{}".format(self.suffix))
             return
 
         TTBCR = self.get_system_register("TTBCR")
-        if TTBCR is None:
-            TTBCR = get_register("$TTBCR", use_mbed_exec=True)
         if TTBCR is None:
             self.err_add_out("Could not find $TTBCR{}".format(self.suffix))
             return
@@ -10597,23 +10864,33 @@ class PageTableArm32(PageTable):
         self.quiet_info_add_out("PL0 base: {:#x}".format(pl0_base))
         EPD0 = (TTBCR >> 7) & 1
         self.quiet_info_add_out("EPD0: {:d}".format(EPD0))
-        if not self.use_cached_mapping(
+        if EPD0:
+            self.warn_add_out("EPD0=1: TTBR0 table walk skipped; TLB state unknown")
+            self.ttbr0_mappings = []
+        elif not self.use_cached_mapping(
             "ttbr0_mappings", TTBR0_EL1=TTBR0_EL1, TTBCR=TTBCR, suffix=self.suffix,
             SCTLR=self.get_system_register("SCTLR"),
         ):
+            # With T0SZ=0 and T1SZ>0, TTBR1 translates the top 2^(32-T1SZ) bytes (e.g., the kernel of Linux)
+            if T0SZ == 0 and T1SZ != 0:
+                pl0_range_end = (2 ** 32) - (2 ** (32 - T1SZ))
+            else:
+                pl0_range_end = None
             self.flags_strings_cache = {}
-            self.do_pagewalk_long(pl0_base)
+            self.do_pagewalk_long(pl0_base, range_end=pl0_range_end)
             self.flags_strings_cache = None
             self.merge_mappings()
             self.ttbr0_mappings = self.mappings.copy()
-        self.make_out(self.ttbr0_mappings, walk_disabled=bool(EPD0))
+        self.make_out(self.ttbr0_mappings)
 
         # pagewalk TTBR1_EL1
         self.out.append(titlify("$TTBR1_EL1{}".format(self.suffix), color="bold", msg_color="bold"))
 
-        TTBR1_EL1 = get_register("$TTBR1_EL1{}".format(self.suffix))
+        TTBR1_EL1 = get_register("$TTBR1{}".format(self.suffix), full_width=True)
         if TTBR1_EL1 is None:
-            TTBR1_EL1 = get_register("$TTBR1", use_mbed_exec=True)
+            TTBR1_EL1 = get_register("$TTBR1_EL1{}".format(self.suffix))
+        if TTBR1_EL1 is None and self.suffix == "":
+            TTBR1_EL1 = get_register("$TTBR1", use_mbed_exec=True, full_width=True)
         if TTBR1_EL1 is None:
             self.err_add_out("Could not find $TTBR1_EL1{}".format(self.suffix))
             return
@@ -10638,7 +10915,10 @@ class PageTableArm32(PageTable):
             self.quiet_info_add_out("PL1 range start: {:#x}".format(pl1_range_start))
             EPD1 = (TTBCR >> 23) & 1
             self.quiet_info_add_out("EPD1: {:d}".format(EPD1))
-            if not self.use_cached_mapping(
+            if EPD1:
+                self.warn_add_out("EPD1=1: TTBR1 table walk skipped; TLB state unknown")
+                self.ttbr1_mappings = []
+            elif not self.use_cached_mapping(
                 "ttbr1_mappings", TTBR1_EL1=TTBR1_EL1, TTBCR=TTBCR, suffix=self.suffix,
                 SCTLR=self.get_system_register("SCTLR"),
             ):
@@ -10651,13 +10931,71 @@ class PageTableArm32(PageTable):
                 ]
                 self.merge_mappings()
                 self.ttbr1_mappings = self.mappings.copy()
-            self.make_out(self.ttbr1_mappings, walk_disabled=bool(EPD1))
+            self.make_out(self.ttbr1_mappings)
         else:
             self.quiet_info_add_out("$TTBR1_EL1{} is unused".format(self.suffix))
         return
 
+    def pagewalk_pl2(self):
+        self.out.append(titlify("$HTTBR", color="bold", msg_color="bold"))
+
+        HTTBR = get_register("$HTTBR", full_width=True)
+        if HTTBR is None:
+            HTTBR = get_register("$TTBR0_EL2", full_width=True)
+        HTCR = get_register("$HTCR")
+        if HTCR is None:
+            HTCR = get_register("$TCR_EL2")
+        HSCTLR = get_register("$HSCTLR")
+        if HSCTLR is None:
+            HSCTLR = get_register("$SCTLR_EL2")
+        if HTTBR is None or HTCR is None or HSCTLR is None:
+            self.err_add_out("Could not find PL2 system registers (HTTBR, HTCR, HSCTLR)")
+            return
+
+        if not (HSCTLR & 1):
+            self.quiet_info_add_out("PL2 translation is unused")
+            self.httbr_mappings = []
+            return
+
+        self.N = HTCR & 0b111
+        self.HPD = bool(HTCR & (1 << 24))
+        self.WXN = bool(HSCTLR & (1 << 19))
+        if self.N > 1:
+            x = 14 - self.N
+        else:
+            x = 5 - self.N
+        base = HTTBR & 0xff_ffff_ffff & ~((1 << x) - 1)
+        self.quiet_info_add_out("$HTTBR: {:#x}".format(HTTBR))
+        self.quiet_info_add_out("$HTCR: {:#x}".format(HTCR))
+        self.quiet_info_add_out("PL2 base: {:#x}".format(base))
+        if not self.use_cached_mapping("httbr_mappings", HTTBR=HTTBR, HTCR=HTCR, HSCTLR=HSCTLR):
+            self.flags_strings_cache = {}
+            self.do_pagewalk_long(base)
+            self.flags_strings_cache = None
+            self.merge_mappings()
+            self.httbr_mappings = self.mappings.copy()
+        self.make_out(self.httbr_mappings)
+        return
+
     def pagewalk(self, args):
         self.prepare_pagewalk(args)
+        target_pl = getattr(args, "target_pl", None)
+        if target_pl is None:
+            cpsr = get_register("$cpsr")
+            # -S and -s are for PL1 (e.g., the internal walks of --optee and AddrMap.get_maps(force_secure=...))
+            if cpsr is not None and cpsr & 31 == 0x1a and self.args.force_prefix_s is None:
+                target_pl = 2
+            else:
+                target_pl = 1
+        self.PL2 = target_pl == 2
+        if self.PL2:
+            self.SECURE = False
+            self.suffix = ""
+            self.PXN = False
+            self.pagewalk_pl2()
+            self.save_mapping_cache()
+            return
+
         # check use the register with`_S` suffix or not, and Seucre mode or not
         if self.args.force_prefix_s is None:
             # auto detect
@@ -10708,12 +11046,24 @@ class PageTableArm32(PageTable):
 
         # check XP, AFE # codespell:ignore
         SCTLR = self.get_system_register("SCTLR")
-        if SCTLR is not None:
-            self.XP = ((SCTLR >> 23) & 0x1) == 1
-            self.AFE = ((SCTLR >> 29) & 0x1) == 1 # codespell:ignore
-        else:
-            self.XP = False
-            self.AFE = False # codespell:ignore
+        if SCTLR is None:
+            # guessing the format walks the long descriptors as the short ones
+            self.err_add_out("Could not find $SCTLR{}".format(self.suffix))
+            return
+        self.XP = ((SCTLR >> 23) & 0x1) == 1
+        self.AFE = ((SCTLR >> 29) & 0x1) == 1 # codespell:ignore
+        self.SCTLR_S = (SCTLR >> 8) & 0x1
+        self.SCTLR_R = (SCTLR >> 9) & 0x1
+
+        # the MMU is disabled, so the tables (e.g., the reset value 0 of TTBR0) are not used
+        HCR = get_register("$HCR")
+        if (SCTLR & 1) == 0 and self.args.user_specified_ttbr0 is None:
+            if HCR is None or (HCR & ((1 << 12) | 1)) == 0: # HCR.DC, HCR.VM
+                self.quiet_info_add_out("PL1 translation is unused")
+                self.ttbr0_mappings = []
+                self.ttbr1_mappings = []
+                self.save_mapping_cache()
+                return
 
         if not self.XP:
             self.quiet_info_add_out("VMSAv6 subpages is enabled")
@@ -10753,8 +11103,12 @@ class PageTableArm32(PageTable):
 
     def arm32_optee_exact_pagewalk(self, args):
         self.prepare_pagewalk(args)
-        entries = AddrMap.get_maps(command="pagewalk arm -S --quiet --no-pager --disable-color")
+        if not is_support_secure_world():
+            err("Could not find the secure memory (OP-TEE is not used)")
+            return
+        entries = AddrMap.get_maps(command="pagewalk arm 1 -S --quiet --no-pager --disable-color")
         if not entries:
+            err("Could not find secure memory maps ({:s})".format(SecureMemory.PRIVILEGE_HINT))
             return
 
         flags_width = max(20, *[len(e.flags) for e in entries])
@@ -10839,15 +11193,29 @@ class PageTableArm64(PageTable):
     mapping_cache_fields = (
         "ttbr0el1_mappings", "ttbr1el1_mappings",
         "ttbr0el2_mappings", "ttbr1el2_mappings",
-        "vttbrel2_mappings", "ttbr0el3_mappings",
+        "vttbrel2_mappings", "vsttbrel2_mappings", "ttbr0el3_mappings",
     )
+
+    @staticmethod
+    def is_vhe_host():
+        """Return whether EL0 is in the EL2&0 regime of a VHE host (HCR_EL2.{E2H,TGE}={1,1})."""
+        HCR_EL2 = get_register("$HCR_EL2")
+        if HCR_EL2 is None:
+            return False
+        # the secure state has EL2 only with SCR_EL3.EEL2
+        SCR_EL3 = get_register("$SCR_EL3")
+        if is_in_secure() and SCR_EL3 is not None and ((SCR_EL3 >> 18) & 1) == 0:
+            return False
+        E2H = (HCR_EL2 >> 34) & 1
+        TGE = (HCR_EL2 >> 27) & 1
+        return (E2H, TGE) == (1, 1)
 
     # If you want to dump the secure world memory map, you need to break in the secure world.
     # This is because unlike ARMv7, TTBR0_EL1_S and TTBR1_EL1_S do not exist.
     # It is difficult to know the correct value of the secure world's system registers while in the normal world,
     # as the secure monitor saves all system registers to memory when the world changes.
 
-    def read_mem_wrapper(self, addr, size=8):
+    def read_mem_wrapper(self, addr, size=8, non_secure=False):
         """
         When pagewalking EL0/EL1 of the guest OS, gdb pagewalks the physical memory according to $TTBR0_ELx.
         However, even if you try to read the physical memory, access to the address will fail
@@ -10861,10 +11229,14 @@ class PageTableArm64(PageTable):
                 return read_memory(addr, size)
 
         # translate via EL2 mappings
-        if self.EL2_VM and self.args.target_el == 1 and self.el2_mappings is not None:
+        if getattr(self, "EL2_SECURE", False) and not non_secure:
+            stage2_mappings = self.el2_secure_mappings
+        else:
+            stage2_mappings = self.el2_mappings
+        if self.EL2_VM and self.args.target_el == 1 and stage2_mappings is not None:
 
             def search_pa(addr):
-                for entry_info in self.el2_mappings:
+                for entry_info in stage2_mappings:
                     va = entry_info.vaddr
                     entry = entry_info.paddr
                     sz = entry_info.total_size
@@ -10891,12 +11263,26 @@ class PageTableArm64(PageTable):
     def translate_stage2_mappings(self, mappings):
         stage2 = sorted(self.el2_mappings or [])
         starts = [entry.vaddr for entry in stage2]
+        if getattr(self, "EL2_SECURE", False):
+            secure_stage2 = sorted(self.el2_secure_mappings or [])
+            secure_starts = [entry.vaddr for entry in secure_stage2]
         translated = []
         for entry in mappings:
+            if getattr(self, "EL2_SECURE", False) and "NS" not in entry.flags.split():
+                selected_stage2 = secure_stage2
+                selected_starts = secure_starts
+            else:
+                selected_stage2 = stage2
+                selected_starts = starts
+            if not selected_stage2 and getattr(self, "EL2_SECURE", False) and "NS" in entry.flags.split():
+                if not getattr(self, "missing_ns_stage2_warned", False):
+                    self.warn_add_out("Could not resolve the non-secure stage2 mappings; NS mappings are omitted")
+                    self.missing_ns_stage2_warned = True
+                continue
             end = entry.paddr + entry.total_size
-            index = max(0, bisect.bisect_right(starts, entry.paddr) - 1)
-            while index < len(stage2) and stage2[index].vaddr < end:
-                next_entry = stage2[index]
+            index = max(0, bisect.bisect_right(selected_starts, entry.paddr) - 1)
+            while index < len(selected_stage2) and selected_stage2[index].vaddr < end:
+                next_entry = selected_stage2[index]
                 index += 1
                 start = max(entry.paddr, next_entry.vaddr)
                 size = min(end, next_entry.vaddr + next_entry.total_size) - start
@@ -10905,10 +11291,24 @@ class PageTableArm64(PageTable):
                 flags = entry.flags.split()
                 for el in ("EL0", "EL1"):
                     prefix = el + "/"
-                    permissions = next((flag[len(prefix):] for flag in next_entry.flags.split()
-                                        if flag.startswith(prefix)), "---")
-                    flags = [prefix + "".join(a if a == b else "-" for a, b in zip(flag[len(prefix):], permissions))
-                             if flag.startswith(prefix) else flag for flag in flags]
+                    permissions = "---"
+                    for flag in next_entry.flags.split():
+                        if flag.startswith(prefix):
+                            permissions = flag[len(prefix):]
+                            break
+                    updated_flags = []
+                    for flag in flags:
+                        if flag.startswith(prefix):
+                            matched = []
+                            for current, next_perm in zip(flag[len(prefix):], permissions):
+                                if current == next_perm:
+                                    matched.append(current)
+                                else:
+                                    matched.append("-")
+                            updated_flags.append(prefix + "".join(matched))
+                        else:
+                            updated_flags.append(flag)
+                    flags = updated_flags
                 page_size = min(entry.page_size, next_entry.page_size)
                 translated.append(PageTable.Entry(
                     entry.vaddr + start - entry.paddr, next_entry.paddr + start - next_entry.vaddr,
@@ -10917,55 +11317,63 @@ class PageTableArm64(PageTable):
         return translated
 
     def format_flags_stage2(self, flag_info):
-        flag_info_key = tuple(flag_info)
+        flag_info_key = (tuple(flag_info), self.TCR_ELx_HD)
         x = self.flags_strings_cache.get(flag_info_key, None)
         if x is not None:
             return x
 
         flags = []
 
+        # DBM marks a writable entry, which is dirty once S2AP[1] (write) is set
+        dirty = "DBM" in flag_info and ("S2AP=10" in flag_info or "S2AP=11" in flag_info)
+        if "DBM" in flag_info and self.TCR_ELx_HD:
+            # VTCR_EL2.HD makes the hardware set S2AP[1] at the first write
+            flag_info = [info.replace("S2AP=0", "S2AP=1") for info in flag_info]
+
         if "S2AP=00" in flag_info:
             if "XN=00" in flag_info:
-                flags += ["EL0/---", "EL1/---"]
+                flags.extend(["EL0/---", "EL1/---"])
             elif "XN=01" in flag_info:
-                flags += ["EL0/---", "EL1/---"]
+                flags.extend(["EL0/---", "EL1/---"])
             elif "XN=10" in flag_info:
-                flags += ["EL0/---", "EL1/---"]
+                flags.extend(["EL0/---", "EL1/---"])
             elif "XN=11" in flag_info:
-                flags += ["EL0/---", "EL1/---"]
+                flags.extend(["EL0/---", "EL1/---"])
         elif "S2AP=01" in flag_info:
             if "XN=00" in flag_info:
-                flags += ["EL0/R-X", "EL1/R-X"]
+                flags.extend(["EL0/R-X", "EL1/R-X"])
             elif "XN=01" in flag_info:
-                flags += ["EL0/R-X", "EL1/R--"]
+                flags.extend(["EL0/R-X", "EL1/R--"])
             elif "XN=10" in flag_info:
-                flags += ["EL0/R--", "EL1/R--"]
+                flags.extend(["EL0/R--", "EL1/R--"])
             elif "XN=11" in flag_info:
-                flags += ["EL0/R--", "EL1/R-X"]
+                flags.extend(["EL0/R--", "EL1/R-X"])
         elif "S2AP=10" in flag_info:
             if "XN=00" in flag_info:
-                flags += ["EL0/-W-", "EL1/-W-"]
+                flags.extend(["EL0/-W-", "EL1/-W-"])
             elif "XN=01" in flag_info:
-                flags += ["EL0/-W-", "EL1/-W-"]
+                flags.extend(["EL0/-W-", "EL1/-W-"])
             elif "XN=10" in flag_info:
-                flags += ["EL0/-W-", "EL1/-W-"]
+                flags.extend(["EL0/-W-", "EL1/-W-"])
             elif "XN=11" in flag_info:
-                flags += ["EL0/-W-", "EL1/-W-"]
+                flags.extend(["EL0/-W-", "EL1/-W-"])
         elif "S2AP=11" in flag_info:
             if "XN=00" in flag_info:
-                flags += ["EL0/RWX", "EL1/RWX"]
+                flags.extend(["EL0/RWX", "EL1/RWX"])
             elif "XN=01" in flag_info:
-                flags += ["EL0/RWX", "EL1/RW-"]
+                flags.extend(["EL0/RWX", "EL1/RW-"])
             elif "XN=10" in flag_info:
-                flags += ["EL0/RW-", "EL1/RW-"]
+                flags.extend(["EL0/RW-", "EL1/RW-"])
             elif "XN=11" in flag_info:
-                flags += ["EL0/RW-", "EL1/RWX"]
+                flags.extend(["EL0/RW-", "EL1/RWX"])
 
         if not self.args.simple:
             if "AF" in flag_info:
-                flags += ["ACCESSED"]
+                flags.append("ACCESSED")
             if "DBM" in flag_info:
-                flags += ["DIRTY"]
+                flags.append("DBM")
+            if dirty:
+                flags.append("DIRTY")
             # stage2 has no `nG` bit
 
         flag_string = " ".join(flags)
@@ -10973,10 +11381,13 @@ class PageTableArm64(PageTable):
         return flag_string
 
     def format_flags(self, flag_info):
-        return self.__format_flags(flag_info, self.args.target_el, self.EL1_WXN, self.EL2_WXN, self.EL2_M20, self.EL3_WXN)
+        return self.__format_flags(
+            flag_info, self.args.target_el, self.EL1_WXN, self.EL2_WXN, self.EL2_E2H, self.EL2_M20, self.EL3_WXN,
+            self.TCR_ELx_HD,
+        )
 
-    def __format_flags(self, flag_info, TargetEL, EL1_WXN, EL2_WXN, EL2_M20, EL3_WXN):
-        flag_info_key = (tuple(flag_info), TargetEL, EL1_WXN, EL2_WXN, EL2_M20, EL3_WXN)
+    def __format_flags(self, flag_info, TargetEL, EL1_WXN, EL2_WXN, EL2_E2H, EL2_M20, EL3_WXN, HD):
+        flag_info_key = (tuple(flag_info), TargetEL, EL1_WXN, EL2_WXN, EL2_E2H, EL2_M20, EL3_WXN, HD)
         x = self.flags_strings_cache.get(flag_info_key, None)
         if x is not None:
             return x
@@ -10996,6 +11407,11 @@ class PageTableArm64(PageTable):
         elif "AP=11" in flag_info:
             disable_write_access = 1
             enable_unpriv_access = 1
+        # DBM marks a writable entry, which is dirty once AP[2] (read-only) is cleared
+        dirty = "DBM" in flag_info and disable_write_access == 0
+        if "DBM" in flag_info and HD:
+            # TCR_ELx.HD makes the hardware clear AP[2] at the first write
+            disable_write_access = 0
         if "APTable2=00" in flag_info:
             pass
         elif "APTable2=01" in flag_info:
@@ -11060,141 +11476,146 @@ class PageTableArm64(PageTable):
             if UXN is False and PXN is False:
                 if disable_write_access == 0 and enable_unpriv_access == 0:
                     if not EL1_WXN:
-                        flags += ["EL0/--X", "EL1/RWX"]
+                        flags.extend(["EL0/--X", "EL1/RWX"])
                     else:
-                        flags += ["EL0/--X", "EL1/RW-"]
+                        flags.extend(["EL0/--X", "EL1/RW-"])
                 elif disable_write_access == 0 and enable_unpriv_access == 1:
                     if not EL1_WXN:
-                        flags += ["EL0/RWX", "EL1/RW-"]
+                        flags.extend(["EL0/RWX", "EL1/RW-"])
                     else:
-                        flags += ["EL0/RW-", "EL1/RW-"]
+                        flags.extend(["EL0/RW-", "EL1/RW-"])
                 elif disable_write_access == 1 and enable_unpriv_access == 0:
-                    flags += ["EL0/--X", "EL1/R-X"]
+                    flags.extend(["EL0/--X", "EL1/R-X"])
                 elif disable_write_access == 1 and enable_unpriv_access == 1:
-                    flags += ["EL0/R-X", "EL1/R-X"]
+                    flags.extend(["EL0/R-X", "EL1/R-X"])
             elif UXN is False and PXN is True:
                 if disable_write_access == 0 and enable_unpriv_access == 0:
-                    flags += ["EL0/--X", "EL1/RW-"]
+                    flags.extend(["EL0/--X", "EL1/RW-"])
                 elif disable_write_access == 0 and enable_unpriv_access == 1:
                     if not EL1_WXN:
-                        flags += ["EL0/RWX", "EL1/RW-"]
+                        flags.extend(["EL0/RWX", "EL1/RW-"])
                     else:
-                        flags += ["EL0/RW-", "EL1/RW-"]
+                        flags.extend(["EL0/RW-", "EL1/RW-"])
                 elif disable_write_access == 1 and enable_unpriv_access == 0:
-                    flags += ["EL0/--X", "EL1/R--"]
+                    flags.extend(["EL0/--X", "EL1/R--"])
                 elif disable_write_access == 1 and enable_unpriv_access == 1:
-                    flags += ["EL0/R-X", "EL1/R--"]
+                    flags.extend(["EL0/R-X", "EL1/R--"])
             elif UXN is True and PXN is False:
                 if disable_write_access == 0 and enable_unpriv_access == 0:
                     if not EL1_WXN:
-                        flags += ["EL0/---", "EL1/RWX"]
+                        flags.extend(["EL0/---", "EL1/RWX"])
                     else:
-                        flags += ["EL0/---", "EL1/RW-"]
+                        flags.extend(["EL0/---", "EL1/RW-"])
                 elif disable_write_access == 0 and enable_unpriv_access == 1:
-                    flags += ["EL0/RW-", "EL1/RW-"]
+                    flags.extend(["EL0/RW-", "EL1/RW-"])
                 elif disable_write_access == 1 and enable_unpriv_access == 0:
-                    flags += ["EL0/---", "EL1/R-X"]
+                    flags.extend(["EL0/---", "EL1/R-X"])
                 elif disable_write_access == 1 and enable_unpriv_access == 1:
-                    flags += ["EL0/R--", "EL1/R-X"]
+                    flags.extend(["EL0/R--", "EL1/R-X"])
             elif UXN is True and PXN is True:
                 if disable_write_access == 0 and enable_unpriv_access == 0:
-                    flags += ["EL0/---", "EL1/RW-"]
+                    flags.extend(["EL0/---", "EL1/RW-"])
                 elif disable_write_access == 0 and enable_unpriv_access == 1:
-                    flags += ["EL0/RW-", "EL1/RW-"]
+                    flags.extend(["EL0/RW-", "EL1/RW-"])
                 elif disable_write_access == 1 and enable_unpriv_access == 0:
-                    flags += ["EL0/---", "EL1/R--"]
+                    flags.extend(["EL0/---", "EL1/R--"])
                 elif disable_write_access == 1 and enable_unpriv_access == 1:
-                    flags += ["EL0/R--", "EL1/R--"]
+                    flags.extend(["EL0/R--", "EL1/R--"])
         elif TargetEL == 2:
-            if EL2_M20:
-                # support 2VA ranges if HCR_EL2.{TGE,E2H} == {1,1} # codespell:ignore
+            if EL2_E2H:
+                # support 2VA ranges if HCR_EL2.E2H == 1 (EL2&0 translation regime)
                 if UXN is False and PXN is False:
                     if disable_write_access == 0 and enable_unpriv_access == 0:
                         if not EL2_WXN:
-                            flags += ["EL0/--X", "EL2/RWX"]
+                            flags.extend(["EL0/--X", "EL2/RWX"])
                         else:
-                            flags += ["EL0/--X", "EL2/RW-"]
+                            flags.extend(["EL0/--X", "EL2/RW-"])
                     elif disable_write_access == 0 and enable_unpriv_access == 1:
                         if not EL2_WXN:
-                            flags += ["EL0/RWX", "EL2/RW-"]
+                            flags.extend(["EL0/RWX", "EL2/RW-"])
                         else:
-                            flags += ["EL0/RW-", "EL2/RW-"]
+                            flags.extend(["EL0/RW-", "EL2/RW-"])
                     elif disable_write_access == 1 and enable_unpriv_access == 0:
-                        flags += ["EL0/--X", "EL2/R-X"]
+                        flags.extend(["EL0/--X", "EL2/R-X"])
                     elif disable_write_access == 1 and enable_unpriv_access == 1:
-                        flags += ["EL0/R-X", "EL2/R-X"]
+                        flags.extend(["EL0/R-X", "EL2/R-X"])
                 elif UXN is False and PXN is True:
                     if disable_write_access == 0 and enable_unpriv_access == 0:
-                        flags += ["EL0/--X", "EL2/RW-"]
+                        flags.extend(["EL0/--X", "EL2/RW-"])
                     elif disable_write_access == 0 and enable_unpriv_access == 1:
                         if not EL2_WXN:
-                            flags += ["EL0/RWX", "EL2/RW-"]
+                            flags.extend(["EL0/RWX", "EL2/RW-"])
                         else:
-                            flags += ["EL0/RW-", "EL2/RW-"]
+                            flags.extend(["EL0/RW-", "EL2/RW-"])
                     elif disable_write_access == 1 and enable_unpriv_access == 0:
-                        flags += ["EL0/--X", "EL2/R--"]
+                        flags.extend(["EL0/--X", "EL2/R--"])
                     elif disable_write_access == 1 and enable_unpriv_access == 1:
-                        flags += ["EL0/R-X", "EL2/R--"]
+                        flags.extend(["EL0/R-X", "EL2/R--"])
                 elif UXN is True and PXN is False:
                     if disable_write_access == 0 and enable_unpriv_access == 0:
                         if not EL2_WXN:
-                            flags += ["EL0/---", "EL2/RWX"]
+                            flags.extend(["EL0/---", "EL2/RWX"])
                         else:
-                            flags += ["EL0/---", "EL2/RW-"]
+                            flags.extend(["EL0/---", "EL2/RW-"])
                     elif disable_write_access == 0 and enable_unpriv_access == 1:
-                        flags += ["EL0/RW-", "EL2/RW-"]
+                        flags.extend(["EL0/RW-", "EL2/RW-"])
                     elif disable_write_access == 1 and enable_unpriv_access == 0:
-                        flags += ["EL0/---", "EL2/R-X"]
+                        flags.extend(["EL0/---", "EL2/R-X"])
                     elif disable_write_access == 1 and enable_unpriv_access == 1:
-                        flags += ["EL0/R--", "EL2/R-X"]
+                        flags.extend(["EL0/R--", "EL2/R-X"])
                 elif UXN is True and PXN is True:
                     if disable_write_access == 0 and enable_unpriv_access == 0:
-                        flags += ["EL0/---", "EL2/RW-"]
+                        flags.extend(["EL0/---", "EL2/RW-"])
                     elif disable_write_access == 0 and enable_unpriv_access == 1:
-                        flags += ["EL0/RW-", "EL2/RW-"]
+                        flags.extend(["EL0/RW-", "EL2/RW-"])
                     elif disable_write_access == 1 and enable_unpriv_access == 0:
-                        flags += ["EL0/---", "EL2/R--"]
+                        flags.extend(["EL0/---", "EL2/R--"])
                     elif disable_write_access == 1 and enable_unpriv_access == 1:
-                        flags += ["EL0/R--", "EL2/R--"]
+                        flags.extend(["EL0/R--", "EL2/R--"])
+                # EL0 uses this regime only if HCR_EL2.{TGE,E2H} == {1,1} # codespell:ignore
+                if not EL2_M20:
+                    flags = [flag for flag in flags if not flag.startswith("EL0/")]
             else:
-                # not support 2VA ranges if HCR_EL2.{TGE,E2H} != {1,1} # codespell:ignore
+                # not support 2VA ranges if HCR_EL2.E2H == 0
                 if XN is False:
                     if disable_write_access == 0:
                         if not EL2_WXN:
-                            flags += ["EL2/RWX"]
+                            flags.append("EL2/RWX")
                         else:
-                            flags += ["EL2/RW-"]
+                            flags.append("EL2/RW-")
                     elif disable_write_access == 1:
-                        flags += ["EL2/R-X"]
+                        flags.append("EL2/R-X")
                 elif XN is True:
                     if disable_write_access == 0:
-                        flags += ["EL2/RW-"]
+                        flags.append("EL2/RW-")
                     elif disable_write_access == 1:
-                        flags += ["EL2/R--"]
+                        flags.append("EL2/R--")
         elif TargetEL == 3:
             if XN is False:
                 if disable_write_access == 0:
                     if not EL3_WXN:
-                        flags += ["EL3/RWX"]
+                        flags.append("EL3/RWX")
                     else:
-                        flags += ["EL3/RW-"]
+                        flags.append("EL3/RW-")
                 elif disable_write_access == 1:
-                    flags += ["EL3/R-X"]
+                    flags.append("EL3/R-X")
             elif XN is True:
                 if disable_write_access == 0:
-                    flags += ["EL3/RW-"]
+                    flags.append("EL3/RW-")
                 elif disable_write_access == 1:
-                    flags += ["EL3/R--"]
+                    flags.append("EL3/R--")
         if NS:
-            flags += ["NS"]
+            flags.append("NS")
 
         if not self.args.simple:
             if "AF" in flag_info:
-                flags += ["ACCESSED"]
+                flags.append("ACCESSED")
             if "DBM" in flag_info:
-                flags += ["DIRTY"]
+                flags.append("DBM")
+            if dirty:
+                flags.append("DIRTY")
             if "nG" not in flag_info:
-                flags += ["GLOBAL"]
+                flags.append("GLOBAL")
 
         flag_string = " ".join(flags)
         self.flags_strings_cache[flag_info_key] = flag_string
@@ -11237,8 +11658,8 @@ class PageTableArm64(PageTable):
                               |                            |
     """
 
-    def parse_bit_range(self, granule_bits, region_bits):
-        if self.FEAT_LVA:
+    def parse_bit_range(self, granule_bits, region_bits, is_stage2=False):
+        if self.FEAT_LVA or (is_stage2 and self.FEAT_LPA2 and self.TCR_ELx_DS):
             IA_LVA_MAX = 52
         else:
             IA_LVA_MAX = 48
@@ -11328,10 +11749,10 @@ class PageTableArm64(PageTable):
             self.quiet_info_add_out("Entries per table: {:d}".format(entries_per_table))
         return entries_per_table
 
-    def do_pagewalk(self, table_base, granule_bits, region_start, region_bits, start_level, is_stage2=False, is_2VAranges=False):
+    def do_pagewalk(self, table_base, granule_bits, va_start, region_bits, start_level, is_stage2=False, is_2VAranges=False):
         # table_base: The start address of pagewalk.
         # granule_bits: One of [12, 14, 16]; It specifies how to separate the bits used for address translation.
-        # region_start: The base address of translated address.
+        # va_start: The base address of translated address.
         # start_level: The start level of the pagewalking.
         # is_stage2: Whether VTTBR0_EL2 or not. Affects entry bitfield interpretation.
         # is_2VAranges: TTBR0/TTBR1 presence at target EL. Affects entry bitfield interpretation.
@@ -11341,11 +11762,21 @@ class PageTableArm64(PageTable):
         is_16k_granule = granule_bits == 14
         is_64k_granule = granule_bits == 16
 
+        def read_table(addr, size, parent_flags):
+            if is_stage2:
+                return self.read_memory(addr, size)
+            if getattr(self, "EL2_SECURE", False) and any(flag.startswith("NSTable") for flag in parent_flags):
+                return self.read_mem_wrapper(addr, size, non_secure=True)
+            return self.read_mem_wrapper(addr, size)
+
         def has_next_level(entry): # for Level0, 1, 2 but not Level3
             return (entry & 0b11) == 0b11
 
+        def is_bit_set(entry, bit):
+            return ((entry >> bit) & 1) == 1
+
         flags = []
-        TABLE_BASE = [[region_start, table_base, flags]]
+        TABLE_BASE = [[va_start, table_base, flags]]
 
 
         # level -1 parse for 4KB granule
@@ -11357,45 +11788,61 @@ class PageTableArm64(PageTable):
             )
             LEVELM1 = []
             COUNT = 0
+            bit_shift = self.LEVELM1_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(TABLE_BASE, desc="LEVEL -1", disable=self.args.quiet):
-                entries = self.read_mem_wrapper(table_base, 8 * entries_per_table)
-                entries = slice_unpack(entries, 8)
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
-                for i, entry in enumerate(entries):
+                for i, entry in zip(indices, entries):
                     # present flag
                     if entry & 1 == 0:
                         continue
 
                     # calc virtual address
-                    new_va = va_base + (i << self.LEVELM1_BIT_RANGE[0])
-                    new_va_end = new_va + (1 << self.LEVELM1_BIT_RANGE[0])
+                    new_va = va_base + (i << bit_shift)
+                    new_va_end = new_va + (1 << bit_shift)
+
+                    if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                        continue
+
+                    is_table = has_next_level(entry)
+                    # level -1 has no block descriptors, so it is an invalid entry
+                    if not is_table:
+                        continue
 
                     # calc flags
                     flags = parent_flags.copy()
-                    if has_next_level(entry):
+                    if is_table:
                         if is_stage2:
-                            # VTTBR_EL2 does not have level -1
-                            raise ValueError("VTTBR_EL2 does not have level -1")
+                            pass
                         elif is_2VAranges:
-                            if ((entry >> 59) & 1) == 1:
+                            if is_bit_set(entry, 59):
                                 flags.append("PXNTable-1")
-                            if ((entry >> 60) & 1) == 1:
+                            if is_bit_set(entry, 60):
                                 flags.append("UXNTable-1")
                             flags.append("APTable-1={:02b}".format((entry >> 61) & 0b11))
-                            if ((entry >> 63) & 1) == 1:
+                            if is_bit_set(entry, 63):
                                 flags.append("NSTable-1")
                         else:
-                            if ((entry >> 60) & 1) == 1:
+                            if is_bit_set(entry, 60):
                                 flags.append("XNTable-1") # Use XNTable, not UXNTable # PXNTable is undefined
                             flags.append("APTable-1={:02b}".format((entry >> 61) & 0b11 & 0b10)) # APTable[0] must be 0
-                            if ((entry >> 63) & 1) == 1:
+                            if is_bit_set(entry, 63):
                                 flags.append("NSTable-1")
                     else:
                         # In ARMv8.7, level -1 has no block descriptors
                         raise ValueError("level -1 has no block descriptors")
 
                     # calc next table / output phys addr (drop the flag bits)
-                    if has_next_level(entry):
+                    if is_table:
                         # In aRMv8.7, level -1 must be 4k_granule
                         if self.TCR_ELx_DS:
                             next_level_table = (entry & 0x0003_ffff_ffff_f000) | (((entry >> 8) & 0b11) << 50)
@@ -11406,7 +11853,7 @@ class PageTableArm64(PageTable):
                         raise ValueError("level -1 has no block descriptors")
 
                     # make entry
-                    if has_next_level(entry):
+                    if is_table:
                         LEVELM1.append([new_va, next_level_table, flags])
                         entry_type = "TABLE"
                     else:
@@ -11447,99 +11894,119 @@ class PageTableArm64(PageTable):
             LEVEL0 = []
             GB512 = []
             COUNT = 0
+            bit_shift = self.LEVEL0_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(LEVELM1, desc="LEVEL 0", disable=self.args.quiet):
-                entries = self.read_mem_wrapper(table_base, 8 * entries_per_table)
-                entries = slice_unpack(entries, 8)
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
-                for i, entry in enumerate(entries):
+                for i, entry in zip(indices, entries):
                     # present flag
                     if entry & 1 == 0:
                         continue
 
                     # calc virtual address
-                    new_va = va_base + (i << self.LEVEL0_BIT_RANGE[0])
-                    new_va_end = new_va + (1 << self.LEVEL0_BIT_RANGE[0])
+                    new_va = va_base + (i << bit_shift)
+                    new_va_end = new_va + (1 << bit_shift)
+
+                    if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                        continue
+
+                    is_table = has_next_level(entry)
+                    # level 0 has a block descriptor only with the 4KB granule and FEAT_LPA, otherwise it is an invalid entry
+                    if not is_table and not (is_4k_granule and self.FEAT_LPA):
+                        continue
 
                     # calc flags
                     flags = parent_flags.copy()
-                    if has_next_level(entry):
+                    if is_table:
                         if is_stage2:
                             # There are no flags in the table for VTTBR0_EL2.
                             pass
                         elif is_2VAranges:
-                            if ((entry >> 59) & 1) == 1:
+                            if is_bit_set(entry, 59):
                                 flags.append("PXNTable0")
-                            if ((entry >> 60) & 1) == 1:
+                            if is_bit_set(entry, 60):
                                 flags.append("UXNTable0")
                             flags.append("APTable0={:02b}".format((entry >> 61) & 0b11))
-                            if ((entry >> 63) & 1) == 1:
+                            if is_bit_set(entry, 63):
                                 flags.append("NSTable0")
                         else:
-                            if ((entry >> 60) & 1) == 1:
+                            if is_bit_set(entry, 60):
                                 flags.append("XNTable0") # Use XNTable, not UXNTable # PXNTable is undefined
                             flags.append("APTable0={:02b}".format((entry >> 61) & 0b11 & 0b10)) # APTable[0] must be 0
-                            if ((entry >> 63) & 1) == 1:
+                            if is_bit_set(entry, 63):
                                 flags.append("NSTable0")
                     else:
                         if is_stage2:
                             flags.append("MemAttr={:#x}".format((entry >> 2) & 0b1111))
                             flags.append("S2AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
                             flags.append("XN={:02b}".format((entry >> 53) & 0b11)) # Use XN, not UXN
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                         elif is_2VAranges:
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
-                            if ((entry >> 5) & 1) == 1:
+                            if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 11) & 1) == 1:
+                            if is_bit_set(entry, 11):
                                 flags.append("nG")
-                            if ((entry >> 16) & 1) == 1:
+                            if is_bit_set(entry, 16):
                                 flags.append("nT")
-                            if ((entry >> 50) & 1) == 1:
+                            if is_bit_set(entry, 50):
                                 flags.append("GP")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
-                            if ((entry >> 53) & 1) == 1:
+                            if is_bit_set(entry, 53):
                                 flags.append("PXN")
-                            if ((entry >> 54) & 1) == 1:
+                            if is_bit_set(entry, 54):
                                 flags.append("UXN")
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                         else:
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
-                            if ((entry >> 5) & 1) == 1:
+                            if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 11) & 1) == 1:
+                            if is_bit_set(entry, 11):
                                 flags.append("nG")
-                            if ((entry >> 16) & 1) == 1:
+                            if is_bit_set(entry, 16):
                                 flags.append("nT")
-                            if ((entry >> 50) & 1) == 1:
+                            if is_bit_set(entry, 50):
                                 flags.append("GP")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
-                            if ((entry >> 54) & 1) == 1:
+                            if is_bit_set(entry, 54):
                                 flags.append("XN") # Use XN, not UXN # PXN is undefined
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
 
                     # calc next table / output phys addr (drop the flag bits)
-                    if has_next_level(entry):
+                    if is_table:
                         if self.FEAT_LPA:
                             # In aRMv8.7, level 0 must be 4k_granule or 16k_granule
                             if self.TCR_ELx_DS:
@@ -11560,7 +12027,7 @@ class PageTableArm64(PageTable):
                             raise ValueError("level 0 has no block descriptors without FEAT_LPA")
 
                     # make entry
-                    if has_next_level(entry):
+                    if is_table:
                         LEVEL0.append([new_va, next_level_table, flags])
                         entry_type = "TABLE"
                     else:
@@ -11614,99 +12081,116 @@ class PageTableArm64(PageTable):
             TB4 = []
             GB64 = []
             COUNT = 0
+            bit_shift = self.LEVEL1_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(LEVEL0, desc="LEVEL 1", disable=self.args.quiet):
-                entries = self.read_mem_wrapper(table_base, 8 * entries_per_table)
-                entries = slice_unpack(entries, 8)
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
-                for i, entry in enumerate(entries):
+                for i, entry in zip(indices, entries):
                     # present flag
                     if entry & 1 == 0:
                         continue
 
                     # calc virtual address
-                    new_va = va_base + (i << self.LEVEL1_BIT_RANGE[0])
-                    new_va_end = new_va + (1 << self.LEVEL1_BIT_RANGE[0])
+                    new_va = va_base + (i << bit_shift)
+                    new_va_end = new_va + (1 << bit_shift)
+
+                    if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                        continue
+
+                    is_table = has_next_level(entry)
 
                     # calc flags
                     flags = parent_flags.copy()
-                    if has_next_level(entry):
+                    if is_table:
                         if is_stage2:
                             # There are no flags in the table for VTTBR0_EL2.
                             pass
                         elif is_2VAranges:
-                            if ((entry >> 59) & 1) == 1:
+                            if is_bit_set(entry, 59):
                                 flags.append("PXNTable1")
-                            if ((entry >> 60) & 1) == 1:
+                            if is_bit_set(entry, 60):
                                 flags.append("UXNTable1")
                             flags.append("APTable1={:02b}".format((entry >> 61) & 0b11))
-                            if ((entry >> 63) & 1) == 1:
+                            if is_bit_set(entry, 63):
                                 flags.append("NSTable1")
                         else:
-                            if ((entry >> 60) & 1) == 1:
+                            if is_bit_set(entry, 60):
                                 flags.append("XNTable1") # Use XNTable, not UXNTable # PXNTable is undefined
                             flags.append("APTable1={:02b}".format((entry >> 61) & 0b11 & 0b10)) # APTable[0] must be 0
-                            if ((entry >> 63) & 1) == 1:
+                            if is_bit_set(entry, 63):
                                 flags.append("NSTable1")
                     else:
                         if is_stage2:
                             flags.append("MemAttr={:#x}".format((entry >> 2) & 0b1111))
                             flags.append("S2AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
                             flags.append("XN={:02b}".format((entry >> 53) & 0b11)) # Use XN, not UXN
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                         elif is_2VAranges:
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
-                            if ((entry >> 5) & 1) == 1:
+                            if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 11) & 1) == 1:
+                            if is_bit_set(entry, 11):
                                 flags.append("nG")
-                            if ((entry >> 16) & 1) == 1:
+                            if is_bit_set(entry, 16):
                                 flags.append("nT")
-                            if ((entry >> 50) & 1) == 1:
+                            if is_bit_set(entry, 50):
                                 flags.append("GP")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
-                            if ((entry >> 53) & 1) == 1:
+                            if is_bit_set(entry, 53):
                                 flags.append("PXN")
-                            if ((entry >> 54) & 1) == 1:
+                            if is_bit_set(entry, 54):
                                 flags.append("UXN")
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                         else:
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
-                            if ((entry >> 5) & 1) == 1:
+                            if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 11) & 1) == 1:
+                            if is_bit_set(entry, 11):
                                 flags.append("nG")
-                            if ((entry >> 16) & 1) == 1:
+                            if is_bit_set(entry, 16):
                                 flags.append("nT")
-                            if ((entry >> 50) & 1) == 1:
+                            if is_bit_set(entry, 50):
                                 flags.append("GP")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
-                            if ((entry >> 54) & 1) == 1:
+                            if is_bit_set(entry, 54):
                                 flags.append("XN") # Use XN, not UXN # PXN is undefined
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
 
                     # calc next table / output phys addr (drop the flag bits)
-                    if has_next_level(entry):
+                    if is_table:
                         if self.FEAT_LPA:
                             if is_64k_granule:
                                 next_level_table = (entry & 0x0000_ffff_ffff_0000) | (((entry >> 12) & 0b1111) << 48)
@@ -11730,7 +12214,7 @@ class PageTableArm64(PageTable):
                             phys_addr = entry & 0x0000_ffff_fffe_0000
 
                     # make entry
-                    if has_next_level(entry):
+                    if is_table:
                         LEVEL1.append([new_va, next_level_table, flags])
                         entry_type = "TABLE"
                     else:
@@ -11792,99 +12276,116 @@ class PageTableArm64(PageTable):
             MB32 = []
             MB512 = []
             COUNT = 0
+            bit_shift = self.LEVEL2_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(LEVEL1, desc="LEVEL 2", disable=self.args.quiet):
-                entries = self.read_mem_wrapper(table_base, 8 * entries_per_table)
-                entries = slice_unpack(entries, 8)
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
-                for i, entry in enumerate(entries):
+                for i, entry in zip(indices, entries):
                     # present flag
                     if entry & 1 == 0:
                         continue
 
                     # calc virtual address
-                    new_va = va_base + (i << self.LEVEL2_BIT_RANGE[0])
-                    new_va_end = new_va + (1 << self.LEVEL2_BIT_RANGE[0])
+                    new_va = va_base + (i << bit_shift)
+                    new_va_end = new_va + (1 << bit_shift)
+
+                    if self.trace_only and self.is_not_trace_target(new_va, new_va_end):
+                        continue
+
+                    is_table = has_next_level(entry)
 
                     # calc flags
                     flags = parent_flags.copy()
-                    if has_next_level(entry):
+                    if is_table:
                         if is_stage2:
                             # There are no flags in the table for VTTBR0_EL2.
                             pass
                         elif is_2VAranges:
-                            if ((entry >> 59) & 1) == 1:
+                            if is_bit_set(entry, 59):
                                 flags.append("PXNTable2")
-                            if ((entry >> 60) & 1) == 1:
+                            if is_bit_set(entry, 60):
                                 flags.append("UXNTable2")
                             flags.append("APTable2={:02b}".format((entry >> 61) & 0b11))
-                            if ((entry >> 63) & 1) == 1:
+                            if is_bit_set(entry, 63):
                                 flags.append("NSTable2")
                         else:
-                            if ((entry >> 60) & 1) == 1:
+                            if is_bit_set(entry, 60):
                                 flags.append("XNTable2") # Use XNTable, not UXNTable # PXNTable is undefined
                             flags.append("APTable2={:02b}".format((entry >> 61) & 0b11 & 0b10)) # APTable[0] must be 0
-                            if ((entry >> 63) & 1) == 1:
+                            if is_bit_set(entry, 63):
                                 flags.append("NSTable2")
                     else:
                         if is_stage2:
                             flags.append("MemAttr={:#x}".format((entry >> 2) & 0b1111))
                             flags.append("S2AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
                             flags.append("XN={:02b}".format((entry >> 53) & 0b11)) # Use XN, not UXN
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                         elif is_2VAranges:
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
-                            if ((entry >> 5) & 1) == 1:
+                            if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 11) & 1) == 1:
+                            if is_bit_set(entry, 11):
                                 flags.append("nG")
-                            if ((entry >> 16) & 1) == 1:
+                            if is_bit_set(entry, 16):
                                 flags.append("nT")
-                            if ((entry >> 50) & 1) == 1:
+                            if is_bit_set(entry, 50):
                                 flags.append("GP")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
-                            if ((entry >> 53) & 1) == 1:
+                            if is_bit_set(entry, 53):
                                 flags.append("PXN")
-                            if ((entry >> 54) & 1) == 1:
+                            if is_bit_set(entry, 54):
                                 flags.append("UXN")
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                         else:
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
-                            if ((entry >> 5) & 1) == 1:
+                            if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 11) & 1) == 1:
+                            if is_bit_set(entry, 11):
                                 flags.append("nG")
-                            if ((entry >> 16) & 1) == 1:
+                            if is_bit_set(entry, 16):
                                 flags.append("nT")
-                            if ((entry >> 50) & 1) == 1:
+                            if is_bit_set(entry, 50):
                                 flags.append("GP")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
-                            if ((entry >> 54) & 1) == 1:
+                            if is_bit_set(entry, 54):
                                 flags.append("XN") # Use XN, not UXN # PXN is undefined
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
 
                     # calc next table / output phys addr (drop the flag bits)
-                    if has_next_level(entry):
+                    if is_table:
                         if self.FEAT_LPA:
                             if is_64k_granule:
                                 next_level_table = (entry & 0x0000_ffff_ffff_0000) | (((entry >> 12) & 0b1111) << 48)
@@ -11908,7 +12409,7 @@ class PageTableArm64(PageTable):
                             phys_addr = entry & 0x0000_ffff_fffe_0000
 
                     # make entry
-                    if has_next_level(entry):
+                    if is_table:
                         LEVEL2.append([new_va, next_level_table, flags])
                         entry_type = "TABLE"
                     else:
@@ -11971,18 +12472,34 @@ class PageTableArm64(PageTable):
             COUNT = 0
             flag_cache = {}
 
+            bit_shift = self.LEVEL3_BIT_RANGE[0]
             for va_base, table_base, parent_flags in ProgressBar(LEVEL2, desc="LEVEL 3", disable=self.args.quiet):
-                entries = self.read_mem_wrapper(table_base, 8 * entries_per_table)
-                entries = slice_unpack(entries, 8)
+                try:
+                    indices, entries = self.read_table_entries(
+                        table_base, entries_per_table, 8, va_base, bit_shift,
+                        functools.partial(read_table, parent_flags=parent_flags),
+                    )
+                except gdb.MemoryError:
+                    # e.g., an IPA out of the stage2, or a virtual address given to --ttbr0
+                    if not self.silent:
+                        self.warn_add_out("Could not read the table at {:#x}; skipped".format(table_base))
+                    continue
                 COUNT += len(entries)
-                for i, entry in enumerate(entries):
+                for i, entry in zip(indices, entries):
                     # present flag
                     if entry & 1 == 0:
                         continue
 
                     # calc virtual address
-                    virt_addr = va_base + (i << self.LEVEL3_BIT_RANGE[0])
-                    virt_addr_end = virt_addr + (1 << self.LEVEL3_BIT_RANGE[0])
+                    virt_addr = va_base + (i << bit_shift)
+                    virt_addr_end = virt_addr + (1 << bit_shift)
+
+                    if self.trace_only and self.is_not_trace_target(virt_addr, virt_addr_end):
+                        continue
+
+                    # level 3 has no table descriptors, and 0b01 is reserved, so it is an invalid entry
+                    if (entry & 0b11) != 0b11:
+                        continue
 
                     # calc flags
                     flags = parent_flags.copy()
@@ -11990,66 +12507,67 @@ class PageTableArm64(PageTable):
                         if is_stage2:
                             flags.append("MemAttr={:#x}".format((entry >> 2) & 0b1111))
                             flags.append("S2AP={:02b}".format((entry >> 6) & 0b11))
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
                             flags.append("XN={:02b}".format((entry >> 53) & 0b11)) # Use XN, not UXN
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                         elif is_2VAranges:
                             # This route passes many times, so make a memo
-                            entry_flags_key = entry & 0x787c_0000_0001_0ffc
+                            entry_flags_key = entry & 0x787c_0000_0000_0ffc
                             x = flag_cache.get(entry_flags_key, None)
                             if x is not None:
                                 flags.extend(x)
                             else:
                                 flags_tmp = []
                                 flags_tmp.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
-                                if ((entry >> 5) & 1) == 1:
+                                if is_bit_set(entry, 5):
                                     flags_tmp.append("NS")
                                 flags_tmp.append("AP={:02b}".format((entry >> 6) & 0b11))
-                                flags_tmp.append("SH={:02b}".format((entry >> 8) & 0b11))
-                                if ((entry >> 10) & 1) == 1:
+                                if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                    flags_tmp.append("SH={:02b}".format((entry >> 8) & 0b11))
+                                if is_bit_set(entry, 10):
                                     flags_tmp.append("AF")
-                                if ((entry >> 11) & 1) == 1:
+                                if is_bit_set(entry, 11):
                                     flags_tmp.append("nG")
-                                if ((entry >> 16) & 1) == 1:
-                                    flags_tmp.append("nT")
-                                if ((entry >> 50) & 1) == 1:
+                                # nT (bit 16) is only for a block, and a part of OA in a page
+                                if is_bit_set(entry, 50):
                                     flags_tmp.append("GP")
-                                if ((entry >> 51) & 1) == 1:
+                                if is_bit_set(entry, 51):
                                     flags_tmp.append("DBM")
-                                if ((entry >> 52) & 1) == 1:
+                                if is_bit_set(entry, 52):
                                     flags_tmp.append("Contiguous")
-                                if ((entry >> 53) & 1) == 1:
+                                if is_bit_set(entry, 53):
                                     flags_tmp.append("PXN")
-                                if ((entry >> 54) & 1) == 1:
+                                if is_bit_set(entry, 54):
                                     flags_tmp.append("UXN")
                                 flags_tmp.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                                 flag_cache[entry_flags_key] = flags_tmp
                                 flags.extend(flags_tmp)
                         else:
                             flags.append("AttrIndx={:03b}".format((entry >> 2) & 0b111))
-                            if ((entry >> 5) & 1) == 1:
+                            if is_bit_set(entry, 5):
                                 flags.append("NS")
                             flags.append("AP={:02b}".format((entry >> 6) & 0b11 & 0b10)) # AP[0] must be 0
-                            flags.append("SH={:02b}".format((entry >> 8) & 0b11))
-                            if ((entry >> 10) & 1) == 1:
+                            if not self.TCR_ELx_DS: # bits[9:8] are OA[51:50] with DS=1
+                                flags.append("SH={:02b}".format((entry >> 8) & 0b11))
+                            if is_bit_set(entry, 10):
                                 flags.append("AF")
-                            if ((entry >> 11) & 1) == 1:
+                            if is_bit_set(entry, 11):
                                 flags.append("nG")
-                            if ((entry >> 16) & 1) == 1:
-                                flags.append("nT")
-                            if ((entry >> 50) & 1) == 1:
+                            # nT (bit 16) is only for a block, and a part of OA in a page
+                            if is_bit_set(entry, 50):
                                 flags.append("GP")
-                            if ((entry >> 51) & 1) == 1:
+                            if is_bit_set(entry, 51):
                                 flags.append("DBM")
-                            if ((entry >> 52) & 1) == 1:
+                            if is_bit_set(entry, 52):
                                 flags.append("Contiguous")
-                            if ((entry >> 54) & 1) == 1:
+                            if is_bit_set(entry, 54):
                                 flags.append("XN") # Use XN, not UXN # PXN is undefined
                             flags.append("PBHA={:#x}".format((entry >> 59) & 0b1111))
                     else:
@@ -12192,13 +12710,17 @@ class PageTableArm64(PageTable):
     def pagewalk_TTBR0_EL1(self):
         self.out.append(titlify("$TTBR0_EL1", color="bold", msg_color="bold"))
 
-        TTBR0_EL1 = get_register("$TTBR0_EL1", use_mbed_exec=True)
+        if self.args.user_specified_ttbr0 is not None:
+            TTBR0_EL1 = self.args.user_specified_ttbr0
+        else:
+            TTBR0_EL1 = get_register("$TTBR0_EL1", use_mbed_exec=True)
         TCR_EL1 = get_register("$TCR_EL1", use_mbed_exec=True)
         if TTBR0_EL1 == 0:
             self.warn_add_out("Maybe unused TTBR0_EL1")
             return
 
         self.TCR_ELx_DS = ((TCR_EL1 >> 59) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL1 >> 40) & 1) == 1
         IPS = (TCR_EL1 >> 32) & 0b111
         TG0 = (TCR_EL1 >> 14) & 0b11
         T0SZ = TCR_EL1 & 0b111111
@@ -12207,9 +12729,9 @@ class PageTableArm64(PageTable):
         if granule_bits is None:
             return
 
-        region_start = 0
-        region_end = region_start + (2 ** (64 - T0SZ))
-        region_bits = int(math.log2(region_end - region_start))
+        va_start = 0
+        va_end = va_start + (2 ** (64 - T0SZ))
+        va_bits = int(math.log2(va_end - va_start))
         page_size = 2 ** (granule_bits - 10)
         intermediate_pa_size = self.get_pa_size_for_ps(IPS, granule_bits)
         start_level = self.get_start_level(T0SZ, granule_bits)
@@ -12221,19 +12743,21 @@ class PageTableArm64(PageTable):
         self.quiet_info_add_out("$TTBR0_EL1: {:#x}".format(TTBR0_EL1))
         self.quiet_info_add_out("$TCR_EL1: {:#x}".format(TCR_EL1))
         self.quiet_info_add_out("Intermediate Physical Address Size: {:d} bits".format(intermediate_pa_size))
-        self.quiet_info_add_out("EL1 User Region: {:#018x} - {:#018x} ({:d} bits)".format(region_start, region_end - 1, region_bits))
+        self.quiet_info_add_out("EL1 User Region: {:#018x} - {:#018x} ({:d} bits)".format(va_start, va_end - 1, va_bits))
         self.quiet_info_add_out("EL1 User Page Size: {:d}KB (per page)".format(page_size))
         EPD0 = (TCR_EL1 >> 7) & 1
         self.quiet_info_add_out("EPD0: {:d}".format(EPD0))
 
-        self.parse_bit_range(granule_bits, region_bits)
+        self.parse_bit_range(granule_bits, va_bits)
         if not self.use_cached_mapping(
             "ttbr0el1_mappings", TTBR0_EL1=TTBR0_EL1, TCR_EL1=TCR_EL1,
             SCTLR=get_register("$SCTLR_EL1"), HCR_EL2=get_register("$HCR_EL2"),
             VTTBR_EL2=get_register("$VTTBR_EL2"), VTCR_EL2=get_register("$VTCR_EL2"),
+            VSTTBR_EL2=get_register("$VSTTBR_EL2"), VSTCR_EL2=get_register("$VSTCR_EL2"),
+            SECURE=getattr(self, "EL2_SECURE", False),
         ):
             self.flags_strings_cache = {}
-            self.do_pagewalk(translation_base_addr, granule_bits, region_start, region_bits, start_level, is_2VAranges=True)
+            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, start_level, is_2VAranges=True)
             self.flags_strings_cache = None
             self.merge_mappings()
             self.ttbr0el1_mappings = self.mappings.copy()
@@ -12250,6 +12774,7 @@ class PageTableArm64(PageTable):
             return
 
         self.TCR_ELx_DS = ((TCR_EL1 >> 59) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL1 >> 40) & 1) == 1
         IPS = (TCR_EL1 >> 32) & 0b111
         TG1 = (TCR_EL1 >> 30) & 0b11
         T1SZ = (TCR_EL1 >> 16) & 0b111111
@@ -12258,9 +12783,9 @@ class PageTableArm64(PageTable):
         if granule_bits is None:
             return
 
-        region_end = 2 ** 64
-        region_start = region_end - (2 ** (64 - T1SZ))
-        region_bits = int(math.log2(region_end - region_start))
+        va_end = 2 ** 64
+        va_start = va_end - (2 ** (64 - T1SZ))
+        va_bits = int(math.log2(va_end - va_start))
         page_size = 2 ** (granule_bits - 10)
         intermediate_pa_size = self.get_pa_size_for_ps(IPS, granule_bits)
         start_level = self.get_start_level(T1SZ, granule_bits)
@@ -12272,50 +12797,62 @@ class PageTableArm64(PageTable):
         self.quiet_info_add_out("$TTBR1_EL1: {:#x}".format(TTBR1_EL1))
         self.quiet_info_add_out("$TCR_EL1: {:#x}".format(TCR_EL1))
         self.quiet_info_add_out("Intermediate Physical Address Size: {:d} bits".format(intermediate_pa_size))
-        self.quiet_info_add_out("EL1 Kernel Region: {:#018x} - {:#018x} ({:d} bits)".format(region_start, region_end - 1, region_bits))
+        self.quiet_info_add_out("EL1 Kernel Region: {:#018x} - {:#018x} ({:d} bits)".format(va_start, va_end - 1, va_bits))
         self.quiet_info_add_out("EL1 Kernel Page Size: {:d}KB (per page)".format(page_size))
         EPD1 = (TCR_EL1 >> 23) & 1
         self.quiet_info_add_out("EPD1: {:d}".format(EPD1))
 
-        self.parse_bit_range(granule_bits, region_bits)
+        self.parse_bit_range(granule_bits, va_bits)
         if not self.use_cached_mapping(
             "ttbr1el1_mappings", TTBR1_EL1=TTBR1_EL1, TCR_EL1=TCR_EL1,
             SCTLR=get_register("$SCTLR_EL1"), HCR_EL2=get_register("$HCR_EL2"),
             VTTBR_EL2=get_register("$VTTBR_EL2"), VTCR_EL2=get_register("$VTCR_EL2"),
+            VSTTBR_EL2=get_register("$VSTTBR_EL2"), VSTCR_EL2=get_register("$VSTCR_EL2"),
+            SECURE=getattr(self, "EL2_SECURE", False),
         ):
             self.flags_strings_cache = {}
-            self.do_pagewalk(translation_base_addr, granule_bits, region_start, region_bits, start_level, is_2VAranges=True)
+            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, start_level, is_2VAranges=True)
             self.flags_strings_cache = None
             self.merge_mappings()
             self.ttbr1el1_mappings = self.mappings.copy()
         self.make_out(self.ttbr1el1_mappings, walk_disabled=bool(EPD1))
         return
 
-    def pagewalk_VTTBR_EL2(self):
+    def pagewalk_VTTBR_EL2(self, secure=False):
+        if secure:
+            base_name = "VSTTBR_EL2"
+            control_name = "VSTCR_EL2"
+            cache_field = "vsttbrel2_mappings"
+        else:
+            base_name = "VTTBR_EL2"
+            control_name = "VTCR_EL2"
+            cache_field = "vttbrel2_mappings"
         if not self.silent:
-            self.out.append(titlify("$VTTBR_EL2", color="bold", msg_color="bold"))
+            self.out.append(titlify("${:s}".format(base_name), color="bold", msg_color="bold"))
 
-        VTTBR_EL2 = get_register("$VTTBR_EL2")
+        table_base = get_register("${:s}".format(base_name))
+        control = get_register("${:s}".format(control_name))
         VTCR_EL2 = get_register("$VTCR_EL2")
-        if VTTBR_EL2 == 0:
+        if not table_base or control is None or VTCR_EL2 is None:
             if not self.silent:
-                self.warn_add_out("Maybe unused VTTBR_EL2")
+                self.warn_add_out("Maybe unused {:s}".format(base_name))
             return
 
         self.TCR_ELx_DS = ((VTCR_EL2 >> 32) & 1) == 1
-        SL2 = (VTCR_EL2 >> 33) & 0b1
+        self.TCR_ELx_HD = ((VTCR_EL2 >> 22) & 1) == 1
+        SL2 = (control >> 33) & 0b1
         PS = (VTCR_EL2 >> 16) & 0b111
-        TG0 = (VTCR_EL2 >> 14) & 0b11
-        SL0 = (VTCR_EL2 >> 6) & 0b11
-        T0SZ = VTCR_EL2 & 0b111111
+        TG0 = (control >> 14) & 0b11
+        SL0 = (control >> 6) & 0b11
+        T0SZ = control & 0b111111
 
         granule_bits = self.get_granule_bits(TG0, "TG0")
         if granule_bits is None:
             return
 
-        region_start = 0
-        region_end = region_start + (2 ** (64 - T0SZ))
-        region_bits = int(math.log2(region_end - region_start))
+        va_start = 0
+        va_end = va_start + (2 ** (64 - T0SZ))
+        va_bits = int(math.log2(va_end - va_start))
         page_size = 2 ** (granule_bits - 10)
         pa_size = self.get_pa_size_for_ps(PS, granule_bits)
 
@@ -12379,35 +12916,39 @@ class PageTableArm64(PageTable):
                     self.err_add_out("Unsupported stage2 start level")
                 return
 
-        translation_base_addr = self.get_translation_base_addr(PS, VTTBR_EL2, granule_bits)
+        translation_base_addr = self.get_translation_base_addr(PS, table_base, granule_bits)
         if translation_base_addr is None:
             return
 
         if not self.silent:
-            self.quiet_info_add_out("$VTTBR_EL2: {:#x}".format(VTTBR_EL2))
-            self.quiet_info_add_out("$VTCR_EL2: {:#x}".format(VTCR_EL2))
+            self.quiet_info_add_out("${:s}: {:#x}".format(base_name, table_base))
+            self.quiet_info_add_out("${:s}: {:#x}".format(control_name, control))
+            if secure:
+                self.quiet_info_add_out("$VTCR_EL2: {:#x}".format(VTCR_EL2))
             self.quiet_info_add_out("Physical Address Size: {:d} bits".format(pa_size))
-            self.quiet_info_add_out("EL2 Starting Level: {:d}".format(SL0))
-            self.quiet_info_add_out("EL2 Region: {:#018x} - {:#018x} ({:d} bits)".format(region_start, region_end - 1, region_bits))
+            self.quiet_info_add_out("EL2 Starting Level: {:d}".format(stage2_start_level))
+            self.quiet_info_add_out("EL2 Region: {:#018x} - {:#018x} ({:d} bits)".format(va_start, va_end - 1, va_bits))
             self.quiet_info_add_out("EL2 Page Size: {:d}KB (per page)".format(page_size))
 
-        self.parse_bit_range(granule_bits, region_bits)
-        if self.silent or not self.use_cached_mapping(
-            "vttbrel2_mappings", VTTBR_EL2=VTTBR_EL2, VTCR_EL2=VTCR_EL2,
-            SCTLR=get_register("$SCTLR_EL2"), HCR_EL2=get_register("$HCR_EL2"),
-        ):
+        self.parse_bit_range(granule_bits, va_bits, is_stage2=True)
+        cache_registers = {
+            base_name: table_base, control_name: control, "VTCR_EL2": VTCR_EL2,
+            "SCTLR": get_register("$SCTLR_EL2"), "HCR_EL2": get_register("$HCR_EL2"),
+            "SECURE": getattr(self, "EL2_SECURE", False),
+        }
+        if self.silent or not self.use_cached_mapping(cache_field, **cache_registers):
             self.flags_strings_cache = {}
-            self.do_pagewalk(translation_base_addr, granule_bits, region_start, region_bits, stage2_start_level, is_stage2=True)
+            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, stage2_start_level, is_stage2=True)
             self.flags_strings_cache = None
             if not self.silent:
                 self.merge_mappings()
-                self.vttbrel2_mappings = self.mappings.copy()
+                setattr(self, cache_field, self.mappings.copy())
         else:
             # the caller reads self.mappings to build el2_mappings, so restore it from the cache
-            self.mappings = self.vttbrel2_mappings.copy()
+            self.mappings = getattr(self, cache_field).copy()
 
         if not self.silent:
-            self.make_out(self.vttbrel2_mappings)
+            self.make_out(getattr(self, cache_field))
         return
 
     def pagewalk_TTBR0_EL2(self):
@@ -12419,8 +12960,18 @@ class PageTableArm64(PageTable):
             self.warn_add_out("Maybe unused TTBR0_EL2")
             return
 
-        self.TCR_ELx_DS = ((TCR_EL2 >> (59 if self.EL2_E2H else 32)) & 1) == 1
-        PS = (TCR_EL2 >> (32 if self.EL2_E2H else 16)) & 0b111
+        if self.EL2_E2H:
+            ds_shift = 59
+            hd_shift = 40
+        else:
+            ds_shift = 32
+            hd_shift = 24
+        self.TCR_ELx_DS = ((TCR_EL2 >> ds_shift) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL2 >> hd_shift) & 1) == 1
+        if self.EL2_E2H:
+            PS = (TCR_EL2 >> 32) & 0b111
+        else:
+            PS = (TCR_EL2 >> 16) & 0b111
         TG0 = (TCR_EL2 >> 14) & 0b11
         T0SZ = TCR_EL2 & 0b111111
 
@@ -12428,9 +12979,9 @@ class PageTableArm64(PageTable):
         if granule_bits is None:
             return
 
-        region_start = 0
-        region_end = region_start + (2 ** (64 - T0SZ))
-        region_bits = int(math.log2(region_end - region_start))
+        va_start = 0
+        va_end = va_start + (2 ** (64 - T0SZ))
+        va_bits = int(math.log2(va_end - va_start))
         page_size = 2 ** (granule_bits - 10)
         pa_size = self.get_pa_size_for_ps(PS, granule_bits)
         start_level = self.get_start_level(T0SZ, granule_bits)
@@ -12445,21 +12996,25 @@ class PageTableArm64(PageTable):
             self.quiet_info_add_out("Intermediate Physical Address Size: {:d} bits".format(pa_size))
         else:
             self.quiet_info_add_out("Physical Address Size: {:d} bits".format(pa_size))
-        if self.EL2_M20:
-            self.quiet_info_add_out("EL2 User Region: {:#018x} - {:#018x} ({:d} bits)".format(region_start, region_end - 1, region_bits))
+        if self.EL2_E2H:
+            self.quiet_info_add_out("EL2 User Region: {:#018x} - {:#018x} ({:d} bits)".format(va_start, va_end - 1, va_bits))
             self.quiet_info_add_out("EL2 USer Page Size: {:d}KB (per page)".format(page_size))
         else:
-            self.quiet_info_add_out("EL2 Region: {:#018x} - {:#018x} ({:d} bits)".format(region_start, region_end - 1, region_bits))
+            self.quiet_info_add_out("EL2 Region: {:#018x} - {:#018x} ({:d} bits)".format(va_start, va_end - 1, va_bits))
             self.quiet_info_add_out("EL2 Page Size: {:d}KB (per page)".format(page_size))
 
-        self.parse_bit_range(granule_bits, region_bits)
+        self.parse_bit_range(granule_bits, va_bits)
         if not self.use_cached_mapping(
-            "ttbr0el2_mappings", TTBR0_EL2=TTBR0_EL2, TCR_EL2=TCR_EL2,
-            SCTLR=get_register("$SCTLR_EL2"), HCR_EL2=get_register("$HCR_EL2"),
-            VTTBR_EL2=get_register("$VTTBR_EL2"), VTCR_EL2=get_register("$VTCR_EL2"),
+            "ttbr0el2_mappings",
+            TTBR0_EL2=TTBR0_EL2,
+            TCR_EL2=TCR_EL2,
+            SCTLR=get_register("$SCTLR_EL2"),
+            HCR_EL2=get_register("$HCR_EL2"),
+            VTTBR_EL2=get_register("$VTTBR_EL2"),
+            VTCR_EL2=get_register("$VTCR_EL2"),
         ):
             self.flags_strings_cache = {}
-            self.do_pagewalk(translation_base_addr, granule_bits, region_start, region_bits, start_level, is_2VAranges=self.EL2_M20)
+            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, start_level, is_2VAranges=self.EL2_E2H)
             self.flags_strings_cache = None
             self.merge_mappings()
             self.ttbr0el2_mappings = self.mappings.copy()
@@ -12475,7 +13030,14 @@ class PageTableArm64(PageTable):
             self.warn_add_out("Maybe unused TTBR1_EL2")
             return
 
-        self.TCR_ELx_DS = ((TCR_EL2 >> (59 if self.EL2_E2H else 32)) & 1) == 1
+        if self.EL2_E2H:
+            ds_shift = 59
+            hd_shift = 40
+        else:
+            ds_shift = 32
+            hd_shift = 24
+        self.TCR_ELx_DS = ((TCR_EL2 >> ds_shift) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL2 >> hd_shift) & 1) == 1
         IPS = (TCR_EL2 >> 32) & 0b111
         TG1 = (TCR_EL2 >> 30) & 0b11
         T1SZ = (TCR_EL2 >> 16) & 0b111111
@@ -12484,9 +13046,9 @@ class PageTableArm64(PageTable):
         if granule_bits is None:
             return
 
-        region_end = 2 ** 64
-        region_start = region_end - (2 ** (64 - T1SZ))
-        region_bits = int(math.log2(region_end - region_start))
+        va_end = 2 ** 64
+        va_start = va_end - (2 ** (64 - T1SZ))
+        va_bits = int(math.log2(va_end - va_start))
         page_size = 2 ** (granule_bits - 10)
         intermediate_pa_size = self.get_pa_size_for_ps(IPS, granule_bits)
         start_level = self.get_start_level(T1SZ, granule_bits)
@@ -12498,17 +13060,21 @@ class PageTableArm64(PageTable):
         self.quiet_info_add_out("$TTBR1_EL2: {:#x}".format(TTBR1_EL2))
         self.quiet_info_add_out("$TCR_EL2: {:#x}".format(TCR_EL2))
         self.quiet_info_add_out("Intermediate Physical Address Size: {:d} bits".format(intermediate_pa_size))
-        self.quiet_info_add_out("EL2 Kernel Region: {:#018x} - {:#018x} ({:d} bits)".format(region_start, region_end - 1, region_bits))
+        self.quiet_info_add_out("EL2 Kernel Region: {:#018x} - {:#018x} ({:d} bits)".format(va_start, va_end - 1, va_bits))
         self.quiet_info_add_out("EL2 Kernel Page Size: {:d}KB (per page)".format(page_size))
 
-        self.parse_bit_range(granule_bits, region_bits)
+        self.parse_bit_range(granule_bits, va_bits)
         if not self.use_cached_mapping(
-            "ttbr1el2_mappings", TTBR1_EL2=TTBR1_EL2, TCR_EL2=TCR_EL2,
-            SCTLR=get_register("$SCTLR_EL2"), HCR_EL2=get_register("$HCR_EL2"),
-            VTTBR_EL2=get_register("$VTTBR_EL2"), VTCR_EL2=get_register("$VTCR_EL2"),
+            "ttbr1el2_mappings",
+            TTBR1_EL2=TTBR1_EL2,
+            TCR_EL2=TCR_EL2,
+            SCTLR=get_register("$SCTLR_EL2"),
+            HCR_EL2=get_register("$HCR_EL2"),
+            VTTBR_EL2=get_register("$VTTBR_EL2"),
+            VTCR_EL2=get_register("$VTCR_EL2"),
         ):
             self.flags_strings_cache = {}
-            self.do_pagewalk(translation_base_addr, granule_bits, region_start, region_bits, start_level, is_2VAranges=self.EL2_M20)
+            self.do_pagewalk(translation_base_addr, granule_bits, va_start, va_bits, start_level, is_2VAranges=self.EL2_E2H)
             self.flags_strings_cache = None
             self.merge_mappings()
             self.ttbr1el2_mappings = self.mappings.copy()
@@ -12525,6 +13091,7 @@ class PageTableArm64(PageTable):
             return
 
         self.TCR_ELx_DS = ((TCR_EL3 >> 32) & 1) == 1
+        self.TCR_ELx_HD = ((TCR_EL3 >> 24) & 1) == 1
         PS = (TCR_EL3 >> 16) & 0b111
         TG0 = (TCR_EL3 >> 14) & 0b11
         T0SZ = TCR_EL3 & 0b111111
@@ -12641,14 +13208,19 @@ class PageTableArm64(PageTable):
         return True
 
     def pagewalk(self, args):
-        from gef.commands.base import ContextManager
         self.prepare_pagewalk(args)
         if self.args.target_el is None:
             cpsr = get_register("$cpsr")
             self.args.target_el = (cpsr >> 2) & 0b11
             if self.args.target_el == 0:
-                # EL0 cannot inspect its translation tables directly. Use EL1,
-                # which owns TTBR0_EL1 and TTBR1_EL1.
+                # EL0 cannot inspect its translation tables directly. Use EL1, which owns TTBR0_EL1 and TTBR1_EL1,
+                # or EL2 of a VHE host, which owns TTBR0_EL2 and TTBR1_EL2.
+                if self.is_vhe_host():
+                    self.args.target_el = 2
+                else:
+                    self.args.target_el = 1
+            elif self.args.target_el == 2 and is_kgdb():
+                # A VHE kernel runs at EL2, where `mrs` of the registers of EL1 accesses those of EL2 (HCR_EL2.E2H=1).
                 self.args.target_el = 1
 
         if is_kgdb() and self.args.target_el != 1:
@@ -12662,8 +13234,16 @@ class PageTableArm64(PageTable):
         self.silent = False
         self.mappings = None
         self.el2_mappings = None
-
-        # TODO: implementation for VSTTBR_EL2, VSTCR_EL2 pattern
+        self.el2_secure_mappings = None
+        self.EL2_SECURE = bool(is_in_secure())
+        SCR_EL3 = get_register("$SCR_EL3")
+        if self.args.target_el == 1 and SCR_EL3 is not None:
+            # EL3 has the EL1&0 regime of the security state selected by SCR_EL3.NS
+            if ((get_register("$cpsr") >> 2) & 0b11) == 3 and SCR_EL3 & 1:
+                self.EL2_SECURE = False
+            # the secure state has EL2 (and its stage2) only with SCR_EL3.EEL2, so HCR_EL2.VM does not apply
+            if self.EL2_SECURE and ((SCR_EL3 >> 18) & 1) == 0:
+                self.EL2_VM = False
 
         # do pagewalk
         if self.args.target_el < 1 or 3 < self.args.target_el:
@@ -12673,12 +13253,23 @@ class PageTableArm64(PageTable):
             if self.EL2_VM:
                 # el2_mapping is needed because read_mem() uses PA, but not IPA
                 self.silent = True
+                if self.EL2_SECURE:
+                    self.pagewalk_VTTBR_EL2(secure=True)
+                    if not self.mappings:
+                        self.silent = False
+                        self.err_add_out("Could not resolve the secure stage2 mappings")
+                        return
+                    self.el2_secure_mappings = self.mappings.copy()
+                    self.mappings = None
                 self.pagewalk_VTTBR_EL2()
                 self.silent = False
-                if not self.mappings:
+                if not self.mappings and not self.EL2_SECURE:
                     self.err_add_out("Could not resolve the stage2 mappings")
                     return
-                self.el2_mappings = self.mappings.copy()
+                if self.mappings:
+                    self.el2_mappings = self.mappings.copy()
+                else:
+                    self.el2_mappings = []
                 self.mappings = None
             if self.args.only_TTBR0_EL1:
                 self.pagewalk_TTBR0_EL1()
@@ -12690,14 +13281,17 @@ class PageTableArm64(PageTable):
         if self.args.target_el == 1 and not self.EL1_M:
             self.quiet_info_add_out("EL1/0 translation is unused")
         if self.args.target_el == 2 and self.EL2_VM:
+            if self.EL2_SECURE:
+                self.pagewalk_VTTBR_EL2(secure=True)
             self.pagewalk_VTTBR_EL2()
         if self.args.target_el == 2 and not self.EL2_VM:
             self.quiet_info_add_out("EL2(as stage2) translation is unused")
         if self.args.target_el == 2 and self.EL2_M:
             self.pagewalk_TTBR0_EL2()
-            if self.EL2_M20:
+            # the EL2&0 regime has TTBR1_EL2 with HCR_EL2.E2H, regardless of TGE
+            if self.EL2_E2H:
                 self.pagewalk_TTBR1_EL2()
-        if self.args.target_el == 2 and self.EL2_VM:
+        if self.args.target_el == 2 and not self.EL2_M:
             self.quiet_info_add_out("EL2(as stage1) translation is unused")
         if self.args.target_el == 3 and self.EL3_M:
             with ContextManager.exception_level(3, info=self.quiet_info_add_out, error=self.err_add_out) as switched:
