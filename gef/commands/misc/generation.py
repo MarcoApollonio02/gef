@@ -24,7 +24,7 @@ from gef.commands.base import (
 )
 from gef.core import runtime
 from gef.core.address import AddressUtil, Endian
-from gef.core.color import err, gef_print, info, ok, titlify
+from gef.core.color import err, gef_print, info, ok, titlify, warn
 from gef.core.config import Config
 from gef.core.memory import read_memory
 from gef.core.process import (

@@ -23,6 +23,7 @@ from gef.commands.base import (
 )
 from gef.core import runtime
 from gef.core.address import AddressUtil, Endian
+from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, titlify, warn
 from gef.core.memory import (
     is_valid_addr,

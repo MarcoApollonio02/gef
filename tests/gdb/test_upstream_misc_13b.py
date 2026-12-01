@@ -10,6 +10,7 @@ import gdb  # noqa: E402
 
 from gef import Gef  # noqa: E402
 from gef.commands.misc.generation import PatternCreateCommand  # noqa: E402
+from gef.core import runtime  # noqa: E402
 from gef.core.color import Color  # noqa: E402
 
 
@@ -35,6 +36,22 @@ def test_addressify_preserves_single_digit_byte_boundaries():
     assert "0x000000000500" in output, output
 
 
+def test_convert_value_and_memory_reach_conversion_output():
+    cases = (
+        ("convert value", "convert value 0x41", "pack8:"),
+        ("convert memory", "convert memory $pc 1", "unpack8:"),
+    )
+    for command_name, invocation, expected in cases:
+        command = runtime.CommandRegistry.get(command_name)
+        original_print_output = command.print_output
+        try:
+            command.print_output = lambda *args, **kwargs: None
+            command_output(invocation)
+            assert any(expected in line for line in command.out), command.out
+        finally:
+            command.print_output = original_print_output
+
+
 def test_pattern_generation_supports_an_explicit_period():
     pattern = PatternCreateCommand.generate_cyclic_pattern(8, "ab", period=3)
     assert pattern == b"aaababbb", pattern
@@ -56,6 +73,20 @@ def test_pattern_generation_rejects_invalid_inputs():
             raise AssertionError("invalid pattern input was accepted: {!r}".format((length, charset, period)))
 
 
+def test_large_pattern_warns_before_saving_convenience_variable():
+    original_limit = gdb.parameter("max-value-size")
+    try:
+        gdb.execute("set max-value-size 16")
+        output = command_output("pattern create -n 2 16")
+    finally:
+        gdb.execute("set max-value-size {:d}".format(original_limit))
+    assert "[*] Not saved as a convenience variable" in output, output
+
+
+def test_harness_forced_failure():
+    assert os.environ.get("GEF_TASK13B_FORCE_FAILURE") != "1", "forced harness failure"
+
+
 _failures = []
 for _name, _fn in sorted(globals().items()):
     if not _name.startswith("test_"):
@@ -66,7 +97,9 @@ for _name, _fn in sorted(globals().items()):
         _failures.append("{}: {}: {}".format(_name, type(_error).__name__, _error))
 
 if _failures:
-    raise AssertionError("\n".join(_failures))
+    print("UPSTREAM MISC 13B FAIL")
+    print("\n".join(_failures))
+    gdb.execute("quit 1")
 
 print("UPSTREAM MISC 13B PASS")
 gdb.execute("quit 0")
