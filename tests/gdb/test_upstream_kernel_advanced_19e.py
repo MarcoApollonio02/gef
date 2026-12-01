@@ -1,5 +1,7 @@
 """Focused upstream parity checks for Task 19E kernel commands."""
 
+import contextlib
+import io
 import inspect
 import sys
 import traceback
@@ -116,10 +118,107 @@ def test_device_io_explicit_resource_limits_target_walk_to_requested_root():
     assert seen == [(0x12340000, None, None)]
 
 
+def test_owned_parsers_reject_invalid_arguments_before_target_reads():
+    invalid = [
+        (advanced.KernelPathCommand.parser, ["--type", "not-a-kernel-object", "0x1000"]),
+        (advanced.KernelMountCommand.parser, ["--pid", "not-a-pid"]),
+        (advanced.KernelDeviceIOCommand.parser, ["--resource", "not-an-address"]),
+    ]
+    for parser, argv in invalid:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            try:
+                parser.parse_args(argv)
+            except SystemExit as exc:
+                assert exc.code == 2
+            else:
+                raise AssertionError("invalid arguments were accepted: {!r}".format(argv))
+        assert "error:" in stderr.getvalue()
+
+
+def test_mount_reports_mutually_exclusive_target_error_before_rendering():
+    errors = []
+    args = SimpleNamespace(
+        pid=7, task=0x1000, all=False, tasks=False, verbose=False,
+        meta=False, quiet=True, no_pager=True,
+    )
+    fake_mount = SimpleNamespace(
+        namespaces={},
+        resolve_targets=lambda pid, task, all_namespaces: (
+            (None, None, "--pid and --task are mutually exclusive")
+            if (pid, task, all_namespaces) == (7, 0x1000, False)
+            else (_ for _ in ()).throw(AssertionError("unexpected arguments"))
+        ),
+    )
+    command = SimpleNamespace(
+        quiet_info=lambda _line: None, initialize=lambda: True, meta=[], kmount=fake_mount,
+        print_output=lambda **_kwargs: (_ for _ in ()).throw(AssertionError("rendered invalid target")),
+    )
+    with patch.object(advanced, "err", side_effect=errors.append):
+        unwrap(advanced.KernelMountCommand.do_invoke)(command, args)
+    assert errors == ["--pid and --task are mutually exclusive"]
+
+
+def test_changed_device_path_and_mount_rendering():
+    # kcdev --nodes renders the newly exposed device/class/range resolution fields.
+    device = SimpleNamespace(args=SimpleNamespace(quiet=True), print_output=lambda **_kwargs: None)
+    with patch.object(advanced.Symbol, "format", return_value="driver_ops"):
+        advanced.KernelCharacterDevicesCommand.print_nodes(device, [
+            (0x1000, "ttyS0", "tty", 4, 64, "serial", 0x2000, 0x3000),
+        ])
+    assert len(device.out) == 1
+    assert "ttyS0" in device.out[0] and "serial" in device.out[0]
+    assert "0x0000000000002000" in device.out[0] and "driver_ops" in device.out[0]
+
+    # kpath renders mount/vfsmount separately and decorates deleted paths.
+    path_info = SimpleNamespace(status="normal")
+    fake_path = SimpleNamespace(
+        offset_mount_mnt=0x20,
+        prepend_path=lambda dentry, vfsmnt, root: path_info,
+        decorate_path=lambda info, dentry: "/tmp/removed",
+        is_unlinked=lambda dentry: True,
+    )
+    path = SimpleNamespace(
+        args=SimpleNamespace(quiet=True, all=True), kpath=fake_path, out=[],
+        quiet_info_add_out=lambda _line: None,
+    )
+    advanced.KernelPathCommand.dump(path, [(0x4020, 0x5000)], None)
+    assert path.out == [
+        "0x0000000000005000 0x0000000000004000 0x0000000000004020 normal       /tmp/removed (deleted)"
+    ]
+
+    # kmount renders the tree marker, path status, flags, and propagation columns.
+    mount_info = SimpleNamespace(
+        mount=0x6000, vfsmnt=0x6020, mnt_root=0x7000, super_block=0x8000,
+        fstype="ext4", devname="/dev/vda1",
+        path_info=SimpleNamespace(path="/srv", status="outside-root"), flags="rw",
+        mnt_id=17, group_id=9, master=0, propagation="shared",
+    )
+    fake_mount = SimpleNamespace(
+        get_namespace=lambda root_mount: {"mnt_ns": 0x9000, "tasks": []},
+        walk_tree=lambda tree_root: ([(0x6000, "└─ ")], None),
+        get_mount_info=lambda mount, root, verbose: mount_info,
+    )
+    mount = SimpleNamespace(
+        args=SimpleNamespace(verbose=True, tasks=False, quiet=True), kmount=fake_mount, out=[],
+        quiet_info_add_out=lambda _line: None, warn_add_out=lambda _line: None,
+        err_add_out=lambda _line: None,
+    )
+    mount.make_row = lambda info, mark: advanced.KernelMountCommand.make_row(mount, info, mark)
+    advanced.KernelMountCommand.dump_namespace(mount, 0x6000, 0x6000, None)
+    row = mount.out[-1]
+    assert "ext4" in row and "/dev/vda1" in row
+    assert "└─ /srv (outside-root)" in row and "rw" in row
+    assert "17" in row and "9" in row and "none" in row and "shared" in row
+
+
 def run_checks():
     test_owned_commands_and_pinned_method_surfaces()
     test_pipe_uses_triple_discovery_contract_and_pinned_legacy_label()
     test_device_io_explicit_resource_limits_target_walk_to_requested_root()
+    test_owned_parsers_reject_invalid_arguments_before_target_reads()
+    test_mount_reports_mutually_exclusive_target_error_before_rendering()
+    test_changed_device_path_and_mount_rendering()
 
 
 try:
