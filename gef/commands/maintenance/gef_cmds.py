@@ -1289,7 +1289,11 @@ class GefDumpCommandsCommand(GenericCommand):
         if not text:
             return ""
 
-        return "`{:s}`".format(text.replace("`", "\\`"))
+        runs = re.findall(r"`+", text)
+        delimiter = "`" * (max((len(run) for run in runs), default=0) + 1)
+        if text.startswith("`") or text.endswith("`"):
+            text = " {:s} ".format(text)
+        return "{0:s}{1:s}{0:s}".format(delimiter, text)
 
     def get_aliases(self, instance):
         """Return aliases as a normalized list."""

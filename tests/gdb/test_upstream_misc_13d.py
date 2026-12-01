@@ -2,8 +2,10 @@
 """Focused Task 13D maintenance and alias regression checks."""
 
 import os
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 sys.path.insert(0, os.getcwd())
 
@@ -66,7 +68,77 @@ def test_markdown_rendering_escapes_nested_fences_and_inline_ticks():
     block = command.make_code_block("before ``` after", "text")
     assert block.startswith("````text\n"), block
     assert block.endswith("\n````"), block
-    assert command.make_inline_code("a`b") == "`a\\`b`"
+    assert command.make_inline_code("plain") == "`plain`"
+    assert command.make_inline_code("a`b") == "``a`b``"
+    assert command.make_inline_code("`edge`") == "`` `edge` ``"
+    assert command.make_inline_code("a``b") == "```a``b```"
+
+
+def test_availability_evaluator_and_arch_table():
+    command = runtime.CommandRegistry.get("gef avail-comm-list")
+    command.args = SimpleNamespace(verbose=False, only_available=False, only_unavailable=False, sort=True)
+    available, reason = command.get_availability([
+        ("Decorator.only_if_specific_arch", ("definitely-missing",)),
+    ], {})
+    assert available is False
+    assert reason == "use definitely-missing", reason
+    command.out = []
+    command.listup_table("Architecture", ["x86", "arm"],
+                         "Decorator.only_if_specific_arch", "Decorator.exclude_specific_arch")
+    assert command.out and "Architecture" in command.out[0]
+
+
+def test_csky_architecture_rendering():
+    command = runtime.CommandRegistry.get("gef arch-list")
+    arch = SimpleNamespace(
+        arch="CSKY", mode="32", bit_length=32, endianness="little",
+        instruction_length=2, return_register=None, function_parameters=[],
+        syscall_register=None, syscall_parameters=None, has_delay_slot=False,
+        has_syscall_delay_slot=False, has_ret_delay_slot=False, stack_grow_down=True,
+        tls_supported=False, keystone_support=False, capstone_support=False,
+        unicorn_support=False,
+    )
+    command.out = []
+    command.dump_arch_info(arch)
+    text = "\n".join(command.out)
+    assert "ABIv1:$r2 / ABIv2:$r0" in text, text
+    assert "ABIv1:$r1 / ABIv2:$r7" in text, text
+
+
+def test_tmux_setup_success_and_error_paths():
+    import atexit
+    from gef.core.utils import GefUtil
+
+    command = runtime.CommandRegistry.get("gef tmux-setup")
+    original_which = GefUtil.which
+    original_check_output = subprocess.check_output
+    original_execute = gdb.execute
+    original_register = atexit.register
+    calls = []
+    try:
+        GefUtil.which = staticmethod(lambda name: "/usr/bin/tmux")
+        command.get_tty_gef_used = lambda: set()
+        subprocess.check_output = lambda argv, **kwargs: b"%7:/dev/pts/77\n"
+        gdb.execute = lambda text, *args, **kwargs: calls.append(text) or ""
+        atexit.register = lambda function: function
+        command.tmux_setup()
+        assert any("send-keys -t %7" in call for call in calls), calls
+        assert any("context.redirect /dev/pts/77" in call for call in calls), calls
+
+        subprocess.check_output = lambda argv, **kwargs: (_ for _ in ()).throw(
+            subprocess.CalledProcessError(1, argv, stderr=b"split failed"))
+        os.environ["TMUX"] = "test"
+        output = gdb.execute
+        gdb.execute = original_execute
+        rendered = gdb.execute("gef tmux-setup", to_string=True)
+        assert "split failed" in rendered, rendered
+        gdb.execute = output
+    finally:
+        GefUtil.which = original_which
+        subprocess.check_output = original_check_output
+        gdb.execute = original_execute
+        atexit.register = original_register
+        os.environ.pop("TMUX", None)
 
 
 def test_set_arch_reports_failure_for_unknown_architecture():
