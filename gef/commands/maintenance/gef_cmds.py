@@ -19,6 +19,7 @@ from gef.commands.base import (
     BufferingOutput,
     GenericCommand,
     GefAlias,
+    in_kernel_or_kpti_disabled,
     only_if_gdb_running,
     only_if_specific_arch,
     parse_args,
@@ -805,20 +806,28 @@ class GefArchListCommand(GenericCommand, BufferingOutput):
             inst_len = str(arch.instruction_length)
         self.out.append("{:30s}  ->  {!s}".format("instruction length", inst_len))
 
-        if arch.return_register is None:
+        if arch.arch == "CSKY":
+            ret_regs = "ABIv1:$r2 / ABIv2:$r0"
+        elif arch.return_register is None:
             ret_regs = "different for each system call"
         else:
             ret_regs = str(arch.return_register)
         self.out.append("{:30s}  ->  {!s}".format("return register", ret_regs))
 
-        fparams = ", ".join(arch.function_parameters)
-        if len(arch.function_parameters) == 1:
-            fparams += " (passing via stack)"
+        if arch.arch == "CSKY":
+            fparams = "ABIv1:$r2, $r3, $r4, $r5, $r6, $r7 / ABIv2:$r0, $r1, $r2, $r3"
+        else:
+            fparams = ", ".join(arch.function_parameters)
+            if len(arch.function_parameters) == 1:
+                fparams += " (passing via stack)"
         self.out.append("{:30s}  ->  {!s}".format("function parameters", fparams))
 
-        self.out.append("{:30s}  ->  {!s}".format("syscall register", arch.syscall_register))
+        sreg = "ABIv1:$r1 / ABIv2:$r7" if arch.arch == "CSKY" else arch.syscall_register
+        self.out.append("{:30s}  ->  {!s}".format("syscall register", sreg))
 
-        if arch.syscall_parameters is None:
+        if arch.arch == "CSKY":
+            sparams = "ABIv1:$r2, $r3, $r4, $r5, $r6, $r7 / ABIv2:$r0, $r1, $r2, $r3, $r4, $r5"
+        elif arch.syscall_parameters is None:
             sparams = "different for each system call"
         else:
             sparams = ", ".join(arch.syscall_parameters)
@@ -996,7 +1005,7 @@ class GefPyObjListCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
-    """Display a list of commands available for the current architecture and gdb execution mode."""
+    """List command availability, with the reasons and requirements for unavailable commands."""
 
     _cmdline_ = "gef avail-comm-list"
     _category_ = "99. GEF Maintenance Command"
@@ -1049,11 +1058,8 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
     def check_checkers(names, checkers):
         for name in names:
             checker = checkers.get(name)
-            try:
-                if checker is not None and checker():
-                    return True
-            except Exception:
-                pass
+            if checker is not None and checker():
+                return True
         return False
 
     @staticmethod
@@ -1072,58 +1078,101 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
                 del sys.modules["readline"]
         return True
 
-    def get_unavailable_reason(self, decorators):
+    def get_availability(self, decorators, checks):
         packages = {
-            "ModuleLoader.load_capstone": "capstone",
-            "ModuleLoader.load_unicorn": "unicorn",
-            "ModuleLoader.load_keystone": "keystone-engine",
-            "ModuleLoader.load_ropper": "ropper",
-            "ModuleLoader.load_binwalk": "binwalk",
-            "ModuleLoader.load_angr": "angr",
+            "ModuleLoader.load_capstone": ("capstone", "capstone"),
+            "ModuleLoader.load_unicorn": ("unicorn", "unicorn"),
+            "ModuleLoader.load_keystone": ("keystone", "keystone-engine"),
+            "ModuleLoader.load_ropper": ("ropper", "ropper"),
+            "ModuleLoader.load_binwalk": ("binwalk", "binwalk"),
+            "ModuleLoader.load_angr": ("angr", "angr"),
         }
         conditions = {
-            "Decorator.only_if_gdb_running": (is_alive, True, "No debugging session active"),
-            "Decorator.only_if_gdb_target_local": (is_remote_debug, False, "Unsupported remote session"),
-            "Decorator.only_if_in_kernel": (is_in_kernel, True, "Run in kernel context"),
-            "Decorator.only_if_kvm_disabled": (is_kvm_enabled, False, "Disable KVM"),
-            "Decorator.only_if_smp_disabled": (is_smp_enabled, False, "Disable SMP"),
+            "Decorator.only_if_gdb_running": (
+                is_alive, True, "No debugging session active", "start/attach/connect to target",
+            ),
+            "Decorator.only_if_gdb_target_local": (
+                is_remote_debug, False, "Remote target", "use local GDB",
+            ),
+            "Decorator.require_arch_set": (
+                lambda: runtime.current_arch is not None, True, "GEF architecture is unset",
+                "load target or use `gef set-arch ARCH`",
+            ),
+            "Decorator.only_if_in_kernel": (
+                is_in_kernel, True, "Outside kernel context", "stop in kernel",
+            ),
+            "Decorator.only_if_in_kernel_or_kpti_disabled": (
+                in_kernel_or_kpti_disabled, True, "Kernel memory access could not be verified from this context",
+                "stop in kernel or disable KPTI",
+            ),
+            "Decorator.only_if_kvm_disabled": (
+                is_kvm_enabled, False, "KVM enabled", "use QEMU `-accel tcg`",
+            ),
+            "Decorator.only_if_smp_disabled": (
+                is_smp_enabled, False, "SMP enabled", "use QEMU `-smp 1`",
+            ),
         }
+        selectors = {
+            "Decorator.only_if_specific_arch": (ARCH_CHECKERS, True, "architecture"),
+            "Decorator.exclude_specific_arch": (ARCH_CHECKERS, False, "architecture"),
+            "Decorator.only_if_specific_gdb_mode": (GDB_MODE_CHECKERS, True, "GDB mode"),
+            "Decorator.exclude_specific_gdb_mode": (GDB_MODE_CHECKERS, False, "GDB mode"),
+        }
+        reasons = []
+        unchecked = []
         for name, args in decorators:
             if name in conditions:
-                checker, expected, reason = conditions[name]
-                try:
-                    if bool(checker()) != expected:
-                        return reason
-                except Exception:
-                    return "Could not evaluate {:s}".format(name)
-                continue
-            if name == "Decorator.require_arch_set" and runtime.current_arch is None:
-                return "current_arch is None"
-            if name == "Decorator.only_if_specific_arch" and not self.check_checkers(args, ARCH_CHECKERS):
-                return "Unsupported arch"
-            if name == "Decorator.exclude_specific_arch" and self.check_checkers(args, ARCH_CHECKERS):
-                return "Unsupported arch"
-            if name == "Decorator.only_if_specific_gdb_mode" and not self.check_checkers(args, GDB_MODE_CHECKERS):
-                return "Unsupported gdb mode"
-            if name == "Decorator.exclude_specific_gdb_mode" and self.check_checkers(args, GDB_MODE_CHECKERS):
-                return "Unsupported gdb mode"
-            if name == "Decorator.only_if_events_supported":
-                if not args or not hasattr(gdb.events, args[0]):
-                    return "Unsupported GDB event"
-                continue
-            if name.startswith(("Decorator.only_if_", "Decorator.require_", "Decorator.exclude_")):
-                if name not in ("Decorator.require_arch_set", "Decorator.only_if_specific_arch",
-                                "Decorator.exclude_specific_arch", "Decorator.only_if_specific_gdb_mode",
-                                "Decorator.exclude_specific_gdb_mode"):
-                    return "Not evaluated: {:s}".format(name)
-            if name in packages:
-                if packages[name] == "keystone-engine":
-                    import_name = "keystone"
+                checker, expected, reason, requirement = conditions[name]
+                if name == "Decorator.only_if_in_kernel_or_kpti_disabled" and (reasons or unchecked):
+                    # The KPTI probe may scan kernel memory.
+                    unchecked.append("Kernel memory check deferred ({:s})".format(requirement))
+                    continue
+            elif name in selectors and args:
+                checkers, expected, subject = selectors[name]
+                checker = functools.partial(self.check_checkers, args, checkers)
+                reason = "Unsupported {:s}".format(subject)
+                if expected:
+                    requirement = "use {:s}".format("/".join(args))
                 else:
-                    import_name = packages[name]
-                if not self.check_load_package(import_name):
-                    return "{:s} package is unavailable".format(packages[name])
-        return None
+                    requirement = "avoid {:s}".format("/".join(args))
+            elif name == "Decorator.only_if_events_supported" and args:
+                checker = functools.partial(hasattr, gdb.events, args[0])
+                expected = True
+                reason = "GDB event `{:s}` unavailable".format(args[0])
+                requirement = "need `gdb.events.{:s}`".format(args[0])
+            elif name in packages:
+                import_name, package = packages[name]
+                checker = functools.partial(self.check_load_package, import_name)
+                expected = True
+                reason = "Cannot import `{:s}`".format(import_name)
+                requirement = "install `{:s}` for GDB's Python".format(package)
+            elif name.startswith(("Decorator.only_if_", "Decorator.require_", "Decorator.exclude_", "ModuleLoader.load_")):
+                unchecked.append("Could not evaluate {:s}".format(name))
+                continue
+            else:
+                continue
+
+            key = (name, args)
+            if key not in checks:
+                try:
+                    checks[key] = bool(checker()) == expected
+                except Exception:
+                    checks[key] = None
+            if checks[key] is False:
+                if self.args.verbose:
+                    reasons.append("{:s} ({:s})".format(reason, requirement))
+                else:
+                    reasons.append(requirement)
+            elif checks[key] is None:
+                unchecked.append("Could not evaluate {:s} ({:s})".format(name, requirement))
+
+        if reasons:
+            if self.args.verbose:
+                return False, ". ".join(reasons + unchecked)
+            return False, ", ".join(reasons)
+        if unchecked:
+            return None, ". ".join(unchecked)
+        return True, ""
 
     def add_out(self, cmdline, avail, msg=""):
         if self.args.only_available and avail is not True:
@@ -1145,21 +1194,23 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
         return
 
     def listup_avail_comms(self):
+        checks = {}
         for cmdline, instance in runtime.CommandRegistry.instances.items():
-            reason = self.get_unavailable_reason(self.get_decorators(instance.do_invoke))
-            available = reason is None
-            if reason and reason.startswith(("Not evaluated:", "Could not evaluate ")):
-                available = None
-            self.add_out(cmdline, available, reason or "")
+            available, reason = self.get_availability(self.get_decorators(instance.do_invoke), checks)
+            self.add_out(cmdline, available, reason)
         return
 
     def listup_table(self, title, columns, only_name, exclude_name):
-        """Add a static command support table for architecture or GDB-mode decorators."""
+        """Add the table of commands and columns, judged statically from the decorators only_name and exclude_name."""
         self.out.append(titlify(title))
+        # The column names are stacked from the center to both sides to halve the height.
         mid = len(columns) // 2
         for i, right in enumerate(columns[mid:]):
-            left = columns[mid - 1 - i] if i < mid else ""
+            left = ""
+            if i < mid:
+                left = columns[mid - 1 - i]
             self.out.append("{:>{:d}s}{:s} {:s}".format(left, 33 + (mid - i) * 2, " |" * (i * 2), right))
+
         instances = runtime.CommandRegistry.instances.items()
         if self.args.sort:
             instances = sorted(instances)
@@ -1172,8 +1223,12 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
                     supported -= set(args)
             if self.args.only_unavailable and len(supported) == len(columns):
                 continue
-            marks = [Color.colorify("O", "bold green") if column in supported else Color.grayify(".")
-                     for column in columns]
+            marks = []
+            for column in columns:
+                if column in supported:
+                    marks.append(Color.colorify("O", "bold green"))
+                else:
+                    marks.append(Color.grayify("."))
             self.out.append("{:<34s}{:s}".format(cmdline, " ".join(marks)))
         return
 
@@ -1181,12 +1236,12 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         self.out = []
         if args.arch_table:
-            self.listup_table("Architecture", list(ARCH_CHECKERS),
-                              "Decorator.only_if_specific_arch", "Decorator.exclude_specific_arch")
+            archs = list(ARCH_CHECKERS)
+            self.listup_table("Architecture", archs, "Decorator.only_if_specific_arch", "Decorator.exclude_specific_arch")
         if args.mode_table:
+            # kdb is a sub-mode of kgdb. normal is none of the others (e.g., run, attach and gdbserver).
             modes = [mode for mode in GDB_MODE_CHECKERS if mode != "kdb"] + ["normal"]
-            self.listup_table("GDB mode", modes,
-                              "Decorator.only_if_specific_gdb_mode", "Decorator.exclude_specific_gdb_mode")
+            self.listup_table("GDB mode", modes, "Decorator.only_if_specific_gdb_mode", "Decorator.exclude_specific_gdb_mode")
         if not args.arch_table and not args.mode_table:
             self.listup_avail_comms()
             if args.sort:
@@ -1804,7 +1859,7 @@ class GefTmuxSetupCommand(GenericCommand):
     parser.add_argument("-r", "--reset", action="store_true", help="reset all panes.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "- `screen` is no longer supported.",
         "",
         "- `tmux` settings are predefined and cannot be customized in this command.",
@@ -1814,8 +1869,7 @@ class GefTmuxSetupCommand(GenericCommand):
         "- There is experimental support for `zellij` using a similar script.",
         "- Try starting `zellij-wrapper.py` in your shell (before starting `zellij` and `gdb`).",
         "- It can be found in https://github.com/bata24/gef/blob/dev/dev/zellij/zellij-wrapper.py.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     @staticmethod
     def get_redirect_configs():
@@ -1882,18 +1936,18 @@ class GefTmuxSetupCommand(GenericCommand):
             GefTmuxSetupCommand.reset_panes()
 
         # split
-        ok("tmux session found, splitting window...")
         pane_id, pane_tty = subprocess.check_output([
             tmux, "splitw", "-h", "-F#{pane_id}:#{pane_tty}", "-P",
-        ]).decode("utf-8").strip().split(":")
+        ], stderr=subprocess.PIPE).decode("utf-8").strip().split(":")
+        ok("tmux session found, window split")
 
         # add destructor
         import atexit
         atexit.register(GefTmuxSetupCommand.reset_panes)
 
         # clear the screen and let it wait for input forever
-        gdb.execute(f"!'{tmux}' send-keys -t {pane_id} 'clear ; cat' C-m")
-        gdb.execute(f"!'{tmux}' select-pane -L")
+        gdb.execute(f"!{shlex.quote(tmux)} send-keys -t {shlex.quote(pane_id)} 'clear ; cat' C-m")
+        gdb.execute(f"!{shlex.quote(tmux)} select-pane -L")
 
         ok(f"Setting `context.redirect` to '{pane_tty}'...")
         gdb.execute(f"gef config context.redirect {pane_tty}")
@@ -1909,13 +1963,20 @@ class GefTmuxSetupCommand(GenericCommand):
             err("{}".format(e))
             return
 
+        if not os.getenv("TMUX"):
+            warn("Not in a tmux session")
+            return
+
         if args.reset:
-            GefTmuxSetupCommand.reset_panes()
+            try:
+                GefTmuxSetupCommand.reset_panes()
+            except subprocess.CalledProcessError:
+                warn("Not in a tmux session")
             return
 
-        if os.getenv("TMUX"):
+        try:
             self.tmux_setup()
-            return
-
-        warn("Not in a tmux session")
+        except subprocess.CalledProcessError as exception:
+            detail = (exception.stderr or exception.output or b"").decode("utf-8", errors="replace").strip()
+            err("Failed to set up tmux: {:s}".format(detail or str(exception)))
         return

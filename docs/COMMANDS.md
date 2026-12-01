@@ -14230,7 +14230,7 @@ options:
 
 ## gef avail-comm-list
 
-Display a list of commands available for the current architecture and gdb execution mode.
+List command availability, with the reasons and requirements for unavailable commands.
 
 
 ### Syntax
