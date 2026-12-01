@@ -1733,12 +1733,12 @@ class CpuidCommand(GenericCommand, BufferingOutput):
         tid = Pid.get_tid()
         affinity = None
         if is_remote_debug() is False and Pid.get_pid():
-            stat = open("/proc/{:d}/stat".format(tid)).read()
-            cpu = int(stat.rsplit(")", 1)[1].split()[36]) # the CPU number last executed on
-            affinity = os.sched_getaffinity(tid)
             try:
+                stat = open("/proc/{:d}/stat".format(tid)).read()
+                cpu = int(stat.rsplit(")", 1)[1].split()[36]) # the CPU number last executed on
+                affinity = os.sched_getaffinity(tid)
                 os.sched_setaffinity(tid, [cpu])
-            except PermissionError: # e.g., another user's process without CAP_SYS_NICE
+            except (OSError, ValueError, IndexError): # permission or a thread/process race
                 affinity = None
 
         try:
@@ -1747,7 +1747,10 @@ class CpuidCommand(GenericCommand, BufferingOutput):
             self.err_add_out("{}".format(e))
         finally:
             if affinity:
-                os.sched_setaffinity(tid, affinity)
+                try:
+                    os.sched_setaffinity(tid, affinity)
+                except OSError: # the thread/process may have exited during the dump
+                    pass
         self.print_output()
         return
 
