@@ -1281,19 +1281,20 @@ Assemble inline code using Keystone.
 ### Syntax
 
 ```text
-usage: asm [-h] [-a ARCH] [-m MODE] [-e] [-s] [-l LOCATION] [-H] INSTRUCTION [INSTRUCTION ...]
+usage: asm [-h] [-a ARCH] [-m MODE] [-e] [-s] [-l LOCATION] [-H] (-i FILE | INSTRUCTION ...)
 
 positional arguments:
-  INSTRUCTION  the code to assemble.
+  INSTRUCTION        the code to assemble.
 
 options:
-  -h, --help   show this help message and exit
-  -a ARCH      specify the architecture. (default: current_arch.arch)
-  -m MODE      specify the mode. (default: current_arch.mode)
-  -e           use big-endian.
-  -s           output like shellcode style.
-  -l LOCATION  write to memory address.
-  -H, --hex    show in hex style.
+  -h, --help         show this help message and exit
+  -a ARCH            specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE            specify the mode. (default: current_arch.mode, or 64)
+  -e                 use big-endian.
+  -s                 output like shellcode style.
+  -l LOCATION        write to memory address.
+  -H, --hex          show in hex style.
+  -i, --infile FILE  read assembly from a file.
 ```
 
 ### Examples
@@ -1301,11 +1302,12 @@ options:
 ```gdb
 asm -a X86 -m 64 "mov rax, qword ptr [rax] ; inc rax ;"
 asm -a X86 -m 32 "mov eax, dword ptr [eax] ; inc eax ;"
-asm -a X86 -m 16 "mov ax, word ptr [ax] ; inc ax"
+asm -a X86 -m 16 "mov ax, word ptr [bx] ; inc ax"
 asm -a ARM -m ARM      "sub r1, r2, r3"
 asm -a ARM -m ARM -e   "sub r1, r2, r3"
 asm -a ARM -m THUMB    "movs r4, #0xf0"
 asm -a ARM -m THUMB -e "movs r4, #0xf0"
+asm -a ARM -m ARM+V8   "crc32b r1, r2, r3"
 asm -a ARM64 -m ARM    "ldr w1, [sp, #0x8]"
 asm -a MIPS -m 32    "and $9, $6, $7"
 asm -a MIPS -m 32 -e "and $9, $6, $7"
@@ -1318,6 +1320,7 @@ asm -a SPARC -m 32 -e "add %g1, %g2, %g3"
 asm -a SPARC -m 32PLUS -e "add %g1, %g2, %g3"
 asm -a SPARC -m 64 -e "add %g1, %g2, %g3"
 asm -a S390X -m 64 -e "a %r0, 4095(%r15,%r1)"
+asm -i code.asm
 ```
 
 ## asm-list
@@ -1332,12 +1335,12 @@ usage: asm-list [-h] [-a ARCH] [-m MODE] [-e] [-b NBYTE] [-f INCLUDE] [-v EXCLUD
 
 options:
   -h, --help      show this help message and exit
-  -a ARCH         specify the architecture. (default: current_arch.arch)
-  -m MODE         specify the mode. (default: current_arch.mode)
+  -a ARCH         specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE         specify the mode. (default: current_arch.mode, or 64)
   -e              use big-endian.
-  -b NBYTE        filter by the length of asm byte.
-  -f INCLUDE      filter by specified string.
-  -v EXCLUDE      filter by specified string.
+  -b NBYTE        filter by the instruction length in bytes.
+  -f INCLUDE      show only the lines with the specified string. (all of them must match)
+  -v EXCLUDE      hide the lines with the specified string.
   -n, --no-pager  do not use the pager.
 ```
 
@@ -1357,7 +1360,7 @@ asm-list -a X86 -m 16
 - 2E/36/3E/26/64/65 (CS/SS/DS/ES/FS/GS override prefix) are ignored
 - 2E/3E (branch hint prefix) are ignored
 - 66 (operand size prefix) is included
-- 67 (address size prefix) is ignored
+- 67 (address size prefix) is included only in the entries that have it (e.g., jecxz, loop)
 - 40-4F (REX prefix) are ignored
 - C4/C5 (VEX prefix) are ignored
 - 8F (XOP prefix) is ignored
@@ -1381,7 +1384,7 @@ positional arguments:
 
 options:
   -h, --help           show this help message and exit
-  -l, --length LENGTH  the length to disassemble. (default: context.nb_lines_code)
+  -l, --length LENGTH  the length to disassemble. (default: capstone_disassemble.nb_lines_code_default)
 ```
 
 ### Examples
@@ -1411,16 +1414,17 @@ Disassemble inline code using Capstone.
 ### Syntax
 
 ```text
-usage: dasm [-h] [-a ARCH] [-m MODE] [-e] HEX_CODE [HEX_CODE ...]
+usage: dasm [-h] [-a ARCH] [-m MODE] [-e] (-i FILE | HEX_CODE ...)
 
 positional arguments:
-  HEX_CODE    the hex code to disassemble.
+  HEX_CODE           the hex code to disassemble.
 
 options:
-  -h, --help  show this help message and exit
-  -a ARCH     specify the architecture. (default: current_arch.arch)
-  -m MODE     specify the mode. (default: current_arch.mode)
-  -e          use big-endian.
+  -h, --help         show this help message and exit
+  -a ARCH            specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE            specify the mode. (default: current_arch.mode, or 64)
+  -e                 use big-endian.
+  -i, --infile FILE  read hex code from a file.
 ```
 
 ### Examples
@@ -1428,11 +1432,12 @@ options:
 ```gdb
 dasm -a X86 -m 64 "488b00 48ffc0"
 dasm -a X86 -m 32 "8b00 40"
-dasm -a X86 -m 16 "8b00 40"
+dasm -a X86 -m 16 "8b07 40"
 dasm -a ARM -m ARM      "031042e0"
 dasm -a ARM -m ARM -e   "e0421003"
 dasm -a ARM -m THUMB    "f024"
 dasm -a ARM -m THUMB -e "24f0"
+dasm -a ARM -m ARM+V8   "431002e1"
 dasm -a ARM64 -m ARM    "e10b40b9"
 dasm -a MIPS -m 32    "2448c700"
 dasm -a MIPS -m 32 -e "00c74824"
@@ -1454,6 +1459,7 @@ dasm -a ALPHA -m 64    "0b00bd27" # capstone v6.x~
 dasm -a ALPHA -m 64 -e "27bd000b" # capstone v6.x~
 dasm -a HPPA -m 32 -e "0fc01299" # capstone v6.x~
 dasm -a HPPA -m 64 -e "0fc01299" # capstone v6.x~
+dasm -i code.hex
 ```
 
 ## ii
@@ -1471,7 +1477,7 @@ positional arguments:
 
 options:
   -h, --help           show this help message and exit
-  -l, --length LENGTH  the dump instruction length.
+  -l, --length LENGTH  the number of instructions to dump.
 ```
 
 # 01-f. Debugging Support - Context Extension
