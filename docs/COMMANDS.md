@@ -11427,9 +11427,9 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 If the debug information has struct block_device, block devices are listed from the inodes of the bdev
 pseudo filesystem. Otherwise, the bdev_cache dump, which does not include full slabs, is supplemented with
-block devices referenced by mounted filesystems. The others are found by the layout measured with them,
+block devices referenced by mounted filesystems. If none are found since v5.11, devices_kset and
+gendisk->part0 supply the samples. The others are found by the layout measured with them,
 from the block devices in devices_kset (v5.11~) or from the inodes of the bdev pseudo filesystem (~v5.10).
-RISC-V is supported only with the debug information.
 
 The name is built from bd_disk->disk_name and the partition number, in the same way as the kernel.
 Before v5.11, bd_disk is set only while the block device is opened.
@@ -11554,7 +11554,7 @@ Simplified cdev structure:
                 +-------------+    +-------+
 
 The character devices are managed at chrdevs[] and cdev_map.
-This command use each of them for getting structure information.
+This command uses each of them to get the structure information.
 
 Each line is a registered range of minors, not a device node.
 `name (guessed)` is guessed from the static major/minor table only when the range has a single minor.
@@ -11684,15 +11684,22 @@ Dump I/O-port and I/O-memory information.
 ### Syntax
 
 ```text
-usage: kdevio [-h] [-hh] [--meta] [--resource RESOURCE] [-n] [-q]
+usage: kdevio [-h] [-hh] [--meta] [--resource ADDRESS] [-n] [-q]
 
 options:
-  -h, --help           show this help message and exit
-  -hh, --help-simple   show help without ASCII diagram.
-  --meta               display resource layout information.
-  --resource RESOURCE  walk a resource tree at ADDRESS.
-  -n, --no-pager       do not use the pager.
-  -q, --quiet          show result only.
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display resource layout information.
+  --resource ADDRESS  walk a resource tree at ADDRESS.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kdevio -q
+kdevio --resource 0xffff888003c1e800
 ```
 
 ### Notes
@@ -11700,29 +11707,33 @@ options:
 ```text
 Simplified ioport structure:
 
-+-ioport_resource-+       +-------->+-resource--------+
-| start           |       |         | start           |
-| end             |       |         | end             |
-| name            |       |         | name            |
-| flags           |       |         | flags           |
-| desc            |       |         | desc            |
-| parent          |-------+         | parent          |
-| sibling         |--> resource     | sibling         |
-| child           |--> resource     | child           |
-+-----------------+                 +-----------------+
+         +---------------------------------------+---------------------------+
+         v                                       |                           |
++-ioport_resource-+     +-->+-resource--------+  |  +-->+-resource--------+  |
+| start           |     |   | start           |  |  |   | start           |  |
+| end             |     |   | end             |  |  |   | end             |  |
+| name            |     |   | name            |  |  |   | name            |  |
+| flags           |     |   | flags           |  |  |   | flags           |  |
+| desc (v4.5~)    |     |   | desc (v4.5~)    |  |  |   | desc (v4.5~)    |  |
+| parent (NULL)   |     |   | parent          |--+  |   | parent          |--+
+| sibling (NULL)  |     |   | sibling         |-----+   | sibling         |--> ...
+| child           |-----+   | child           |--> ...  | child           |--> ...
++-----------------+         +-----------------+         +-----------------+
 
 Simplified iomem structure:
 
-+-iomem_resource--+       +-------->+-resource--------+
-| start           |       |         | start           |
-| end             |       |         | end             |
-| name            |       |         | name            |
-| flags           |       |         | flags           |
-| desc            |       |         | desc            |
-| parent          |-------+         | parent          |
-| sibling         |--> resource     | sibling         |
-| child           |--> resource     | child           |
-+-----------------+                 +-----------------+
+         +---------------------------------------+---------------------------+
+         v                                       |                           |
++-iomem_resource--+     +-->+-resource--------+  |  +-->+-resource--------+  |
+| start           |     |   | start           |  |  |   | start           |  |
+| end             |     |   | end             |  |  |   | end             |  |
+| name            |     |   | name            |  |  |   | name            |  |
+| flags           |     |   | flags           |  |  |   | flags           |  |
+| desc (v4.5~)    |     |   | desc (v4.5~)    |  |  |   | desc (v4.5~)    |  |
+| parent (NULL)   |     |   | parent          |--+  |   | parent          |--+
+| sibling (NULL)  |     |   | sibling         |-----+   | sibling         |--> ...
+| child           |-----+   | child           |--> ...  | child           |--> ...
++-----------------+         +-----------------+         +-----------------+
 ```
 
 ## kdmabuf
@@ -13045,10 +13056,10 @@ Simplified pipe structure:
 |
 |  +-dentry---+  +->+-inode-----+  +->+-pipe_inode_info--------+  +->+-pipe_buffer-+
 |  | ...      |  |  | ...       |  |  | ...                    |  |  | page        |--->page
-+->| d_inode  |--+  | i_pipe    |--+  | head, tail, (v5.5~)    |  |  | offset      |
-   | ...      |     | ...       |     | max_usage, (v5.5~)     |  |  | len         |
-   +----------+     +-----------+     | ring_size, (v5.5~)     |  |  | ...         |
-                                      | nrbuf, curbuf, (~v5.4) |  |  +-------------+
++->| d_inode  |--+  | i_pipe    |--+  | head, tail (v5.5~)     |  |  | offset      |
+   | ...      |     | ...       |     | max_usage (v5.5~)      |  |  | len         |
+   +----------+     +-----------+     | ring_size (v5.5~)      |  |  | ...         |
+                                      | nrbufs, curbuf (~v5.4) |  |  +-------------+
                                       | buffers (~v5.4)        |  |  | page        |--->page
                                       | ...                    |  |  | offset      |
                                       | bufs                   |--+  | len         |
