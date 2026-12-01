@@ -22,16 +22,23 @@ Gef.main()
 
 def test_new_pagewalk_commands_are_registered_with_upstream_aliases():
     expected = {
+        "pagewalk": ["ptdump", "pt"],
+        "pagewalk riscv": ["pagewalk riscv32", "pagewalk riscv64"],
         "pagewalk mips": ["pagewalk mips32", "pagewalk mips64"],
         "pagewalk ppc": ["pagewalk ppc32", "pagewalk ppc64"],
         "pagewalk s390x": ["pagewalk s390"],
         "pagewalk loongarch": ["pagewalk loongarch64"],
         "pagewalk sparc": ["pagewalk sparc32"],
+        "pagewalk x64": ["pagewalk x86"],
+        "pagewalk arm": ["pagewalk arm32"],
+        "pagewalk arm64": ["pagewalk aarch64"],
+        "kvmmap": ["pagewalk-with-hints"],
     }
-    registered = {cls._cmdline_: cls for cls in runtime.CommandRegistry.registered}
+    registered = [cls._cmdline_ for cls in runtime.CommandRegistry.registered]
     for cmdline, aliases in expected.items():
-        assert cmdline in registered
-        assert registered[cmdline]._aliases_ == aliases
+        assert registered.count(cmdline) == 1
+        cls = next(cls for cls in runtime.CommandRegistry.registered if cls._cmdline_ == cmdline)
+        assert cls._aliases_ == aliases
 
 
 def test_base_dispatches_each_new_architecture_and_quotes_arguments():

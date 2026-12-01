@@ -61,7 +61,6 @@ from gef.core.utils import GefUtil, align
 
 
 @register_command
-@register_command
 class PagewalkCommand(GenericCommand, BufferingOutput):
     """The base command to dump page tables."""
 
