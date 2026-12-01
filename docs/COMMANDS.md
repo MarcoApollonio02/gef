@@ -802,6 +802,38 @@ options:
   -N, --no-file-output  disable writing trace output to a file.
 ```
 
+## continue-after
+
+Continue after the specified seconds.
+
+
+### Syntax
+
+```text
+usage: continue-after [-h] [-q] SECONDS
+
+positional arguments:
+  SECONDS      the seconds to wait before continuing.
+
+options:
+  -h, --help   show this help message and exit
+  -q, --quiet  do not show the countdown.
+```
+
+### Examples
+
+```gdb
+continue-after 3      # continue after 3 seconds
+continue-after 0.5    # continue after 0.5 seconds
+continue-after -q 3   # same as above, but do not show the countdown
+```
+
+### Notes
+
+```text
+Waiting can be canceled with Ctrl+C.
+```
+
 ## exec-until
 
 The base command to execute until specific condition.
@@ -830,11 +862,11 @@ exec-until all-branch                           # execute until call/jmp/ret ins
 exec-until indirect-branch                      # execute until indirect branch instruction (x64/x86 only)
 exec-until memaccess                            # execute until memory access instruction
 exec-until keyword "call +r[ab]x"               # execute until specified keyword (regex)
-exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until specified condition is filled
+exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met
 exec-until user-code                            # execute until user code
 exec-until libc-code                            # execute until libc code
 exec-until secure-world                         # execute until secure world (ARM/ARM64 only)
-exec-until region-change                        # execute until different region (e.g., binary itself -> libc)
+exec-until region-change                        # execute until a different region (e.g., binary itself -> libc)
 ```
 
 ## exec-until all-branch
@@ -852,11 +884,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## exec-until call
@@ -874,14 +906,14 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until cond
 
-Execute until specified condition is filled.
+Execute until the specified condition is met.
 
 - Alias: `next-cond`
 
@@ -897,15 +929,15 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Examples
 
 ```gdb
-exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until specified condition is filled
+exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met
 exec-until cond "*(int*)$rbx==0x12"             # memory access is supported
 exec-until cond "$ALL_REG==0x34"                # compare with all regs. e.g., `($rax==0x34||$rbx==0x34||...)`
 ```
@@ -925,11 +957,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## exec-until jmp
@@ -947,16 +979,16 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## exec-until keyword
 
-Execute until specified keyword instruction.
+Execute until an instruction matching the specified regex.
 
 - Alias: `next-keyword`
 
@@ -972,9 +1004,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Examples
@@ -982,7 +1014,14 @@ options:
 ```gdb
 exec-until keyword "call +r[ab]x"                         # execute until specified keyword
 exec-until keyword "(push|pop) +(r[a-d]x|r[ds]i|r[sb]p)"  # another example
-exec-until keyword "mov +rax, QWORD PTR \\["              # another example (need double escape)
+exec-until keyword "mov +rax, QWORD PTR \\["              # another example (needs double escaping)
+```
+
+### Notes
+
+```text
+KEYWORD is searched in `MNEMONIC OPERAND, OPERAND, ...` (e.g., `mov rax, QWORD PTR [rbp-0x8]`).
+It does not include the address and the symbol of the instruction.
 ```
 
 ## exec-until libc-code
@@ -1000,9 +1039,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until memaccess
@@ -1020,9 +1059,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Notes
@@ -1035,7 +1074,7 @@ Address computations (e.g., lea on x86) and register-indirect branches are exclu
 
 ## exec-until region-change
 
-Execute until different region.
+Execute until a different region.
 
 - Alias: `next-region-change`
 
@@ -1049,7 +1088,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until ret
@@ -1067,9 +1106,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until secure-world
@@ -1088,7 +1127,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until syscall
@@ -1106,11 +1145,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -f, --filter FILTER   filter by specified syscall.
   -i, --ignore IGNORE   ignore specified syscall.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until user-code
@@ -1128,9 +1167,42 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
+```
+
+## interrupt-after
+
+Continue and interrupt after the specified seconds.
+
+
+### Syntax
+
+```text
+usage: interrupt-after [-h] [-q] SECONDS
+
+positional arguments:
+  SECONDS      the seconds to wait before interrupting.
+
+options:
+  -h, --help   show this help message and exit
+  -q, --quiet  do not show the countdown.
+```
+
+### Examples
+
+```gdb
+interrupt-after 3      # continue and interrupt after 3 seconds
+interrupt-after 0.5    # continue and interrupt after 0.5 seconds
+interrupt-after -q 3   # same as above, but do not show the countdown
+```
+
+### Notes
+
+```text
+If the inferior stops earlier (e.g., breakpoint, Ctrl+C), the interrupt is canceled.
+Only when qemu-user or pin, SIGTRAP is sent instead of `interrupt`, as with `continue-for-qemu-user`.
 ```
 
 ## strings-continue
