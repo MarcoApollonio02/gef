@@ -7227,6 +7227,39 @@ options:
                         the address of &tcache.entries[i].
 ```
 
+## heap timeline
+
+Record and inspect glibc heap states and emulated allocator calls.
+
+
+### Syntax
+
+```text
+usage: heap timeline [-h] [--skip N] [{start,stop,clear,status,mark}] [values ...]
+
+positional arguments:
+  {start,stop,clear,status,mark}
+  values
+
+options:
+  -h, --help            show this help message and exit
+  --skip N              skip the first N allocator returns after the baseline.
+```
+
+### Examples
+
+```gdb
+heap timeline
+heap timeline start --skip 100
+heap timeline status
+```
+
+### Notes
+
+```text
+Start the web viewer when recording begins. Emulate from a selected state in the browser.
+```
+
 ## heap top
 
 Display heap top chunk.
