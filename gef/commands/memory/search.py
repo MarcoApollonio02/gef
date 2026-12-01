@@ -70,7 +70,6 @@ from gef.core.symbols import Symbol
 from gef.core.utils import GEF_TEMP_DIR, GefUtil, align, slice_unpack, slicer
 
 @register_command
-@register_command
 class ScanSectionCommand(GenericCommand):
     """Find memory addresses mapped across different regions."""
 
@@ -226,7 +225,6 @@ class ScanSectionCommand(GenericCommand):
 
 
 
-@register_command
 @register_command
 class FindSyscallCommand(GenericCommand, BufferingOutput):
     """Find the syscall gadget."""
@@ -509,7 +507,6 @@ class FindSyscallCommand(GenericCommand, BufferingOutput):
 
 
 
-@register_command
 @register_command
 class SearchPatternCommand(GenericCommand):
     """Search for a pattern in memory."""
@@ -1505,7 +1502,6 @@ class ValueScanResetCommand(ValueScanCommand):
 
 
 @register_command
-@register_command
 class SearchCfiGadgetsCommand(GenericCommand, BufferingOutput):
     """Search for CFI-valid, controllable gadgets in the executable area."""
 
@@ -1692,7 +1688,6 @@ class SearchCfiGadgetsCommand(GenericCommand, BufferingOutput):
 
 
 @register_command
-@register_command
 class StringsCommand(GenericCommand, BufferingOutput):
     """Search ASCII strings recursively from a location or all userland regions."""
 
@@ -1828,7 +1823,6 @@ class StringsCommand(GenericCommand, BufferingOutput):
 
 
 @register_command
-@register_command
 class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
     """Recursively search for cross-references to a pattern in memory."""
 
@@ -1914,7 +1908,6 @@ class XRefTelescopeCommand(SearchPatternCommand, BufferingOutput):
 
 
 
-@register_command
 @register_command
 class XrefToStringCommand(GenericCommand):
     """Find xref to specified string (shortcut for `xref-telescope STRING 2`)."""

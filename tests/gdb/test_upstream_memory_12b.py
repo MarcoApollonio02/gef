@@ -12,11 +12,31 @@ import gdb
 sys.path.insert(0, os.getcwd())
 
 from gef import Gef
+from gef.core import runtime
 
 
 def check(condition, message):
     if not condition:
         raise AssertionError(message)
+
+
+def test_each_search_command_has_one_registry_entry():
+    # Mutation caught: stacking @register_command appends the same class twice,
+    # causing redundant command and alias construction during boot.
+    owned_names = {
+        "ScanSectionCommand",
+        "FindSyscallCommand",
+        "SearchPatternCommand",
+        "SearchCfiGadgetsCommand",
+        "StringsCommand",
+        "XRefTelescopeCommand",
+        "XrefToStringCommand",
+    }
+    counts = {
+        name: sum(command.__name__ == name for command in runtime.CommandRegistry.registered)
+        for name in owned_names
+    }
+    check(all(count == 1 for count in counts.values()), "duplicate registry entries: {!r}".format(counts))
 
 
 def test_value_scan_new_next_undo_and_reset():
@@ -62,6 +82,7 @@ def test_search_pattern_skips_an_unreadable_gap_and_resumes():
 
 
 tests = [
+    test_each_search_command_has_one_registry_entry,
     test_value_scan_new_next_undo_and_reset,
     test_search_pattern_skips_an_unreadable_gap_and_resumes,
 ]
