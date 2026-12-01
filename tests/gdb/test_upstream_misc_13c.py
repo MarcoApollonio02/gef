@@ -12,6 +12,7 @@ import gdb  # noqa: E402
 
 from gef import Gef  # noqa: E402
 from gef.core import runtime  # noqa: E402
+from gef.core.color import Color  # noqa: E402
 
 
 gdb.execute("set pagination off")
@@ -39,6 +40,11 @@ def test_lsix_family_registers_without_optional_barcode_dependencies():
 
 def test_old_sixel_command_is_not_registered():
     assert runtime.CommandRegistry.get("sixel-memory") is None
+
+
+def test_srop_hint_builds_a_non_x86_frame():
+    output = Color.remove_color(gdb.execute("srop-hint riscv64", to_string=True))
+    assert "set a7 = 139 (rt_sigreturn)" in output, output
 
 
 def test_git_diff_handles_paths_outside_a_repository():

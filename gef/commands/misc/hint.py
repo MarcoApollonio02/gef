@@ -60,6 +60,8 @@ class SropHintCommand(GenericCommand):
         return fields
 
     def build_hint(self, mode, abi=None):
+        from gef.commands.memory.view import UcontextCommand
+
         nr, reg, insn = self.TRIGGERS[mode]
         if mode in self.BIG_ENDIAN:
             endian = ">"
@@ -190,6 +192,8 @@ class SropHintCommand(GenericCommand):
     @parse_args
     @exclude_specific_gdb_mode(mode=("wine",))
     def do_invoke(self, args):
+        from gef.commands.memory.view import UcontextCommand
+
         if args.arch is None:
             if is_x86_64():
                 mode = "x64"
