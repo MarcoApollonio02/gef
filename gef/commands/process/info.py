@@ -5,6 +5,7 @@ Trivial process information commands (auxv, argv, envp, vdso, vvar, pid, tid, fi
 Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
 """
 import argparse
+import contextlib
 import re
 import struct
 
@@ -12,7 +13,9 @@ import gdb
 
 from gef.commands.base import (
     BufferingOutput,
+    ContextManager,
     GenericCommand,
+    exclude_specific_arch,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
     only_if_specific_arch,
@@ -24,9 +27,10 @@ from gef.core import runtime
 from gef.core.address import AddressUtil
 from gef.core.auxv import Auxv
 from gef.core.color import Color, err, gef_print, info, titlify, warn
+from gef.core.config import Config
 from gef.core.elf import Elf
-from gef.core.instruction import Disasm
-from gef.core.memory import hexdump, is_valid_addr, read_cstring_from_memory, read_int_from_memory
+from gef.core.instruction import Disasm, get_insn
+from gef.core.memory import hexdump, is_valid_addr, read_cstring_from_memory, read_int_from_memory, read_memory, u32
 from gef.core.process import (
     is_m68k,
     is_x86,
@@ -34,23 +38,30 @@ from gef.core.process import (
     Pid,
     ProcessMap,
     get_pagesize,
+    is_arm32,
     is_64bit,
     is_alive,
     is_alpha,
+    is_core_file,
     is_hppa32,
     is_mips32,
     is_mips64,
     is_mipsn32,
+    is_mips,
+    is_ppc,
     is_qemu_system,
     is_qemu_user,
     is_remote_debug,
     is_sparc32,
     is_sparc64,
+    is_sparc,
+    is_x86_16,
     is_x86_32,
     is_x86_64,
 )
 from gef.core.strings import String
-from gef.core.utils import GefUtil, align
+from gef.core.symbols import Symbol
+from gef.core.utils import GefUtil, align, u2i
 
 @register_command
 class AuxvCommand(GenericCommand):
@@ -91,8 +102,10 @@ class AuxvCommand(GenericCommand):
         24 : "AT_BASE_PLATFORM",     # String identifying real platforms
         25 : "AT_RANDOM",            # Address of 16 random bytes
         26 : "AT_HWCAP2",            # extension of AT_HWCAP
-        27 : "AT_RSEQ_FEATURE_SIZE", # seq supported feature size
+        27 : "AT_RSEQ_FEATURE_SIZE", # rseq supported feature size
         28 : "AT_RSEQ_ALIGN",        # rseq allocation alignment
+        29 : "AT_HWCAP3",            # extension of AT_HWCAP
+        30 : "AT_HWCAP4",            # extension of AT_HWCAP
         31 : "AT_EXECFN",            # Filename of executable
         32 : "AT_SYSINFO",           #
         33 : "AT_SYSINFO_EHDR",      #
@@ -119,13 +132,12 @@ class AuxvCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
-        # Do not use the cache, since -f reads memory that the program can modify.
+        # do not use the cache, since -f reads the memory that the program can modify
         entries = Auxv.get_auxiliary_entries(args.force_heuristic)
         if not entries:
-            from gef.core.config import Config
-
             if Config.get_gef_setting("context.disable_auxv"):
                 err("auxv is disabled by `gef config context.disable_auxv True`")
             else:
@@ -167,7 +179,7 @@ class AuxvCommand(GenericCommand):
                     s = Color.yellowify(repr("Cannot access memory"))
                     additional_message = " -> {:s}".format(s)
 
-            # A small number can be a valid address too (for example qemu-hppa's gateway page).
+            # a small number can be a valid address too (e.g., the gateway page of qemu-hppa at 0x0-0x1000)
             if k in self.ADDRESS_TYPES and is_valid_addr(v):
                 v = str(ProcessMap.lookup(v))
             else:
@@ -184,18 +196,27 @@ class ArgvCommand(GenericCommand, BufferingOutput):
     _category_ = "02-d. Process Information - Trivial Information"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-v", "--verbose", action="store_true",
-                        help="print all elements. (default: outputs up to 100)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print all elements. (default: outputs up to 100)")
     parser.add_argument("-i", "--increase-limit", action="store_true",
-                        help="increase rounding limit from 128 bytes to 4096 bytes.")
+                        help="truncate at the page size instead of 128 characters.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("array", metavar="ARRAY", nargs="?", type=AddressUtil.parse_address, help="address of the argv array.")
     _syntax_ = parser.format_help()
 
     def get_address_from_symbol(self, symbol):
         try:
-            return AddressUtil.parse_address(symbol)
+            # a frame of another language (e.g., Rust) does not accept the C expression
+            with ContextManager.gdb_parameter("language", "c"):
+                return AddressUtil.parse_address(symbol)
         except Exception:
             return None
+
+    def quote_string(self, data, max_size):
+        # repr_os_path shows a raw byte 0xff as \xff, which differs from the literal "\xff" shown as \\xff
+        s = data.decode("utf-8", "surrogateescape")
+        if len(s) > max_size:
+            return String.repr_os_path(s[:max_size]) + "[...]"
+        return String.repr_os_path(s)
 
     def print_from_mem(self, array):
         fmt = "{:3s} {:{:d}s}  {:{:d}s} -> {:s}"
@@ -207,27 +228,35 @@ class ArgvCommand(GenericCommand, BufferingOutput):
         ]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-        max_size = get_pagesize() if self.args.increase_limit else 128
+        if self.args.increase_limit:
+            max_size = get_pagesize()
+        else:
+            max_size = 128
 
         i = 0
         while True:
             pos = array + i * runtime.current_arch.ptrsize
-            addr = read_int_from_memory(pos)
+            addr = read_int_from_memory(pos, safe=True)
+            if addr is None:
+                self.warn_add_out("Could not read pointer at {:#x}".format(pos))
+                break
             if addr == 0:
                 break
             if not self.args.verbose and i >= 100:
                 self.out.append("...")
                 break
 
-            s = read_cstring_from_memory(addr, get_pagesize())
-            s = Color.yellowify(repr(s))
-            if len(s) > max_size:
-                s = s[:max_size] + "[...]"
+            s = read_cstring_from_memory(addr, get_pagesize(), raw=True)
+            if s is None:
+                s = repr("Cannot access memory")
+            else:
+                s = self.quote_string(s, max_size)
+            s = Color.yellowify(s)
 
             self.out.append("{:03d} {!s}: {!s} -> {:s}".format(
                 i,
-                ProcessMap.lookup_address(pos),
-                ProcessMap.lookup_address(addr),
+                ProcessMap.lookup(pos),
+                ProcessMap.lookup(addr),
                 s,
             ))
             i += 1
@@ -238,189 +267,235 @@ class ArgvCommand(GenericCommand, BufferingOutput):
         legend = ["#", "String"]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-        max_size = get_pagesize() if self.args.increase_limit else 128
+        if self.args.increase_limit:
+            max_size = get_pagesize()
+        else:
+            max_size = 128
 
-        lines = open(filename, "rb").read()
-        lines = String.bytes2str(lines)
-        for i, elem in enumerate(lines.split("\0")):
-            if not elem:
-                break
+        data = open(filename, "rb").read()
+        lines = data
+        if lines.endswith(b"\0"):
+            lines = lines[:-1]
+        if data:
+            split_lines = lines.split(b"\0")
+        else:
+            split_lines = []
+        for i, elem in enumerate(split_lines):
             if not self.args.verbose and i >= 100:
                 self.out.append("...")
                 break
 
-            if len(elem) > max_size:
-                elem = elem[:max_size] + "[...]"
-            self.out.append("{:03d} {!s}".format(i, elem))
+            self.out.append("{:03d} {:s}".format(i, self.quote_string(elem, max_size)))
         return
 
     def dump_dl_argv(self):
         paddr = self.get_address_from_symbol("&_dl_argv")
-        addr = self.get_address_from_symbol("_dl_argv")
+        addr = self.get_address_from_symbol("*(void**)&_dl_argv")
+        # a static glibc never sets it to argv, and keeps the initial value &__progname
+        if addr is not None and addr == self.get_address_from_symbol("&__progname"):
+            return False
+        # a static-pie before the self-relocation keeps the unrelocated value, which is not readable
+        if addr and not is_valid_addr(addr):
+            return False
         if paddr and addr:
             self.out.append(titlify("ARGV from _dl_argv"))
-            self.info_add_out("_dl_argv @ {}".format(ProcessMap.lookup_address(paddr)))
+            self.info_add_out("_dl_argv @ {}".format(ProcessMap.lookup(paddr)))
             self.print_from_mem(addr)
-            return
+            return True
         elif addr == 0:
             self.err_add_out("_dl_argv is 0x0")
         else:
             self.err_add_out("Could not find _dl_argv")
-        return
+        return False
 
     def dump_libc_argv(self):
         paddr = self.get_address_from_symbol("&__libc_argv")
-        addr = self.get_address_from_symbol("__libc_argv")
+        addr = self.get_address_from_symbol("*(void**)&__libc_argv")
         if paddr and addr:
             self.out.append(titlify("ARGV from __libc_argv"))
-            self.info_add_out("__libc_argv @ {}".format(ProcessMap.lookup_address(paddr)))
+            self.info_add_out("__libc_argv @ {}".format(ProcessMap.lookup(paddr)))
             self.print_from_mem(addr)
+            return True
         elif addr == 0:
             self.err_add_out("__libc_argv is 0x0")
         else:
             self.err_add_out("Could not find __libc_argv")
-        return
+        return False
 
     def dump_proc_cmdline(self):
-        if is_remote_debug():
+        if is_remote_debug() or is_core_file():
             return
-        self.out.append(titlify("ARGV from /proc/{:d}/cmdline".format(Pid.get_pid())))
-        self.print_from_proc("/proc/{:d}/cmdline".format(Pid.get_pid()))
+        pid = Pid.get_pid()
+        if pid is None:
+            return
+        self.out.append(titlify("ARGV from /proc/{:d}/cmdline".format(pid)))
+        try:
+            self.print_from_proc("/proc/{:d}/cmdline".format(pid))
+        except OSError as e:
+            self.warn_add_out("Could not read process arguments: {}".format(e))
         return
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         self.out = []
-        self.dump_dl_argv()
-        self.dump_libc_argv()
-        self.dump_proc_cmdline()
+        if args.array is not None:
+            self.out.append(titlify("ARGV from {:#x}".format(args.array)))
+            self.print_from_mem(args.array)
+        else:
+            found_dl = self.dump_dl_argv()
+            found_libc = self.dump_libc_argv()
+            if not found_dl and not found_libc:
+                arrays = Auxv.get_initial_arrays()
+                if arrays is not None:
+                    self.out.clear()
+                    self.out.append(titlify("ARGV from initial stack"))
+                    self.print_from_mem(arrays[0])
+            self.dump_proc_cmdline()
         self.print_output(check_terminal_size=True)
         return
 
 
 @register_command
-class EnvpCommand(GenericCommand, BufferingOutput):
-    """Display initial envp from __environ@ld, or modified envp from last_environ@libc."""
+class EnvpCommand(ArgvCommand):
+    """Display the current envp from __environ, the envp arrays managed by libc, and the initial envp."""
 
     _cmdline_ = "envp"
     _category_ = "02-d. Process Information - Trivial Information"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-v", "--verbose", action="store_true",
-                        help="print all elements. (default: outputs up to 100)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print all elements. (default: outputs up to 100)")
     parser.add_argument("-i", "--increase-limit", action="store_true",
-                        help="increase rounding limit from 128 bytes to 4096 bytes.")
+                        help="truncate at the page size instead of 128 characters.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("array", metavar="ARRAY", nargs="?", type=AddressUtil.parse_address, help="address of the envp array.")
     _syntax_ = parser.format_help()
-
-    def get_address_from_symbol(self, symbol):
-        try:
-            return AddressUtil.parse_address(symbol)
-        except Exception:
-            return None
-
-    def print_from_mem(self, array):
-        fmt = "{:3s} {:{:d}s}  {:{:d}s} -> {:s}"
-        legend = [
-            "#",
-            "ArrAddr", AddressUtil.get_format_address_width(),
-            "StrAddr", AddressUtil.get_format_address_width(),
-            "String",
-        ]
-        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
-
-        max_size = get_pagesize() if self.args.increase_limit else 128
-
-        i = 0
-        while True:
-            pos = array + i * runtime.current_arch.ptrsize
-            addr = read_int_from_memory(pos)
-            if addr == 0:
-                break
-            if not self.args.verbose and i >= 100:
-                self.out.append("...")
-                break
-
-            s = read_cstring_from_memory(addr, get_pagesize())
-            s = Color.yellowify(repr(s))
-            if len(s) > max_size:
-                s = s[:max_size] + "[...]"
-
-            self.out.append("{:03d} {!s}: {!s} -> {:s}".format(
-                i,
-                ProcessMap.lookup_address(pos),
-                ProcessMap.lookup_address(addr),
-                s,
-            ))
-            i += 1
-        return
 
     def print_from_proc(self, filename):
         fmt = "{:3s} {:s}"
         legend = ["#", "Name=Value"]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-        max_size = get_pagesize() if self.args.increase_limit else 128
+        if self.args.increase_limit:
+            max_size = get_pagesize()
+        else:
+            max_size = 128
 
-        lines = open(filename, "rb").read()
-        lines = String.bytes2str(lines)
-        for i, elem in enumerate(lines.split("\0")):
-            if not elem:
-                break
+        data = open(filename, "rb").read()
+        lines = data
+        if lines.endswith(b"\0"):
+            lines = lines[:-1]
+        if data:
+            split_lines = lines.split(b"\0")
+        else:
+            split_lines = []
+        for i, elem in enumerate(split_lines):
             if not self.args.verbose and i >= 100:
                 self.out.append("...")
                 break
+            elem = self.quote_string(elem, max_size)
             elem = re.sub(r"^(.*?=)", Color.boldify("\\1"), elem)
-            if len(elem) > max_size:
-                elem = elem[:max_size] + "[...]"
             self.out.append("{:03d} {:s}".format(i, elem))
         return
 
+    def get_libc_address_from_symbol(self, name):
+        paddr = self.get_address_from_symbol("&{:s}".format(name))
+        return Symbol.resolve_libc_address(name, paddr)
+
     def dump_environ(self):
         self.out.append(titlify("ENVP from __environ"))
-        paddr = self.get_address_from_symbol("&__environ")
-        addr = self.get_address_from_symbol("__environ")
+        paddr = self.get_libc_address_from_symbol("__environ")
+        addr = None
+        if paddr:
+            addr = read_int_from_memory(paddr, safe=True)
         if paddr and addr:
-            self.info_add_out("__environ @ {}".format(ProcessMap.lookup_address(paddr)))
+            self.info_add_out("__environ @ {}".format(ProcessMap.lookup(paddr)))
             self.print_from_mem(addr)
+            return addr
         elif addr == 0:
-            self.err_add_out("___environ is 0x0")
+            # e.g., after clearenv()
+            self.err_add_out("__environ is 0x0")
+            return 0
         else:
             self.err_add_out("Could not find __environ")
-        return
+        return None
 
     def dump_last_environ(self):
-        self.out.append(titlify("ENVP from last_environ (for putenv, etc.)"))
-        paddr = self.get_address_from_symbol("&last_environ")
-        addr = self.get_address_from_symbol("last_environ")
-        if paddr and addr:
-            self.info_add_out("last_environ @ {}".format(ProcessMap.lookup_address(paddr)))
-            self.print_from_mem(addr)
-        elif addr == 0:
-            self.err_add_out("last_environ is 0x0")
+        paddr = self.get_libc_address_from_symbol("last_environ")
+        if paddr is not None:
+            self.out.append(titlify("ENVP from last_environ (for putenv, etc.)"))
+            addr = read_int_from_memory(paddr, safe=True)
+            if addr:
+                self.info_add_out("last_environ @ {}".format(ProcessMap.lookup(paddr)))
+                self.print_from_mem(addr)
+                return True
+            elif addr == 0:
+                self.err_add_out("last_environ is 0x0")
+            else:
+                self.err_add_out("Could not read last_environ")
+            return False
+
+        self.out.append(titlify("ENVP from __environ_array_list (for putenv, etc.)"))
+        paddr = self.get_libc_address_from_symbol("__environ_array_list")
+        if paddr is None:
+            self.err_add_out("Could not find last_environ or __environ_array_list")
+            return False
+
+        node = read_int_from_memory(paddr, safe=True)
+        if node:
+            addr = read_int_from_memory(node, safe=True)
+            if addr:
+                self.info_add_out("__environ_array_list @ {}".format(ProcessMap.lookup(paddr)))
+                self.print_from_mem(addr)
+                return True
+        if node == 0:
+            self.err_add_out("__environ_array_list is 0x0")
         else:
-            self.err_add_out("Could not find last_environ")
-        return
+            self.err_add_out("Could not read __environ_array_list")
+        return False
 
     def dump_proc_environ(self):
-        if is_remote_debug():
+        if is_remote_debug() or is_core_file():
             return
-        self.out.append(titlify("ENVP from /proc/{:d}/environ".format(Pid.get_pid())))
-        self.print_from_proc("/proc/{:d}/environ".format(Pid.get_pid()))
+        pid = Pid.get_pid()
+        if pid is None:
+            return
+        self.out.append(titlify("ENVP from /proc/{:d}/environ".format(pid)))
+        try:
+            self.print_from_proc("/proc/{:d}/environ".format(pid))
+        except OSError as e:
+            self.warn_add_out("Could not read process environment: {}".format(e))
         return
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         self.out = []
-        self.dump_environ()
-        self.dump_last_environ()
-        self.dump_proc_environ()
+        if args.array is not None:
+            self.out.append(titlify("ENVP from {:#x}".format(args.array)))
+            self.print_from_mem(args.array)
+        else:
+            environ = self.dump_environ()
+            arrays = None
+            if not environ:
+                arrays = Auxv.get_initial_arrays()
+                if arrays is not None:
+                    # keep the message if __environ is 0x0 (e.g., after clearenv), and add the initial envp as a reference
+                    if environ is None:
+                        self.out.clear()
+                    self.out.append(titlify("ENVP from initial stack"))
+                    self.print_from_mem(arrays[1])
+            last_start = len(self.out)
+            found_last = self.dump_last_environ()
+            if environ is None and arrays is not None and not found_last:
+                del self.out[last_start:]
+            self.dump_proc_environ()
         self.print_output(check_terminal_size=True)
         return
 
@@ -434,15 +509,22 @@ class DumpArgsCommand(GenericCommand):
     _aliases_ = ["args"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-c", "--count", type=AddressUtil.parse_address,
+    parser.add_argument("-c", "--count", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="number of arguments to guess.")
-    parser.add_argument("-o", "--out-of-function", action="store_true",
-                        help="assume here is out of the function.")
+    parser.add_argument("-o", "--out-of-function", action="store_true", help="assume here is out of the function.")
     _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "Guesses use default integer argument locations; function ABI and argument types are not considered.",
+    ])
 
     @staticmethod
     def get_entry_sp():
         """Return the stack pointer at the function entry, recovered from the caller frame (or None)."""
+        if is_x86_16():
+            return None # the caller frame gives sp without the SS base, which runtime.current_arch.sp adds
+        if is_sparc():
+            return None # the current sp is the entry sp until `save`, after which the stack arguments are read from fp
         try:
             caller = gdb.selected_frame().older()
             if caller is None:
@@ -458,29 +540,55 @@ class DumpArgsCommand(GenericCommand):
     @only_if_gdb_running
     @require_arch_set
     def do_invoke(self, args):
+        if args.count is not None and args.count < 0:
+            err("--count must not be negative")
+            return
+
         gef_print(titlify("info args (snapshot)"))
         gdb.execute("info args")
 
         gef_print(titlify("guessed arguments (current value)"))
-        ret = gdb.execute("info args", to_string=True).strip()
+        info(self._note_)
         if args.count is not None:
             count = args.count
-        elif "No symbol table info available" in ret:
-            count = len(runtime.current_arch.function_parameters)
         else:
-            count = len(ret.splitlines())
+            if args.out_of_function:
+                # the callee of the call instruction at pc, resolved like `context args`
+                function = None
+                insn = get_insn()
+                if insn is not None and runtime.current_arch.is_call(insn):
+                    from gef.commands.debugging.context import ContextArgumentsCommand
 
+                    block = ContextArgumentsCommand.get_call_destination_function_block(insn)
+                    if block:
+                        function = block.function
+            else:
+                function = gdb.selected_frame().function()
+            if function is not None:
+                count = len(function.type.fields())
+            elif is_x86_32() or is_x86_16() or is_m68k():
+                # their function_parameters is a placeholder, since all arguments are passed on the stack
+                count = Config.get_gef_setting("context_args.nb_guessed_arguments")
+            else:
+                count = len(runtime.current_arch.function_parameters)
         if args.out_of_function:
             entry_sp = None
         else:
             entry_sp = self.get_entry_sp()
-        params = [runtime.current_arch.get_ith_parameter(i, in_func=not args.out_of_function, sp=entry_sp) for i in range(count)]
+        params = []
+        for i in range(count):
+            try:
+                params.append(runtime.current_arch.get_ith_parameter(i, in_func=not args.out_of_function, sp=entry_sp))
+            except gdb.MemoryError:
+                break
         if entry_sp is not None and entry_sp != runtime.current_arch.sp and any(key.startswith("[sp") for key, _ in params):
             info("Stack arguments are read from the stack pointer at the function entry ({:#x})".format(entry_sp))
 
         for key, val in params:
             width = align(len(key), 4)
             gef_print("{:>{:d}s} = {:s}".format(key, width, AddressUtil.recursive_dereference_to_string(val)))
+        if len(params) < count:
+            err("Memory read error at argument {:d}".format(len(params) + 1))
         return
 
 
@@ -499,11 +607,12 @@ class VdsoCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         # get map entry
         maps = ProcessMap.get_process_maps()
-        if maps is None:
+        if not maps:
             err("Failed to get maps")
             return
 
@@ -521,22 +630,71 @@ class VdsoCommand(GenericCommand, BufferingOutput):
             return
         shdr = elf.get_shdr(".text")
 
-        text_start = entry.page_start + shdr.sh_addr
+        # QEMU user-mode VDSOs may use absolute sh_addr and p_vaddr values.
+        # Subtract the PT_LOAD image base so those addresses are not rebased twice.
+        load_bases = [phdr.p_vaddr - phdr.p_offset for phdr in elf.phdrs if phdr.p_type == Elf.Phdr.PT_LOAD]
+        if not load_bases:
+            err("Failed to parse")
+            return
+        text_start = entry.page_start + shdr.sh_addr - min(load_bases)
         text_size = shdr.sh_size
         text_end = text_start + text_size
 
+        pc = runtime.current_arch.pc
+        kwargs = {}
+        if is_arm32():
+            pc &= ~1 # Thumb sets the LSB of runtime.current_arch.pc
+            # The CPSR T bit is for the current pc, so use the Thumb bit of the exported functions.
+            kwargs["mode"] = "ARM"
+            dynsym = elf.get_shdr(".dynsym")
+            if dynsym:
+                dynsym_start = entry.page_start + dynsym.sh_addr - min(load_bases)
+                data = read_memory(dynsym_start, dynsym.sh_size, safe=True) or b""
+                for sym in slicer(data, 16): # Elf32_Sym: st_name, st_value, st_size, st_info, st_other, st_shndx
+                    if sym[12] & 0xf == 2 and u32(sym[4:8]) & 1: # STT_FUNC with the Thumb bit
+                        kwargs["mode"] = "THUMB"
+                        break
+
         # disassemble
+        result_lines = []
         try:
             __import__("capstone")
-            ret = gdb.execute("capstone-disassemble {:#x} -l {:#x}".format(text_start, text_size), to_string=True)
-            result_lines = ret.splitlines()
-        except ImportError:
-            gen = Disasm.gdb_disassemble(text_start, end_pc=text_end - 1)
-            result_lines = [str(x) for x in gen]
+            code = read_memory(text_start, text_size, safe=True)
+            if code is None:
+                err("Memory read error")
+                return
+            # the call (not the iteration) of the generator updates `capstone_support`
+            insns = Disasm.capstone_disassemble(text_start, text_size, code=code, **kwargs)
+            # e.g., LoongArch needs capstone v6.x~
+            if runtime.current_arch.capstone_support:
+                for insn in insns:
+                    if insn.address >= text_end:
+                        break
+                    if insn.address == pc:
+                        result_lines.append(" -> {:s}".format(insn.colored_text(10, highlight=True)))
+                    else:
+                        # other lines are not executed now, so the current registers do not tell the branch target
+                        result_lines.append("    {:s}".format(insn.colored_text(10, highlight=False, use_regs=False)))
+        except (ImportError, AttributeError): # AttributeError: e.g., capstone has no mode for MIPS n32
+            pass
+
+        if not result_lines:
+            with contextlib.ExitStack() as force_mode:
+                if is_arm32():
+                    force_mode.enter_context(ContextManager.gdb_parameter("arm force-mode", kwargs["mode"].lower()))
+                gen = Disasm.gdb_disassemble(text_start, end_pc=text_end - 1)
+                for insn in gen:
+                    if insn.address == pc:
+                        result_lines.append(" -> {!s}".format(insn))
+                    else:
+                        result_lines.append("    {!s}".format(insn))
 
         self.out = []
         for line in result_lines:
-            if int(Color.remove_color(line.split()[0]), 16) < text_end:
+            tokens = Color.remove_color(line).split()
+            if tokens[0] == "->": # current pc marker
+                tokens = tokens[1:]
+            if int(tokens[0], 16) < text_end:
                 self.out.append(line)
             else:
                 break
@@ -558,11 +716,11 @@ class VvarCommand(GenericCommand, BufferingOutput):
 
     def read(self, addr, size):
         if is_x86_64():
-            block_size = 128
-            dynamic_read = runtime.current_arch.read128
+            block_size = 112
+            dynamic_read = runtime.current_arch.read112
         elif is_x86_32():
-            block_size = 28
-            dynamic_read = runtime.current_arch.read28
+            block_size = 24
+            dynamic_read = runtime.current_arch.read24
 
         out = b""
         pos = 0
@@ -578,7 +736,7 @@ class VvarCommand(GenericCommand, BufferingOutput):
     def do_invoke(self, args):
         # get map entry
         maps = ProcessMap.get_process_maps()
-        if maps is None:
+        if not maps:
             err("Failed to get maps")
             return
 
@@ -590,11 +748,40 @@ class VvarCommand(GenericCommand, BufferingOutput):
             return
 
         # dump
-        # arch/x86/include/asm/vvar.h
+        # The data is at +0x80 until Linux 6.12 (arch/x86/include/asm/vvar.h) and at +0x0 since 6.13.
+        # Before 6.13, +0x20-0x7f is unused (jiffies and vgetcpu_mode used +0x0-0x13 until 3.18).
+        # A breakpoint in the code injected at pc interrupts the read, but enabling it again resets `enable count`.
+        pc = runtime.current_arch.pc
+        breakpoints = []
+        for bp in gdb.breakpoints() or []:
+            if not bp.enabled or bp.number <= 0:
+                continue
+            # a watchpoint is not in the code but may stop the read (e.g., rwatch on vvar)
+            if bp.type == gdb.BP_BREAKPOINT:
+                # the address is unknown for a breakpoint by a symbol until gdb 13, so disable it
+                addrs = GefUtil.get_breakpoint_addresses(bp)
+                if addrs and not any(pc <= addr < pc + 0x40 for addr in addrs): # 0x40 >= 46 bytes injected by read112
+                    continue
+            breakpoints.append(bp)
+        try:
+            for bp in breakpoints:
+                bp.enabled = False
+            head = self.read(entry.page_start, 128)
+            if any(head[0x20:]) or head[:8] == b"\x01\x00\x00\x00\xff\xff\xff\x7f":
+                start = entry.page_start # vvar_page (6.13), vdso_u_time_data (6.15~)
+            else:
+                start = entry.page_start + 128 # DECLARE_VVAR(128, struct vdso_data, _vdso_data)
+            size = 0x180 # >= sizeof(struct vdso_data)
+            data = self.read(start, size)
+        except gdb.error as e:
+            err(e)
+            return
+        finally:
+            for bp in breakpoints:
+                if bp.is_valid():
+                    bp.enabled = True
+
         self.out = []
-        start = entry.page_start + 128 # DECLARE_VVAR(128, struct vdso_data, _vdso_data)
-        size = 0x180 # >= sizeof(struct vdso_data)
-        data = self.read(start, size)
         hex_data = hexdump(data, base=start, unit=runtime.current_arch.ptrsize)
         self.out.extend(hex_data.splitlines())
 
@@ -615,7 +802,11 @@ class PidCommand(GenericCommand):
 
     @parse_args
     @only_if_gdb_running
+    @exclude_specific_gdb_mode(mode=("kgdb", "vmware"))
     def do_invoke(self, args):
+        if is_core_file():
+            gef_print("Core PID: {:d}".format(Pid.get_pid(remote=True)))
+            return
         pid = Pid.get_pid()
         if pid:
             if is_qemu_user() or is_qemu_system():
@@ -626,6 +817,13 @@ class PidCommand(GenericCommand):
 
         if is_remote_debug():
             pid = Pid.get_pid(remote=True)
+            # gdb gives a fake PID 42000 if the stub does not report it (e.g., without the multiprocess extensions)
+            if pid == 42000:
+                try:
+                    gdb.execute("info proc", to_string=True)
+                except gdb.error as e:
+                    if str(e).startswith("Can't determine the current process's PID"):
+                        pid = None
             if pid:
                 gef_print("Remote PID: {:d}".format(pid))
                 return
@@ -655,30 +853,36 @@ class TidCommand(GenericCommand):
 
 @register_command
 class FilenameCommand(GenericCommand):
-    """Display current debugged filename."""
+    """Display the filename of the program being debugged."""
 
     _cmdline_ = "filename"
     _category_ = "02-d. Process Information - Trivial Information"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--symbol", action="store_true", help="show the local symbol file path.")
+    group.add_argument("--runtime", action="store_true", help="show the running executable path.")
     _syntax_ = parser.format_help()
 
     @parse_args
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     def do_invoke(self, args):
-        filepath = Path.get_filepath()
+        if args.runtime:
+            if is_core_file():
+                # `info proc` of a core file shows pr_psargs, which includes the arguments
+                filepath = Path.get_binary_map_path()
+            else:
+                filepath = Path.get_filepath_from_info_proc()
+                if filepath is None and is_remote_debug():
+                    filepath = Path.get_binary_map_path()
+        else:
+            filepath = Path.get_filepath()
+        # the filename of the progspace keeps `target:` even after the remote target exits
+        if filepath is None and not args.symbol and not args.runtime:
+            filepath = Path.get_remote_filepath()
         if filepath:
             gef_print(repr(filepath))
             return
-
-        elif is_remote_debug():
-            filepath = gdb.current_progspace().filename
-            if filepath and filepath.startswith("target:"):
-                filepath = filepath[7:]
-            if filepath:
-                gef_print(repr(filepath))
-                return
-
         err("Failed to get filename")
         return
 
@@ -948,7 +1152,7 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                 138 : ["ERFKILL",         "Operation not possible due to RF-kill"],
                 139 : ["EHWPOISON",       "Memory page has hardware error"],
             }
-        elif is_mips32() or is_mips64() or is_mipsn32():
+        elif is_mips():
             ERRNO_DICT = {
                 35  : ["ENOMSG",          "No message of desired type"],
                 36  : ["EIDRM",           "Identifier removed"],
@@ -1170,7 +1374,7 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                 256 : ["ERFKILL",         "Operation not possible due to RF-kill"],
                 257 : ["EHWPOISON",       "Memory page has hardware error"],
             }
-        elif is_sparc32() or is_sparc64():
+        elif is_sparc():
             ERRNO_DICT = {
                 36  : ["EINPROGRESS",     "Operation now in progress"],
                 37  : ["EALREADY",        "Operation already in progress"],
@@ -1274,7 +1478,10 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
                 135 : ["EHWPOISON",       "Memory page has hardware error"],
             }
 
-        return ERRNO_BASE_DICT | ERRNO_DICT
+        if is_ppc():
+            ERRNO_DICT[58] = ["EDEADLOCK", "File locking deadlock error"]
+
+        return {**ERRNO_BASE_DICT, **ERRNO_DICT}
 
     @parse_args
     @exclude_specific_gdb_mode(mode=("wine",))
@@ -1293,21 +1500,34 @@ class ErrnoCommand(GenericCommand, BufferingOutput):
             if not is_alive():
                 warn("No debugging session active")
                 return
+            # SH4 gdb drops the leading underscore of symbols, and bionic and newlib have `__errno`
+            for func_name in ["__errno_location", "_errno_location", "__errno"]:
+                if Symbol.resolve_address(func_name) is not None:
+                    break
+            else:
+                func_name = "__errno_location"
+            # do not stay in the call on a signal (e.g., TLS is not set yet at `starti`), nor resume other threads
             try:
-                val = AddressUtil.parse_address("*__errno_location()")
-            except gdb.error:
-                err("Failed to get *__errno_location()")
+                with ContextManager.gdb_parameter("unwindonsignal", "on"):
+                    with ContextManager.gdb_parameter("scheduler-locking", "on", ignore_error=True):
+                        val = AddressUtil.parse_address("*(int *){:s}()".format(func_name))
+            except gdb.error as e:
+                err("Failed to get *{:s}(): {!s}".format(func_name, e))
                 return
         else:
             val = args.errno
 
         if val > 0xffff:
             if runtime.current_arch and runtime.current_arch.ptrsize == 4:
-                val = struct.unpack("<i", struct.pack("<I", val))[0]
+                val = u2i(val, 32)
             elif runtime.current_arch and runtime.current_arch.ptrsize == 8:
-                val = struct.unpack("<q", struct.pack("<Q", val))[0]
+                # an int in a 64-bit register (e.g., $rax after `finish`) is not sign-extended
+                if val < 1 << 32:
+                    val = u2i(val, 32)
+                else:
+                    val = u2i(val)
             elif runtime.current_arch is None:
-                val = struct.unpack("<q", struct.pack("<Q", val))[0]
+                val = u2i(val)
             else:
                 err("Not supported this pointer size")
                 return
@@ -1338,10 +1558,11 @@ class StackFrameCommand(GenericCommand):
     @require_arch_set
     def do_invoke(self, args):
         from gef.commands.debugging.context import DereferenceCommand
+
         ptrsize = runtime.current_arch.ptrsize
         try:
             frame = gdb.selected_frame()
-        except gdb.error:
+        except (gdb.error, RuntimeError):
             # gdb.selected_frame() may error for unknown reasons (often during kernel startup).
             err("Failed to get frame information")
             return
@@ -1354,6 +1575,9 @@ class StackFrameCommand(GenericCommand):
         saved_ip = frame.older().pc()
         stack_hi = int(frame.older().read_register("sp"))
         stack_lo = int(frame.read_register("sp"))
+        if is_sparc64():
+            stack_hi += 0x7ff
+            stack_lo += 0x7ff
         results = []
 
         if runtime.current_arch.stack_grow_down:

@@ -15,6 +15,7 @@ from gef.commands.base import (
     ContextManager,
     BufferingOutput,
     GenericCommand,
+    exclude_specific_arch,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
     only_if_specific_arch,
@@ -24,6 +25,7 @@ from gef.commands.base import (
 )
 from gef.core import runtime
 from gef.core.address import AddressUtil
+from gef.core.auxv import Auxv
 from gef.core.cache import Cache
 from gef.core.color import err, gef_print, info, titlify, warn
 from gef.core.elf import Elf
@@ -31,17 +33,20 @@ from gef.core.memory import is_valid_addr, read_int_from_memory
 from gef.core.process import (
     Path,
     ProcessMap,
+    get_pagesize,
     is_container_attach,
     is_ppc32,
     is_qemu_user,
     is_remote_debug,
     is_riscv32,
     is_s390x,
+    is_sparc,
     is_sparc64,
     is_x86,
     is_x86_32,
 )
 from gef.core.strings import String
+from gef.core.symbols import Symbol
 from gef.core.types import GlibcHeap
 from gef.core.utils import GefUtil, get_libc_version
 
@@ -54,14 +59,16 @@ class CodeBaseCommand(GenericCommand):
     _aliases_ = ["base"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-s", "--set", metavar="ADDR", type=AddressUtil.parse_address, help="user specific address.")
-    parser.add_argument("-r", "--reset", action="store_true", help="reset user specific address.")
+    parser.add_argument("-s", "--set", metavar="ADDR", type=AddressUtil.parse_address,
+                        help="set a user-specified base address.")
+    parser.add_argument("-r", "--reset", action="store_true", help="reset the user-specified base address.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
     _syntax_ = parser.format_help()
 
     def define_section_variable(self, elf, code_base, section_name):
         sec = elf.get_shdr(section_name)
         if not sec:
+            self.quiet_warn("Could not find the {:s} section".format(section_name))
             return
 
         if elf.is_pie():
@@ -72,22 +79,27 @@ class CodeBaseCommand(GenericCommand):
         self.quiet_print(titlify(section_name))
         var_name = section_name.lstrip(".")
         self.quiet_print("${:s} = {:#x}".format(var_name, addr))
-        gdb.execute("set ${:s} = {:#x}".format(var_name, addr))
+        gdb.set_convenience_variable(var_name, addr)
         return
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
     def do_invoke(self, args):
-        # user specific
-        if args.set is not None:
-            self.code_base_user_specific = args.set
-
+        # user-specified
         if args.reset:
-            if hasattr(self, "code_base_user_specific"):
-                delattr(self, "code_base_user_specific")
+            GefUtil.set_user_base("codebase", None)
+        elif args.set is not None:
+            if not is_valid_addr(args.set):
+                self.quiet_err("Invalid code base address: {:#x}".format(args.set))
+                return
+            GefUtil.set_user_base("codebase", args.set)
 
-        code_base = getattr(self, "code_base_user_specific", None)
+        code_base = GefUtil.get_user_base("codebase")
+
+        # do not leave the values of the previous run if the following fails
+        for var_name in ("codebase", "text", "rodata", "data", "bss"):
+            gdb.set_convenience_variable(var_name, None)
 
         # auto estimation
         if not is_valid_addr(code_base):
@@ -99,18 +111,22 @@ class CodeBaseCommand(GenericCommand):
 
         # print
         self.quiet_print(titlify("code base"))
-        gdb.execute(f"set $codebase = {code_base:#x}")
+        gdb.set_convenience_variable("codebase", code_base)
         self.quiet_print(f"$codebase = {code_base:#x}")
 
         # Any other area should use a section header.
-        elf = Elf.get_elf()
-        if elf is None or not elf.is_valid():
-            self.quiet_err("Failed to load an ELF")
-            return
-        self.define_section_variable(elf, code_base, ".text")
-        self.define_section_variable(elf, code_base, ".rodata")
-        self.define_section_variable(elf, code_base, ".data")
-        self.define_section_variable(elf, code_base, ".bss")
+        remote = is_remote_debug() and Path.get_filepath() is None
+        with ContextManager.local_elf(remote=remote, prefix=self._cmdline_, error=self.quiet_err) as (filepath, _):
+            if filepath is None:
+                return
+            elf = Elf.get_elf(filepath)
+            if elf is None or not elf.is_valid():
+                self.quiet_err("Failed to load an ELF")
+                return
+            self.define_section_variable(elf, code_base, ".text")
+            self.define_section_variable(elf, code_base, ".rodata")
+            self.define_section_variable(elf, code_base, ".data")
+            self.define_section_variable(elf, code_base, ".bss")
         return
 
 
@@ -122,8 +138,9 @@ class HeapBaseCommand(GenericCommand):
     _category_ = "02-b. Process Information - Base Address"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-s", "--set", metavar="ADDR", type=AddressUtil.parse_address, help="user specific address.")
-    parser.add_argument("-r", "--reset", action="store_true", help="reset user specific address.")
+    parser.add_argument("-s", "--set", metavar="ADDR", type=AddressUtil.parse_address,
+                        help="set a user-specified base address.")
+    parser.add_argument("-r", "--reset", action="store_true", help="reset the user-specified base address.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
     _syntax_ = parser.format_help()
 
@@ -146,8 +163,13 @@ class HeapBaseCommand(GenericCommand):
     @staticmethod
     def heap_base_from_noncontiguous_main_arena():
         # If brk fails (e.g., memory tagging on ARM64, some qemu-user runs), glibc allocates the main heap
-        # with mmap and sets NONCONTIGUOUS_BIT. Then the heap is not in `[heap]`, so use the mapping of top.
+        # with mmap and sets NONCONTIGUOUS_BIT. Then the heap is not in `[heap]`, so use mp_.sbrk_base or the mapping of top.
         if get_libc_version(silent=True) is None:
+            return None
+
+        # brk can also fail after the heap starts in `[heap]` (e.g., the next page is mapped), and the bit is set.
+        # Then top moves to a mmapped region, but the heap still starts in `[heap]`, which the other ways find.
+        if ProcessMap.get_section_base_address("[heap]") is not None:
             return None
 
         try:
@@ -161,6 +183,40 @@ class HeapBaseCommand(GenericCommand):
         if (main_arena.flags & 2) == 0: # NONCONTIGUOUS_BIT
             return None
 
+        # top is in the latest mmapped region, which may be merged with the adjacent ones,
+        # while mp_.sbrk_base is the start of the first one
+        mp = Symbol.resolve_address("mp_")
+        if mp is not None:
+            return int(GlibcHeap.MallocPar(mp).sbrk_base)
+        heap_base = HeapBaseCommand.heap_base_from_mp() # mp_ is just before main_arena in a static binary
+        if heap_base is not None:
+            return heap_base
+
+        # mp_ of libc.so is not just before main_arena (e.g., 0x940 before in Ubuntu glibc 2.43),
+        # so search for it by the values of its members
+        current = main_arena_addr - GlibcHeap.MallocPar(0).sizeof
+        for _ in range(500):
+            if not is_valid_addr(current):
+                break
+            mp = GlibcHeap.MallocPar(current)
+            current -= runtime.current_arch.ptrsize
+            # brk fails from the start, so sbrk_base is the start of the first mmapped region
+            sbrk_base = int(mp.sbrk_base)
+            if sbrk_base == 0 or sbrk_base % get_pagesize() != 0:
+                continue
+            sect = ProcessMap.process_lookup_address(sbrk_base)
+            if sect is None or not sect.is_writable():
+                continue
+            # the peaks are never less than the current values
+            if int(mp.max_n_mmaps) < int(mp.n_mmaps):
+                continue
+            if int(mp.max_mmapped_mem) < int(mp.mmapped_mem):
+                continue
+            # no_dyn_threshold is a flag (0 or 1)
+            if int(mp.no_dyn_threshold) > 1:
+                continue
+            return sbrk_base
+
         sect = ProcessMap.process_lookup_address(main_arena.top)
         if sect is None or sect.path == "[heap]":
             return None
@@ -172,10 +228,12 @@ class HeapBaseCommand(GenericCommand):
         if force_heuristic:
             return None
 
-        try:
-            codebase = ProcessMap.get_codebase()
-            elf = Elf(codebase)
-        except Exception:
+        # `[heap]` cannot be found without the maps either (e.g., context.disable_vmmap)
+        codebase = ProcessMap.get_codebase()
+        if codebase is None:
+            return None
+        elf = Elf.get_elf(codebase)
+        if elf is None or not elf.is_valid():
             return None
 
         # In the case of dynamic linking
@@ -231,7 +289,7 @@ class HeapBaseCommand(GenericCommand):
         if tcache_perthread_struct is None:
             return None
 
-        if is_x86_32() or is_riscv32() or is_ppc32():
+        if runtime.current_arch.ptrsize == 4 and GlibcHeap.HeapInfo.MALLOC_ALIGNMENT() == 0x10:
             chunk_offset = 0x10
         else:
             chunk_offset = runtime.current_arch.ptrsize * 2
@@ -252,10 +310,10 @@ class HeapBaseCommand(GenericCommand):
         if main_arena_addr is None:
             return None
 
-        try:
-            codebase = ProcessMap.get_codebase()
-            elf = Elf(codebase)
-        except Exception:
+        # Elf.get_elf(None) uses the local file, since the codebase is unknown without the maps
+        codebase = ProcessMap.get_codebase()
+        elf = Elf.get_elf(codebase)
+        if elf is None or not elf.is_valid():
             return None
 
         if not elf.is_static():
@@ -294,8 +352,13 @@ class HeapBaseCommand(GenericCommand):
             if not is_valid_addr(x):
                 break
             y = read_int_from_memory(x)
-            if is_valid_addr(y):
-                return y
+            if not is_valid_addr(y):
+                continue
+            # qemu-hppa maps the gateway page (--x) at 0, so 0 and small values such as tcache_count are also valid.
+            sect = ProcessMap.process_lookup_address(y)
+            if sect is not None and not sect.is_writable():
+                continue
+            return y
         return None
 
     @staticmethod
@@ -330,9 +393,13 @@ class HeapBaseCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
-        # user specific
+        # user-specified
         if args.set is not None:
+            if not is_valid_addr(args.set):
+                err("Invalid heap base address: {:#x}".format(args.set))
+                return
             GefUtil.set_user_base("heapbase", args.set)
             Cache.reset_gef_caches(all=True)
 
@@ -343,7 +410,20 @@ class HeapBaseCommand(GenericCommand):
         # auto estimation
         heap_base = HeapBaseCommand.heap_base()
         if heap_base is None:
+            gdb.set_convenience_variable("heapbase", None)
             err("Could not find the heap")
+            # musl and uClibc have no glibc version to specify
+            if GefUtil.get_libc() == "musl" or Symbol.resolve_address("__uClibc_main") is not None:
+                return
+            if is_remote_debug() and get_libc_version(silent=True) is None:
+                filepath = Path.get_filepath()
+                if filepath is not None:
+                    elf = Elf.get_elf(filepath)
+                    if elf is not None and elf.is_valid() and elf.is_static():
+                        err(
+                            "For a static remote glibc binary, specify its version, "
+                            "e.g. `gef config libc.assume_version (2,39)`"
+                        )
             return
 
         # print
@@ -362,8 +442,9 @@ class LibcBaseCommand(GenericCommand):
     _category_ = "02-b. Process Information - Base Address"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-s", "--set", metavar="ADDR", type=AddressUtil.parse_address, help="user specific address.")
-    parser.add_argument("-r", "--reset", action="store_true", help="reset user specific address.")
+    parser.add_argument("-s", "--set", metavar="ADDR", type=AddressUtil.parse_address,
+                        help="set a user-specified base address.")
+    parser.add_argument("-r", "--reset", action="store_true", help="reset the user-specified base address.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
     _syntax_ = parser.format_help()
 
@@ -372,50 +453,20 @@ class LibcBaseCommand(GenericCommand):
         self.add_setting("assume_version", "()", "The default libc version")
         return
 
-    @staticmethod
-    def is_same_filename(a, b):
-        # If the file names match, they are considered to be the same file.
-        if os.path.basename(a) == os.path.basename(b):
-            return True
-
-        # If `a` is the destination of a symbolic link, compare whether resolving `b` results in `a`.
-        a_dir = os.path.join(os.path.dirname(a))
-        b_file = os.path.basename(b)
-        ab_path = os.path.join(a_dir, b_file)
-        while os.path.islink(ab_path):
-            ab_path = os.path.normpath(os.path.join(os.path.dirname(ab_path), os.readlink(ab_path)))
-        return os.path.basename(a) == os.path.basename(ab_path)
-
     def libc_calc_hash(self, libc_base):
         libc = ProcessMap.process_lookup_address(libc_base)
-        real_libc_path = None
+        # the maps may be unavailable (e.g., context.disable_vmmap, or `remote get` fails)
+        if libc is None:
+            return
+        data, real_libc_path = GefUtil.read_mapped_file(libc)
+        if not data:
+            return
 
-        if is_container_attach():
-            real_libc_path = Path.append_proc_root(libc.path)
-            if not os.path.exists(real_libc_path):
-                return
-            data = open(real_libc_path, "rb").read()
-
-        elif is_remote_debug():
-            if is_qemu_user():
-                data = None
-                for maps in ProcessMap.get_process_maps(outer=True):
-                    if not LibcBaseCommand.is_same_filename(maps.path, libc.path):
-                        continue
-                    real_libc_path = maps.path
-                    data = open(real_libc_path, "rb").read()
-                    break
-            else:
-                data = Path.read_remote_file(libc.path)
-            if not data:
-                return
+        if is_remote_debug():
+            gef_print("path:\t{:s}{:s}".format(libc.path, " (remote)"))
         else:
-            if not os.path.exists(libc.path):
-                return
-            data = open(libc.path, "rb").read()
-
-        gef_print("path:\t{:s}{:s}".format(libc.path, " (remote)" if is_remote_debug() else ""))
-        if real_libc_path:
+            gef_print("path:\t{:s}{:s}".format(libc.path, ""))
+        if real_libc_path != libc.path:
             gef_print("path:\t{:s} (real)".format(real_libc_path))
         gef_print("sha512:\t{:s}".format(hashlib.sha512(data).hexdigest()))
         gef_print("sha256:\t{:s}".format(hashlib.sha256(data).hexdigest()))
@@ -427,8 +478,14 @@ class LibcBaseCommand(GenericCommand):
             gef_print("ver:\t{:s}".format(String.bytes2str(pos.group(0))))
         return
 
-    def show_libc_assume_version(self):
+    def show_libc_assume_version(self, libc_base=None):
         self.quiet_print(titlify("GEF libc info"))
+        # get_libc_version falls back to the host glibc if the found libc has no glibc version (e.g., musl, uClibc).
+        # The remote target has no fallback, and its libc may be just unreadable.
+        if libc_base is not None and not is_remote_debug():
+            if get_libc_version(silent=True, use_system=False) is None:
+                gef_print("GEF recognized: None (not glibc)")
+                return
         try:
             v = get_libc_version(verbose=True)
             gef_print("GEF recognized: {}".format(v))
@@ -440,27 +497,32 @@ class LibcBaseCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
-        # user specific
+        # user-specified
         if args.set is not None:
-            self.libc_base_user_specific = args.set
+            if not is_valid_addr(args.set):
+                err("Invalid libc base address: {:#x}".format(args.set))
+                return
+            GefUtil.set_user_base("libc", args.set)
 
         if args.reset:
-            if hasattr(self, "libc_base_user_specific"):
-                delattr(self, "libc_base_user_specific")
+            GefUtil.set_user_base("libc", None)
 
-        libc_base = getattr(self, "libc_base_user_specific", None)
+        libc_base = GefUtil.get_user_base("libc")
 
         # auto estimation
         if not is_valid_addr(libc_base):
             Cache.reset_gef_caches(all=True) # get_process_maps may be caching old information
 
-            libc_targets = (
-                "libc-2.", "libc.so.6", # glibc
-                "libuClibc-", "/libc.so.0", # uClibc
-            )
-            libc_base = ProcessMap.get_section_base_address_by_list(libc_targets)
+            libc_targets = "|".join([
+                r"libc-2\.\d+\.so", r"libc\.so\.6(\.1)?", # glibc (libc.so.6.1 is for Alpha)
+                r"libuClibc-[\d.]+\.so", r"libc\.so\.0", # uClibc
+                r"libc\.so", r"ld-musl-[-\w]+\.so\.1", # musl (Alpine maps only ld-musl, which libc.musl links to)
+            ])
+            libc_base = ProcessMap.get_section_base_address_by_basename(libc_targets)
             if libc_base is None:
+                gdb.set_convenience_variable("libc", None)
                 err("Could not find the libc")
                 if not args.quiet:
                     self.show_libc_assume_version()
@@ -468,12 +530,12 @@ class LibcBaseCommand(GenericCommand):
 
         # print
         self.quiet_print(titlify("libc info"))
-        gdb.execute(f"set $libc = {libc_base:#x}")
+        gdb.set_convenience_variable("libc", libc_base)
         self.quiet_print(f"$libc = {libc_base:#x}")
 
         if not args.quiet:
             self.libc_calc_hash(libc_base)
-            self.show_libc_assume_version()
+            self.show_libc_assume_version(libc_base)
         return
 
 
@@ -485,41 +547,26 @@ class LdBaseCommand(GenericCommand):
     _category_ = "02-b. Process Information - Base Address"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("-s", "--set", metavar="ADDR", type=AddressUtil.parse_address, help="user specific address.")
-    parser.add_argument("-r", "--reset", action="store_true", help="reset user specific address.")
+    parser.add_argument("-s", "--set", metavar="ADDR", type=AddressUtil.parse_address,
+                        help="set a user-specified base address.")
+    parser.add_argument("-r", "--reset", action="store_true", help="reset the user-specified base address.")
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet execution.")
     _syntax_ = parser.format_help()
 
     def ld_calc_hash(self, ld_base):
         ld = ProcessMap.process_lookup_address(ld_base)
-        real_ld_path = None
+        # the maps may be unavailable (e.g., context.disable_vmmap, or `remote get` fails)
+        if ld is None:
+            return
+        data, real_ld_path = GefUtil.read_mapped_file(ld)
+        if not data:
+            return
 
-        if is_container_attach():
-            real_ld_path = Path.append_proc_root(ld.path)
-            if not os.path.exists(real_ld_path):
-                return
-            data = open(real_ld_path, "rb").read()
-
-        elif is_remote_debug():
-            if is_qemu_user():
-                data = None
-                for maps in ProcessMap.get_process_maps(outer=True):
-                    if not LibcBaseCommand.is_same_filename(maps.path, ld.path):
-                        continue
-                    real_ld_path = maps.path
-                    data = open(real_ld_path, "rb").read()
-                    break
-            else:
-                data = Path.read_remote_file(ld.path)
-            if not data:
-                return
+        if is_remote_debug():
+            gef_print("path:\t{:s}{:s}".format(ld.path, " (remote)"))
         else:
-            if not os.path.exists(ld.path):
-                return
-            data = open(ld.path, "rb").read()
-
-        gef_print("path:\t{:s}{:s}".format(ld.path, " (remote)" if is_remote_debug() else ""))
-        if real_ld_path:
+            gef_print("path:\t{:s}{:s}".format(ld.path, ""))
+        if real_ld_path != ld.path:
             gef_print("path:\t{:s} (real)".format(real_ld_path))
         gef_print("sha512:\t{:s}".format(hashlib.sha512(data).hexdigest()))
         gef_print("sha256:\t{:s}".format(hashlib.sha256(data).hexdigest()))
@@ -531,36 +578,53 @@ class LdBaseCommand(GenericCommand):
             gef_print("ver:\t{:s}".format(String.bytes2str(pos.group(0))))
         return
 
+    @staticmethod
+    def get_ld_base():
+        ld_targets = "|".join([
+            r"ld-2\.\d+\.so", r"ld-linux[-.\w]*\.so\.\d+", # glibc
+            r"ld(64)?-uClibc(-[\d.]+\.so|\.so\.\d+)", # uClibc
+            r"ld-musl-[-\w]+\.so\.1", # musl
+        ])
+        ld_base = ProcessMap.get_section_base_address_by_basename(ld_targets)
+        if ld_base is None:
+            auxv = Auxv.get_auxiliary_values()
+            if auxv and auxv.get("AT_BASE"):
+                section = ProcessMap.process_lookup_address(auxv["AT_BASE"])
+                # AT_BASE is the interpreter of any name (e.g., ld.so.1 of MIPS/PPC32, ld64.so.2 of PPC64, linker64,
+                # and libc.so of musl), and 0 for static binaries
+                if section and section.path:
+                    ld_base = section.page_start
+        return ld_base
+
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
-        # user specific
+        # user-specified
         if args.set is not None:
-            self.ld_base_user_specific = args.set
+            if not is_valid_addr(args.set):
+                err("Invalid ld base address: {:#x}".format(args.set))
+                return
+            GefUtil.set_user_base("ld", args.set)
 
         if args.reset:
-            if hasattr(self, "ld_base_user_specific"):
-                delattr(self, "ld_base_user_specific")
+            GefUtil.set_user_base("ld", None)
 
-        ld_base = getattr(self, "ld_base_user_specific", None)
+        ld_base = GefUtil.get_user_base("ld")
 
         # auto estimation
         if not is_valid_addr(ld_base):
             Cache.reset_gef_caches(all=True) # get_process_maps may be caching old information
-
-            ld_targets = (
-                "ld-2.", "ld-linux-", "ld-linux.", # glibc
-                "ld64-uClibc-", "ld-uClibc-", "ld64-uClibc.", "ld-uClibc.", # uClibc
-            )
-            ld_base = ProcessMap.get_section_base_address_by_list(ld_targets)
+            ld_base = LdBaseCommand.get_ld_base()
             if ld_base is None:
+                gdb.set_convenience_variable("ld", None)
                 err("Could not find the ld")
                 return
 
         # print
         self.quiet_print(titlify("ld info"))
-        gdb.execute(f"set $ld = {ld_base:#x}")
+        gdb.set_convenience_variable("ld", ld_base)
         self.quiet_print(f"$ld = {ld_base:#x}")
 
         if not args.quiet:
@@ -584,36 +648,27 @@ class TlsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} -vvv  # repeat `-v` to display more lines",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Under qemu-user, multi-threaded mips/mipsn32/mips64/m68k targets may produce unreliable TLS/heap results",
         "because ExecAsm/ExecSyscall can fail after thread switches.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     @staticmethod
     def get_direction():
-        if is_x86() or is_sparc64() or is_s390x():
+        if is_x86() or is_sparc() or is_s390x():
             direction = -1
         else:
             direction = 1
         return direction
 
-    def get_specific_tls(self, thread_id):
-        threads = gdb.selected_inferior().threads()
-        threads = [th for th in threads if th.num == thread_id]
-
-        if len(threads) != 1:
-            err("Could not find the target thread")
-            return
-
+    def get_specific_tls(self, thread):
         with ContextManager.selected_thread():
             try:
-                threads[0].switch()
+                thread.switch()
                 tls = runtime.current_arch.get_tls()
             except Exception:
                 tls = None
@@ -687,6 +742,7 @@ class TlsCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         if not runtime.current_arch.tls_supported:
@@ -697,10 +753,19 @@ class TlsCommand(GenericCommand, BufferingOutput):
             self.print_all_tls()
             return
 
-        if args.thread_id:
-            tls = self.get_specific_tls(args.thread_id)
+        if args.thread_id is not None:
+            threads = gdb.selected_inferior().threads()
+            threads = [th for th in threads if th.num == args.thread_id]
+            if len(threads) != 1:
+                err("Could not find the target thread")
+                return
+            tls = self.get_specific_tls(threads[0])
         else:
-            tls = runtime.current_arch.get_tls()
+            # e.g., ExecAsm cannot run on a core file
+            try:
+                tls = runtime.current_arch.get_tls()
+            except Exception:
+                tls = None
         if tls is None:
             err("Failed to get TLS address")
             return
@@ -727,10 +792,9 @@ class FsbaseCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     _syntax_ = parser.format_help()
 
-    _note_ = [
-        "This command overwrites original \"fs (=tui focus)\" command.",
-    ]
-    _note_ = "\n".join(_note_)
+    _note_ = "\n".join([
+        'This command overwrites original "fs (=tui focus)" command.',
+    ])
 
     @parse_args
     @only_if_gdb_running
@@ -740,6 +804,8 @@ class FsbaseCommand(GenericCommand):
         fsbase = runtime.current_arch.get_fs()
         if fsbase is not None:
             gef_print("$fs_base: {:#x}".format(fsbase))
+        else:
+            err("Failed to get FS base address from this target")
         return
 
 
@@ -762,4 +828,6 @@ class GsbaseCommand(GenericCommand):
         gsbase = runtime.current_arch.get_gs()
         if gsbase is not None:
             gef_print("$gs_base: {:#x}".format(gsbase))
+        else:
+            err("Failed to get GS base address from this target")
         return

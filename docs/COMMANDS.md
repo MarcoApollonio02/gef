@@ -2667,8 +2667,8 @@ usage: codebase [-h] [-s ADDR] [-r] [-q]
 
 options:
   -h, --help      show this help message and exit
-  -s, --set ADDR  user specific address.
-  -r, --reset     reset user specific address.
+  -s, --set ADDR  set a user-specified base address.
+  -r, --reset     reset the user-specified base address.
   -q, --quiet     quiet execution.
 ```
 
@@ -2720,8 +2720,8 @@ usage: heapbase [-h] [-s ADDR] [-r] [-q]
 
 options:
   -h, --help      show this help message and exit
-  -s, --set ADDR  user specific address.
-  -r, --reset     reset user specific address.
+  -s, --set ADDR  set a user-specified base address.
+  -r, --reset     reset the user-specified base address.
   -q, --quiet     quiet execution.
 ```
 
@@ -2737,8 +2737,8 @@ usage: ld [-h] [-s ADDR] [-r] [-q]
 
 options:
   -h, --help      show this help message and exit
-  -s, --set ADDR  user specific address.
-  -r, --reset     reset user specific address.
+  -s, --set ADDR  set a user-specified base address.
+  -r, --reset     reset the user-specified base address.
   -q, --quiet     quiet execution.
 ```
 
@@ -2754,8 +2754,8 @@ usage: libc [-h] [-s ADDR] [-r] [-q]
 
 options:
   -h, --help      show this help message and exit
-  -s, --set ADDR  user specific address.
-  -r, --reset     reset user specific address.
+  -s, --set ADDR  set a user-specified base address.
+  -r, --reset     reset the user-specified base address.
   -q, --quiet     quiet execution.
 ```
 
@@ -2881,12 +2881,15 @@ Display the program's argv array.
 ### Syntax
 
 ```text
-usage: argv [-h] [-v] [-i] [-n]
+usage: argv [-h] [-v] [-i] [-n] [ARRAY]
+
+positional arguments:
+  ARRAY                 address of the argv array.
 
 options:
   -h, --help            show this help message and exit
   -v, --verbose         print all elements. (default: outputs up to 100)
-  -i, --increase-limit  increase rounding limit from 128 bytes to 4096 bytes.
+  -i, --increase-limit  truncate at the page size instead of 128 characters.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -2924,20 +2927,29 @@ options:
                         assume here is out of the function.
 ```
 
+### Notes
+
+```text
+Guesses use default integer argument locations; function ABI and argument types are not considered.
+```
+
 ## envp
 
-Display initial envp from __environ@ld, or modified envp from last_environ@libc.
+Display the current envp from __environ, the envp arrays managed by libc, and the initial envp.
 
 
 ### Syntax
 
 ```text
-usage: envp [-h] [-v] [-i] [-n]
+usage: envp [-h] [-v] [-i] [-n] [ARRAY]
+
+positional arguments:
+  ARRAY                 address of the envp array.
 
 options:
   -h, --help            show this help message and exit
   -v, --verbose         print all elements. (default: outputs up to 100)
-  -i, --increase-limit  increase rounding limit from 128 bytes to 4096 bytes.
+  -i, --increase-limit  truncate at the page size instead of 128 characters.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -2962,16 +2974,18 @@ options:
 
 ## filename
 
-Display current debugged filename.
+Display the filename of the program being debugged.
 
 
 ### Syntax
 
 ```text
-usage: filename [-h]
+usage: filename [-h] [--symbol | --runtime]
 
 options:
   -h, --help  show this help message and exit
+  --symbol    show the local symbol file path.
+  --runtime   show the running executable path.
 ```
 
 ## pid
