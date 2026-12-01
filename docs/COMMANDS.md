@@ -12294,7 +12294,7 @@ Simplified module structure:
                    |     base                       |
                    |     size                       |
                    |     ...                        |
-                   | core_layout (v4.5~v6.4)        |
+                   | core_layout (v4.5~v6.3)        |
                    |     base                       |
                    |     size                       |
                    |     text_size                  |
@@ -12312,7 +12312,8 @@ Simplified module structure:
                    +--------------------------------+      +----------------+
 
 Since v6.4, each type of mem[] (text, data, rodata, ro_after_init, init_*) is allocated separately,
-so each allocated type is displayed on its own line. Before v6.4, the whole core is displayed as `core`.
+so each allocated type is displayed on its own line. Before v6.4, the whole core is displayed as `core`,
+but PPC32 (CONFIG_ARCH_WANTS_MODULES_DATA_IN_VMALLOC) displays the text as `core` and the data as `data`.
 
 Notes for -a option:
 - You can check the added symbols with the `symbols` command.
@@ -13056,12 +13057,12 @@ options:
   -h, --help           show this help message and exit
   -hh, --help-simple   show help without ASCII diagram.
   -f, --filter FILTER  REGEXP filter.
-  -s, --skip-symlink   do not follow symlink (net.* and user.*).
+  -s, --skip-symlink   do not follow the symlinks to the sets of the namespaces (e.g., net.*).
   -e, --exact          use exact match.
   -d, --decimal        display integer values in decimal.
   --meta               display offset information.
   -r, --rescan         do not use cache.
-  -v, --verbose        dump zero-sized entries and proc_handler too.
+  -v, --verbose        dump the hidden entries (zero-sized or invalid data), the header, set and proc_handler too.
   -n, --no-pager       do not use the pager.
   -q, --quiet          enable quiet mode.
 ```
@@ -13071,7 +13072,7 @@ options:
 ```gdb
 ksysctl --filter modprobe             # filter by parameter name
 ksysctl --filter kernel.modprobe -e   # exact match
-ksysctl -s                            # skip symlink (improves performance with many .net.* and user.* entries)
+ksysctl -s                            # skip symlink (improves performance with many net.* and user.* entries)
 ```
 
 ### Notes
@@ -13221,6 +13222,7 @@ kvfs --type inode 0xffff888003b0a000
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
 ADDRESS is detected as struct file, dentry or inode unless --type is specified.
+The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.
 The filesystem type and mount device are best-effort when debug information is unavailable.
 
 Simplified VFS object graph:
@@ -13367,7 +13369,7 @@ options:
   -o, --root-offset ROOT_OFFSET
                         offsetof(the struct, ma_root). it is searched if not given.
   -m, --max-offset MAX_OFFSET
-                        the search range of offsetof(the struct, ma_root). (default: ptrsize*0x20)
+                        the search range of offsetof(the struct, ma_root). (default: ptrsize*0x40)
   -C, --container-of CONTAINER_OF
                         also displays each entry minus this offset, like container_of().
   -n, --no-pager        do not use the pager.

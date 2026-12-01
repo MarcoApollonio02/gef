@@ -36,8 +36,8 @@ from gef.core.config import Config
 from gef.core.instruction import Disasm, get_insn, get_insn_next
 from gef.core.display import ProgressBar
 from gef.core.http import http_get
-from gef.core.kernel import (AddrMap, Kernel, KernelDevice, KernelListHead, KernelMapleTree, KernelNftables,
-                             KernelRBTree, KernelRadixTree, KernelResourceLayout, KernelSlub,
+from gef.core.kernel import (AddrMap, Kernel, KernelDevice, KernelListHead, KernelMapleTree, KernelModule,
+                             KernelNftables, KernelPath, KernelRBTree, KernelRadixTree, KernelResourceLayout, KernelSlub,
                              KernelTask, KernelVersion, KernelXArray, Ksym)
 from gef.core.memory import (
     hexdump,
@@ -108,12 +108,11 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} -q",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n.",
         "",
         "Simplified module structure:",
@@ -127,7 +126,7 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         "                   |     base                       |",
         "                   |     size                       |",
         "                   |     ...                        |",
-        "                   | core_layout (v4.5~v6.4)        |",
+        "                   | core_layout (v4.5~v6.3)        |",
         "                   |     base                       |",
         "                   |     size                       |",
         "                   |     text_size                  |",
@@ -145,7 +144,8 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         "                   +--------------------------------+      +----------------+",
         "",
         "Since v6.4, each type of mem[] (text, data, rodata, ro_after_init, init_*) is allocated separately,",
-        "so each allocated type is displayed on its own line. Before v6.4, the whole core is displayed as `core`.",
+        "so each allocated type is displayed on its own line. Before v6.4, the whole core is displayed as `core`,",
+        "but PPC32 (CONFIG_ARCH_WANTS_MODULES_DATA_IN_VMALLOC) displays the text as `core` and the data as `data`.",
         "",
         "Notes for -a option:",
         "- You can check the added symbols with the `symbols` command.",
@@ -153,8 +153,7 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         "- Added symbols are in the format `module_name.symbol` to avoid collisions.",
         "  When used from the command line, they must be enclosed in single quotes.",
         "  e.g., `p 'virtio_net.__this_module'`",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def print_symbol(self, entries, symbol_unsort):
         self.out.append(titlify("module symbols"))
@@ -167,14 +166,20 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
         self.out.append(titlify(""))
         return
 
-    def apply_symbol_region(self, module_name, region_name, text_base, text_end, entries):
-        # remove old file
+    def remove_symbol_elf(self, module_name, region_name):
         sym_elf_path = os.path.join(GEF_TEMP_DIR, "kmod-{:s}-{:s}.elf".format(module_name, region_name))
+        # gdb holds the realpath (e.g., TMPDIR via a symlink), which remove-symbol-file also needs
+        real_path = os.path.realpath(sym_elf_path)
         for objfile in gdb.objfiles():
-            if objfile.filename == sym_elf_path:
-                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(sym_elf_path)), to_string=True)
+            if objfile.filename == real_path:
+                gdb.execute("remove-symbol-file {:s}".format(GefUtil.quote_gdb_argument(real_path)), to_string=True)
         if os.path.exists(sym_elf_path):
             os.unlink(sym_elf_path)
+        return sym_elf_path
+
+    def apply_symbol_region(self, module_name, region_name, text_base, text_end, entries):
+        # remove old file
+        sym_elf_path = self.remove_symbol_elf(module_name, region_name)
 
         # make blank ELF
         text_base &= get_pagesize_mask_high()
@@ -201,6 +206,9 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
     def apply_symbol(self, module_name, regions, entries):
         # the null symbol
         entries = [entry for entry in entries if entry[0] and entry[2]]
+        # the mapping symbols (e.g., `$d` of ARM32 and `.L0 ` of RISC-V) hide the functions in gdb,
+        # so they are skipped like is_mapping_symbol() of find_kallsyms_symbol()
+        entries = [entry for entry in entries if not entry[2].startswith(("$", ".L", "L0"))]
         if not entries:
             self.quiet_err("No symbols")
             return
@@ -225,7 +233,15 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
             names = ", ".join(sym_name for _sym_addr, _sym_type, sym_name in skipped[:5])
             if len(skipped) > 5:
                 names += ", ..."
-            self.quiet_warn("{:s}: {:d} symbols outside the module memory were skipped ({:s})".format(module_name, len(skipped), names))
+            self.quiet_warn(
+                "{:s}: {:d} symbols outside the module memory were skipped ({:s})".format(module_name, len(skipped), names)
+            )
+
+        # the regions freed since the last time (e.g., init_text after the initialization) must not keep
+        # the old symbols at the freed addresses
+        for region_name in ["core"] + KernelModule.MOD_MEM_TYPES:
+            if region_name not in groups:
+                self.remove_symbol_elf(module_name, region_name)
 
         for region_name, base, size in regions:
             if not groups[region_name]:
@@ -252,7 +268,9 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
 
             if not self.args.apply_symbol:
                 for region_name, base, size in regions:
-                    self.out.append("{:#018x} {:<24s} {:#018x} {:#018x} {:s}".format(module, name_string, base, size, region_name))
+                    self.out.append(
+                        "{:#018x} {:<24s} {:#018x} {:#018x} {:s}".format(module, name_string, base, size, region_name)
+                    )
 
             if self.args.resolve_symbol:
                 entries = self.kmod.parse_kallsyms(module, progress=progress)
@@ -266,7 +284,10 @@ class KernelModuleCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
@@ -3601,24 +3622,25 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="REGEXP filter.")
-    parser.add_argument("-s", "--skip-symlink", action="store_true", help="do not follow symlink (net.* and user.*).")
+    parser.add_argument("-s", "--skip-symlink", action="store_true",
+                        help="do not follow the symlinks to the sets of the namespaces (e.g., net.*).")
     parser.add_argument("-e", "--exact", action="store_true", help="use exact match.")
     parser.add_argument("-d", "--decimal", action="store_true", help="display integer values in decimal.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-r", "--rescan", action="store_true", help="do not use cache.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="dump zero-sized entries and proc_handler too.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="dump the hidden entries (zero-sized or invalid data), the header, set and proc_handler too.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} --filter modprobe             # filter by parameter name",
         "{0:s} --filter kernel.modprobe -e   # exact match",
-        "{0:s} -s                            # skip symlink (improves performance with many .net.* and user.* entries)",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+        "{0:s} -s                            # skip symlink (improves performance with many net.* and user.* entries)",
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "ParamValue is decoded as proc_handler (or the known handler it calls) reads it:",
         "strings, integer vectors in hex (decimal with -d), bit ranges of a bitmap, or `raw:` bytes if unknown.",
@@ -3653,8 +3675,7 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
         "                                         +------------------+",
         "                                         | ...              |",
         "                                         +------------------+",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def should_be_print(self, procname):
         if self.args.filter == []:
@@ -3663,7 +3684,7 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
         if self.args.exact:
             for filt in self.args.filter:
                 if filt.pattern == procname:
-                    self.exact_found = True
+                    self.exact_found.add(filt.pattern)
                     return True
             return False
 
@@ -3673,88 +3694,16 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
                     return True
             return False
 
-    def get_data_value(self, data):
-        if not data.address:
-            return "-", "-"
-        if not is_valid_addr(data.address):
-            if not self.args.verbose:
-                return None
-            return "{:#018x}".format(data.address), "-"
-
-        address = "{:#018x}".format(data.address)
-        if data.maxlen == 0:
-            if not self.args.verbose:
-                return None
-            return address, "-"
-        try:
-            value = self.decode_value(data, self.ksysctl.get_handler_type(data.handler))
-        except gdb.MemoryError:
-            value = "???"
-        return address, value
-
-    def decode_value(self, data, handler_type):
-        from gef.commands.kernel.basic import KernelPerCpuCommand
-        # some handlers take the net namespace as data (e.g., proc_fib_multipath_hash_seed)
-        if data.address == self.ksysctl.init_net:
-            return "-"
-        maxlen = min(data.maxlen, 0x1000)
-        if handler_type == "static_key":
-            # the value is `enabled`, the first member of struct static_key
-            handler_type, maxlen = (4, True, ""), 4
-        if handler_type == "string":
-            value = read_cstring_from_memory(data.address, max_length=maxlen)
-            if value is not None:
-                return "{!r}".format(value)
-        elif handler_type == "wrapped-string":
-            # data of a wrapper is a string only if it is printable text padded with NUL
-            text = read_memory(data.address, maxlen).rstrip(b"\0")
-            if 0 < len(text) < maxlen and all(chr(x) in String.STRING_PRINTABLE for x in text):
-                return "{!r}".format(String.bytes2str(text))
-        elif handler_type == "bitmap":
-            # maxlen is the number of bits, and the data points to the bitmap since v3.16
-            bitmap = data.address
-            if "3.16" <= Kernel.version():
-                bitmap = read_int_from_memory(bitmap)
-            if not bitmap:
-                return "-"
-            nbits = data.maxlen
-            word_bits = runtime.current_arch.ptrsize * 8
-            raw = read_memory(bitmap, (nbits + word_bits - 1) // word_bits * runtime.current_arch.ptrsize)
-            words = slice_unpack(raw, runtime.current_arch.ptrsize)
-            bits = {i * word_bits + j for i, w in enumerate(words) if w for j in range(word_bits) if w >> j & 1}
-            return KernelPerCpuCommand.format_cpus({x for x in bits if x < nbits})
-        elif handler_type is not None:
-            size, signed, unit = handler_type
-            if size is None:
-                size = maxlen
-            elif size == 0:
-                size = runtime.current_arch.ptrsize
-            if size in [1, 2, 4, 8]:
-                count = maxlen // size
-            else:
-                count = 0
-            if count:
-                max_count = 0x10
-                raw = read_memory(data.address, min(count, max_count) * size)
-                if self.args.decimal:
-                    values = [str(u2i(x, size * 8) if signed else x) for x in slice_unpack(raw, size)]
-                else:
-                    values = ["{:#x}".format(x) for x in slice_unpack(raw, size)]
-                if count > max_count:
-                    values.append("...")
-                if unit:
-                    values.append(unit)
-                return " ".join(values)
-        raw = read_memory(data.address, min(maxlen, 0x10))
-        return "raw:{:s}{:s}".format(raw.hex(), "..." if maxlen > 0x10 else "")
-
     def dump_data(self, entry):
         if not self.should_be_print(entry.path):
             return
 
         data = self.ksysctl.parse_entry(entry, include_namespace=self.args.verbose)
-        value = self.get_data_value(data)
+        value = self.ksysctl.get_data_value(data, verbose=self.args.verbose, decimal=self.args.decimal)
         if value is None:
+            # otherwise it looks as if it were not found
+            if self.args.exact:
+                self.quiet_info_add_out("{:s} is hidden (zero-sized or invalid data); use -v".format(entry.path))
             return
         data_addr_str, data_val = value
 
@@ -3794,7 +3743,8 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
         try:
             for entry in self.ksysctl.walk(skip_symlink=self.args.skip_symlink, progress=progress):
                 self.dump_data(entry)
-                if self.args.exact and self.exact_found:
+                # -f can be given more than once
+                if self.args.exact and len(self.exact_found) == len({x.pattern for x in self.args.filter}):
                     break
         except gdb.MemoryError:
             self.err_add_out("Memory read error; sysctl scan incomplete")
@@ -3813,10 +3763,13 @@ class KernelSysctlCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
-        self.exact_found = False
+        self.exact_found = set()
         if args.exact and not args.filter:
             self.quiet_err("Filter string is needed")
             return
@@ -6242,184 +6195,13 @@ class KernelConfigCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    MAGIC_START = b"IKCFG_ST"
-    MAGIC_END = b"IKCFG_ED"
-    MAX_CONFIG_GZ_SIZE = 0x100000
-
-    def extract_config(self, addr, end=None):
-        # v5.1~: `kernel_config_data` points just after IKCFG_ST
-        # ~v5.0: `kernel_config_data` is a static array that begins with IKCFG_ST
-        data = read_memory(addr, len(self.MAGIC_START), safe=True)
-        if data is None:
-            return None
-        if data != self.MAGIC_START:
-            addr -= len(self.MAGIC_START)
-            if read_memory(addr, len(self.MAGIC_START), safe=True) != self.MAGIC_START:
-                return None
-
-        import zlib
-        decompressor = zlib.decompressobj(zlib.MAX_WBITS | 16)
-        pos = addr + len(self.MAGIC_START)
-        if end:
-            limit = end
-        else:
-            limit = pos + self.MAX_CONFIG_GZ_SIZE
-        configs = []
-        while not decompressor.eof:
-            if pos >= limit:
-                warn("Truncated gzip stream at {:#x}".format(addr))
-                return None
-            size = min(limit, (pos & ~0xfff) + 0x1000) - pos
-            data = read_memory(pos, size, safe=True)
-            if data is None:
-                warn("Failed to read the gzip stream at {:#x}".format(pos))
-                return None
-            try:
-                configs.append(decompressor.decompress(data))
-            except zlib.error as e:
-                warn("Gzip decompress error at {:#x}: {}".format(addr, e))
-                return None
-            pos += size
-        end_pos = pos - len(decompressor.unused_data)
-        found_end = read_memory(end_pos, len(self.MAGIC_END), safe=True) == self.MAGIC_END
-        self.markers = (addr, end_pos, found_end)
-        return String.bytes2str(b"".join(configs))
-
-    def print_markers(self):
-        start_pos, end_pos, found_end = self.markers
-        info("IKCFG_ST: {:#x}".format(start_pos))
-        if found_end:
-            info("IKCFG_ED: {:#x}".format(end_pos))
-        else:
-            warn("IKCFG_ED is not found just after the gzip stream ({:#x})".format(end_pos))
-        return
-
-    def iter_readable(self, start, end, chunk_size):
-        pagesize = get_pagesize()
-        for pos in ProgressBar(range(start, end, chunk_size), disable=self.args.quiet or not is_kgdb()):
-            size = min(chunk_size, end - pos)
-            data = read_memory(pos, size, safe=True)
-            if data is not None:
-                yield pos, data
-                continue
-            for page in range(pos, pos + size, pagesize):
-                yield page, read_memory(page, min(pagesize, pos + size - page), safe=True)
-        return
-
-    def search_config(self, start, end, chunk_size):
-        # the marker may straddle two chunks, so keep the tail of the previous one
-        keep = len(self.MAGIC_START) - 1
-        buf = b""
-        buf_addr = start
-        unreadable = 0
-        for addr, data in self.iter_readable(start, end, chunk_size):
-            if data is None:
-                buf = b""
-                unreadable += 1
-                continue
-            if not buf:
-                buf_addr = addr
-            buf += data
-            pos = buf.find(self.MAGIC_START)
-            while pos >= 0:
-                configs = self.extract_config(buf_addr + pos)
-                if configs is not None:
-                    return configs
-                pos = buf.find(self.MAGIC_START, pos + 1)
-            buf_addr += len(buf) - keep
-            buf = buf[-keep:]
-        if unreadable:
-            warn("Skipped {:d} unreadable pages in {:#x}-{:#x}".format(unreadable, start, end))
-        return None
-
-    def get_config_from_symbol(self):
-        addr = Ksym.get_addr("kernel_config_data")
-        if not addr:
-            return None
-        end = Ksym.get_addr("kernel_config_data_end") # v5.1~
-        configs = self.extract_config(addr, end)
-        if configs is None:
-            warn("kernel_config_data ({:#x}) does not have a valid config".format(addr))
-        return configs
-
-    def get_config_from_rodata(self):
-        klayout = Kernel.layout()
-        if klayout.ro_base is None:
-            warn("Not recognized .rodata")
-            return None
-
-        if is_kgdb():
-            info("The config is often near the top of .rodata; once found, the search stops early.")
-            chunk_size = 0x1000
-        else:
-            chunk_size = 0x100000
-        configs = self.search_config(klayout.ro_base, klayout.ro_base + klayout.ro_size, chunk_size)
-        if configs is None:
-            info("Could not find IKCFG_ST in .rodata")
-        return configs
-
-    def get_config_from_module(self):
-        kmod = Kernel.modules()
-        if not kmod.initialize():
-            info("Could not find modules (CONFIG_MODULES may not be set)")
-            return None
-        module_addrs = kmod.get_addrs()[0]
-        module = kmod.find(module_addrs, "configs")
-        if module is None:
-            info("The configs module is not loaded")
-            return None
-        info("configs module: {:#x}".format(module))
-
-        # module->kallsyms may be unresolvable, then the module memory is searched
-        symbols = {}
-        try:
-            if kmod.initialize_kallsyms(module_addrs):
-                symbols = {name: addr for addr, _type, name in kmod.parse_kallsyms(module)}
-        except gdb.error:
-            pass
-        if "kernel_config_data" in symbols:
-            configs = self.extract_config(symbols["kernel_config_data"], symbols.get("kernel_config_data_end"))
-            if configs is not None:
-                return configs
-
-        if not kmod.initialize_memory(module_addrs):
-            info("Could not resolve the memory of the configs module")
-            return None
-        # since v6.4, the config is in the rodata region
-        ranges = [(base, base + size) for _type, base, size in kmod.get_regions(module)]
-        for start, end in sorted(set(ranges)):
-            configs = self.search_config(start, end, 0x1000 if is_kgdb() else 0x100000)
-            if configs is not None:
-                return configs
-        warn("Could not find IKCFG_ST in the configs module")
-        return None
-
-    @Cache.cache_this_session(cache_None=False, per_inferior=True)
-    def get_config(self):
-        for getter in (self.get_config_from_symbol, self.get_config_from_rodata, self.get_config_from_module):
-            configs = getter()
-            if configs is not None:
-                self.print_markers()
-                return configs
-        err("Could not find IKCFG_ST, this kernel may be built as CONFIG_IKCONFIG=n, "
-            "or CONFIG_IKCONFIG=m without loading the configs module")
-        return None
-
-    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    def get_configs(self):
-        """Return the embedded config as a dict, or None if unavailable."""
-        result = gdb.execute("kconfig --quiet --no-pager", to_string=True)
-        configs = {}
-        for line in Color.remove_color(result).splitlines():
-            match = re.match(r"^(CONFIG_\w+)=(.*)$", line)
-            if match:
-                configs[match.group(1)] = match.group(2)
-        return configs or None
-
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
@@ -6427,7 +6209,14 @@ class KernelConfigCommand(GenericCommand, BufferingOutput):
         if args.rescan:
             Cache.reset_gef_caches(all=True)
 
-        configs = self.get_config()
+        kconfig = Kernel.config()
+        kconfig.quiet = args.quiet
+        try:
+            configs = kconfig.get_config()
+        finally:
+            kconfig.quiet = True
+        for printer, line in Kernel.export_meta(self, kconfig.meta):
+            printer(line)
         if configs is None:
             return
 
@@ -14291,259 +14080,43 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}",
         "{0:s} --filter write",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "On x86, Linux v6.9 and later dispatch syscalls via switch statements.",
         "This command shows a table for readability; remaining syscall tables are used for tracing, not dispatch.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
-    @staticmethod
-    def is_plausible_address(addr):
-        """Check an address without issuing a remote memory read."""
-        if not isinstance(addr, int) or not 0 <= addr < AddressUtil.get_vmem_end():
-            return False
-        if is_arm32():
-            return bool(addr & 1) or addr % 4 == 0
-        if is_arm64():
-            return addr % 4 == 0
-        return True
-
-    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    def get_ni_syscalls(self, abi):
-        ni_syscall_names = {
-            "x86": ["__ia32_sys_ni_syscall", "sys_ni_syscall"],
-            "x86_64": ["__x64_sys_ni_syscall", "sys_ni_syscall"],
-            "x86_32": ["__ia32_sys_ni_syscall", "sys_ni_syscall"],
-            "x86_x32": ["__x64_sys_ni_syscall", "sys_ni_syscall"],
-            "arm64": ["__arm64_sys_ni_syscall", "sys_ni_syscall"],
-            "arm64_32": ["__arm64_sys_ni_syscall", "sys_ni_syscall"],
-        }.get(abi, ["sys_ni_syscall"])
-        ni_syscalls = {}
-        for name in ni_syscall_names:
-            address = Ksym.get_addr(name)
-            if address is not None:
-                ni_syscalls[address] = name
-        return ni_syscalls
-
-    @staticmethod
-    def get_insn_pair(addr):
-        try:
-            if is_arm32() and Config.get("context_code.use_capstone"):
-                read_memory(addr & ~1, 1)
-                if addr & 1:
-                    mode = "THUMB"
-                else:
-                    mode = "ARM"
-                insns = list(Disasm.capstone_disassemble(addr, 2, mode=mode))
-            else:
-                insns = list(Disasm.gef_disassemble(addr, 2))
-        except (gdb.error, gdb.MemoryError):
-            return None, None
-        if len(insns) < 2:
-            return None, None
-        return insns[0], insns[1]
-
-    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    def analyze_syscall_function(self, syscall_function_addr):
-        try:
-            if is_arm32():
-                symbol_addr = syscall_function_addr & ~1
-            else:
-                symbol_addr = syscall_function_addr
-            symbol = Symbol.format(symbol_addr, missing="NO_SYMBOL")
-        except (gdb.error, gdb.MemoryError):
-            return None
-        if "+" in symbol:
-            return None
-
-        insn, insn2 = self.get_insn_pair(syscall_function_addr)
-        if insn is None or insn2 is None:
-            return None
-
-        if is_x86():
-            prefix_mnemonics = ["endbr64", "endbr32"]
-            call_mnemonics = ["call"]
-        elif is_arm64():
-            prefix_mnemonics = ["bti"]
-            call_mnemonics = ["bl"]
-        elif is_arm32():
-            prefix_mnemonics = []
-            call_mnemonics = ["bl", "blx"]
-        else:
-            prefix_mnemonics = []
-            call_mnemonics = []
-
-        # Skip control-flow instrumentation before the actual syscall body.
-        if insn.mnemonic in prefix_mnemonics:
-            insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
-        while insn and insn2 and insn.mnemonic in call_mnemonics:
-            insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
-        # CONFIG_FRAME_POINTER saves the frame pointer first (push rbp; mov rax, -ENOSYS; mov rbp, rsp; pop rbp; ret)
-        if insn and is_x86() and insn.mnemonic == "push" and insn.operands[-1] in ("rbp", "ebp"):
-            insn, insn2 = self.get_insn_pair(insn.address + len(insn.opcodes))
-
-        if insn is None or insn2 is None:
-            return None
-
-        # check if the target system call is disabled
-        is_valid = True
-        if is_x86():
-            if is_x86_64():
-                err = "0xffffffffffffffda"
-            else:
-                err = "0xffffffda"
-            if len(insn.operands) == 2 and insn.operands[-1] == err:
-                while insn2 and (insn2.mnemonic in ("pop", "leave") or insn2.mnemonic == "mov" and insn2.operands[-1] in ("rsp", "esp")):
-                    insn2 = self.get_insn_pair(insn2.address + len(insn2.opcodes))[0]
-                if insn2 is None:
-                    pass
-                elif insn2.mnemonic == "ret":
-                    is_valid = False
-                elif insn2.mnemonic == "jmp":
-                    try:
-                        insn3 = get_insn(AddressUtil.parse_address(insn2.operands[-1]))
-                        if insn3 and insn3.mnemonic == "ret":
-                            is_valid = False
-                    except (gdb.error, gdb.MemoryError, ValueError):
-                        pass
-        elif is_arm64():
-            if len(insn.operands) == 2 and insn.operands[-1].split()[0] == "#0xffffffffffffffda":
-                is_valid = False
-            elif len(insn.operands) == 3 and insn.operands[-1] == "// #-38":
-                is_valid = False
-        return symbol, is_valid
-
-    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    def scan_syscall_function_addrs(self, sys_call_table_addr, count):
-        try:
-            data = read_memory(sys_call_table_addr, count * runtime.current_arch.ptrsize)
-            candidates = slice_unpack(data, runtime.current_arch.ptrsize)
-        except gdb.MemoryError:
-            candidates = []
-            for i in range(count):
-                try:
-                    addr = sys_call_table_addr + i * runtime.current_arch.ptrsize
-                    candidates.append(read_int_from_memory(addr))
-                except gdb.MemoryError:
-                    break
-
-        function_addrs = []
-        for syscall_function_addr in candidates:
-            if not self.is_plausible_address(syscall_function_addr):
-                break
-            try:
-                if is_arm32():
-                    symbol_addr = syscall_function_addr & ~1
-                else:
-                    symbol_addr = syscall_function_addr
-                symbol = Symbol.format(symbol_addr, missing="NO_SYMBOL")
-            except (gdb.error, gdb.MemoryError):
-                break
-            if "+" in symbol:
-                break
-            if symbol == "<NO_SYMBOL>":
-                insn, insn2 = self.get_insn_pair(syscall_function_addr)
-                if insn is None or insn2 is None:
-                    break
-            function_addrs.append(syscall_function_addr)
-        return tuple(function_addrs)
-
-    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    @switch_to_intel_syntax
-    def parse_syscall_table(self, sys_call_table_addr, indices=None):
-        table = []
-        if indices is None:
-            index_iter = itertools.count()
-        else:
-            index_iter = indices
-        for i in index_iter:
-            addr = sys_call_table_addr + i * runtime.current_arch.ptrsize
-            syscall_function_addr = read_int_from_memory(addr, safe=True)
-            if syscall_function_addr is None:
-                if indices is None:
-                    break
-                continue
-            if not self.is_plausible_address(syscall_function_addr):
-                if indices is None:
-                    break
-                continue
-
-            parsed = self.analyze_syscall_function(syscall_function_addr)
-            if parsed is None:
-                if indices is None:
-                    break
-                continue
-            symbol, is_valid = parsed
-            table.append([i, addr, syscall_function_addr, symbol, is_valid])
-        return table
-
-    def get_filtered_indices(self, syscall_list, nr_base):
-        all_indices = []
-        filtered_indices = []
-        for nr, entry in syscall_list.nr_table.items():
-            i = nr - nr_base
-            # x86-64 definitions contain both native and x32 numbers.
-            if not 0 <= i < 0x10000:
-                continue
-            all_indices.append(i)
-            if self.args.filter and GefUtil.matches_regex(entry.name, self.args.filter):
-                filtered_indices.append(i)
-        return tuple(sorted(all_indices)), tuple(sorted(filtered_indices))
-
-    def dump_one_syscall_table(self, title, abi, address_getter, syscall_list, nr_base=0):
+    def dump_one_syscall_table(self, table):
         # check syscall_list
-        if syscall_list is None:
-            self.quiet_add_out(titlify(title))
+        if table["syscall_list"] is None:
+            self.quiet_add_out(titlify(table["title"]))
             self.quiet_add_out("{} {}".format(Color.colorify("[!]", "bold red"), "Could not find the syscall table"))
             return
 
-        # filter exists check
-        selection = None
-        if self.args.filter:
-            selection = self.get_filtered_indices(syscall_list, nr_base)
-            _, filtered_indices = selection
-            if not filtered_indices:
-                return
-
         # check sys_call_table_addr
-        sys_call_table_addr = address_getter()
-        if sys_call_table_addr is None:
-            self.quiet_add_out(titlify(title))
+        if table["address"] is None:
+            self.quiet_add_out(titlify(table["title"]))
             removed_table = {
                 "x86_32": ("ia32_sys_call_table", "ia32_sys_call"),
                 "x86_x32": ("x32_sys_call_table", "x32_sys_call"),
-            }.get(abi)
+            }.get(table["abi"])
             kversion = Kernel.version()
-            if removed_table and kversion and "6.6.26" <= kversion:
-                self.quiet_add_out("{:s} is removed from 6.6.26.".format(removed_table[0]))
-                if Ksym.get_addr(removed_table[1]):
-                    self.quiet_add_out("each entry is embedded in `{:s}()` as call instruction.".format(removed_table[1]))
-                else:
-                    self.quiet_add_out("`{:s}()` is unavailable; the corresponding ABI may be disabled.".format(removed_table[1]))
+            if removed_table and Ksym.get_addr(removed_table[1]):
+                self.quiet_add_out("{:s} is replaced by `{:s}()`.".format(*removed_table))
+                self.quiet_add_out("Each entry is embedded in `{:s}()` as a call instruction.".format(removed_table[1]))
+            elif table["abi"] == "x86_x32" and kversion and kversion < "5.4":
+                self.quiet_add_out("The x32 entries are at 512~ of sys_call_table (x64).")
+            elif removed_table and kversion and "6.6.26" <= kversion:
+                self.quiet_add_out("`{:s}()` is unavailable; the corresponding ABI may be disabled.".format(removed_table[1]))
             else:
                 self.quiet_add_out("{} {}".format(Color.colorify("[!]", "bold red"), "Could not find the symbol"))
             return
 
-        # parse with filtering
-        if selection is not None:
-            all_indices, filtered_indices = selection
-            function_addrs = self.scan_syscall_function_addrs(sys_call_table_addr, max(all_indices) + 1)
-            filtered_indices = tuple(i for i in filtered_indices if i < len(function_addrs))
-            table = self.parse_syscall_table(sys_call_table_addr, filtered_indices)
-        else:
-            table = self.parse_syscall_table(sys_call_table_addr)
-            function_addrs = tuple(row[2] for row in table)
-        if selection is not None and not table:
-            return
-
-        self.quiet_add_out(titlify(title))
-        ni_syscalls = self.get_ni_syscalls(abi)
+        self.quiet_add_out(titlify(table["title"]))
 
         # print legend
         if not self.args.quiet:
@@ -14551,80 +14124,33 @@ class KernelSyscallsCommand(GenericCommand, BufferingOutput):
             legend = ["ABI", "Index", "IsValid", "Syscall Name", "Table Address", "Function Address", "Symbol"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-        # for duplication check
-        seen_count = {}
-        for syscall_function_addr in function_addrs:
-            seen_count[syscall_function_addr] = seen_count.get(syscall_function_addr, 0) + 1
-
         # print
-        for i, addr, syscall_function_addr, symbol, is_valid in table:
-            if is_arm32():
-                symbol_addr = syscall_function_addr & ~1
-            else:
-                symbol_addr = syscall_function_addr
-            if symbol_addr in ni_syscalls:
-                symbol = "<{:s}>".format(ni_syscalls[symbol_addr])
-            nr = nr_base + i
-            if nr in syscall_list.nr_table:
-                expected_name = syscall_list.nr_table[nr].name
-            else:
-                expected_name = "<UNDEFINED_IN_THIS_ARCH>"
-
+        for entry in table["entries"]:
             fmt = "{:8s} [{:03d}] {:7s} {:30s} {:#018x} {:#018x} {:s}"
-            if seen_count[syscall_function_addr] == 1 and is_valid: # valid entry
-                msg = fmt.format(abi, i, "valid", expected_name, addr, syscall_function_addr, symbol)
-            if seen_count[syscall_function_addr] > 1 or not is_valid: # invalid entry
-                msg = fmt.format(abi, i, "invalid", expected_name, addr, syscall_function_addr, symbol)
+            if entry["valid"]: # valid entry
+                msg = fmt.format(
+                    table["abi"], entry["index"], "valid", entry["name"], entry["address"], entry["function"], entry["symbol"]
+                )
+            else: # invalid entry
+                msg = fmt.format(
+                    table["abi"], entry["index"], "invalid", entry["name"], entry["address"], entry["function"], entry["symbol"]
+                )
                 msg = Color.grayify(msg)
             self.out.append(msg)
-        return
-
-    def dump_syscall_tables(self):
-        if is_x86_32():
-            self.dump_one_syscall_table(
-                "sys_call_table (x86)", "x86", KernelAddressHeuristicFinder.get_sys_call_table_x86,
-                Syscall.get_syscall_table("X86", "N32"),
-            )
-
-        elif is_x86_64():
-            self.dump_one_syscall_table(
-                "sys_call_table (x64)", "x86_64", KernelAddressHeuristicFinder.get_sys_call_table_x64,
-                Syscall.get_syscall_table("X86", "64"),
-            )
-            self.dump_one_syscall_table(
-                "ia32_sys_call_table", "x86_32", KernelAddressHeuristicFinder.get_sys_call_table_x86,
-                Syscall.get_syscall_table("X86", "32"),
-            )
-            self.dump_one_syscall_table(
-                "x32_sys_call_table", "x86_x32", KernelAddressHeuristicFinder.get_sys_call_table_x32,
-                Syscall.get_syscall_table("X86", "64"), nr_base=0x4000_0000,
-            )
-
-        elif is_arm32():
-            self.dump_one_syscall_table(
-                "sys_call_table (arm32)", "arm32", KernelAddressHeuristicFinder.get_sys_call_table_arm32,
-                Syscall.get_syscall_table("ARM", "N32"),
-            )
-
-        elif is_arm64():
-            self.dump_one_syscall_table(
-                "sys_call_table (arm64)", "arm64", KernelAddressHeuristicFinder.get_sys_call_table_arm64,
-                Syscall.get_syscall_table("ARM64", "ARM"),
-            )
-            self.dump_one_syscall_table(
-                "compat_sys_call_table (arm32)", "arm64_32", KernelAddressHeuristicFinder.get_sys_call_table_arm64_compat,
-                Syscall.get_syscall_table("ARM", "32"),
-            )
         return
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.out = []
-        self.dump_syscall_tables()
+        for table in Kernel.syscall().get_tables(args.filter):
+            self.dump_one_syscall_table(table)
         self.print_output(check_terminal_size=True)
         return
 
@@ -14650,17 +14176,17 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} --pid 1337 --fd 3",
         "{0:s} 0xffff888003b0a000",
         "{0:s} --type inode 0xffff888003b0a000",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
         "ADDRESS is detected as struct file, dentry or inode unless --type is specified.",
+        "The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.",
         "The filesystem type and mount device are best-effort when debug information is unavailable.",
         "",
         "Simplified VFS object graph:",
@@ -14674,18 +14200,7 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         "+----------+    +---------+    | i_sb  |--->| s_type      |",
         "                               +-------+    | s_dev       |",
         "                                            +-------------+",
-    ]
-    _note_ = "\n".join(_note_)
-
-    FILE_TYPES = {
-        0o010000: "p",
-        0o020000: "c",
-        0o040000: "d",
-        0o060000: "b",
-        0o100000: "-",
-        0o120000: "l",
-        0o140000: "s",
-    }
+    ])
 
     def initialize(self):
         self.meta = []
@@ -14696,8 +14211,6 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
             return None
 
         self.task_command = None
-        self.kpath = Kernel.path()
-
         fd_mode = self.args.pid is not None or self.args.fd is not None
         if fd_mode:
             self.task_command = Kernel.task()
@@ -14707,207 +14220,21 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
                 self.task_command = None
             if self.task_command is None:
                 return None
-            self.kpath = Kernel.path()
 
-        kind = self.args.type
-        address = self.args.address
-        if address is not None and not fd_mode:
-            try:
-                if kind == "inode":
-                    if not self.kpath.initialize_inode_offsets(address):
-                        self.meta.append((self.quiet_err, "Could not resolve the inode layout"))
-                        return None
-                elif kind == "file":
-                    if not self.kpath.initialize(file=address):
-                        self.meta.append((self.quiet_err, "Could not resolve the file layout"))
-                        return None
-                elif kind == "dentry":
-                    if not self.kpath.initialize(dentry=address):
-                        self.meta.append((self.quiet_err, "Could not resolve the dentry layout"))
-                        return None
-            except (gdb.MemoryError, OverflowError, RuntimeError):
-                self.meta.append((self.quiet_err, "Could not resolve the VFS object layout"))
-                return None
-
-        # KernelFileSystem adds the filesystem name and mount source. It relies on struct
-        # mount, introduced in v3.3, so older kernels use the stable super_block fields below.
-        self.kfs = None
-        if "3.3" <= kversion and kind != "inode":
-            kfs = Kernel.file_system()
-            if kfs.initialize():
-                self.kfs = kfs
-            self.meta.extend(Kernel.export_meta(self, kfs.meta, demote_err=True))
-
-        if address is not None and not fd_mode and kind == "auto" and not self.kpath.initialized:
-            try:
-                if not self.kpath.initialize(file=address) and not self.kpath.initialize(dentry=address):
-                    if not self.kpath.initialize_inode_offsets(address) or not self.is_inode(address):
-                        self.meta.append((self.quiet_err, "Could not resolve the VFS object layout"))
-                        return None
-            except (gdb.MemoryError, OverflowError, RuntimeError):
-                self.meta.append((self.quiet_err, "Could not resolve the VFS object layout"))
-                return None
-
-        if address is not None and not fd_mode and kind != "inode" and not self.kpath.initialized:
-            self.meta.append((self.quiet_err, "Could not resolve the VFS object layout"))
-            return None
-        if fd_mode and not self.kpath.initialized:
-            self.meta.append((self.quiet_err, "Could not resolve the VFS object layout"))
-            return None
-
-        self.meta.extend(Kernel.export_meta(self, self.kpath.meta))
-
-        self.offset_s_dev = runtime.current_arch.ptrsize * 2
-        # loff_t uses 8-byte alignment on ARM32, unlike the i386 ABI.
-        loff_t_align = 4
-        if is_64bit() or is_arm32():
-            loff_t_align = 8
-        s_maxbytes_end = runtime.current_arch.ptrsize * 3 + 8
-        offset_s_maxbytes = align(s_maxbytes_end, loff_t_align)
-        self.offset_s_type = offset_s_maxbytes + 8
-        offset_s_dev = GefUtil.offsetof("super_block", "s_dev")
-        offset_s_type = GefUtil.offsetof("super_block", "s_type")
-        if self.kfs is not None:
-            if self.kfs.offset_s_type is not None:
-                self.offset_s_type = self.kfs.offset_s_type
-            self.offset_s_dev = self.kfs.offset_s_dev
-        if offset_s_dev is not None:
-            self.offset_s_dev = offset_s_dev
-        if offset_s_type is not None:
-            self.offset_s_type = offset_s_type
-        self.meta.append((self.quiet_info, "offsetof(super_block, s_dev): {:#x}".format(self.offset_s_dev)))
-        self.meta.append((self.quiet_info, "offsetof(super_block, s_type): {:#x}".format(self.offset_s_type)))
-        return True
-
-    def get_task_by_pid(self, pid):
-        task_command = self.task_command
-        task_addrs = KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks)
-        if task_command.enabled.get("threads"):
-            task_addrs = task_command.add_lwp_task(task_addrs)
-        for task in task_addrs:
-            if read_int32_from_memory(task + task_command.offset_pid) == pid:
-                return task
-        return None
-
-    def get_file_by_fd(self, pid, fd):
-        if fd < 0:
-            self.quiet_err("FD must not be negative")
-            return None
-        if self.task_command.offset_files is None or self.task_command.offset_fdt is None:
-            self.quiet_err("Could not find task_struct->files->fdt")
-            return None
-        task = self.get_task_by_pid(pid)
-        if task is None:
-            self.quiet_err("Could not find the task of pid {:d}".format(pid))
-            return None
-        try:
-            files = read_int_from_memory(task + self.task_command.offset_files)
-            fdt = read_int_from_memory(files + self.task_command.offset_fdt)
-            max_fds = read_int32_from_memory(fdt)
-            if fd >= max_fds:
-                self.quiet_err("FD {:d} is outside the fdtable (max_fds={:d})".format(fd, max_fds))
-                return None
-            array = read_int_from_memory(fdt + runtime.current_arch.ptrsize)
-            file = read_int_from_memory(array + runtime.current_arch.ptrsize * fd)
-        except (gdb.MemoryError, OverflowError):
-            self.quiet_err("Could not read fd {:d} of pid {:d}".format(fd, pid))
-            return None
-        if not is_valid_addr(file):
-            self.quiet_err("FD {:d} of pid {:d} is not open".format(fd, pid))
-            return None
-        return file
-
-    def is_inode(self, inode):
-        if not is_valid_addr(inode) or inode & (runtime.current_arch.ptrsize - 1):
-            return False
-        try:
-            mode = read_int16_from_memory(inode + self.kpath.offset_i_mode)
-            super_block = read_int_from_memory(inode + self.kpath.offset_i_sb)
-            read_int_from_memory(inode + self.kpath.offset_i_ino)
-        except (gdb.MemoryError, OverflowError):
-            return False
-        return mode & 0o170000 in self.FILE_TYPES and is_valid_addr(super_block)
-
-    def is_file(self, file):
-        kpath = self.kpath
-        try:
-            if kpath.offset_file_mnt is None and not kpath.initialize_file_offsets(file):
-                return False
-            vfsmnt = read_int_from_memory(file + kpath.offset_file_mnt)
-            dentry = read_int_from_memory(file + kpath.offset_file_dentry)
-        except (gdb.MemoryError, OverflowError, RuntimeError):
-            return False
-        return kpath.is_vfsmount(vfsmnt) and kpath.is_dentry(dentry)
-
-    def detect_type(self, address):
-        if self.kpath.initialized and self.is_file(address):
-            return "file"
-        if self.kpath.initialized and self.kpath.is_dentry(address):
-            return "dentry"
-        if self.is_inode(address):
-            return "inode"
-        return None
-
-    @staticmethod
-    def mode_string(mode):
-        chars = []
-        for shift in (6, 3, 0):
-            bits = (mode >> shift) & 7
-            chars.extend(("r" if bits & 4 else "-", "w" if bits & 2 else "-", "x" if bits & 1 else "-"))
-        if mode & 0o4000:
-            if chars[2] == "x":
-                chars[2] = "s"
-            else:
-                chars[2] = "S"
-        if mode & 0o2000:
-            if chars[5] == "x":
-                chars[5] = "s"
-            else:
-                chars[5] = "S"
-        if mode & 0o1000:
-            if chars[8] == "x":
-                chars[8] = "t"
-            else:
-                chars[8] = "T"
-        return KernelVfsCommand.FILE_TYPES.get(mode & 0o170000, "?") + "".join(chars)
-
-    def get_fstype_name(self, super_block):
-        if self.kfs is not None:
-            name = self.kfs.get_fstype_name(super_block)
-            if name:
-                return name
-        try:
-            fst = read_int_from_memory(super_block + self.offset_s_type)
-            if not is_valid_addr(fst):
-                return "???"
-            name_addr = read_int_from_memory(fst)
-            if not is_valid_addr(name_addr):
-                return "???"
-            return read_cstring_from_memory(name_addr, max_length=64, safe=True) or "???"
-        except (gdb.MemoryError, OverflowError):
-            return "???"
+        self.kpath = Kernel.path()
+        ret, meta = self.kpath.initialize_vfs(self.args.type, self.args.address, fd_mode)
+        self.meta.extend(Kernel.export_meta(self, meta))
+        return ret
 
     def dump_inode(self, inode, prefix, mount=None):
-        kpath = self.kpath
-        mode = read_int16_from_memory(inode + kpath.offset_i_mode)
-        ino = read_int_from_memory(inode + kpath.offset_i_ino)
-        super_block = read_int_from_memory(inode + kpath.offset_i_sb)
-        dev = read_int32_from_memory(super_block + self.offset_s_dev)
-        major = dev >> 20
-        minor = dev & ((1 << 20) - 1)
-        fstype = self.get_fstype_name(super_block)
-        if self.kfs is not None and mount is not None:
-            devname = self.kfs.get_dev_name(mount)
-        else:
-            devname = None
-
+        info = self.kpath.get_inode_info(inode, mount)
         self.out.append(prefix + "struct inode {:#018x}".format(inode))
-        self.out.append(prefix + "|- i_ino {:d} ({:#x})".format(ino, ino))
-        self.out.append(prefix + "|- i_mode 0{:06o} ({:s})".format(mode, self.mode_string(mode)))
-        self.out.append(prefix + "`- struct super_block {:#018x}".format(super_block))
-        self.out.append(prefix + "   |- filesystem {:s}".format(fstype))
-        self.out.append(prefix + "   |- s_dev {:d}:{:d} ({:#x})".format(major, minor, dev))
-        self.out.append(prefix + "   `- mount source {:s}".format(devname or "???"))
+        self.out.append(prefix + "├─ i_ino {:d} ({:#x})".format(info.ino, info.ino))
+        self.out.append(prefix + "├─ i_mode 0{:06o} ({:s})".format(info.mode, KernelPath.mode_string(info.mode)))
+        self.out.append(prefix + "└─ struct super_block {:#018x}".format(info.super_block))
+        self.out.append(prefix + "   ├─ filesystem {:s}".format(info.fstype or "???"))
+        self.out.append(prefix + "   ├─ s_dev {:d}:{:d} ({:#x})".format(info.major, info.minor, info.dev))
+        self.out.append(prefix + "   └─ mount source {:s}".format(info.devname or "???"))
         return
 
     def dump_dentry(self, dentry, prefix="", mount=None, path=None):
@@ -14915,14 +14242,17 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         inode = read_int_from_memory(dentry + kpath.offset_d_inode)
         name = kpath.get_dentry_name(dentry, "???")
         if path is None:
-            path = kpath.decorate_pseudo_path(kpath.dentry_path(dentry), dentry) or "???"
+            # the pathname inside the filesystem, which does not cross any mount (e.g., `/1/status` of procfs)
+            path = kpath.decorate_path(kpath.get_dentry_path_info(dentry), dentry) or "???"
+            if kpath.is_unlinked(dentry):
+                path += " (deleted)"
         self.out.append(prefix + "struct dentry {:#018x}".format(dentry))
-        self.out.append(prefix + "|- d_name {!r}".format(name))
-        self.out.append(prefix + "|- path {!r}".format(path))
-        if not self.is_inode(inode):
-            self.out.append(prefix + "`- d_inode {:#018x} (unreadable or negative dentry)".format(inode))
+        self.out.append(prefix + "├─ d_name {!r}".format(name))
+        self.out.append(prefix + "├─ path {!r}".format(path))
+        if not kpath.is_inode(inode):
+            self.out.append(prefix + "└─ d_inode {:#018x} (unreadable or negative dentry)".format(inode))
             return
-        self.out.append(prefix + "`- d_inode")
+        self.out.append(prefix + "└─ d_inode")
         self.dump_inode(inode, prefix + "   ", mount)
         return
 
@@ -14933,16 +14263,19 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
         mount = vfsmnt - kpath.offset_mount_mnt
         path = kpath.get_file_path(file) or "???"
         self.out.append("struct file {:#018x}".format(file))
-        self.out.append("`- struct path f_path {:#018x}".format(file + kpath.offset_file_mnt))
-        self.out.append("   |- struct vfsmount {:#018x}".format(vfsmnt))
-        self.out.append("   `- dentry")
+        self.out.append("└─ struct path f_path {:#018x}".format(file + kpath.offset_file_mnt))
+        self.out.append("   ├─ struct vfsmount {:#018x}".format(vfsmnt))
+        self.out.append("   └─ dentry")
         self.dump_dentry(dentry, "      ", mount, path)
         return
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
@@ -14962,8 +14295,9 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
             if args.address is not None:
                 err("ADDRESS cannot be used with --pid/--fd")
                 return
-            address = self.get_file_by_fd(args.pid, args.fd)
+            address, error = self.task_command.get_file_by_fd(args.pid, args.fd)
             if address is None:
+                self.quiet_err(error)
                 return
             kind = "file"
             self.quiet_info("pid {:d}, fd {:d}: struct file {:#x}".format(args.pid, args.fd, address))
@@ -14977,7 +14311,7 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
                 return
             kind = args.type
             if kind == "auto":
-                kind = self.detect_type(address)
+                kind = self.kpath.detect_vfs_type(address)
                 if kind is None:
                     err("Could not tell what {:#x} points to; specify it with --type".format(address))
                     return
@@ -14985,11 +14319,11 @@ class KernelVfsCommand(GenericCommand, BufferingOutput):
 
         self.out = []
         try:
-            if kind == "file" and self.is_file(address):
+            if kind == "file" and self.kpath.is_file(address):
                 self.dump_file(address)
             elif kind == "dentry" and self.kpath.is_dentry(address):
                 self.dump_dentry(address)
-            elif kind == "inode" and self.is_inode(address):
+            elif kind == "inode" and self.kpath.is_inode(address):
                 self.dump_inode(address, "")
             else:
                 err("Could not interpret {:#x} as struct {:s}".format(address, kind))
@@ -15851,7 +15185,7 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
     subparsers.add_parser("maple")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Which sub-command holds the index-to-pointer mapping depends on the kernel version:",
         "",
         "  ~v4.19: radix_tree -> `kwalk radix`",
@@ -15897,8 +15231,7 @@ class KernelWalkCommand(GenericCommand, BufferingOutput):
         "| ma_root           |--+   |   ...           |",
         "+-------------------+      |   slot[]        |--> entry or sub-node",
         "                           +-----------------+",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self, *args, **kwargs):
         prefix = kwargs.get("prefix", True)
@@ -15969,22 +15302,20 @@ class KernelWalkListCommand(KernelWalkCommand):
     KernelWalkCommand.add_common_arguments(parser)
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xffff9c60800597e0                      # walk list_head.next",
         "{0:s} -o 8 0xffff9c60800597e0                 # walk list_head.prev",
         "{0:s} --container-of 0x10 0xffff9c60800597e0  # also show each entry as container_of()",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "`-o` is the offset of the pointer to follow, so it is 0 for list_head.next,",
         "the pointer size for list_head.prev, and offsetof(the struct, next) for a",
         "singly linked list of the structs.",
         "ADDRESS is the starting node or head; the first displayed entry is the pointer",
         "read from ADDRESS+OFFSET, not ADDRESS itself. NULL and a returning sentinel head",
         "are therefore also shown as the final entry.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -16000,8 +15331,10 @@ class KernelWalkListCommand(KernelWalkCommand):
             if flink is None:
                 self.err_add_out("memory corrupted")
                 return
-            for start, size in ((current - self.args.dump_bytes_before, self.args.dump_bytes_before),
-                                (current, self.args.dump_bytes_after)):
+            for start, size in (
+                (current - self.args.dump_bytes_before, self.args.dump_bytes_before),
+                (current, self.args.dump_bytes_after)
+            ):
                 if not size:
                     continue
                 try:
@@ -16057,17 +15390,15 @@ class KernelWalkRbtreeCommand(KernelWalkCommand):
     KernelWalkCommand.add_common_arguments(parser)
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xffff9c6081b3d7a0        # dump the rb_nodes under the rb_root",
         "{0:s} -r 0xffff9c6081b3d7a8     # dump the rb_nodes under the rb_node",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "The entries are dumped in pre-order, not sorted by key.",
         "struct rb_root_cached starts with a struct rb_root, so pass its address as is.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -16091,7 +15422,10 @@ class KernelWalkRbtreeCommand(KernelWalkCommand):
             return
 
         self.out = []
-        self.quiet_info_add_out("rb_{:s}: {:#x}".format("node" if args.rb_node else "root", args.address))
+        if args.rb_node:
+            self.quiet_info_add_out("rb_{:s}: {:#x}".format("node", args.address))
+        else:
+            self.quiet_info_add_out("rb_{:s}: {:#x}".format("root", args.address))
         self.dump_entries(nodes, rb.broken)
         self.print_output(check_terminal_size=True)
         return
@@ -16116,18 +15450,16 @@ class KernelWalkRadixTreeCommand(KernelWalkCommand):
     KernelWalkCommand.add_common_arguments(parser)
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xffffffff82640e60        # dump the entries of irq_desc_tree",
         "{0:s} -o 8 0xffffffff82640e60   # skip searching offsetof(the struct, rnode)",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "The radix_tree_root is renamed to xarray at v4.20, so use `kwalk xarray` for v4.20 and later.",
         "A tree holding only one item keeps it in rnode without the tag, which is indistinguishable",
         "from any other pointer. Pass `--rnode-offset` explicitly for such a tree.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -16136,6 +15468,10 @@ class KernelWalkRadixTreeCommand(KernelWalkCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         kversion = Kernel.version()
@@ -16194,19 +15530,17 @@ class KernelWalkXArrayCommand(KernelWalkCommand):
     KernelWalkCommand.add_common_arguments(parser)
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xffffffff82640e60        # dump the entries of irq_desc_tree",
         "{0:s} -o 8 0xffffffff82640e60   # skip searching offsetof(the struct, xa_head)",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "The xarray is introduced at v4.20, so use `kwalk radix` for v4.19 and earlier.",
         "struct idr starts with a struct radix_tree_root (or xarray), so pass its address as is.",
         "An empty tree or one holding a single entry stored directly in xa_head cannot be",
         "auto-detected, because no internal node proves the offset; pass `--head-offset` for it.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -16215,6 +15549,10 @@ class KernelWalkXArrayCommand(KernelWalkCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         kversion = Kernel.version()
@@ -16263,22 +15601,20 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
     parser.add_argument("-o", "--root-offset", type=AddressUtil.parse_address,
                         help="offsetof(the struct, ma_root). it is searched if not given.")
     parser.add_argument("-m", "--max-offset", type=AddressUtil.parse_address,
-                        help="the search range of offsetof(the struct, ma_root). (default: ptrsize*0x20)")
+                        help="the search range of offsetof(the struct, ma_root). (default: ptrsize*0x40)")
     KernelWalkCommand.add_common_arguments(parser)
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xffff972801b78a00          # dump the vm_area_structs of mm_struct.mm_mt",
         "{0:s} -o 0x48 0xffff972801b78a00  # skip searching offsetof(the struct, ma_root)",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "The maple_tree is introduced at v6.1 for mm_struct.mm_mt, and v6.5 for sparse_irqs.",
         "A tree holding a single entry stored directly in ma_root cannot be auto-detected;",
         "pass `--root-offset` for it. With the offset given, the single entry is shown correctly.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -16287,6 +15623,10 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         kversion = Kernel.version()
@@ -16301,7 +15641,7 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
             err("Invalid address")
             return
 
-        max_offset = args.max_offset or runtime.current_arch.ptrsize * 0x20
+        max_offset = args.max_offset or runtime.current_arch.ptrsize * 0x40
         mt = KernelMapleTree(args.address, args.root_offset)
         try:
             if mt.find_root_offset(max_offset) is None:
