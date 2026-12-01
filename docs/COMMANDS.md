@@ -2869,7 +2869,7 @@ Retrieve and display runtime information for the location(s) given as parameter.
 usage: xinfo [-h] [LOCATION ...]
 
 positional arguments:
-  LOCATION    the memory address to show the information. (default: runtime.current_arch.pc)
+  LOCATION    the memory address to show the information. (default: current_arch.pc)
 
 options:
   -h, --help  show this help message and exit

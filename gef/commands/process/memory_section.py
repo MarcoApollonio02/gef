@@ -405,7 +405,7 @@ class XInfoCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("location", metavar="LOCATION", nargs="*", type=AddressUtil.parse_address,
-                        help="the memory address to show the information. (default: runtime.current_arch.pc)")
+                        help="the memory address to show the information. (default: current_arch.pc)")
     _syntax_ = parser.format_help()
 
     _example_ = "\n".join([
