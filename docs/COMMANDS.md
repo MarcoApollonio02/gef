@@ -31,6 +31,7 @@
 - [05-a. Heap - Glibc](#05-a-heap---glibc)
 - [05-c. Heap - Chromium/V8](#05-c-heap---chromiumv8)
 - [05-c. Heap - Other](#05-c-heap---other)
+- [05-d. Heap - Other](#05-d-heap---other)
 - [06-a. Qemu-system/KGDB Cooperation - Memory Map](#06-a-qemu-systemkgdb-cooperation---memory-map)
 - [06-b. Qemu-system/KGDB Cooperation - Register](#06-b-qemu-systemkgdb-cooperation---register)
 - [06-c. Qemu-system/KGDB Cooperation - Linux Basic](#06-c-qemu-systemkgdb-cooperation---linux-basic)
@@ -7045,11 +7046,11 @@ options:
 ### Notes
 
 ```text
-[4mIn-use chunks[0m are displayed alternately in [38;2;125;125;125mdark gray[0m and [38;2;212;217;223mlight gray[0m.
-[4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
+In-use chunks are displayed alternately in dark gray and light gray.
+Freed chunks are displayed alternately in muted red and muted yellow.
 In both cases, the color is determined by whether the chunk's position from the beginning
 is odd-numbered or even-numbered.
-[4mCorrupted chunks[0m are displayed in [31mred[0m.
+Corrupted chunks are displayed in red.
 
 The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
 and then resized to the terminal; small chunks may disappear.
@@ -7750,248 +7751,6 @@ Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be 
 ```
 
 # 05-c. Heap - Other
-## go-heap-dump
-
-Go mheap dumper.
-
-
-### Syntax
-
-```text
-usage: go-heap-dump [-h] [-hh] [--mheap MHEAP] [--mspan MSPAN] [-d] [-n] [-v]
-
-options:
-  -h, --help          show this help message and exit
-  -hh, --help-simple  show help without ASCII diagram.
-  --mheap MHEAP       the address of runtime.mheap_.
-  --mspan MSPAN       the address of the target mspan.
-  -d, --dump          with hexdump.
-  -n, --no-pager      do not use the pager.
-  -v, --verbose       display also empty slots.
-```
-
-### Notes
-
-```text
-Simplified Go heap structure:
-
-+-runtime.mheap_-+
-| ...            |
-| allspans       |
-|  array         |--->+-mspan*[]--+
-|  len           |    | [0]       |----+
-|  cap           |    | [1]       |----|----+
-| ...            |    | ...       |    |    |
-| arenas         |    +-----------+    |    |
-| ...            |                     |    |
-| central        |                     |    |
-| ...            |                     |    |
-+----------------+                     |    |
-                                       |    v
- +-------------------------------------+   ...
- |
- v
-+-mspan-------+         +-mspan-------+
-| next        |-------->| next        |-------->...
-| prev        |<--------| prev        |<--------...
-| startAddr   |---+     | startAddr   |---+
-| npages      |   |     | npages      |   |
-| nelems      |   |     | nelems      |   |
-| allocBits   |---|--+  | allocBits   |---|--+
-| spanClass   |   |  |  | spanClass   |   |  |
-+-------------+   |  |  +-------------+   |  |
-                  |  v                    |  v
-                  | +-gcBits------+       | +-gcBits------+
-                  | | bit[0]      |       | | bit[0]      |
-                  | | bit[1]      |       | | bit[1]      |
-                  | | ...         |       | | ...         |
-                  | +-------------+       | +-------------+
-                  v                       v
-                +-object-+ +-object-+   +-object-+ +-object-+
-                | chunk  | | chunk  |   | chunk  | | chunk  |
-                +--------+ +--------+   +--------+ +--------+
-
-* `allspans` is used as the entry point for this command.
-* `spanClass >> 1` is used as the size class, and the size class is converted to chunk size.
-* `freeindex` and `allocBits` distinguish allocated/free objects in an in-use span.
-* Large objects use `elemsize`; non-heap spans are shown only with `--verbose`, without object data.
-* Without debug types, the command assumes the Go 1.22.2 layout for the target pointer size.
-* If the runtime.mheap_ symbol is stripped, specify its address with `--mheap`.
-* `arenas`, `central`, and walking from `mspan.next` are currently unsupported.
-```
-
-## hoard-heap-dump
-
-Hoard v3.2 (2025/12/31) heap free-list viewer (x64 only).
-
-
-### Syntax
-
-```text
-usage: hoard-heap-dump [-h] [-hh] [-b SUPERBLOCK] [-n]
-
-options:
-  -h, --help            show this help message and exit
-  -hh, --help-simple    show help without ASCII diagram.
-  -b, --superblock SUPERBLOCK
-                        the address of superblock.
-  -n, --no-pager        do not use the pager.
-```
-
-### Notes
-
-```text
-Simplified Hoard structure:
-
-                       +-SmallHeap-+
-                       | ...       |
-                       +-----------+
-                             ^
-      +-superblock-------+   |
-      | vtable           |   |
-      | magic            |   |
-      | objectSize       |   |      +-superblock--+   +-superblock--+
-      | totalObjects     |   |      |             |   |             |
-      | owner            |---+      | ...         |   | ...         |
-...<--| prev             |<---------| prev        |<--| prev        |<--...
-...-->| next             |--------->| next        |-->| next        |-->...
-      | reapableObjects  |          | ...         |   | ...         |
-      | objectsFree      |          |             |   |             |
-      | start            |--+       +-------------+   +-------------+
-      | position         |  |
-      | freeList         |-----+     [free object freelist]
-      +------------------+  |  |     +-object--+   +-object--+
-                            |  +---->| next    |-->| next    |-->NULL
-                            |        +---------+   +---------+
-                            |
-                            |        [unused objects]
-                            |        +-object--+
-                            +------->|         |
-                                     +---------+
-                                     | ...     |
-                                     +---------+
-                                     |         |
-                                     +---------+
-
-* This command scans anonymous writable mappings and detects superblocks by vtable and magic.
-* `--superblock` can be used to specify superblocks manually.
-* `_freeList` is used first; if it is empty, TLS-held freelist heads are searched as candidates.
-* Before allocating from the freelist, Hoard consumes unused objects from `position`.
-* `reapableObjects` is displayed as the number of unused objects left.
-```
-
-## jemalloc-heap-dump
-
-jemalloc (v3.0~) arena/bin/slab(run)/large/tcache viewer.
-
-
-### Syntax
-
-```text
-usage: jemalloc-heap-dump [-h] [-hh] [-A ARENAS] [-V JEMALLOC_VERSION] [-i ARENA_INDEX] [-b BIN_INDEX] [-x ADDRESS] [-t] [-n] [-q] [-v] [--meta]
-
-options:
-  -h, --help            show this help message and exit
-  -hh, --help-simple    show help without ASCII diagram.
-  -A, --arenas ARENAS   the address of je_arenas (the arena pointer array; v5.x only).
-  -V, --jemalloc-version JEMALLOC_VERSION
-                        the jemalloc version (e.g. 5.3.0) if the embedded version string is not found.
-  -i, --arena-index ARENA_INDEX
-                        dump only the specified arena and the tcaches bound to it.
-  -b, --bin-index BIN_INDEX
-                        dump only the specified size class index (small or large).
-  -x, --address ADDRESS
-                        show the arena, size class, slab region and state of this address.
-  -t, --tcache          also dump the tcache of each thread.
-  -n, --no-pager        do not use the pager.
-  -q, --quiet           quiet mode.
-  -v, --verbose         also dump the state of each region.
-  --meta                display offset information.
-```
-
-### Examples
-
-```gdb
-jemalloc-heap-dump                    # dump small and large allocations of all arenas
-jemalloc-heap-dump -t -i 0            # dump arena[0] and the tcaches bound to it
-jemalloc-heap-dump -t -b 1            # dump bin[1] (size=0x10) of all arenas and tcaches
-jemalloc-heap-dump -x 0x7ffff701d008  # show which region the address belongs to
-```
-
-### Notes
-
-```text
-Simplified jemalloc (v5.x) structure:
-
-+-je_arenas[]-+    +-arena_t-----------------+
-| arena[0]    |--->| ...                     |
-| arena[1]    |    | bins[] (v5.2: bins_t)   |
-| ...         |    |  bin_t                  |
-+-------------+    |   slabcur               |---------------------------+
-                   |   slabs_nonfull         |--> pairing heap of slabs  |
-                   |   slabs_full            |--> list of slabs          |
-                   |  ...                    |                           |
-                   +-------------------------+                           |
-                                                                         |
-  +----------------------------------------------------------------------+
-  |
-  v
-+-extent_t (v5.0~v5.2) / edata_t (v5.3~)-+       +-slab------+
-| e_bits (arena, slab, szind, nfree)     |       | region[0] |
-| e_addr                                 |------>| region[1] |
-| e_size_esn                             |       | ...       |
-| ...                                    |       +-----------+
-| slab_data.bitmap[] (bit=1 means free)  |
-+----------------------------------------+
-
-+-tsd (TLS)-------------------------------------+
-| tcache.bins_small[] (~v5.2) / bins[] (v5.3~)  |
-|  v5.0~v5.2: avail      -> objs[-ncached..-1]  |
-|  v5.3~    : stack_head -> objs[0..ncached-1]  |
-+-----------------------------------------------+
-
-Simplified jemalloc (v3.x/v4.x) structure:
-
-+-arena_t-------------+    +-chunk (v3.x: 4MB, v4.x: 2MB)-----------------+
-| ind                 |<---| arena_chunk_t                                |
-| ...                 |    |  arena                                       |
-| bins[]              |    |  map[] / map_bits[] (page state, bin index)  |
-|  arena_bin_t        |    |  map_misc[] (v4.x)                           |
-|   runcur            |--->|   arena_run_t (v4.x: binind, nfree, bitmap)  |
-|   runs (nonfull)    |    |  ...                                         |
-+---------------------+    | run pages                                    |
-                           |  arena_run_t (v3.x: bin, nextind, nfree)     |
-                           |  bitmap (v3.x)                               |
-                           |  region[0], region[1], ...                   |
-                           +----------------------------------------------+
-
-+-TLS--------------------------------------------------------+
-| tcache_tls (v3.x) / tsd.tcache (v4.x) --> tcache_t.tbins[] |
-|  v3.x~v4.0: avail[0..ncached-1]                            |
-|  v4.1~    : avail -> objs[-ncached..-1]                    |
-+------------------------------------------------------------+
-
-* Objects cached in tcache are marked as used in the slab/run bitmap.
-* Full slabs/runs are not linked from the bin. GEF finds them by scanning the
-  writable memory (v5.x shows them as `unlinked`).
-* The offsets vary with the version and the build config.
-  GEF uses debug types if available, else built-in values for the version and
-  the architecture, and derives the arena layout from memory if they disagree.
-* v5.x: if symbols are not available, GEF scans the writable memory for je_arenas.
-* v3.x/v4.x: GEF finds the chunks by scanning memory and reads their arena,
-  so je_arenas is not needed.
-* The page size of jemalloc (--with-lg-page) may differ from that of the system.
-  v3.x/v4.x: GEF uses chunk_npages if debug symbols are available,
-  else derives it from the runs in the chunk page map.
-  v5.x: GEF derives it from the slabs (ARM64 uses 64KB by default since v5.3.1).
-* Large allocations: v3.x/v4.x read the chunk page map; v5.x reads the rtree.
-  v4.x displays the run range: cache-oblivious allocation addresses are randomized within its first page.
-  v4.x/v5.x assume cache-oblivious padding unless debug symbols specify otherwise.
-  v5.3.1~: when large size classes are disabled, the size class index is an upper bound;
-  the displayed allocation size comes from the extent itself.
-* v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.
-```
-
 ## mimalloc-heap-dump
 
 mimalloc heap free-list viewer.
@@ -8495,6 +8254,249 @@ Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
 Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
 Since the final version of uclibc (not uclibc-ng) uses the same structure,
 this command should also be usable with uclibc.
+```
+
+# 05-d. Heap - Other
+## go-heap-dump
+
+Go mheap dumper.
+
+
+### Syntax
+
+```text
+usage: go-heap-dump [-h] [-hh] [--mheap MHEAP] [--mspan MSPAN] [-d] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --mheap MHEAP       the address of runtime.mheap_.
+  --mspan MSPAN       the address of the target mspan.
+  -d, --dump          with hexdump.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also spans not in use (dead, stack, etc.).
+```
+
+### Notes
+
+```text
+Simplified Go heap structure:
+
++-runtime.mheap_-+
+| ...            |
+| allspans       |
+|  array         |--->+-mspan*[]--+
+|  len           |    | [0]       |----+
+|  cap           |    | [1]       |----|----+
+| ...            |    | ...       |    |    |
+| arenas         |    +-----------+    |    |
+| ...            |                     |    |
+| central        |                     |    |
+| ...            |                     |    |
++----------------+                     |    |
+                                       |    v
+ +-------------------------------------+   ...
+ |
+ v
++-mspan-------+         +-mspan-------+
+| next        |-------->| next        |-------->...
+| prev        |<--------| prev        |<--------...
+| startAddr   |---+     | startAddr   |---+
+| npages      |   |     | npages      |   |
+| nelems      |   |     | nelems      |   |
+| allocBits   |---|--+  | allocBits   |---|--+
+| elemsize    |   |  |  | elemsize    |   |  |
++-------------+   |  |  +-------------+   |  |
+                  |  v                    |  v
+                  | +-gcBits------+       | +-gcBits------+
+                  | | bit[0]      |       | | bit[0]      |
+                  | | bit[1]      |       | | bit[1]      |
+                  | | ...         |       | | ...         |
+                  | +-------------+       | +-------------+
+                  v                       v
+                +-object-+ +-object-+   +-object-+ +-object-+
+                | chunk  | | chunk  |   | chunk  | | chunk  |
+                +--------+ +--------+   +--------+ +--------+
+
+* `allspans` is used as the entry point for this command.
+* `elemsize` is used as the chunk size.
+* `freeindex` and `allocBits` distinguish allocated/free objects in an in-use span.
+* Non-heap spans are shown only with `--verbose`, without object data.
+* Go 1.7 or later is supported. Go 1.6 or earlier uses free-lists instead of `allocBits`.
+* Without debug types, the layout is chosen by the Go version in `runtime.buildVersion` or `.go.buildinfo`.
+  Fully stripped binaries of Go 1.12 or earlier have neither, so they are assumed to be the latest layout.
+* If the runtime.mheap_ symbol is stripped, specify its address with `--mheap`.
+* `arenas`, `central`, and walking from `mspan.next` are currently unsupported.
+```
+
+## hoard-heap-dump
+
+Hoard v3.10 (2013/10/18) ~ v3.2 (2025/12/31) heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: hoard-heap-dump [-h] [-hh] [-b SUPERBLOCK] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -b, --superblock SUPERBLOCK
+                        the address of superblock.
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+Simplified Hoard structure:
+
+                       +-SmallHeap-+
+                       | ...       |
+                       +-----------+
+                             ^
+      +-superblock-------+   |
+      | vtable           |   |
+      | magic            |   |
+      | objectSize       |   |      +-superblock--+   +-superblock--+
+      | totalObjects     |   |      |             |   |             |
+      | owner            |---+      | ...         |   | ...         |
+...<--| prev             |<---------| prev        |<--| prev        |<--...
+...-->| next             |--------->| next        |-->| next        |-->...
+      | reapableObjects  |          | ...         |   | ...         |
+      | objectsFree      |          |             |   |             |
+      | start            |--+       +-------------+   +-------------+
+      | position         |--|--+
+      | freeList         |--|--|--+   [free object freelist]
+      | delayedFreeList  |  |  |  |   +-object--+   +-object--+
+      +------------------+  |  |  +-->| next    |-->| next    |-->NULL
+                            |  |      +---------+   +---------+
+                            |  |
+                            |  |      [used or freed objects]
+                            +-------->+---------+
+                               |      | ...     |
+                               |      +---------+
+                               |      [unused objects]
+                               +----->+---------+
+                                      | ...     |
+                                      +---------+
+
+      +-TLS---------+   +-ThreadLocalAllocationBuffer-+
+      | theTLAB     |-->| _pad[] (v3.11~)             |
+      | ...         |   | _parentHeap                 |
+      +-------------+   | _localHeapBytes             |   +-object--+   +-object--+
+                        | _localHeap[i]               |-->| next    |-->| next    |-->NULL
+                        +-----------------------------+   +---------+   +---------+
+
+* This command scans anonymous writable mappings and detects superblocks by vtable and magic.
+* `--superblock` can be used to specify superblocks manually.
+* A freed object goes to `_localHeap[]` of the TLAB of the thread first, which is found from TLS.
+* The TLAB passes the frees over its limit, and all of them at the thread exit, to `_freeList`.
+* `_delayedFreeList` (v3.2 only) holds the frees that do not go to the TLAB, from any thread.
+* Before allocating from the freelist, Hoard consumes unused objects from `position`.
+* `reapableObjects` is displayed as the number of unused objects left.
+```
+
+## jemalloc-heap-dump
+
+jemalloc (v3.0~) arena/bin/slab(run)/large/tcache viewer.
+
+
+### Syntax
+
+```text
+usage: jemalloc-heap-dump [-h] [-hh] [-A ARENAS] [-V JEMALLOC_VERSION] [-i ARENA_INDEX] [-b BIN_INDEX] [-x ADDRESS] [-t] [-n] [-q] [-v] [--meta]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -A, --arenas ARENAS   the address of je_arenas (the arena pointer array; v5.x only).
+  -V, --jemalloc-version JEMALLOC_VERSION
+                        the jemalloc version (e.g. 5.3.0) if the embedded version string is not found.
+  -i, --arena-index ARENA_INDEX
+                        dump only the specified arena and the tcaches bound to it.
+  -b, --bin-index BIN_INDEX
+                        dump only the specified size class index (small or large).
+  -x, --address ADDRESS
+                        show the arena, size class, slab region and state of this address.
+  -t, --tcache          also dump the tcache of each thread.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           quiet mode.
+  -v, --verbose         also dump the state of each region.
+  --meta                display offset information.
+```
+
+### Examples
+
+```gdb
+jemalloc-heap-dump                    # dump small and large allocations of all arenas
+jemalloc-heap-dump -t -i 0            # dump arena[0] and the tcaches bound to it
+jemalloc-heap-dump -t -b 1            # dump bin[1] (size=0x10) of all arenas and tcaches
+jemalloc-heap-dump -x 0x7ffff701d008  # show which region the address belongs to
+```
+
+### Notes
+
+```text
+Simplified jemalloc (v5.x) structure:
+
++-je_arenas[]-+    +-arena_t-----------------+
+| arena[0]    |--->| ...                     |
+| arena[1]    |    | bins[] (v5.2: bins_t)   |
+| ...         |    |  bin_t                  |
++-------------+    |   slabcur               |---------------------------+
+                   |   slabs_nonfull         |--> pairing heap of slabs  |
+                   |   slabs_full            |--> list of slabs          |
+                   |  ...                    |                           |
+                   +-------------------------+                           |
+                                                                         |
+  +----------------------------------------------------------------------+
+  |
+  v
++-extent_t (v5.0~v5.2) / edata_t (v5.3~)-+       +-slab------+
+| e_bits (arena, slab, szind, nfree)     |       | region[0] |
+| e_addr                                 |------>| region[1] |
+| e_size_esn                             |       | ...       |
+| ...                                    |       +-----------+
+| slab_data.bitmap[] (bit=1 means free)  |
++----------------------------------------+
+
++-tsd (TLS)-------------------------------------+
+| tcache.bins_small[] (~v5.2) / bins[] (v5.3~)  |
+|  v5.0~v5.2: avail      -> objs[-ncached..-1]  |
+|  v5.3~    : stack_head -> objs[0..ncached-1]  |
++-----------------------------------------------+
+
+Simplified jemalloc (v3.x/v4.x) structure:
+
++-arena_t-------------+    +-chunk (v3.x: 4MB, v4.x: 2MB)-----------------+
+| ind                 |<---| arena_chunk_t                                |
+| ...                 |    |  arena                                       |
+| bins[]              |    |  map[] / map_bits[] (page state, bin index)  |
+|  arena_bin_t        |    |  map_misc[] (v4.x)                           |
+|   runcur            |--->|   arena_run_t (v4.x: binind, nfree, bitmap)  |
+|   runs (nonfull)    |    |  ...                                         |
++---------------------+    | run pages                                    |
+                           |  arena_run_t (v3.x: bin, nextind, nfree)     |
+                           |  bitmap (v3.x)                               |
+                           |  region[0], region[1], ...                   |
+                           +----------------------------------------------+
+
++-TLS--------------------------------------------------------+
+| tcache_tls (v3.x) / tsd.tcache (v4.x) --> tcache_t.tbins[] |
+|  v3.x~v4.0: avail[0..ncached-1]                            |
+|  v4.1~    : avail -> objs[-ncached..-1]                    |
++------------------------------------------------------------+
+
+* Objects cached in tcache are marked as used in the slab/run bitmap.
+* Full slabs/runs are not linked from the bin. GEF finds them by scanning memory (v5.x shows them as `unlinked`).
+* Offsets come from debug types, else built-in values for the version and arch, corrected from memory if needed.
+* Without symbols, v5.x finds je_arenas by scanning memory; v3.x/v4.x read the arena of the chunks they find.
+* jemalloc's page size (--with-lg-page, 64KB on ARM64 since v5.3.1) may differ from the system's; GEF detects it.
+* Large allocations are read from the chunk page map (v3.x/v4.x) or the rtree (v5.x).
+* v4.x shows the run range of a large allocation, as cache-oblivious addresses are randomized in its first page.
+* v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.
 ```
 
 # 06-a. Qemu-system/KGDB Cooperation - Memory Map

@@ -19,6 +19,7 @@ from gef.commands.base import (
     BufferingOutput,
     ContextManager,
     GenericCommand,
+    exclude_specific_arch,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
     only_if_specific_arch,
@@ -53,14 +54,26 @@ from gef.core.memory import (
 )
 from gef.core.process import (
     ARCH_CHECKERS,
+    Path,
     ProcessMap,
     get_pagesize,
     get_pagesize_mask_high,
     get_pagesize_mask_low,
     is_32bit,
     is_64bit,
+    is_arc32,
+    is_arm32,
+    is_arm64,
+    is_core_file,
     is_m68k,
+    is_mips,
+    is_nios2,
+    is_or1k,
+    is_qemu_user,
+    is_riscv32,
+    is_s390x,
     is_sh4,
+    is_sparc,
     is_x86,
     is_x86_32,
     is_x86_64,
@@ -707,7 +720,7 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
     """Go mheap dumper."""
 
     _cmdline_ = "go-heap-dump"
-    _category_ = "05-c. Heap - Other"
+    _category_ = "05-d. Heap - Other"
 
     # TODO: arena, central, mspan.next
 
@@ -717,10 +730,10 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("--mspan", type=AddressUtil.parse_address, help="the address of the target mspan.")
     parser.add_argument("-d", "--dump", action="store_true", help="with hexdump.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="display also empty slots.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="display also spans not in use (dead, stack, etc.).")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Simplified Go heap structure:",
         "",
         "+-runtime.mheap_-+",
@@ -746,7 +759,7 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
         "| npages      |   |     | npages      |   |",
         "| nelems      |   |     | nelems      |   |",
         "| allocBits   |---|--+  | allocBits   |---|--+",
-        "| spanClass   |   |  |  | spanClass   |   |  |",
+        "| elemsize    |   |  |  | elemsize    |   |  |",
         "+-------------+   |  |  +-------------+   |  |",
         "                  |  v                    |  v",
         "                  | +-gcBits------+       | +-gcBits------+",
@@ -760,40 +773,24 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
         "                +--------+ +--------+   +--------+ +--------+",
         "",
         "* `allspans` is used as the entry point for this command.",
-        "* `spanClass >> 1` is used as the size class, and the size class is converted to chunk size.",
+        "* `elemsize` is used as the chunk size.",
         "* `freeindex` and `allocBits` distinguish allocated/free objects in an in-use span.",
-        "* Large objects use `elemsize`; non-heap spans are shown only with `--verbose`, without object data.",
-        "* Without debug types, the command assumes the Go 1.22.2 layout for the target pointer size.",
+        "* Non-heap spans are shown only with `--verbose`, without object data.",
+        "* Go 1.7 or later is supported. Go 1.6 or earlier uses free-lists instead of `allocBits`.",
+        "* Without debug types, the layout is chosen by the Go version in `runtime.buildVersion` or `.go.buildinfo`.",
+        "  Fully stripped binaries of Go 1.12 or earlier have neither, so they are assumed to be the latest layout.",
         "* If the runtime.mheap_ symbol is stripped, specify its address with `--mheap`.",
         "* `arenas`, `central`, and walking from `mspan.next` are currently unsupported.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
-    class_to_size_dic = [
-        0x0,    0x8,    0x10,   0x18,
-        0x20,   0x30,   0x40,   0x50,
-        0x60,   0x70,   0x80,   0x90,
-        0xa0,   0xb0,   0xc0,   0xd0,
-        0xe0,   0xf0,   0x100,  0x120,
-        0x140,  0x160,  0x180,  0x1a0,
-        0x1c0,  0x1e0,  0x200,  0x240,
-        0x280,  0x2c0,  0x300,  0x380,
-        0x400,  0x480,  0x500,  0x580,
-        0x600,  0x700,  0x800,  0x900,
-        0xa80,  0xc00,  0xc80,  0xd80,
-        0x1000, 0x1300, 0x1500, 0x1800,
-        0x1980, 0x1a80, 0x1b00, 0x2000,
-        0x2500, 0x2600, 0x2800, 0x2a80,
-        0x3000, 0x3500, 0x3800, 0x4000,
-        0x4800, 0x4a80, 0x5000, 0x5500,
-        0x6000, 0x6a80, 0x7000, 0x8000,
-    ]
-
-    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def initialize(self):
         self.PageShift = 13
         self.PageSize = 1 << self.PageShift
         ptrsize = runtime.current_arch.ptrsize
+        version = self.get_go_version()
+        if version is not None and version < 7:
+            err("Go 1.{:d} is not supported (it uses free-lists instead of allocBits)".format(version))
+            return None
 
         # assume 1.22.2 (Ubuntu 24.04)
         """
@@ -809,7 +806,32 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
         } // total: 0x16ab8 bytes
         """
 
-        self.offset_allspans = GefUtil.member_offset("runtime.mheap", "allspans") or (0xb4 if ptrsize == 4 else 0x10148)
+        # the members before allspans changed in most versions up to 1.21
+        allspans_dic = {
+            7: {4: 0x814, 8: 0x1028},
+            8: {4: 0x81c, 8: 0x1030},
+            9: {4: 0x81c, 8: 0x1030},
+            10: {4: 0x81c, 8: 0x1030},
+            11: {4: 0x81c, 8: 0x1030},
+            12: {4: 0x18, 8: 0x28},
+            13: {4: 0x18, 8: 0x28},
+            14: {4: 0x74, 8: 0x100f0},
+            15: {4: 0x98, 8: 0x10138},
+            16: {4: 0x98, 8: 0x10138},
+            17: {4: 0x98, 8: 0x10138},
+            18: {4: 0x94, 8: 0x10138},
+            19: {4: 0xa4, 8: 0x10140},
+            20: {4: 0x9c, 8: 0x10120},
+        }
+        allspans = allspans_dic.get(version, {4: 0xb4, 8: 0x10148})[ptrsize]
+        self.offset_allspans = GefUtil.member_offset("runtime.mheap", "allspans") or allspans
+
+        # in 1.7, allspans is a pointer with a separate count, and mSpanInUse is 0
+        self.offset_nspan = None
+        self.state_in_use = 1
+        if version == 7:
+            self.offset_nspan = GefUtil.member_offset("runtime.mheap", "nspan") or self.offset_allspans + ptrsize * 2
+            self.state_in_use = 0
 
         """
         struct runtime.mspan {
@@ -825,22 +847,77 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
             ...
             /* 0x0040 | 0x0008 */    runtime.gcBits * allocBits;
             ...
-            /* 0x0062 | 0x0001 */    runtime.spanClass spanclass;
+            /* 0x0058 | 0x0004 */    uint32 sweepgen;
+            ...
+            /* 0x0063 | 0x0001 */    runtime.mSpanStateBox state;
+            ...
+            /* 0x0068 | 0x0008 */    uintptr elemsize;
             ...
         } // total: 0xa0 bytes
         """
+        # freeindex and nelems are uintptr in 1.21 and earlier, and pinnerBits was added in 1.21
+        if version is None or version >= 22:
+            index_size, nelems, allocBits, sweepgen = 2, ptrsize * 6 + 2, ptrsize * 6 + 0x10, ptrsize * 9 + 0x10
+        elif version == 21:
+            index_size, nelems, allocBits, sweepgen = ptrsize, ptrsize * 7, ptrsize * 8 + 8, ptrsize * 11 + 8
+        else:
+            index_size, nelems, allocBits, sweepgen = ptrsize, ptrsize * 7, ptrsize * 8 + 8, ptrsize * 10 + 8
+        # mspan.incache before state was removed in 1.12
+        state = sweepgen + 11
+        if version is not None and version < 12:
+            state = sweepgen + 12
         self.offset_next = GefUtil.member_offset("runtime.mspan", "next") or 0x0
         self.offset_prev = GefUtil.member_offset("runtime.mspan", "prev") or ptrsize
         self.offset_startAddr = GefUtil.member_offset("runtime.mspan", "startAddr") or ptrsize * 3
         self.offset_npages = GefUtil.member_offset("runtime.mspan", "npages") or ptrsize * 4
         self.offset_freeindex = GefUtil.member_offset("runtime.mspan", "freeindex") or ptrsize * 6
-        self.offset_nelems = GefUtil.member_offset("runtime.mspan", "nelems") or ptrsize * 6 + 2
-        self.offset_allocBits = GefUtil.member_offset("runtime.mspan", "allocBits") or ptrsize * 6 + 0x10
-        self.offset_spanclass = GefUtil.member_offset("runtime.mspan", "spanclass") or ptrsize * 9 + 0x1a
-        self.offset_state = GefUtil.member_offset("runtime.mspan", "state") or ptrsize * 9 + 0x1b
-        self.offset_elemsize = GefUtil.member_offset("runtime.mspan", "elemsize") or ptrsize * 9 + 0x20
+        self.offset_nelems = GefUtil.member_offset("runtime.mspan", "nelems") or nelems
+        self.offset_allocBits = GefUtil.member_offset("runtime.mspan", "allocBits") or allocBits
+        self.offset_state = GefUtil.member_offset("runtime.mspan", "state") or state
+        self.offset_elemsize = GefUtil.member_offset("runtime.mspan", "elemsize") or sweepgen + 0x10
+        index_size = GefUtil.member_type_size("runtime.mspan", "nelems") or index_size
+        self.read_index = {2: read_int16_from_memory, 4: read_int32_from_memory, 8: read_int64_from_memory}[index_size]
 
         return True
+
+    # A PIE is not relocated yet before ld.so (e.g., `starti`, and gdbserver or qemu-user just after the attach),
+    # so the version cannot be read then. None is not cached, and the layout is chosen again next time.
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
+    def get_go_version(self):
+        address = Symbol.resolve_address("'runtime.buildVersion'")
+        if address is None:
+            filepath = Path.get_filepath()
+            if filepath is None:
+                return None
+            elf = Elf.get_elf(filepath)
+            if elf is None or not elf.is_valid():
+                return None
+            buildinfo = elf.read_shdr(".go.buildinfo")
+            if buildinfo is None:
+                return None
+            # 1.18 and later store the version string inline
+            m = re.search(rb"go1\.(\d+)", buildinfo)
+            if m:
+                return int(m.group(1))
+            # 1.13-1.17 store a pointer to runtime.buildVersion after the 16-byte header
+            address = elf.get_shdr(".go.buildinfo").sh_addr + 16
+            if elf.is_pie():
+                # internally linked PIEs are linked at 0x400000, not 0
+                load_segments = [phdr for phdr in elf.phdrs if phdr.p_type == Elf.Phdr.PT_LOAD]
+                address += ProcessMap.get_codebase() - min(phdr.p_vaddr - phdr.p_offset for phdr in load_segments)
+            address = read_int_from_memory(address, safe=True)
+            if address is None:
+                return None
+        try:
+            # runtime.buildVersion is a string header
+            data = read_int_from_memory(address)
+            length = read_int_from_memory(address + runtime.current_arch.ptrsize)
+            m = re.match(rb"go1\.(\d+)", read_memory(data, min(length, 0x20)))
+        except gdb.MemoryError:
+            return None
+        if m is None:
+            return None
+        return int(m.group(1))
 
     def get_mheap_(self):
         return Symbol.resolve_address("'runtime.mheap_'")
@@ -850,8 +927,11 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
 
         allspans = mheap + self.offset_allspans
         current = read_int_from_memory(allspans)
-        length = read_int_from_memory(allspans + runtime.current_arch.ptrsize)
-        capacity = read_int_from_memory(allspans + runtime.current_arch.ptrsize * 2)
+        if self.offset_nspan is None:
+            length = read_int_from_memory(allspans + runtime.current_arch.ptrsize)
+            capacity = read_int_from_memory(allspans + runtime.current_arch.ptrsize * 2)
+        else:
+            length = capacity = read_int32_from_memory(mheap + self.offset_nspan)
         if length > capacity or (length and not current):
             self.out.append("Invalid allspans slice")
             return []
@@ -872,33 +952,31 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
         mspans = sorted(mspans, key=lambda m: (m.chunk_size, m.address))
         return mspans
 
-    def parse_mspan(self, mspan):
+    def parse_mspan(self, mspan, show_all=False):
+        show_all |= self.args.verbose
+
         # read member
         start_addr = read_int_from_memory(mspan + self.offset_startAddr, safe=True)
         if start_addr is None:
-            self.out.append("Memory read error")
+            self.out.append("Cannot read mspan at {:#x}".format(mspan))
             return None
-        if not self.args.verbose and start_addr == 0:
+        if not show_all and start_addr == 0:
             return None
 
         state = read_int8_from_memory(mspan + self.offset_state)
-        if not self.args.verbose and state != 1:
+        if not show_all and state != self.state_in_use:
             return None
 
         chunk_size = 0
         nelems = 0
         allocBits_array = []
-        if state == 1:
-            # spanclass = (sizeclass << 1) | (noscan bit)
-            spanclass = read_int8_from_memory(mspan + self.offset_spanclass) >> 1
-            if spanclass >= len(self.class_to_size_dic):
-                self.out.append("Invalid spanclass in mspan @ {:#x}".format(mspan))
+        if state == self.state_in_use:
+            chunk_size = read_int_from_memory(mspan + self.offset_elemsize)
+            if chunk_size == 0:
+                self.out.append("Invalid elemsize in mspan @ {:#x}".format(mspan))
                 return None
-            chunk_size = self.class_to_size_dic[spanclass]
-            if spanclass == 0:
-                chunk_size = read_int_from_memory(mspan + self.offset_elemsize)
-            nelems = read_int16_from_memory(mspan + self.offset_nelems)
-            freeindex = read_int16_from_memory(mspan + self.offset_freeindex)
+            nelems = self.read_index(mspan + self.offset_nelems)
+            freeindex = self.read_index(mspan + self.offset_freeindex)
             if freeindex > nelems:
                 self.out.append("Invalid freeindex in mspan @ {:#x}".format(mspan))
                 return None
@@ -908,8 +986,7 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
                 if allocBits_data is None:
                     self.out.append("Unreadable allocation bitmap in mspan @ {:#x}".format(mspan))
                     return None
-                allocBits_array = [int(i < freeindex or (allocBits_data[i // 8] >> (i % 8)) & 1)
-                                   for i in range(nelems)]
+                allocBits_array = [int(i < freeindex or (allocBits_data[i // 8] >> (i % 8)) & 1) for i in range(nelems)]
 
         next_ = read_int_from_memory(mspan + self.offset_next)
         prev_ = read_int_from_memory(mspan + self.offset_prev)
@@ -977,7 +1054,7 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
             range_addr_str += "-"
             range_addr_str += Color.colorify_hex(mspan.end_addr, page_address_color)
             range_size = mspan.end_addr - mspan.start_addr
-            msg = "mspan @ {!s} [{:s} sz={:#x} chunk_size={:s} next={!s}, prev:{!s} state={:d}]".format(
+            msg = "mspan @ {!s} [{:s} sz={:#x} chunk_size={:s} next={!s} prev={!s} state={:d}]".format(
                 ProcessMap.lookup(mspan.address),
                 range_addr_str, range_size, chunk_size_str,
                 ProcessMap.lookup(mspan.next),
@@ -992,8 +1069,7 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "MIPS32", "MIPS64",
-                                          "PPC64", "RISCV64", "S390X", "LOONGARCH64"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.mheap is not None and not is_valid_addr(args.mheap):
             err("Cannot read mheap at {:#x}".format(args.mheap))
@@ -1003,7 +1079,12 @@ class GoHeapDumpCommand(GenericCommand, BufferingOutput):
             return
 
         if args.mspan is not None:
-            mspans = [self.parse_mspan(args.mspan)]
+            try:
+                # the specified mspan is shown even if not in use (e.g., a stack span)
+                mspans = [self.parse_mspan(args.mspan, show_all=True)]
+            except gdb.MemoryError as error:
+                self.out.append("Cannot read mspan at {:#x}: {!s}".format(args.mspan, error))
+                mspans = []
         elif args.mheap is not None:
             try:
                 mspans = self.parse_mheap(args.mheap)
@@ -1254,10 +1335,10 @@ class TlsfHeapDumpCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class HoardHeapDumpCommand(GenericCommand, BufferingOutput):
-    """Hoard v3.2 (2025/12/31) heap free-list viewer (x64 only)."""
+    """Hoard v3.10 (2013/10/18) ~ v3.2 (2025/12/31) heap free-list viewer."""
 
     _cmdline_ = "hoard-heap-dump"
-    _category_ = "05-c. Heap - Other"
+    _category_ = "05-d. Heap - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
@@ -1266,7 +1347,7 @@ class HoardHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Simplified Hoard structure:",
         "",
         "                       +-SmallHeap-+",
@@ -1284,37 +1365,94 @@ class HoardHeapDumpCommand(GenericCommand, BufferingOutput):
         "      | reapableObjects  |          | ...         |   | ...         |",
         "      | objectsFree      |          |             |   |             |",
         "      | start            |--+       +-------------+   +-------------+",
-        "      | position         |  |",
-        "      | freeList         |-----+     [free object freelist]",
-        "      +------------------+  |  |     +-object--+   +-object--+",
-        "                            |  +---->| next    |-->| next    |-->NULL",
-        "                            |        +---------+   +---------+",
-        "                            |",
-        "                            |        [unused objects]",
-        "                            |        +-object--+",
-        "                            +------->|         |",
-        "                                     +---------+",
-        "                                     | ...     |",
-        "                                     +---------+",
-        "                                     |         |",
-        "                                     +---------+",
+        "      | position         |--|--+",
+        "      | freeList         |--|--|--+   [free object freelist]",
+        "      | delayedFreeList  |  |  |  |   +-object--+   +-object--+",
+        "      +------------------+  |  |  +-->| next    |-->| next    |-->NULL",
+        "                            |  |      +---------+   +---------+",
+        "                            |  |",
+        "                            |  |      [used or freed objects]",
+        "                            +-------->+---------+",
+        "                               |      | ...     |",
+        "                               |      +---------+",
+        "                               |      [unused objects]",
+        "                               +----->+---------+",
+        "                                      | ...     |",
+        "                                      +---------+",
+        "",
+        "      +-TLS---------+   +-ThreadLocalAllocationBuffer-+",
+        "      | theTLAB     |-->| _pad[] (v3.11~)             |",
+        "      | ...         |   | _parentHeap                 |",
+        "      +-------------+   | _localHeapBytes             |   +-object--+   +-object--+",
+        "                        | _localHeap[i]               |-->| next    |-->| next    |-->NULL",
+        "                        +-----------------------------+   +---------+   +---------+",
         "",
         "* This command scans anonymous writable mappings and detects superblocks by vtable and magic.",
         "* `--superblock` can be used to specify superblocks manually.",
-        "* `_freeList` is used first; if it is empty, TLS-held freelist heads are searched as candidates.",
+        "* A freed object goes to `_localHeap[]` of the TLAB of the thread first, which is found from TLS.",
+        "* The TLAB passes the frees over its limit, and all of them at the thread exit, to `_freeList`.",
+        "* `_delayedFreeList` (v3.2 only) holds the frees that do not go to the TLAB, from any thread.",
         "* Before allocating from the freelist, Hoard consumes unused objects from `position`.",
         "* `reapableObjects` is displayed as the number of unused objects left.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
+
+    def initialize(self):
+        """
+        struct Hoard::HoardSuperblockHeaderHelper<...> {
+            /* offset (64-bit | 32-bit | m68k) */
+            /* 0x00 | 0x00 | 0x00 */ void **_vptr;
+            /* 0x08 | 0x04 | 0x04 */ const size_t _magicNumber;
+            /* 0x10 | 0x08 | 0x08 */ const size_t _objectSize;
+            /* 0x18 | 0x0c | 0x0c */ const bool _objectSizeIsPowerOfTwo;
+            /* 0x1c | 0x10 | 0x0e */ const unsigned int _totalObjects;
+            /* 0x20 | 0x14 | 0x12 */ HL::SpinLockType _theLock;
+            /* 0x28 | 0x18 | 0x14 */ std::atomic<HeapType *> _owner;
+            /* 0x30 | 0x1c | 0x18 */ BlockType *_prev;
+            /* 0x38 | 0x20 | 0x1c */ BlockType *_next;
+            /* 0x40 | 0x24 | 0x20 */ unsigned int _reapableObjects;
+            /* 0x44 | 0x28 | 0x24 */ unsigned int _objectsFree;
+            /* 0x48 | 0x2c | 0x28 */ const char *_start;
+            /* 0x50 | 0x30 | 0x2c */ char *_position;
+            /* 0x58 | 0x34 | 0x30 */ FreeSLList _freeList;
+            /* 0x60 | 0x38 | 0x34 */ AtomicFreeList _delayedFreeList; // v3.2 only, zero padding before v3.2
+        } // padded header: 0x70 bytes (64-bit), 0x40 bytes (32-bit)
+
+        struct FreeSLList::Entry {
+            FreeSLList::Entry *next;
+        }
+        """
+        ptrsize = runtime.current_arch.ptrsize
+        self.offset_objectSize = ptrsize * 2
+        if is_m68k():
+            # int and pointers are aligned to 2 bytes, and HL::SpinLockType is 2 bytes
+            self.offset_totalObjects = ptrsize * 3 + 2
+            self.offset_reapableObjects = ptrsize * 7 + 4
+        else:
+            self.offset_totalObjects = ptrsize * 3 + 4
+            self.offset_reapableObjects = ptrsize * 7 + 8
+        self.offset_objectsFree = self.offset_reapableObjects + 4
+        self.offset_start = self.offset_reapableObjects + 8
+        self.offset_position = self.offset_start + ptrsize
+        self.offset_freeList = self.offset_position + ptrsize
+        self.offset_delayedFreeList = self.offset_freeList + ptrsize
+        return
 
     def get_super_blocks(self):
+        # the maps of a core file are all read-only, so its writable load sections are scanned instead
+        if is_core_file():
+            regions = ProcessMap.get_core_writable_ranges()
+        else:
+            regions = []
+            for m in ProcessMap.get_process_maps():
+                if m.path.startswith(("/", "[")):
+                    continue
+                if not m.permission & Permission.READ or not m.permission & Permission.WRITE:
+                    continue
+                regions.append((m.page_start, m.page_end))
+
         super_blocks = []
-        for m in ProcessMap.get_process_maps():
-            if m.path.startswith(("/", "[")):
-                continue
-            if m.permission != Permission.READ | Permission.WRITE:
-                continue
-            for p in range(m.page_start, m.page_end, get_pagesize()):
+        for start, end in regions:
+            for p in range(start, end, get_pagesize()):
                 if not is_valid_addr(p):
                     continue
                 v = read_int_from_memory(p)
@@ -1328,127 +1466,180 @@ class HoardHeapDumpCommand(GenericCommand, BufferingOutput):
                 super_blocks.append(p)
         return super_blocks
 
+    def get_super_block_of(self, ptr):
+        # Hoard finds the superblock by aligning down to SUPERBLOCK_SIZE (e.g., 256KB of v3.2, 2MB of v3.13)
+        for shift in range(16, 23):
+            sb = ptr & ~((1 << shift) - 1)
+            m = read_int_from_memory(sb + runtime.current_arch.ptrsize, safe=True)
+            if m is not None and sb ^ m == 0xcafe_d00d:
+                return sb
+        return None
+
+    def get_tlab(self, tlab):
+        """Return (offset of _localHeap[], _localHeapBytes) if `tlab` is a ThreadLocalAllocationBuffer, otherwise None."""
+        ptrsize = runtime.current_arch.ptrsize
+        # _pad[128 / sizeof(double)] precedes _parentHeap since v3.11
+        for pad in (128, 0):
+            parent = read_int_from_memory(tlab + pad, safe=True)
+            if not parent or not is_valid_addr(parent):
+                continue
+            # _localHeapBytes is up to LocalHeapThreshold (e.g., 16MB of v3.2, 2MB of v3.13)
+            local_heap_bytes = read_int_from_memory(tlab + pad + ptrsize, safe=True)
+            if local_heap_bytes is None or local_heap_bytes >= 0x1000_0000:
+                continue
+            # each list of _localHeap[] is empty or starts with an object of a superblock
+            head = read_int_from_memory(tlab + pad + ptrsize * 2, safe=True)
+            if head is None:
+                continue
+            if head and self.get_super_block_of(head) is None:
+                continue
+            return pad + ptrsize * 2, local_heap_bytes
+        return None
+
     @Cache.cache_until_next
-    def get_all_freelist_head_candidate_from_tls(self):
-        orig_thread = gdb.selected_thread()
-        orig_frame = gdb.selected_frame()
+    def get_tlabs(self):
+        """Return [(thread number, TLAB address, offset of _localHeap[], _localHeapBytes), ...]."""
+        from gef.commands.process.base_address import TlsCommand
+
         threads = gdb.selected_inferior().threads()
         if not threads:
-            return
+            return []
 
-        from gef.commands.process.base_address import TlsCommand
         direction = TlsCommand.get_direction()
+        ptrsize = runtime.current_arch.ptrsize
 
-        head_candidates = []
-        for thread in threads:
-            try:
-                thread.switch()
-            except gdb.error:
-                continue
-            tls = runtime.current_arch.get_tls()
+        # The TLS block of Hoard comes after the one of the executable, so the TLS size of the executable is added
+        window = 0x800
+        filepath = Path.get_filepath()
+        if filepath is not None:
+            elf = Elf.get_elf(filepath)
+            if elf is not None and elf.is_valid():
+                for phdr in elf.phdrs:
+                    if phdr.p_type == Elf.Phdr.PT_TLS:
+                        window += align(phdr.p_memsz, max(phdr.p_align, 1))
 
-            for i in range(1, 0x20):
-                head_candidate_addr = tls + runtime.current_arch.ptrsize * i * direction
-                head_candidate = read_int_from_memory(head_candidate_addr)
-                if not is_single_link_list(head_candidate):
+        tlabs = []
+        with ContextManager.threads(threads) as threads:
+            for thread in threads:
+                # e.g., ExecAsm cannot run on a core file
+                try:
+                    tls = runtime.current_arch.get_tls()
+                except gdb.error:
+                    tls = None
+                if tls is None:
                     continue
-                head_candidates.append(head_candidate)
-        orig_thread.switch() # revert thread
-        orig_frame.select()
-        return head_candidates
 
-    def get_freelist_start(self, sb):
-        # pattern1: HoardSuperblockHeaderHelper->_freeList
-        freeList = read_int_from_memory(sb + runtime.current_arch.ptrsize * 11)
-        if freeList:
-            return freeList
+                # `theTLAB` points to `tlabBuffer` next to it (before it with LTO, after it without)
+                for i in range(window // ptrsize):
+                    addr = tls + ptrsize * i * direction
+                    tlab = read_int_from_memory(addr, safe=True)
+                    if not tlab or tlab == addr:
+                        continue
+                    if tlab % ptrsize or abs(tlab - addr) > 0x400:
+                        continue
+                    layout = self.get_tlab(tlab)
+                    if layout is None:
+                        continue
+                    tlabs.append((thread.num, tlab, *layout))
+                    break
+        return tlabs
 
-        # pattern2: thread variable holds it
-        objectSize = read_int_from_memory(sb + runtime.current_arch.ptrsize * 2)
-        totalObjects = read_int32_from_memory(sb + runtime.current_arch.ptrsize * 3 + 4)
+    def dump_freelist(self, name, current):
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
 
-        sizeof_super_block_header = 0x70
-        sb_start = sb + sizeof_super_block_header
-        sb_end = sb_start + objectSize * totalObjects
-
-        heads = self.get_all_freelist_head_candidate_from_tls()
-        candidates = [h for h in heads if sb_start <= h < sb_end]
-        return candidates
+        self.out.append("{:s} @{:#x}:".format(name, current))
+        seen = set()
+        while True:
+            if current in seen:
+                self.out.append(Color.colorify(" -> {:#x} (loop) ".format(current), corrupted_msg_color))
+                break
+            seen.add(current)
+            if current and not is_valid_addr(current):
+                self.out.append(Color.colorify(" -> {:#x} (corrupted) ".format(current), corrupted_msg_color))
+                break
+            if current == 0:
+                self.out.append(" -> {:s}".format(Color.colorify_hex(current, freed_address_color)))
+                break
+            next_chunk = read_int_from_memory(current, safe=True)
+            if next_chunk is None:
+                self.out.append(Color.colorify(" -> {:#x} (corrupted) ".format(current), corrupted_msg_color))
+                break
+            self.out.append(" -> {:s}".format(Color.colorify_hex(current, freed_address_color)))
+            current = next_chunk
+        return len(seen) - 1
 
     def dump_super_block(self, sb):
-        """
-        struct Hoard::HoardSuperblockHeaderHelper<...> {
-            /* offset | size   */
-            /* 0x0000 | 0x0008 */    int (**)(void) _vptr.HoardSuperblockHeaderHelper;
-            /* 0x0008 | 0x0008 */    const size_t _magicNumber;
-            /* 0x0010 | 0x0008 */    const size_t _objectSize;
-            /* 0x0018 | 0x0001 */    const bool _objectSizeIsPowerOfTwo;
-            /* 0x001c | 0x0004 */    const unsigned int _totalObjects;
-            /* 0x0020 | 0x0001 */    class HL::SpinLockType _theLock;
-            /* 0x0028 | 0x0008 */    class Hoard::SmallHeap * _owner;
-            /* 0x0030 | 0x0008 */    Hoard::HoardSuperblockHeaderHelper<...>::BlockType * _prev;
-            /* 0x0038 | 0x0008 */    Hoard::HoardSuperblockHeaderHelper<...>::BlockType * _next;
-            /* 0x0040 | 0x0004 */    unsigned int _reapableObjects;
-            /* 0x0044 | 0x0004 */    unsigned int _objectsFree;
-            /* 0x0048 | 0x0008 */    const char * _start;
-            /* 0x0050 | 0x0008 */    char * _position;
-            /* 0x0058 | 0x0008 */    class FreeSLList _freeList; // or TLS
-        } // total: 0x60 bytes (+ 0x10 bytes padding)
-
-        struct FreeSLList::Entry {
-            /* offset | size   */
-            /* 0x0000 | 0x0008 */    class FreeSLList::Entry * next;
-        } // total: 0x8 bytes
-        """
-
-        freed_address_color = Config.get_gef_setting("theme.heap_chunk_address_freed")
-        corrupted_msg_color = Config.get_gef_setting("theme.heap_corrupted_msg")
-
-        sz = read_int_from_memory(sb + runtime.current_arch.ptrsize * 2)
+        sz = read_int_from_memory(sb + self.offset_objectSize)
         self.out.append(titlify("superblock @{:#x} (chunk_size={:#x})".format(sb, sz)))
-        reap_count = read_int32_from_memory(sb + runtime.current_arch.ptrsize * 8)
-        free_count = read_int32_from_memory(sb + runtime.current_arch.ptrsize * 8 + 4)
+        reap_count = read_int32_from_memory(sb + self.offset_reapableObjects)
+        free_count = read_int32_from_memory(sb + self.offset_objectsFree)
+        total_count = read_int32_from_memory(sb + self.offset_totalObjects)
 
-        if reap_count == free_count == 0:
+        if total_count == reap_count == free_count == 0:
             self.out.append("Uninitialized")
             return
 
         self.out.append("Before allocating from freelist, you must use up all unused blocks")
         self.out.append("There are {:s} unused blocks left".format(Color.colorify_hex(reap_count, "bold")))
 
-        for current in self.get_freelist_start(sb):
-            self.out.append("freelist @{:#x}:".format(current))
-            seen = []
-            while True:
-                if current in seen:
-                    self.out.append(Color.colorify(" -> {:#x} (loop) ".format(current), corrupted_msg_color))
-                    break
-                seen.append(current)
-                if current and not is_valid_addr(current):
-                    self.out.append(Color.colorify(" -> {:#x} (corrupted) ".format(current), corrupted_msg_color))
-                    break
-                self.out.append(" -> {:s}".format(Color.colorify_hex(current, freed_address_color)))
-                if current == 0:
-                    break
-                current = read_int_from_memory(current)
+        # the TLAB of each thread holds its own lists, which are dumped separately
+        freelist = read_int_from_memory(sb + self.offset_freeList)
+        if freelist:
+            self.dump_freelist("freelist", freelist)
+        delayed = read_int_from_memory(sb + self.offset_delayedFreeList)
+        if delayed:
+            self.dump_freelist("delayed freelist", delayed)
+        return
+
+    def dump_tlab(self, thread_num, tlab, offset_local_heap, local_heap_bytes):
+        self.out.append(titlify("ThreadLocalAllocationBuffer @{:#x} (thread {:d}, _localHeapBytes={:#x})".format(
+            tlab, thread_num, local_heap_bytes,
+        )))
+        # _localHeap[NumBins] ends where the class sizes of the objects add up to _localHeapBytes
+        remaining = local_heap_bytes
+        for i in range(0x40):
+            if remaining <= 0:
+                break
+            head = read_int_from_memory(tlab + offset_local_heap + runtime.current_arch.ptrsize * i, safe=True)
+            if head is None:
+                break
+            if not head:
+                continue
+            sb = self.get_super_block_of(head)
+            if sb is None:
+                self.out.append("Invalid _localHeap[{:d}] @{:#x}".format(i, head))
+                break
+            sz = read_int_from_memory(sb + self.offset_objectSize)
+            count = self.dump_freelist("_localHeap[{:d}] (chunk_size={:#x})".format(i, sz), head)
+            remaining -= sz * count
         return
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @only_if_specific_arch(arch=("x86_64",))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
+        self.initialize()
         if args.superblock:
             super_blocks = args.superblock
         else:
             super_blocks = self.get_super_blocks()
-            if super_blocks is None:
-                err("Could not find superblock")
+            if not super_blocks:
+                err("Could not find superblock; specify it with -b")
                 return
 
         self.out = []
         for super_block in super_blocks:
-            self.dump_super_block(super_block)
+            if not is_valid_addr(super_block):
+                self.err_add_out("Cannot read superblock at {:#x}".format(super_block))
+                continue
+            try:
+                self.dump_super_block(super_block)
+            except gdb.MemoryError:
+                self.err_add_out("Cannot read superblock at {:#x}".format(super_block))
+        for tlab in self.get_tlabs():
+            self.dump_tlab(*tlab)
         self.print_output()
         return
 
@@ -4139,27 +4330,42 @@ class JemallocBase:
     def __init__(self, version):
         self.version = version
         self.messages = []
-        self.sz_index2size = None
         self.writable_maps = None
         self.writable_pages = None
         self.arenas = {}
         self.large = collections.defaultdict(list)
         self.ptrsize = runtime.current_arch.ptrsize
-        self.arch = next(x for x in ("x86_64", "x86_32", "ARM64", "ARM32") if ARCH_CHECKERS[x]())
-        if self.arch == "x86_32": # alignment of uint64_t in structures
-            self.u64_align = 4
+        self.sz_index2size = self.symbol_address("sz_index2size_tab") or self.symbol_address("index2size_tab")
+        self.u64_align = gdb.lookup_type("unsigned long long").alignof
+        # gdb returns 8 on m68k, whose ABI aligns uint64_t to 2 bytes
+        if is_m68k():
+            self.u64_align = 2
+        if is_arm64():
+            self.layout = "ARM64"
+        elif self.ptrsize == 8:
+            self.layout = "x86_64"
+        elif self.u64_align == 4:
+            self.layout = "x86_32"
         else:
-            self.u64_align = 8
+            self.layout = "ARM32"
+        # LG_QUANTUM of quantum.h is 3 on these architectures and 4 on the others, but --with-lg-quantum changes it
+        # (e.g., Redis and Valkey use 3 on all architectures)
+        # (n32 and n64 of MIPS are 4 since v5.3.0 only if __mips_n32 or __mips_n64 is defined, which GCC does not)
+        if is_arm32() or is_mips() or is_m68k() or is_nios2() or is_or1k() or is_arc32():
+            self.quantum = 8
+        else:
+            self.quantum = 16
         self.set_size_classes(self.SMALL_LIMIT)
         return
 
     def set_size_classes(self, limit):
-        # Small size classes of the default build (LG_QUANTUM=3 on ARM32 and 4 on the others).
+        # Small size classes of the default build.
         # They are spaced by the larger of the quantum and a quarter of the power of 2 below.
-        if self.arch == "ARM32":
-            quantum = 8
+        if self.sz_index2size is not None:
+            quantum = read_int_from_memory(self.sz_index2size + self.ptrsize * 2)
+            quantum -= read_int_from_memory(self.sz_index2size + self.ptrsize)
         else:
-            quantum = 16
+            quantum = self.quantum
         self.small_sizes = []
         size = 8
         while size < limit:
@@ -4247,8 +4453,7 @@ class JemallocBase:
 
     def table_entry(self, table):
         # the entry of the newest version that is not newer than the target
-        older = [x for x in table if x <= self.version]
-        return table[max(older) if older else min(table)]
+        return table[max((x for x in table if x <= self.version), default=min(table))]
 
     def read_bin_info(self, fields):
         """Return [(reg_interval, fields...)] of arena_bin_info[] (v3/v4) if debug types are available, or None."""
@@ -4260,7 +4465,9 @@ class JemallocBase:
         bin_info = []
         for i in range(self.nbins):
             base = info + size * i
-            bin_info.append((read_int_from_memory(base + offsets[0]),) + tuple(read_int32_from_memory(base + x) for x in offsets[1:]))
+            bin_info.append(
+                (read_int_from_memory(base + offsets[0]),) + tuple(read_int32_from_memory(base + x) for x in offsets[1:])
+            )
         return bin_info
 
     @staticmethod
@@ -4302,8 +4509,10 @@ class JemallocBase:
             base = 1 << (size.bit_length() - 1)
             limit = self.small_sizes[-1] // 7 * 8
             szind = self.nbins + (base.bit_length() - limit.bit_length()) * 4 + (size - base) // (base // 4)
-        return {"kind": "large", "header": header, "addr": addr, "size": size,
-                "run_size": run_size or size, "szind": szind}
+        return {
+            "kind": "large", "header": header, "addr": addr, "size": size,
+            "run_size": run_size or size, "szind": szind
+        }
 
     def cache_bin_address(self, bins, index):
         return bins + self.cache_bin_size * index
@@ -4327,7 +4536,10 @@ class JemallocBase:
                     if (empty - top) & 0xffff > (empty - full) & 0xffff:
                         break
                 else:
-                    top = read_int_from_memory(cache_bin + 0x10 + (self.ptrsize if self.version[0] < 5 else 0), safe=True)
+                    if self.version[0] < 5:
+                        top = read_int_from_memory(cache_bin + 0x10 + self.ptrsize, safe=True)
+                    else:
+                        top = read_int_from_memory(cache_bin + 0x10, safe=True)
                 if not top or top % self.ptrsize or not is_valid_addr(top - self.ptrsize):
                     break
             cache_bins.append(self.read_cache_bin(cache_bin))
@@ -4336,21 +4548,33 @@ class JemallocBase:
     def get_tcaches(self):
         arenas = {arena: index for index, arena in self.arenas.items()}
         tcaches = []
-        with ContextManager.threads() as threads:
+        # MIPS and m68k read the TLS by running an instruction in each thread, and gdb on qemu-user aborts
+        # (skip_inline_frames assertion) if another thread is in a syscall, so only the selected thread is used
+        if is_qemu_user() and (is_mips() or is_m68k()):
+            threads = [gdb.selected_thread()]
+        else:
+            threads = None
+        with ContextManager.threads(threads) as threads:
             for thread in threads:
                 tls = runtime.current_arch.get_tls()
                 if not tls:
                     continue
                 # tsd (v4~) or tcache_tls (v3) is placed in the static TLS,
-                # which is below the thread pointer on x86 and above it on ARM.
-                section = ProcessMap.process_lookup_address(tls - 1 if is_x86() else tls)
-                if section is None:
-                    continue
-                if is_x86():
-                    start, end = max(section.page_start, tls - 0x10000), tls
+                # which is below the thread pointer on x86, S390X and SPARC (TLS_TCB_AT_TP), and above it on the others.
+                below = is_x86() or is_s390x() or is_sparc()
+                if below:
+                    tls_range = ProcessMap.lookup_range(tls - 1)
                 else:
-                    start, end = tls, min(section.page_end, tls + 0x10000)
-                found = self.find_tcache(start, read_memory(start, end - start), arenas)
+                    tls_range = ProcessMap.lookup_range(tls)
+                if tls_range is None:
+                    continue
+                range_start, range_end = tls_range
+                if below:
+                    start, end = max(range_start, tls - 0x10000), tls
+                else:
+                    start, end = tls, min(range_end, tls + 0x10000)
+                # the window may hold the guard pages of an adjacent thread stack (MADV_GUARD_INSTALL), which are read as zero
+                found = self.find_tcache(start, GefUtil.read_memory_padded(start, end - start), arenas)
                 if found is not None:
                     bins, arena_index = found
                     cache_bins = self.read_cache_bins(bins)
@@ -4442,8 +4666,13 @@ class JemallocV3(JemallocBase):
         self.tbins_offset = align(ptr * 3 + 0x10, self.u64_align)
         self.chunksize = self.symbol_value("chunksize") or 0x400000
         # arena_chunk_t: arena, dirty link, [dirtied (~v3.1)], ndirty, [nruns_avail, nruns_adjac (v3.2~)], map[]
-        self.map_offset = GefUtil.offsetof("struct arena_chunk_s", "map") or ptr * (5 if self.version < (3, 2) else 6)
-        self.runcur_offset = GefUtil.offsetof("struct arena_bin_s", "runcur") or self.MUTEX_SIZE[self.arch]
+        self.map_offset = GefUtil.offsetof("struct arena_chunk_s", "map")
+        if not self.map_offset:
+            if self.version < (3, 2):
+                self.map_offset = ptr * 5
+            else:
+                self.map_offset = ptr * 6
+        self.runcur_offset = GefUtil.offsetof("struct arena_bin_s", "runcur") or self.MUTEX_SIZE[self.layout]
 
         # arena_chunk_map_t is {rb/ql link, [prof_ctx if --enable-prof], bits}.
         elem_size = GefUtil.sizeof("struct arena_chunk_map_s")
@@ -4538,8 +4767,12 @@ class JemallocV3(JemallocBase):
                     reg_size, nregs, bitmap_offset, reg0 = self.run_info(binind, npages * self.page)
                 bin_addr = read_int_from_memory(run) # arena_run_t.bin
                 runcur = read_int_from_memory(bin_addr + self.runcur_offset, safe=True)
+                if runcur == run:
+                    kind = "runcur"
+                else:
+                    kind = "run"
                 bins[index][binind].append({
-                    "kind": "runcur" if runcur == run else "run",
+                    "kind": kind,
                     "header": run,
                     "bin": bin_addr,
                     "addr": run + reg0,
@@ -4585,14 +4818,22 @@ class JemallocV4(JemallocBase):
     # Offsets of the default build. The entry of the newest version not newer than the target is used.
     # (offsetof(arena_t, bins), sizeof(arena_bin_t), offsetof(arena_bin_t, runcur)) per architecture
     ARENA_TABLE = {
-        "x86_64": {(4, 0): (0x450, 0xe0, 0x28), (4, 1): (0x8c0, 0x80, 0x28), (4, 2): (0x978, 0xa8, 0x50),
-                   (4, 3): (0x970, 0xa8, 0x50), (4, 4): (0x980, 0xa8, 0x50)},
-        "x86_32": {(4, 0): (0x288, 0xb4, 0x18), (4, 1): (0x4ac, 0x60, 0x18), (4, 2): (0x508, 0x74, 0x2c),
-                   (4, 3): (0x500, 0x74, 0x2c), (4, 4): (0x508, 0x74, 0x2c)},
-        "ARM64": {(4, 0): (0x470, 0xe8, 0x30), (4, 1): (0x8e0, 0x88, 0x30), (4, 2): (0x998, 0xb0, 0x58),
-                  (4, 3): (0x990, 0xb0, 0x58), (4, 4): (0x9a0, 0xb0, 0x58)},
-        "ARM32": {(4, 0): (0x298, 0xc0, 0x18), (4, 1): (0x4c0, 0x68, 0x18), (4, 2): (0x518, 0x80, 0x2c),
-                  (4, 4): (0x520, 0x80, 0x2c)},
+        "x86_64": {
+            (4, 0): (0x450, 0xe0, 0x28), (4, 1): (0x8c0, 0x80, 0x28), (4, 2): (0x978, 0xa8, 0x50),
+            (4, 3): (0x970, 0xa8, 0x50), (4, 4): (0x980, 0xa8, 0x50)
+        },
+        "x86_32": {
+            (4, 0): (0x288, 0xb4, 0x18), (4, 1): (0x4ac, 0x60, 0x18), (4, 2): (0x508, 0x74, 0x2c),
+            (4, 3): (0x500, 0x74, 0x2c), (4, 4): (0x508, 0x74, 0x2c)
+        },
+        "ARM64": {
+            (4, 0): (0x470, 0xe8, 0x30), (4, 1): (0x8e0, 0x88, 0x30), (4, 2): (0x998, 0xb0, 0x58),
+            (4, 3): (0x990, 0xb0, 0x58), (4, 4): (0x9a0, 0xb0, 0x58)
+        },
+        "ARM32": {
+            (4, 0): (0x298, 0xc0, 0x18), (4, 1): (0x4c0, 0x68, 0x18), (4, 2): (0x518, 0x80, 0x2c),
+            (4, 4): (0x520, 0x80, 0x2c)
+        },
     }
     # (sizeof(arena_chunk_map_misc_t), offsetof(arena_chunk_map_misc_t, run), offsetof(arena_chunk_t, map_bits),
     #  offsetof(tsd_t, arena) - offsetof(tsd_t, tcache)) per pointer size
@@ -4604,10 +4845,12 @@ class JemallocV4(JemallocBase):
 
     def parse(self, arenas_addr=None): # je_arenas is not used
         ptr = self.ptrsize
-        self.sz_index2size = self.symbol_address("index2size_tab")
         self.cache_bin_size = 0x10 + ptr * 2 # sizeof(tcache_bin_t)
         # tcache_t: link, prof_accumbytes, ev_cnt (v4.0) / gc_ticker (v4.1~), next_gc_bin, tbins[]
-        self.tbins_offset = align(ptr * 2 + (0x10 if self.version < (4, 1) else 0x14), self.u64_align)
+        if self.version < (4, 1):
+            self.tbins_offset = align(ptr * 2 + 0x10, self.u64_align)
+        else:
+            self.tbins_offset = align(ptr * 2 + 0x14, self.u64_align)
 
         self.off = {
             "bins": GefUtil.offsetof("struct arena_s", "bins"),
@@ -4618,7 +4861,7 @@ class JemallocV4(JemallocBase):
             "mapbits": GefUtil.offsetof("struct arena_chunk_s", "map_bits"),
             "tsd_arena": None,
         }
-        table = dict(zip(("bins", "bin", "runcur"), self.table_entry(self.ARENA_TABLE[self.arch])))
+        table = dict(zip(("bins", "bin", "runcur"), self.table_entry(self.ARENA_TABLE[self.layout])))
         table.update(zip(("misc", "run", "mapbits", "tsd_arena"), self.table_entry(self.CHUNK_TABLE[ptr])))
         # the table holds sizeof(arena_chunk_map_misc_t) for 4KB pages
         if self.off["misc"] is not None:
@@ -4712,25 +4955,28 @@ class JemallocV4(JemallocBase):
             cache_oblivious = self.symbol_value("config_cache_oblivious")
             if cache_oblivious == 0:
                 large_pad = 0
-            else:
+            elif cache_oblivious is not None:
                 large_pad = self.page
         bins = collections.defaultdict(lambda: collections.defaultdict(list))
+        found = []
         for chunk, arena, index in self.scan_chunks(self.chunksize):
             self.arenas[index] = arena
             for pageind, binind, npages in self.run_starts(chunk):
                 addr = chunk + pageind * self.page
                 if binind is None:
-                    # cache-oblivious runs are padded by one page
-                    run_size = npages * self.page
-                    if run_size > large_pad and pageind + npages <= self.chunk_npages:
-                        self.large[index].append(self.large_record(addr, addr, run_size - large_pad, run_size))
+                    if pageind + npages <= self.chunk_npages:
+                        found.append((index, addr, npages * self.page))
                     continue
                 run = self.run_header(chunk, pageind)
                 reg_size, nregs, reg0 = self.bin_info[binind]
                 bin_addr = arena + self.off["bins"] + self.off["bin"] * binind
                 runcur = read_int_from_memory(bin_addr + self.off["runcur"], safe=True)
+                if runcur == run:
+                    kind = "runcur"
+                else:
+                    kind = "run"
                 bins[index][binind].append({
-                    "kind": "runcur" if runcur == run else "run",
+                    "kind": kind,
                     "header": run,
                     "bin": bin_addr,
                     "addr": addr + reg0,
@@ -4740,6 +4986,24 @@ class JemallocV4(JemallocBase):
                     "nfree": read_int32_from_memory(run + 0x4),
                     "free": self.read_free_regions(run + 0x8, nregs),
                 })
+        if large_pad is None:
+            # Cache-oblivious runs are padded by one page, so the run size is a large size class plus a page.
+            # It is 0 with --disable-cache-oblivious, where the run size is a large size class.
+            # Both fit if the size class plus a page is also a size class (e.g., 0x5000 of 0x4000 and 0x5000).
+            sizes = {self.size_from_szind(x) for x in range(self.nbins, self.nclasses)}
+            padded = unpadded = 0
+            for _, _, run_size in found:
+                if run_size not in sizes:
+                    padded += 1
+                elif run_size - self.page not in sizes:
+                    unpadded += 1
+            if unpadded and not padded:
+                large_pad = 0
+            else:
+                large_pad = self.page
+        for index, addr, run_size in found:
+            if run_size > large_pad:
+                self.large[index].append(self.large_record(addr, addr, run_size - large_pad, run_size))
         return bins
 
     def find_tcache(self, start, data, arenas):
@@ -4779,14 +5043,26 @@ class JemallocV5(JemallocBase):
     # Offsets of the default build. The entry of the newest version not newer than the target is used.
     # (offsetof(arena_t, bins), sizeof(bin_t), offsetof(bin_t, slabcur)) per architecture
     ARENA_TABLE = {
-        "x86_64": {(5, 0): (0x3fc8, 0x108, 0x68), (5, 1): (0x3fd8, 0x108, 0x68), (5, 2): (0x7208, 0x118, 0x70),
-                   (5, 3): (0x13468, 0xe0, 0xc0), (5, 4): (0x189c0, 0xe0, 0xc0)},
-        "x86_32": {(5, 0): (0x1840, 0xdc, 0x54), (5, 1): (0x184c, 0xdc, 0x54), (5, 2): (0x2390, 0xe4, 0x58),
-                   (5, 3): (0x55f4, 0xac, 0x9c), (5, 4): (0x6b80, 0xac, 0x9c)},
-        "ARM64": {(5, 0): (0x4010, 0x110, 0x70), (5, 1): (0x4020, 0x110, 0x70), (5, 2): (0x7250, 0x120, 0x78),
-                  (5, 3): (0x134c8, 0xe8, 0xc8), (5, 4): (0x16e80, 0xe8, 0xc8)},
-        "ARM32": {(5, 0): (0x19b8, 0xf0, 0x58), (5, 1): (0x19c0, 0xf0, 0x58), (5, 2): (0x2528, 0xf8, 0x60),
-                  (5, 3): (0x5ed0, 0xb8, 0xa8), (5, 4): (0x7700, 0xb8, 0xa8)},
+        "x86_64": {
+            (5, 0): (0x3fc8, 0x108, 0x68), (5, 1): (0x3fd8, 0x108, 0x68), (5, 2): (0x7208, 0x118, 0x70),
+            (5, 3): (0x13468, 0xe0, 0xc0), (5, 3, 1): (0x13b40, 0xe0, 0xc0), (5, 4): (0x189c0, 0xe0, 0xc0)
+        },
+        "x86_32": {
+            (5, 0): (0x1840, 0xdc, 0x54), (5, 1): (0x184c, 0xdc, 0x54), (5, 2): (0x2390, 0xe4, 0x58),
+            (5, 3): (0x55f4, 0xac, 0x9c), (5, 3, 1): (0x5900, 0xac, 0x9c), (5, 4): (0x6b80, 0xac, 0x9c)
+        },
+        "ARM64": { # 64KB pages since v5.3.1
+            (5, 0): (0x4010, 0x110, 0x70), (5, 1): (0x4020, 0x110, 0x70), (5, 2): (0x7250, 0x120, 0x78),
+            (5, 3): (0x134c8, 0xe8, 0xc8), (5, 3, 1): (0x125c0, 0xe8, 0xc8), (5, 4): (0x16e80, 0xe8, 0xc8)
+        },
+        "ARM32": {
+            (5, 0): (0x19b8, 0xf0, 0x58), (5, 1): (0x19c0, 0xf0, 0x58), (5, 2): (0x2528, 0xf8, 0x60),
+            (5, 3): (0x5ed0, 0xb8, 0xa8), (5, 3, 1): (0x61c0, 0xb8, 0xa8), (5, 4): (0x7700, 0xb8, 0xa8)
+        },
+        "m68k": {
+            (5, 1): (0x184c, 0xdc, 0x54), (5, 2): (0x2390, 0xe4, 0x58),
+            (5, 3): (0x55f0, 0xac, 0x9c), (5, 3, 1): (0x5900, 0xac, 0x9c), (5, 4): (0x6b80, 0xac, 0x9c)
+        },
     }
     # (offsetof(extent_t/edata_t, ql_link), (ph_link), (e_slab_data)) per architecture
     EXTENT_TABLE = {
@@ -4794,9 +5070,11 @@ class JemallocV5(JemallocBase):
         "x86_32": {(5, 0): (0x10, 0x18, 0x24), (5, 3): (0x1c, 0x1c, 0x28)},
         "ARM64": {(5, 0): (0x18, 0x28, 0x40), (5, 3): (0x28, 0x28, 0x40)},
         "ARM32": {(5, 0): (0x10, 0x18, 0x24), (5, 2): (0x10, 0x18, 0x28), (5, 3): (0x20, 0x20, 0x30)},
+        "m68k": {(5, 1): (0x10, 0x18, 0x24), (5, 3): (0x1c, 0x1c, 0x28)},
     }
 
     def parse(self, arenas_addr=None):
+        specified_arenas = arenas_addr is not None
         self.resolve_layout()
         if arenas_addr is None:
             arenas_addr = self.symbol_address("arenas")
@@ -4815,21 +5093,28 @@ class JemallocV5(JemallocBase):
         for index in range(narenas):
             arena = read_int_from_memory(arenas_addr + self.ptrsize * index)
             if arena:
+                if specified_arenas and self.arena_index(arena, self.off["bins"], min_count=0) not in (-1, index):
+                    return "Invalid je_arenas: {:#x} (invalid arena[{:d}])".format(arenas_addr, index)
                 self.arenas[index] = arena
+        if specified_arenas and not self.arenas:
+            return "Invalid je_arenas: {:#x} (no valid arenas)".format(arenas_addr)
         self.messages.append("je_arenas: {:#x} (narenas={:d})".format(arenas_addr, narenas))
 
-        self.page = self.resolve_page()
+        if self.sz_index2size is None:
+            self.page = self.resolve_quantum()
+        else:
+            self.page = self.resolve_page()
         if self.page != 0x1000:
             self.set_size_classes(self.page * 4)
             self.messages.append("page size: {:#x}".format(self.page))
         self.nfree_mask = (self.page >> 2) - 1 # the width is LG_PAGE - 2
+        self.resolve_shards()
         self.bins = self.collect_slabs()
         self.collect_large()
         return None
 
     def resolve_layout(self):
         ptr = self.ptrsize
-        self.sz_index2size = self.symbol_address("sz_index2size_tab")
 
         if self.version < (5, 1):
             bin_type = "struct arena_bin_s"
@@ -4843,15 +5128,27 @@ class JemallocV5(JemallocBase):
             "full": GefUtil.offsetof(bin_type, "slabs_full"),
         }
         self.from_types = None not in self.off.values()
+        # pointers and uint64_t are aligned to 2 bytes on m68k (v5.1~ support it)
+        if is_m68k():
+            layout = "m68k"
+        else:
+            layout = self.layout
         if not self.from_types:
             # slabcur, slabs_nonfull (pairing heap: root, [auxcount (v5.3~)]) and slabs_full are adjacent.
-            bins, size, slabcur = self.table_entry(self.ARENA_TABLE[self.arch])
+            bins, size, slabcur = self.table_entry(self.ARENA_TABLE[layout])
+            if is_riscv32(): # pthread_mutex_t is 32 bytes instead of 24
+                size += 8
+                slabcur += 8
             nonfull = slabcur + ptr
-            full = nonfull + ptr * (2 if self.version >= (5, 3) else 1)
+            if self.version >= (5, 3):
+                full = nonfull + ptr * 2
+            else:
+                full = nonfull + ptr
             self.off.update(bins=bins, bin=size, slabcur=slabcur, nonfull=nonfull, full=full)
 
         # v5.2 has `bins_t bins[]`, which points to bin_t; the others embed bin_t.
-        self.bins_indirect = self.version == (5, 2)
+        self.bins_indirect = self.version[:2] == (5, 2)
+        self.bin_offsets = None
 
         # e_bits: arena[0:12], slab[12], ..., state[S:N], szind[N:N+W], nfree[N+W:N+W+LG_PAGE-2]
         # W is the bit width of the number of size classes, which are fewer on 32-bit.
@@ -4870,15 +5167,31 @@ class JemallocV5(JemallocBase):
 
         # extent_t/edata_t: e_bits, e_addr, e_size_esn, ..., ql_link, ph_link, e_slab_data (bitmap)
         self.e_size = 8 + ptr
-        self.ql_link, self.ph_link, self.slab_bitmap = self.table_entry(self.EXTENT_TABLE[self.arch])
+        self.ql_link, self.ph_link, self.slab_bitmap = self.table_entry(self.EXTENT_TABLE[layout])
+        if self.version < (5, 3):
+            extent_type, members = "struct extent_s", ("ql_link", "ph_link", "e_slab_data")
+        else:
+            extent_type, members = "struct edata_s", ("ql_link_active", "heap_link", "e_slab_data")
+        offsets = [GefUtil.offsetof(extent_type, x) for x in members]
+        if None not in offsets:
+            self.ql_link, self.ph_link, self.slab_bitmap = offsets
 
         # cache_bin_t: low_water, ncached, tstats, avail (v5.0~v5.2)
-        #              stack_head, tstats, low_bits_low_water, low_bits_full, low_bits_empty (v5.3~)
+        #              stack_head, tstats, low_bits_low_water, low_bits_full, low_bits_empty, bin_info (v5.3.1~) (v5.3~)
         if self.version < (5, 3):
             self.cache_bin_size = align(0x10 + ptr, self.u64_align)
         else:
-            self.cb_low_bits = self.u64_align + 8
-            self.cache_bin_size = align(self.cb_low_bits + 6, self.u64_align)
+            self.cb_low_bits = align(ptr, self.u64_align) + 8
+            if self.version < (5, 3, 1):
+                self.cache_bin_size = align(self.cb_low_bits + 6, self.u64_align)
+            else:
+                self.cache_bin_size = align(self.cb_low_bits + 8, self.u64_align)
+        cb_low_bits = GefUtil.offsetof("struct cache_bin_s", "low_bits_low_water")
+        cache_bin_size = GefUtil.sizeof("struct cache_bin_s")
+        if cache_bin_size is not None:
+            self.cache_bin_size = cache_bin_size
+        if cb_low_bits is not None:
+            self.cb_low_bits = cb_low_bits
         return
 
     def resolve_page(self):
@@ -4896,6 +5209,91 @@ class JemallocV5(JemallocBase):
                 if slabcur:
                     return 1 << max(read_int_from_memory(slabcur + self.e_size).bit_length() - 1, 12)
         return 0x1000
+
+    def resolve_quantum(self):
+        """Set the quantum (8 or 16) whose size classes fit the slabs of the bins, and return the page size.
+        The slab of a size class is the smallest multiple of the page that is a multiple of the region size (slab_size())."""
+        if self.quantum == 8:
+            quantums = (8, 16)
+        else:
+            quantums = (16, 8)
+        best = None
+        for quantum in quantums:
+            self.quantum = quantum
+            self.set_size_classes(self.SMALL_LIMIT)
+            page = self.resolve_page()
+            self.set_size_classes(page * 4)
+            score = 0
+            for arena in self.arenas.values():
+                for i, size in enumerate(self.small_sizes):
+                    bin_addr = self.bin_address(arena, i)
+                    if not bin_addr:
+                        continue
+                    slabcur = read_int_from_memory(bin_addr + self.off["slabcur"], safe=True)
+                    if not slabcur:
+                        continue
+                    slab_size = (read_int_from_memory(slabcur + self.e_size, safe=True) or 0) & ~(page - 1)
+                    if slab_size == page * size // math.gcd(page, size):
+                        score += 1
+                    else:
+                        score -= 1
+            if best is None or score > best[0]:
+                best = (score, quantum, page)
+        _, self.quantum, page = best
+        self.set_size_classes(self.SMALL_LIMIT)
+        if self.quantum != quantums[0]:
+            self.messages.append("quantum: {:#x}".format(self.quantum))
+        return page
+
+    def resolve_shards(self):
+        """Set the number of the shards of each size class, which bin_shards of MALLOC_CONF increases from 1.
+        v5.2 has them at bins_t.bin_shards, and v5.3~ place them in the bins from arena_bin_offsets[]."""
+        self.bin_offsets = None
+        offsets = self.symbol_address("arena_bin_offsets")
+        if offsets is not None and self.version >= (5, 3):
+            self.bin_offsets = slice_unpack(read_memory(offsets, 4 * self.nbins), 4)
+        elif self.arenas:
+            arena = self.arenas[min(self.arenas)]
+            if self.bins_indirect:
+                # v5.2 allocates the shards of all size classes in a row after arena_t and points to them from bins_t
+                bin_addrs = [self.bin_address(arena, i) for i in range(self.nbins)]
+                if None not in bin_addrs:
+                    self.bin_offsets = [x - arena for x in bin_addrs]
+            elif self.version >= (5, 3):
+                # Without the symbol, arena_bin_offsets[] is searched in the writable maps. It holds
+                # offsetof(arena_t, all_bins) plus sizeof(bin_t) times the shards before each size class.
+                bin_size = self.off["bin"]
+                for _, data in self.read_writable_maps():
+                    words = slice_unpack(data[:len(data) & ~3], 4)
+                    for k in range(len(words) - self.nbins + 1):
+                        # the bins follow arena_t like the table
+                        if not 0 < words[k] < 0x30000:
+                            continue
+                        # 1 to BIN_SHARDS_MAX (64) shards per size class
+                        if not 0 < words[k + 1] - words[k] <= bin_size * 64:
+                            continue
+                        offsets = words[k:k + self.nbins]
+                        for x, y in zip(offsets, offsets[1:]):
+                            if not 0 < y - x <= bin_size * 64 or (y - x) % bin_size:
+                                break
+                        else:
+                            # bin[i].slabcur of the arena must be a slab of size class i
+                            self.bin_offsets = offsets
+                            if self.arena_index(arena, None, min_count=1) is not None:
+                                self.off["bins"] = offsets[0]
+                                break
+                            self.bin_offsets = None
+                    if self.bin_offsets is not None:
+                        break
+        self.n_shards = []
+        for i in range(self.nbins):
+            n_shards = self.symbol_value("bin_infos[{:d}].n_shards".format(i))
+            # the shards of a size class lie up to the offset of the next one
+            if n_shards is None and self.bin_offsets is not None:
+                if i + 1 < self.nbins:
+                    n_shards = (self.bin_offsets[i + 1] - self.bin_offsets[i]) // self.off["bin"]
+            self.n_shards.append(n_shards or 1)
+        return
 
     def resolve_narenas(self, arenas_addr):
         narenas = self.symbol_value("narenas_total")
@@ -4919,6 +5317,8 @@ class JemallocV5(JemallocBase):
             bins_off = self.off["bins"]
         if self.bins_indirect:
             return read_int_from_memory(arena + bins_off + self.ptrsize * index, safe=True)
+        if self.bin_offsets is not None:
+            return arena + self.bin_offsets[index]
         return arena + bins_off + self.off["bin"] * index
 
     def arena_index(self, arena, bins_off, min_count=3):
@@ -4950,7 +5350,7 @@ class JemallocV5(JemallocBase):
             return -1
         return index
 
-    def find_bin0_candidates(self, pages):
+    def find_bin0_candidates(self, pages, min_votes=3):
         """Return (address of bin[0], sizeof(bin_t)) pairs in order of votes.
         Since bin[i].slabcur points to a slab of size class i, the words pointing to slabs
         line up as `bin0 + sizeof(bin_t) * i + offsetof(bin_t, slabcur)`."""
@@ -4968,17 +5368,17 @@ class JemallocV5(JemallocBase):
 
         votes = collections.Counter()
         for group in hits.values():
-            strides = collections.Counter({self.off["bin"]: 1})
+            strides = collections.Counter()
             for (x1, i1), (x2, i2) in itertools.combinations(group[:64], 2):
                 d, di = x2 - x1, i2 - i1
                 if di < 0:
                     d, di = -d, -di
                 if di and d % di == 0 and 0 < d // di < 0x400 and d // di % self.ptrsize == 0:
                     strides[d // di] += 1
-            for stride, _ in strides.most_common(3):
+            for stride in dict.fromkeys([self.off["bin"]] + [size for size, _ in strides.most_common(3)]):
                 for x, i in group:
                     votes[(x - self.off["slabcur"] - stride * i, stride)] += 1
-        return [key for key, count in votes.most_common() if count >= 3]
+        return [key for key, count in votes.most_common() if count >= min_votes]
 
     def bins_offset(self, pages, arena, bin0):
         if not self.bins_indirect:
@@ -5008,51 +5408,63 @@ class JemallocV5(JemallocBase):
     def find_arenas_heuristic(self):
         pages = self.read_writable_pages()
         table_bins = self.off["bins"]
-        for bin0, stride in self.find_bin0_candidates(pages)[:8]:
-            self.off["bin"] = stride
-            arena_end = bin0 + stride * self.nbins
-            refs = collections.defaultdict(list)
-            expected = {bin0 - table_bins}
-            for page_addr, page in pages.items():
-                for k, value in enumerate(slice_unpack(page, self.ptrsize)):
-                    slot = page_addr + self.ptrsize * k
-                    if value == bin0 and self.bins_indirect:
-                        expected.add(slot - table_bins)
-                    if value & 0x3f or not 0 < bin0 - value < 0x30000 or value <= slot < arena_end:
-                        continue
-                    refs[value].append(slot)
+        table_bin = self.off["bin"]
+        # a process using a few size classes (e.g., a CTF challenge) has slabcur in less than 3 bins (5.3~),
+        # so the second pass accepts 1 or 2 of them only if je_arenas[] has the arena at its index
+        for min_count in (3, 1):
+            self.off["bin"] = table_bin
+            for bin0, stride in self.find_bin0_candidates(pages, min_count)[:8]:
+                self.off["bin"] = stride
+                arena_end = bin0 + stride * self.nbins
+                refs = collections.defaultdict(list)
+                expected = {bin0 - table_bins}
+                for page_addr, page in pages.items():
+                    for k, value in enumerate(slice_unpack(page, self.ptrsize)):
+                        slot = page_addr + self.ptrsize * k
+                        if value == bin0 and self.bins_indirect:
+                            expected.add(slot - table_bins)
+                        if value & 0x3f or not 0 < bin0 - value < 0x30000 or value <= slot < arena_end:
+                            continue
+                        refs[value].append(slot)
 
-            # The arena at the offset of the table comes first. Otherwise, the head of arena_t is referred to
-            # from je_arenas, tsd and tcache, while the base_t header in front of it is referred to only from b0.
-            # On 32-bit, objects near the arena are also candidates, so the table is needed to tell them apart.
-            for arena in sorted(refs, key=lambda x: (x not in expected, -len(refs[x]))):
-                bins_off = self.bins_offset(pages, arena, bin0)
-                if bins_off is None:
-                    continue
-                index = self.arena_index(arena, bins_off)
-                if index is None:
-                    continue
-                best = None
-                for slot in refs[arena]:
-                    base = slot - self.ptrsize * index
-                    score = self.score_arenas_array(pages, base, bins_off)
-                    if score is not None and (best is None or score > best[0]):
-                        best = (score, base)
-                if best is not None:
-                    self.off["bins"] = bins_off
-                    return best[1]
+                # The arena at the offset of the table comes first. Otherwise, the head of arena_t is referred to
+                # from je_arenas, tsd and tcache, while the base_t header in front of it is referred to only from b0.
+                # On 32-bit, objects near the arena are also candidates, so the table is needed to tell them apart.
+                for arena in sorted(refs, key=lambda x: (x not in expected, -len(refs[x]))):
+                    bins_off = self.bins_offset(pages, arena, bin0)
+                    if bins_off is None:
+                        continue
+                    index = self.arena_index(arena, bins_off, min_count=min_count)
+                    if index is None:
+                        continue
+                    best = None
+                    for slot in refs[arena]:
+                        base = slot - self.ptrsize * index
+                        score = self.score_arenas_array(pages, base, bins_off)
+                        if score is None or (min_count < 3 and score[0] == 0):
+                            continue
+                        if best is None or score > best[0]:
+                            best = (score, base)
+                    if best is not None:
+                        self.off["bins"] = bins_off
+                        return best[1]
+        self.off["bin"] = table_bin
         return None
 
     def calibrate_bins_offset(self, arena):
         pages = self.read_writable_pages()
-        for bin0, stride in self.find_bin0_candidates(pages)[:8]:
-            if not 0 < bin0 - arena < 0x30000:
-                continue
-            self.off["bin"] = stride
-            bins_off = self.bins_offset(pages, arena, bin0)
-            if bins_off is not None and self.arena_index(arena, bins_off) is not None:
-                self.off["bins"] = bins_off
-                return
+        table_bin = self.off["bin"]
+        # the arena is known, so bins with slabcur less than 3 are also accepted
+        for min_count in (3, 1):
+            for bin0, stride in self.find_bin0_candidates(pages, min_count)[:8]:
+                if not 0 < bin0 - arena < 0x30000:
+                    continue
+                self.off["bin"] = stride
+                bins_off = self.bins_offset(pages, arena, bin0)
+                if bins_off is not None and self.arena_index(arena, bins_off, min_count=min_count) is not None:
+                    self.off["bins"] = bins_off
+                    return
+        self.off["bin"] = table_bin
         return
 
     def scan_slabs(self):
@@ -5134,25 +5546,29 @@ class JemallocV5(JemallocBase):
                 if not bin_addr or not is_valid_addr(bin_addr):
                     continue
                 slabs = []
-                slabcur = read_int_from_memory(bin_addr + self.off["slabcur"])
-                if slabcur:
-                    slabs.append(("slabcur", slabcur))
-                for slab in self.heap_nodes(read_int_from_memory(bin_addr + self.off["nonfull"])):
-                    slabs.append(("slabs_nonfull", slab))
-                for slab in self.list_nodes(read_int_from_memory(bin_addr + self.off["full"])):
-                    slabs.append(("slabs_full", slab))
-                linked = {slab for _, slab in slabs}
-                slabs += [("unlinked", slab) for slab in scanned[(index, i)] if slab not in linked]
-                for kind, extent in slabs:
-                    bins[index][i].append(self.read_slab(kind, extent, i, bin_addr))
+                # the shards of a size class follow the first one
+                for shard in range(self.n_shards[i]):
+                    shard_addr = bin_addr + self.off["bin"] * shard
+                    slabcur = read_int_from_memory(shard_addr + self.off["slabcur"])
+                    if slabcur:
+                        slabs.append(("slabcur", slabcur, shard_addr))
+                    for slab in self.heap_nodes(read_int_from_memory(shard_addr + self.off["nonfull"])):
+                        slabs.append(("slabs_nonfull", slab, shard_addr))
+                    for slab in self.list_nodes(read_int_from_memory(shard_addr + self.off["full"])):
+                        slabs.append(("slabs_full", slab, shard_addr))
+                linked = {slab for _, slab, _ in slabs}
+                slabs += [("unlinked", slab, bin_addr) for slab in scanned[(index, i)] if slab not in linked]
+                for kind, extent, shard_addr in slabs:
+                    bins[index][i].append(self.read_slab(kind, extent, i, shard_addr))
         return bins
 
-    def resolve_rtree(self):
+    def resolve_rtree(self, vaddr_bits=None):
         # Default virtual address widths, overridden by rtree_levels when debug symbols are present.
-        if self.ptrsize == 8:
-            self.vaddr_bits = 48
-        else:
-            self.vaddr_bits = 32
+        self.vaddr_bits = vaddr_bits or self.ptrsize * 8
+        levels = self.symbol_address("rtree_levels")
+        if levels is not None:
+            bits, cumbits = slice_unpack(read_memory(levels, 8), 4)
+            self.vaddr_bits = self.ptrsize * 8 - (cumbits - bits)
         page_bits = self.page.bit_length() - 1
         nsb = self.vaddr_bits - page_bits
         if nsb <= 10:
@@ -5161,26 +5577,41 @@ class JemallocV5(JemallocBase):
             height = 2
         else:
             height = 3
-        widths = [nsb // height + (1 if i >= height - nsb % height else 0) for i in range(height)]
+        widths = []
+        for i in range(height):
+            if i >= height - nsb % height:
+                widths.append(nsb // height + 1)
+            else:
+                widths.append(nsb // height)
         self.rtree_levels = []
         cumbits = self.ptrsize * 8 - self.vaddr_bits
         for bits in widths:
             cumbits += bits
             self.rtree_levels.append((bits, cumbits))
-        levels = self.symbol_address("rtree_levels")
         if levels is not None:
             values = slice_unpack(read_memory(levels, height * 8), 4)
             self.rtree_levels = list(zip(values[::2], values[1::2]))
-            self.vaddr_bits = self.ptrsize * 8 - (values[1] - values[0])
-        self.leaf_size = GefUtil.sizeof("struct rtree_leaf_elm_s") or (8 if self.ptrsize == 8 or self.version >= (5, 3) else 12)
-        self.extent_mask = ((1 << self.vaddr_bits) - 1) & ~(0x3f if self.version >= (5, 3) else 1)
+        if self.ptrsize * 8 - self.vaddr_bits >= self.szind_mask.bit_length():
+            leaf_size = self.ptrsize
+        else:
+            if self.version < (5, 3):
+                leaf_size = align(self.ptrsize + 5, self.ptrsize)
+            else:
+                leaf_size = align(self.ptrsize + 4, self.ptrsize)
+        self.leaf_size = GefUtil.sizeof("struct rtree_leaf_elm_s") or leaf_size
+        if self.version >= (5, 3):
+            self.extent_mask = ((1 << self.vaddr_bits) - 1) & ~0x3f
+        else:
+            self.extent_mask = ((1 << self.vaddr_bits) - 1) & ~1
+        known = {r["header"]: r["addr"] for bins in self.bins.values() for records in bins.values() for r in records}
         root = self.symbol_address("extents_rtree.root") or self.symbol_address("arena_emap_global.rtree.root")
         if root is not None:
-            return root
+            if all(self.rtree_extent(root, addr) == extent for extent, addr in known.items()):
+                return root
+            return None
 
         # Locate a leaf via a known slab and then its parent via the leaf pointer.
         # Validate the candidate root against independent slab addresses before using it.
-        known = {r["header"]: r["addr"] for bins in self.bins.values() for records in bins.values() for r in records}
         pages = self.read_writable_pages()
         leaves = {}
         leaf_bits = self.rtree_levels[-1][0]
@@ -5210,8 +5641,10 @@ class JemallocV5(JemallocBase):
                         if nodes is None:
                             continue
                         nodes = slice_unpack(nodes, self.ptrsize)
-                        if all(not node or node % self.ptrsize == 0 and self.word_at(pages, node) is not None
-                               for node in nodes):
+                        for node in nodes:
+                            if node and (node % self.ptrsize != 0 or self.word_at(pages, node) is None):
+                                break
+                        else:
                             return parent
             leaves = parents
         return None
@@ -5238,7 +5671,16 @@ class JemallocV5(JemallocBase):
         return None
 
     def collect_large(self):
-        root = self.resolve_rtree()
+        if self.ptrsize == 4:
+            widths = (32,)
+        elif is_x86_64() or is_arm64():
+            widths = (48, 57, 64)
+        else:
+            widths = (64, 48, 57)
+        for width in widths:
+            root = self.resolve_rtree(width)
+            if root is not None:
+                break
         if root is None:
             self.messages.append("Could not find the rtree; large allocations are unavailable")
             return
@@ -5249,11 +5691,9 @@ class JemallocV5(JemallocBase):
         seen = set()
         pages = self.read_writable_pages()
         large_pad = self.symbol_value("sz_large_pad")
-        if large_pad is None:
-            if self.symbol_value("config_cache_oblivious") == 0:
-                large_pad = 0
-            else:
-                large_pad = self.page
+        if large_pad is None and self.symbol_value("config_cache_oblivious") == 0:
+            large_pad = 0
+        found = []
         for start, data in self.read_writable_maps():
             end = start + len(data)
             addr = start & ~((1 << shift) - 1)
@@ -5282,23 +5722,37 @@ class JemallocV5(JemallocBase):
                         run_size = self.word_at(pages, extent + self.e_size)
                         if run_size is None:
                             continue
-                        size = (run_size & ~(self.page - 1)) - large_pad
                         if base is None or not base or self.rtree_extent(root, base) != extent:
                             continue
-                        if size <= 0:
-                            continue
-                        # v5.3.1~ can disable large size classes; szind is then only an upper size bound.
-                        record = self.large_record(extent, base, size)
-                        record["szind"] = szind
-                        self.large[ebits & 0xfff].append(record)
+                        found.append((ebits & 0xfff, extent, base, run_size & ~(self.page - 1), szind))
                 addr = stop
+        if large_pad is None:
+            # sz_large_pad is a page with cache_oblivious, which places e_addr at a random cacheline in the first page.
+            # It is 0 with --disable-cache-oblivious (e.g., Redis and Valkey) or cache_oblivious:false (v5.3.1~).
+            if all(base % self.page == 0 for _, _, base, _, _ in found):
+                large_pad = 0
+            else:
+                large_pad = self.page
+        for index, extent, base, run_size, szind in found:
+            size = run_size - large_pad
+            if size <= 0:
+                continue
+            # v5.3.1~ can disable large size classes; szind is then only an upper size bound.
+            record = self.large_record(extent, base, size)
+            record["szind"] = szind
+            self.large[index].append(record)
         return
 
     def cache_bin_address(self, bins, index):
         if index < self.nbins or self.version >= (5, 3):
             return super().cache_bin_address(bins, index)
         # v5.0~v5.2 keep the large cache bins behind the link, descriptor, arena and lg_fill_div[].
-        gap = self.ptrsize * (3 if self.version < (5, 1) else 7 if self.version < (5, 2) else 10)
+        if self.version < (5, 1):
+            gap = self.ptrsize * 3
+        elif self.version < (5, 2):
+            gap = self.ptrsize * 7
+        else:
+            gap = self.ptrsize * 10
         gap = align(gap + 4 + self.nbins, self.u64_align)
         if self.version < (5, 1):
             small = "tbins_small"
@@ -5333,7 +5787,13 @@ class JemallocV5(JemallocBase):
                     continue
                 if disabled is not None:
                     return False
-                if stack_head == 0 or stack_head % ptr or capacity == 0 or capacity % ptr or (empty - stack_head) & 0xffff > capacity:
+                if (
+                    stack_head == 0
+                    or stack_head % ptr
+                    or capacity == 0
+                    or capacity % ptr
+                    or (empty - stack_head) & 0xFFFF > capacity
+                ):
                     return False
                 if prev is not None and (full != prev[1] or abs(stack_head - prev[0]) >= 0x10000):
                     return False
@@ -5364,7 +5824,7 @@ class JemallocV5(JemallocBase):
         The pointer is tcache_t.arena behind bins_small[] (v5.0~v5.2) or tcache_slow_t.arena
         (v5.3~, tcache_t.tcache_slow is in front of bins[]). Their offsets vary, so look for a known arena."""
         if self.version >= (5, 3):
-            start, size = read_int_from_memory(bins - self.u64_align), 0x40
+            start, size = read_int_from_memory(bins - align(self.ptrsize, self.u64_align)), 0x40
         else:
             start, size = bins + self.cache_bin_size * self.nbins, 0x100
         if not is_valid_addr(start):
@@ -5403,7 +5863,7 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
     """jemalloc (v3.0~) arena/bin/slab(run)/large/tcache viewer."""
 
     _cmdline_ = "jemalloc-heap-dump"
-    _category_ = "05-c. Heap - Other"
+    _category_ = "05-d. Heap - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
@@ -5423,15 +5883,14 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                    # dump small and large allocations of all arenas",
         "{0:s} -t -i 0            # dump arena[0] and the tcaches bound to it",
         "{0:s} -t -b 1            # dump bin[1] (size=0x10) of all arenas and tcaches",
         "{0:s} -x 0x7ffff701d008  # show which region the address belongs to",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Simplified jemalloc (v5.x) structure:",
         "",
         "+-je_arenas[]-+    +-arena_t-----------------+",
@@ -5483,33 +5942,21 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "+------------------------------------------------------------+",
         "",
         "* Objects cached in tcache are marked as used in the slab/run bitmap.",
-        "* Full slabs/runs are not linked from the bin. GEF finds them by scanning the",
-        "  writable memory (v5.x shows them as `unlinked`).",
-        "* The offsets vary with the version and the build config.",
-        "  GEF uses debug types if available, else built-in values for the version and",
-        "  the architecture, and derives the arena layout from memory if they disagree.",
-        "* v5.x: if symbols are not available, GEF scans the writable memory for je_arenas.",
-        "* v3.x/v4.x: GEF finds the chunks by scanning memory and reads their arena,",
-        "  so je_arenas is not needed.",
-        "* The page size of jemalloc (--with-lg-page) may differ from that of the system.",
-        "  v3.x/v4.x: GEF uses chunk_npages if debug symbols are available,",
-        "  else derives it from the runs in the chunk page map.",
-        "  v5.x: GEF derives it from the slabs (ARM64 uses 64KB by default since v5.3.1).",
-        "* Large allocations: v3.x/v4.x read the chunk page map; v5.x reads the rtree.",
-        "  v4.x displays the run range: cache-oblivious allocation addresses are randomized within its first page.",
-        "  v4.x/v5.x assume cache-oblivious padding unless debug symbols specify otherwise.",
-        "  v5.3.1~: when large size classes are disabled, the size class index is an upper bound;",
-        "  the displayed allocation size comes from the extent itself.",
+        "* Full slabs/runs are not linked from the bin. GEF finds them by scanning memory (v5.x shows them as `unlinked`).",
+        "* Offsets come from debug types, else built-in values for the version and arch, corrected from memory if needed.",
+        "* Without symbols, v5.x finds je_arenas by scanning memory; v3.x/v4.x read the arena of the chunks they find.",
+        "* jemalloc's page size (--with-lg-page, 64KB on ARM64 since v5.3.1) may differ from the system's; GEF detects it.",
+        "* Large allocations are read from the chunk page map (v3.x/v4.x) or the rtree (v5.x).",
+        "* v4.x shows the run range of a large allocation, as cache-oblivious addresses are randomized in its first page.",
         "* v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def detect_version(self):
         if self.args.jemalloc_version:
-            m = re.match(r"(\d+)\.(\d+)", self.args.jemalloc_version)
+            m = re.match(r"(\d+)\.(\d+)(?:\.(\d+))?", self.args.jemalloc_version)
             if not m:
                 return None, None
-            return (int(m.group(1)), int(m.group(2))), self.args.jemalloc_version
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)), self.args.jemalloc_version
 
         # The libjemalloc, or the executable if jemalloc is linked statically.
         maps = ProcessMap.get_process_maps()
@@ -5518,8 +5965,8 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
             codebase = ProcessMap.get_codebase()
             paths = [m.path for m in maps if m.page_start == codebase]
 
-        # e.g. "5.3.0-0-g54eaed1d8b56b1aa528be3bdd1877e59c56fa90c"
-        pattern = re.compile(rb"(\d+)\.(\d+)\.(\d+)-\d+-g[0-9a-f]{40}")
+        # e.g. "5.3.0-0-g54eaed1d8b56b1aa528be3bdd1877e59c56fa90c", or "5.3.0-0-g0" bundled with Redis and Valkey
+        pattern = re.compile(rb"(\d+)\.(\d+)\.(\d+)-\d+-g[0-9a-f]+")
         for m in maps:
             if m.path not in paths or m.is_writable() or not m.is_readable():
                 continue
@@ -5528,7 +5975,7 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 continue
             found = pattern.search(data)
             if found:
-                return (int(found.group(1)), int(found.group(2))), found.group(0).decode()
+                return (int(found.group(1)), int(found.group(2)), int(found.group(3))), found.group(0).decode()
         return None, None
 
     def region_state(self, record, i):
@@ -5583,12 +6030,22 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if title not in self.out:
                 self.out.append(title)
             state = self.large_state(record)
-            color = Config.get("theme.heap_chunk_address_used" if state == "used" else "theme.heap_chunk_address_freed")
-            self.out.append("large[{:d}] @ {:#x}: {:s}={:s}-{:s} size={:s} {:s}".format(
-                record["szind"], record["header"], "run" if self.heap.version[0] == 4 else "addr",
-                Color.colorify_hex(record["addr"], color), Color.colorify_hex(record["addr"] + record["run_size"], color),
-                Color.colorify_hex(record["size"], Config.get("theme.heap_chunk_size")), state,
-            ))
+            if state == "used":
+                color = Config.get("theme.heap_chunk_address_used")
+            else:
+                color = Config.get("theme.heap_chunk_address_freed")
+            if self.heap.version[0] == 4:
+                self.out.append("large[{:d}] @ {:#x}: {:s}={:s}-{:s} size={:s} {:s}".format(
+                    record["szind"], record["header"], "run",
+                    Color.colorify_hex(record["addr"], color), Color.colorify_hex(record["addr"] + record["run_size"], color),
+                    Color.colorify_hex(record["size"], Config.get("theme.heap_chunk_size")), state,
+                ))
+            else:
+                self.out.append("large[{:d}] @ {:#x}: {:s}={:s}-{:s} size={:s} {:s}".format(
+                    record["szind"], record["header"], "addr",
+                    Color.colorify_hex(record["addr"], color), Color.colorify_hex(record["addr"] + record["run_size"], color),
+                    Color.colorify_hex(record["size"], Config.get("theme.heap_chunk_size")), state,
+                ))
         return
 
     def large_state(self, record):
@@ -5701,7 +6158,7 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if not self.initialize():
             return
