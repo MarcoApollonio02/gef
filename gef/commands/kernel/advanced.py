@@ -37,7 +37,8 @@ from gef.core.instruction import Disasm, get_insn, get_insn_next
 from gef.core.display import ProgressBar
 from gef.core.http import http_get
 from gef.core.kernel import (AddrMap, Kernel, KernelDevice, KernelListHead, KernelMapleTree, KernelModule,
-                             KernelNftables, KernelPath, KernelRBTree, KernelRadixTree, KernelResourceLayout, KernelSlub,
+                             KernelLsm, KernelNftables, KernelPath, KernelRBTree, KernelRadixTree, KernelResourceLayout,
+                             KernelSlab, KernelSlub, KernelSlubTiny,
                              KernelTask, KernelVersion, KernelXArray, Ksym)
 from gef.core.memory import (
     hexdump,
@@ -2482,23 +2483,20 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} file_operations",
         "{0:s} -V 6.6.0 file_operations",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Reading values requires debug information or a known kernel config for conditional members.",
         "Without debug information, CONFIG_RANDSTRUCT=n is required.",
         "",
-        "Currently it supports from 3.0 to 7,0-rc7.",
+        "Currently it supports from 3.0 to 7.3.4.",
         "",
         "Supported structure:",
-    ]
-    for t_grp in slicer(types, 4):
-        _note_.append("  " + ", ".join(t_grp) + ",")
-    _note_ = "\n".join(_note_)
+        *["  " + ", ".join(t_grp) + "," for t_grp in slicer(types, 4)],
+    ])
 
     def __init__(self):
         super().__init__(complete="use_user_complete")
@@ -2723,6 +2721,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "pre_exit",                                "5.3.0",   None],
             ["func_ptr", "exit",                                    None,      None],
             ["func_ptr", "exit_batch",                              None,      None],
+            ["func_ptr", "exit_rtnl",                               "6.12.114", "6.13.0"],
             ["func_ptr", "exit_batch_rtnl",                         "5.4.290", "5.5.0"],
             ["func_ptr", "exit_batch_rtnl",                         "5.10.234", "5.11.0"],
             ["func_ptr", "exit_batch_rtnl",                         "5.15.177", "5.16.0"],
@@ -2768,7 +2767,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "error_remove_folio",                      "6.8.0",   None],
             ["func_ptr", "swap_activate",                           "3.6.0",   None],
             ["func_ptr", "swap_deactivate",                         "3.6.0",   None],
-            ["func_ptr", "swap_rw",                                 "5.19.0",  None],
+            ["func_ptr", "swap_rw",                                 "5.19.0",  "7.3.0"],
         ]
         members["address_space_operations"] = adapt_to_kernel_version(address_space_operations)
 
@@ -2809,6 +2808,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "free_inode",                              "5.2.0",   None],
             ["func_ptr", "dirty_inode",                             None,      None],
             ["func_ptr", "write_inode",                             None,      None],
+            ["func_ptr", "sync_inode_metadata",                     "7.3.0",   None],
             ["func_ptr", "drop_inode",                              None,      None],
             ["func_ptr", "evict_inode",                             None,      None],
             ["func_ptr", "put_super",                               None,      None],
@@ -2961,21 +2961,37 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "dev_config",                              None,      None],
             ["func_ptr", "freeze",                                  None,      None],
             ["func_ptr", "thaw",                                    None,      None],
-            ["func_ptr", "prereset",                                None,      "6.17.0"],
-            ["func_ptr", "softreset",                               None,      "6.17.0"],
-            ["func_ptr", "hardreset",                               None,      "6.17.0"],
-            ["func_ptr", "postreset",                               None,      "6.17.0"],
+            ["func_ptr", "prereset",                                None,      "6.12.118"],
+            ["func_ptr", "prereset",                                "6.13.0",  "6.17.0"],
+            ["func_ptr", "softreset",                               None,      "6.12.118"],
+            ["func_ptr", "softreset",                               "6.13.0",  "6.17.0"],
+            ["func_ptr", "hardreset",                               None,      "6.12.118"],
+            ["func_ptr", "hardreset",                               "6.13.0",  "6.17.0"],
+            ["func_ptr", "postreset",                               None,      "6.12.118"],
+            ["func_ptr", "postreset",                               "6.13.0",  "6.17.0"],
+            ["func_ptr", "reset.prereset",                          "6.12.118", "6.13.0"],
             ["func_ptr", "reset.prereset",                          "6.17.0",  None],
+            ["func_ptr", "reset.softreset",                         "6.12.118", "6.13.0"],
             ["func_ptr", "reset.softreset",                         "6.17.0",  None],
+            ["func_ptr", "reset.hardreset",                         "6.12.118", "6.13.0"],
             ["func_ptr", "reset.hardreset",                         "6.17.0",  None],
+            ["func_ptr", "reset.postreset",                         "6.12.118", "6.13.0"],
             ["func_ptr", "reset.postreset",                         "6.17.0",  None],
-            ["func_ptr", "pmp_prereset",                            None,      "6.17.0"],
-            ["func_ptr", "pmp_softreset",                           None,      "6.17.0"],
-            ["func_ptr", "pmp_hardreset",                           None,      "6.17.0"],
-            ["func_ptr", "pmp_postreset",                           None,      "6.17.0"],
+            ["func_ptr", "pmp_prereset",                            None,      "6.12.118"],
+            ["func_ptr", "pmp_prereset",                            "6.13.0",  "6.17.0"],
+            ["func_ptr", "pmp_softreset",                           None,      "6.12.118"],
+            ["func_ptr", "pmp_softreset",                           "6.13.0",  "6.17.0"],
+            ["func_ptr", "pmp_hardreset",                           None,      "6.12.118"],
+            ["func_ptr", "pmp_hardreset",                           "6.13.0",  "6.17.0"],
+            ["func_ptr", "pmp_postreset",                           None,      "6.12.118"],
+            ["func_ptr", "pmp_postreset",                           "6.13.0",  "6.17.0"],
+            ["func_ptr", "pmp_reset.prereset",                      "6.12.118", "6.13.0"],
             ["func_ptr", "pmp_reset.prereset",                      "6.17.0",  None],
+            ["func_ptr", "pmp_reset.softreset",                     "6.12.118", "6.13.0"],
             ["func_ptr", "pmp_reset.softreset",                     "6.17.0",  None],
+            ["func_ptr", "pmp_reset.hardreset",                     "6.12.118", "6.13.0"],
             ["func_ptr", "pmp_reset.hardreset",                     "6.17.0",  None],
+            ["func_ptr", "pmp_reset.postreset",                     "6.12.118", "6.13.0"],
             ["func_ptr", "pmp_reset.postreset",                     "6.17.0",  None],
             ["func_ptr", "error_handler",                           None,      None],
             ["func_ptr", "lost_interrupt",                          None,      None],
@@ -3069,14 +3085,18 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "get_name",                                None,      None],
             ["func_ptr", "get_parent",                              None,      None],
             ["func_ptr", "commit_metadata",                         None,      None],
-            ["func_ptr", "get_uuid",                                "4.0.0",   "7.2.0"],
-            ["func_ptr", "map_blocks",                              "4.0.0",   "7.2.0"],
-            ["func_ptr", "commit_blocks",                           "4.0.0",   "7.2.0"],
+            ["func_ptr", "get_uuid",                                "4.0.0",   "6.18.64"],
+            ["func_ptr", "get_uuid",                                "6.19.0",  "7.2.0"],
+            ["func_ptr", "map_blocks",                              "4.0.0",   "6.18.64"],
+            ["func_ptr", "map_blocks",                              "6.19.0",  "7.2.0"],
+            ["func_ptr", "commit_blocks",                           "4.0.0",   "6.18.64"],
+            ["func_ptr", "commit_blocks",                           "6.19.0",  "7.2.0"],
             ["func_ptr", "fetch_iversion",                          "5.10.220", "5.11.0"],
             ["func_ptr", "fetch_iversion",                          "5.12.0",  "6.3.0"],
             ["func_ptr", "permission",                              "6.14.0",  None],
             ["func_ptr", "open",                                    "6.14.0",  None],
             ["ulong",    "flags",                                   "5.10.220", None],
+            ["ptr",      "block_ops (CONFIG_EXPORTFS_BLOCK_OPS=y)", "6.18.64",  "6.19.0"],
             ["ptr",      "block_ops (CONFIG_EXPORTFS_BLOCK_OPS=y)", "7.2.0",    None],
         ]
         members["export_operations"] = adapt_to_kernel_version(export_operations)
@@ -3130,6 +3150,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "get_parent",                              "3.4.0",   None],
             ["func_ptr", "set_rate",                                None,      None],
             ["func_ptr", "set_rate_and_parent",                     "3.14.0",  None],
+            ["func_ptr", "set_spread_spectrum",                     "7.3.0",   None],
             ["func_ptr", "set_parent",                              None,      "3.4.0"],
             ["func_ptr", "round_rate",                              None,      "3.4.0"],
             ["func_ptr", "recalc_accuracy",                         "3.14.0",  None],
@@ -3197,6 +3218,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "ndo_select_queue",                                    None,      None],
             ["func_ptr", "ndo_change_rx_flags",                                 None,      None],
             ["func_ptr", "ndo_set_rx_mode",                                     None,      None],
+            ["func_ptr", "ndo_set_rx_mode_async",                               "6.18.65", "6.19.0"],
             ["func_ptr", "ndo_set_rx_mode_async",                               "7.1.0",   None],
             ["func_ptr", "ndo_work",                                            "7.2.0",   None],
             ["func_ptr", "ndo_set_multicast_list",                              None,      "3.2.0"],
@@ -3233,7 +3255,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             ["func_ptr", "ndo_get_vf_stats",                                    "4.2.0",   None],
             ["func_ptr", "ndo_set_vf_port",                                     None,      None],
             ["func_ptr", "ndo_get_vf_port",                                     None,      None],
-            ["func_ptr", "ndo_set_vf_rss_query_en",                             "3.18.21", "3.19.0"],
+            ["func_ptr", "ndo_set_vf_rss_query_en",                             "3.18.23", "3.19.0"],
             ["func_ptr", "ndo_get_vf_guid",                                     "5.5.0",   None],
             ["func_ptr", "ndo_set_vf_guid",                                     "4.6.0",   None],
             ["func_ptr", "ndo_set_vf_rss_query_en",                             "4.1.0",   None],
@@ -3469,16 +3491,28 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
         return members
 
     def get_layout(self, name, members):
-        struct_type = GefUtil.cached_lookup_type("struct " + name)
-        if struct_type is not None and GefUtil.type_size(struct_type):
+
+        def expand_fields(struct_type, prefix, base):
+            # a struct or union member is expanded to the names of the static table (e.g., `list.next`)
             layout = []
             for field in struct_type.fields():
+                typ = field.type.strip_typedefs()
+                if typ.code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+                    # the members of an anonymous struct or union have no prefix
+                    if field.name is None:
+                        child_prefix = prefix
+                    else:
+                        child_prefix = prefix + field.name + "."
+                    child_layout = expand_fields(typ, child_prefix, base + field.bitpos // 8)
+                    if child_layout is None:
+                        return None
+                    layout.extend(child_layout)
+                    continue
                 offset = GefUtil.member_offset(struct_type, field.name)
                 size = GefUtil.type_size(field.type)
                 if offset is None or size not in (1, 2, 4, 8):
-                    err("Unsupported member: {:s}.{:s}".format(name, field.name or "<anonymous>"))
+                    err("Unsupported member: {:s}.{:s}{:s}".format(name, prefix, field.name or "<anonymous>"))
                     return None
-                typ = field.type.strip_typedefs()
                 type_name = str(typ)
                 if typ.code == gdb.TYPE_CODE_PTR:
                     target = typ.target().strip_typedefs()
@@ -3488,10 +3522,14 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
                         type_name = "char*"
                     else:
                         type_name = "ptr"
-                layout.append((type_name, field.name, offset, size))
+                layout.append((type_name, prefix + field.name, base + offset, size))
             return layout
 
-        configs = runtime.CommandRegistry.instances["kconfig"].get_configs()
+        struct_type = GefUtil.cached_lookup_type("struct " + name)
+        if struct_type is not None and GefUtil.type_size(struct_type):
+            return expand_fields(struct_type, "", 0)
+
+        configs = Kernel.config().get_configs()
         if configs and any(configs.get(key) == "y" for key in ("CONFIG_RANDSTRUCT", "CONFIG_GCC_PLUGIN_RANDSTRUCT")):
             err("CONFIG_RANDSTRUCT requires debug information; load matching types with ktypes-load")
             return None
@@ -3517,9 +3555,17 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        # struct smp_operations is only in arch/arm
+        if args.name == "smp_operations" and not is_arm32():
+            err("smp_operations exists only on ARM32")
+            return
+
         # parse version
         if args.version:
             r = re.search(r"(\d)\.(\d+)(?:\.(\d+))?", args.version)
@@ -3584,7 +3630,12 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
             width = AddressUtil.get_format_address_width()
             for idx, ((type_name, name), address) in enumerate(zip(members, addrs)):
                 if type_name == "char*" and address:
-                    sym = " {!r}".format(read_cstring_from_memory(address))
+                    # None if it is unreadable or not printable
+                    sym = read_cstring_from_memory(address)
+                    if sym is not None:
+                        sym = " {!r}".format(sym)
+                    else:
+                        sym = ""
                 elif type_name in ("func_ptr", "ptr"):
                     sym = Symbol.format(address)
                     if sym:
@@ -3609,6 +3660,7 @@ class KernelOperationsCommand(GenericCommand, BufferingOutput):
 
         self.print_output(check_terminal_size=True)
         return
+
 
 
 
@@ -6652,12 +6704,11 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} -q",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n.",
         "",
         "Simplified bpf structure:",
@@ -6693,21 +6744,47 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
         "                                                         | ...                  |",
         "                                                         | value[max_entries-1] |",
         "                                                         +----------------------+",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
-    def dump_bpf_progs_func(self, orig_prog, bpf_func, jited_len):
-        lines = self.kbpf.disassemble_prog(orig_prog, bpf_func, jited_len, self.kbpf.seccomp_tools_command)
-        if lines is None:
+    def dump_bpf_progs_func(self, prog):
+        # the progs of prog_idr are eBPF, whose orig_prog (the classic BPF for ceccomp or seccomp-tools) is NULL
+        if prog["jited_len"]:
+            lines = self.kbpf.disassemble_prog(prog["orig_prog"], prog["bpf_func"], prog["jited_len"])
+            if lines is None:
+                self.err_add_out("Memory read error")
+            else:
+                self.out.extend(lines)
+            return
+
+        # not JITed (e.g., bpf_jit_enable=0, or SPARC32 without the eBPF JIT), so bpf_func is the interpreter
+        insnsi, count = prog["insnsi"], prog["len"]
+        self.out.append("Not JITed; {:s} runs insnsi[{:d}] at {:#x}".format(
+            Symbol.format(prog["bpf_func"], missing="NO_SYMBOL", show_address=True, nocolor=True), count, insnsi,
+        ))
+        data = read_memory(insnsi, count * 8, safe=True)
+        if data is None:
             self.err_add_out("Memory read error")
-        else:
-            self.out.extend(lines)
+            return
+        try:
+            capstone = __import__("capstone")
+        except ImportError:
+            capstone = None
+        # CS_ARCH_BPF is supported since capstone v5.x
+        if capstone is None or not hasattr(capstone, "CS_ARCH_BPF"):
+            self.out.extend(hexdump(data, 0x10, show_symbol=False, base=insnsi, unit=1).splitlines())
+            return
+        insns = Disasm.capstone_disassemble(insnsi, count, code=data.hex(), arch="BPF", mode="BPF_EXTENDED")
+        for insn in insns:
+            self.out.append(insn.colored_text(8))
         return
 
     def dump_bpf_progs(self, progs):
         self.out.append(titlify("prog_idr"))
         fmt = "{:3s} {:6s} {:18s} {:16s} {:23s} {:30s} {:16s} {:18s} {:18s} {:9s} {:18s}"
-        legend = ["#", "id", "bpf_prog", "name", "bpf_prog_type", "bpf_attach_type", "tag", "bpf_prog_aux", "bpf_func", "jited_len", "orig_prog"]
+        legend = [
+            "#", "id", "bpf_prog", "name", "bpf_prog_type", "bpf_attach_type",
+            "tag", "bpf_prog_aux", "bpf_func", "jited_len", "orig_prog",
+        ]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
         fmt = "{:<3d} {:<6d} {:#018x} {:16s} {:23s} {:30s} {:16s} {:#018x} {:#018x} {:<#9x} {:#018x}"
@@ -6733,7 +6810,7 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
             self.out.append(fmt.format(i, prog["id"], prog["address"], name, t1, t2, tag, aux, bpf_func, jited_len, orig_prog))
 
             if self.args.verbose:
-                self.dump_bpf_progs_func(orig_prog, bpf_func, jited_len)
+                self.dump_bpf_progs_func(prog)
                 self.out.append(titlify(""))
         return
 
@@ -6781,8 +6858,11 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
 
     @parse_args
     @only_if_gdb_running
-    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.kbpf = Kernel.bpf()
@@ -6797,11 +6877,12 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
             self.quiet_err("Unsupported before v4.13")
             return
 
-        stv_bpf_ret = gdb.execute("ksyscalls -f bpf --quiet --no-pager", to_string=True)
-        if "bpf" not in stv_bpf_ret:
+        # None (the syscall table is not found, e.g., s390x ~v4.x) tells nothing, so the idrs are read
+        validity = Kernel.syscall().get_validity("bpf")
+        if validity is not None and not validity:
             self.quiet_err("bpf syscall is unimplemented")
             return
-        elif "invalid bpf" in stv_bpf_ret:
+        elif validity and not all(validity):
             self.quiet_err("bpf syscall is disabled")
             return
 
@@ -6846,6 +6927,7 @@ class KernelBpfCommand(GenericCommand, BufferingOutput):
 
         self.print_output(check_terminal_size=True)
         return
+
 
 
 
@@ -9704,23 +9786,24 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-p", "--pid", type=lambda x: int(x, 0), help="with --task, filter by task pid.")
     parser.add_argument("-T", "--task-filter", action="append", type=AddressUtil.parse_address, default=[],
                         help="with --task, filter by specific task_struct address.")
-    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="with --task, comm string REGEXP filter.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="with --task, decode the blobs of the open files of each task too.")
+    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[],
+                        help="with --task, comm string REGEXP filter.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="with --task, decode the blobs of the open files of each task too.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                   # list every hook point that has a callback",
         "{0:s} file_open         # list the callbacks of the hook points matching `file_open`",
         "{0:s} -a                # list every hook point including the empty ones",
         "{0:s} --task            # list the security blob and the LSM labels of each task",
         "{0:s} --task -p 1337    # decode the blobs of the task, its cred and its open files and inodes",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "The layout of the LSM framework changed twice, and all three are supported:",
         "",
         "  ~v4.1  : a single `struct security_operations` pointed to by `security_ops`",
@@ -9750,7 +9833,7 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         "shown as `hook[NN]`. On v6.12 and later, names are read from generated static-call",
         "symbols such as `__SCK__lsm_static_call_<hook>_<N>`.",
         "",
-        "When CONFIG_KALLSYMS_ALL=n removes these data symbols, x86 decodes the trampolines",
+        "When CONFIG_KALLSYMS_ALL=n removes these data symbols, x86 and PPC32 decode the trampolines",
         "`__SCT__lsm_static_call_<hook>_<N>` (text symbols), and the other architectures take",
         "the keys each `security_*` dispatcher loads. The latter names a hook point after its",
         "dispatcher and misses the ones no dispatcher calls (e.g., inode_free_security_rcu).",
@@ -9771,561 +9854,25 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         "",
         "SELinux, Smack, AppArmor, TOMOYO and Landlock parts are decoded. This mode requires",
         "CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
-    ]
-    _note_ = "\n".join(_note_)
-
-    SCK_PREFIX = "__SCK__lsm_static_call_"
-    SCT_PREFIX = "__SCT__lsm_static_call_"
-
-    # the prefixes the hook callbacks of each LSM use, tried from the longest one
-    LSM_PREFIXES = (
-        ("apparmor", "apparmor_"), ("apparmor", "aa_"),
-        ("bpf", "bpf_lsm_"),
-        ("capability", "cap_"),
-        ("evm", "evm_"),
-        ("ima", "ima_"),
-        ("integrity", "integrity_"),
-        ("ipe", "ipe_"),
-        ("landlock", "landlock_"), ("landlock", "hook_"),
-        ("loadpin", "loadpin_"),
-        ("lockdown", "lockdown_"),
-        ("safesetid", "safesetid_"),
-        ("selinux", "selinux_"),
-        ("smack", "smack_"), ("smack", "smk_"),
-        ("tomoyo", "tomoyo_"),
-        ("yama", "yama_"),
-    )
+    ])
 
     @staticmethod
     def format_addr(value):
         return Color.colorify(AddressUtil.format_address(value), "bold blue")
 
-    def read_cstring(self, addr, size=32):
-        """Read a NUL-terminated ASCII string, or return '' if it is not one."""
-        if not addr or not is_valid_addr(addr):
-            return ""
-        data = read_memory(addr, size, safe=True)
-        if data is None:
-            return ""
-        data = data.split(b"\0")[0]
-        if not data or not all(0x20 <= c < 0x7f for c in bytearray(data)):
-            return ""
-        return String.bytes2str(data)
-
-    def read_lsm_name(self, addr):
-        """Decode either an old `char *lsm` or a new `struct lsm_id *lsmid`."""
-        if not addr or not is_valid_addr(addr):
-            return ""
-
-        # struct lsm_id { const char *name; u64 id; }.  Resolve `name` from
-        # DWARF when present, while retaining offset zero as the ABI fallback.
-        offsets = [0]
-        dwarf_offset = GefUtil.offsetof("lsm_id", "name")
-        if dwarf_offset is not None and dwarf_offset not in offsets:
-            offsets.insert(0, dwarf_offset)
-        for offset in offsets:
-            name_ptr = read_int_from_memory(addr + offset, safe=True)
-            if name_ptr is None:
-                continue
-            name = self.read_cstring(name_ptr, 32)
-            if re.fullmatch(r"[a-z][a-z0-9_]{1,31}", name):
-                return name
-
-        # v4.12-era security_hook_list stored the string pointer directly.
-        name = self.read_cstring(addr, 32)
-        if re.fullmatch(r"[a-z][a-z0-9_]{1,31}", name):
-            return name
-        return ""
-
-    def is_kernel_text(self, addr):
-        if not addr:
-            return False
-        layout = self.klayout
-        if layout is None or not layout.text_base or not layout.text_end:
-            return False
-        if layout.text_base <= addr < layout.text_end:
-            return True
-        # a module may register hooks too
-        consts = KernelAddressHeuristicFinder.consts()
-        if consts is None or not consts.MODULES_VADDR:
-            return False
-        return consts.MODULES_VADDR <= addr < consts.MODULES_END
-
-    def extract_data_refs(self, res):
-        """Return the addresses of the globals the disassembled code refers to."""
-        lea_rip = r"lea\s+\w+,\s*\[rip[+-]0x\w+\].*#\s*(0x\w+)"
-        if is_x86_64():
-            g = itertools.chain(
-                KernelAddressHeuristicFinderUtil.x64_qword_ptr_rip_base(res),
-                KernelAddressHeuristicFinderUtil.common_addr_gen(res, lea_rip, 0, False, False),
-                # a kCFI build materializes the head with `mov reg, imm64` instead
-                KernelAddressHeuristicFinderUtil.x64_x86_mov_reg_const(res),
-            )
-        elif is_x86_32():
-            g = itertools.chain(
-                KernelAddressHeuristicFinderUtil.x86_ds_absolute(res),
-                KernelAddressHeuristicFinderUtil.x64_x86_mov_reg_const(res),
-            )
-        elif is_arm64():
-            g = itertools.chain(
-                KernelAddressHeuristicFinderUtil.aarch64_adrp_ldr(res, allow_add=True),
-                KernelAddressHeuristicFinderUtil.aarch64_adrp_add(res),
-            )
-        elif is_arm32():
-            g = itertools.chain(
-                KernelAddressHeuristicFinderUtil.arm32_movw_movt_ldr(res),
-                KernelAddressHeuristicFinderUtil.arm32_movw_movt(res),
-                KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative_ldr(res),
-                KernelAddressHeuristicFinderUtil.arm32_ldr_pc_relative(res),
-            )
-        elif is_riscv32() or is_riscv64():
-            # gcc may materialize the address of the whole array and load a head at an offset from it,
-            # so take the loaded heads before the addresses themselves
-            g = itertools.chain(
-                KernelAddressHeuristicFinderUtil.riscv_auipc_gen(res, False, True, 0, False, False, word_only=True, follow_addi=True),
-                KernelAddressHeuristicFinderUtil.riscv_auipc_addi(res),
-            )
-        else:
-            return []
-        # `get_kernel_image_range()` stops at the RW range gef could detect, and the array
-        # sits past it on many builds, so only reject what cannot be a head at all.
-        refs = []
-        for x in g:
-            if x is None or x % runtime.current_arch.ptrsize:
-                continue
-            if not KernelAddressHeuristicFinderUtil.is_kernel_space(x) or self.is_kernel_text(x):
-                continue
-            if x not in refs:
-                refs.append(x)
-        return refs
-
-    def extract_call_displacement(self, res):
-        """Return the member offset of the indirect call the dispatcher makes, or None."""
-        if is_x86():
-            m = re.search(r"call\s+(?:[QD]WORD PTR\s+)?\[\w+(?:\+(0x\w+))?\]", res)
-            if m:
-                if m.group(1):
-                    return int(m.group(1), 16)
-                return 0
-            return None
-        if is_arm64() or is_arm32():
-            loaded = {}
-            for line in res.splitlines():
-                m = re.search(r"ldr\s+(\w+),\s*\[\w+(?:,\s*#(\d+))?\]", line)
-                if m:
-                    if m.group(2):
-                        loaded[m.group(1)] = int(m.group(2), 0)
-                    else:
-                        loaded[m.group(1)] = 0
-                    continue
-                m = re.search(r"bl[rx]\s+(\w+)", line)
-                if m and m.group(1) in loaded:
-                    return loaded[m.group(1)]
-            return None
-        return None
-
-    def iter_dispatchers(self, count=None):
-        """Yield (hook name, disassembly) of each `security_*` function."""
-        ret = Ksym.get_kallsyms()
-        if ret is None:
-            return
-        kallsyms, _kallsyms_map = ret
-        if count is None:
-            # RVC halves most instructions, and the head is often loaded after a call that allocates something
-            if is_riscv32() or is_riscv64():
-                count = 64
-            else:
-                count = 40
-        seen = set()
-        for addr, name, typ in sorted(kallsyms):
-            if typ.lower() not in ("t", "w"):
-                continue
-            if not name.startswith("security_") or "." in name:
-                continue
-            hook = name[len("security_"):]
-            if not hook or hook in seen:
-                continue
-            seen.add(hook)
-            try:
-                res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, count)
-            except gdb.error:
-                continue
-            yield hook, res
-        return
-
-    @staticmethod
-    def hook_name_from_callback(func_name, lsm):
-        """Guess the hook point name from the name of one of its callbacks."""
-        if not func_name:
-            return None
-        prefixes = []
-        if lsm:
-            prefixes.append("{:s}_".format(lsm))
-            prefixes += [p for name, p in KernelLsmCommand.LSM_PREFIXES if name == lsm]
-        prefixes += [p for _name, p in KernelLsmCommand.LSM_PREFIXES]
-        for prefix in sorted(set(prefixes), key=len, reverse=True):
-            if func_name.startswith(prefix) and len(func_name) > len(prefix):
-                return func_name[len(prefix):]
-        return None
-
-    #
-    # v6.12 or later: one static call slot per (hook point, LSM)
-    #
-
-    def collect_static_calls(self):
-        """Return {hook name: [(slot, key address, callback), ...]} built from the static call keys."""
-        ret = Ksym.get_kallsyms()
-        if ret is None:
-            return {}
-        kallsyms, _kallsyms_map = ret
-        hooks = {}
-        for addr, name, _typ in kallsyms:
-            if not name.startswith(self.SCK_PREFIX):
-                continue
-            hook, _sep, slot = name[len(self.SCK_PREFIX):].rpartition("_")
-            if not hook or not slot.isdigit():
-                continue
-            func = read_int_from_memory(addr, safe=True)
-            if func is None:
-                continue
-            hooks.setdefault(hook, []).append((int(slot), addr, func))
-        for entries in hooks.values():
-            entries.sort()
-        return hooks
-
-    def collect_static_call_trampolines(self):
-        """Return {hook name: [(slot, trampoline address, callback), ...]} decoded from the trampolines.
-        CONFIG_HAVE_STATIC_CALL (x86) generates a text symbol `__SCT__lsm_static_call_<hook>_<N>` for each slot,
-        which remains even if CONFIG_KALLSYMS_ALL=n. static_call_update() rewrites it into `jmp callback`,
-        or `ret` (or a jump to the return thunk) for an empty slot."""
-        if not is_x86():
-            return {}
-        ret = Ksym.get_kallsyms()
-        if ret is None:
-            return {}
-        kallsyms, _kallsyms_map = ret
-        hooks = {}
-        for addr, name, _typ in kallsyms:
-            if not name.startswith(self.SCT_PREFIX):
-                continue
-            hook, _sep, slot = name[len(self.SCT_PREFIX):].rpartition("_")
-            if not hook or not slot.isdigit():
-                continue
-            code = read_memory(addr, 5, safe=True)
-            if code is None:
-                continue
-            func = 0
-            if code[0] == 0xe9: # jmp rel32
-                target = AddressUtil.normalize_address(addr + 5 + struct.unpack("<i", code[1:5])[0])
-                if (self.is_kernel_text(target)
-                        and "return_thunk" not in Symbol.format(target, ksym="prefer", bracket="")):
-                    func = target
-            hooks.setdefault(hook, []).append((int(slot), addr, func))
-        for entries in hooks.values():
-            entries.sort()
-        return hooks
-
-    def trace_dispatcher_refs(self, res):
-        """Return (the addresses of the globals whose value is called in the slot order, every global address
-        materialized) in the disassembled dispatcher of ARM32, ARM64 or RISC-V, e.g. `adrp x21;
-        add x21, x21, #lo; ldr x1, [x21, #off]; blr x1`. The base registers are tracked through the listing
-        in address order.
-        The call of each slot sits in an out-of-line block, and neither the block order nor the key address
-        order is the slot order. The main flow checks the slots in order and branches to the blocks
-        (a patched jump label, or `ldr; cmp; bgt` without CONFIG_JUMP_LABEL), so the calls are sorted by
-        the first branch into their block. The calls that no branch reaches follow in the code order."""
-        if is_arm64():
-            patterns = {
-                "base": r"adrp\s+(x\d+),\s*(0x[0-9a-f]+)",
-                "add": r"add\s+(x\d+),\s*(x\d+),\s*#(0x[0-9a-f]+|\d+)$",
-                "load": r"ldr\s+(x\d+),\s*\[(x\d+)(?:,\s*#(-?(?:0x[0-9a-f]+|\d+)))?\](?:\s*//.*)?$",
-                "icall": r"blr\s+(x\d+)",
-                "call": r"bl\s",
-                "branch": r"(?:b|b\.\w+|cbn?z\s+\w+,|tbn?z\s+\w+,\s*#\d+,)\s*(0x[0-9a-f]+)",
-                "jump": r"b\s",
-                "return": r"ret\b|br\s",
-            }
-            no_write = r"st\w*|cmp|cmn|tst|cbn?z|tbn?z|b|b\.\w+|br|blr|bl|ret|nop|ccmp|prfm|hint|bti|pac\w*|aut\w*"
-        elif is_arm32():
-            patterns = {
-                "movw": r"movw\s+(\w+),.*@\s*(0x[0-9a-f]+)",
-                "movt": r"movt\s+(\w+),.*@\s*(0x[0-9a-f]+)",
-                "literal": r"ldr\s+(\w+),\s*\[pc,\s*#-?\d+\]\s*@\s*(0x[0-9a-f]+)",
-                "add": r"add\s+(\w+),\s*(\w+),\s*#(\d+)",
-                "load": r"ldr\s+(\w+),\s*\[(\w+)(?:,\s*#(-?\d+))?\](?:\s*@.*)?$",
-                "icall": r"blx\s+(\w+)",
-                "call": r"bl\s",
-                "branch": r"b(?:[a-z]{2})?\s+(0x[0-9a-f]+)",
-                "jump": r"b\s",
-                "return": r"bx\s+lr|(?:ldm\w*|pop)\s+.*\bpc\}",
-            }
-            no_write = r"str\w*|stm\w*|push|cmp|cmn|tst|teq|b|b[a-z]{2}|bx|blx|bl|nop"
-        elif is_riscv32() or is_riscv64():
-            patterns = {
-                "auipc": r"auipc\s+(\w+),\s*(0x[0-9a-f]+|\d+)",
-                "add": r"addi\s+(\w+),\s*(\w+),\s*(-?\d+)",
-                "load": r"(?:ld|lw)\s+(\w+),\s*(-?\d+)\((\w+)\)",
-                "icall": r"jalr\s+(?:\w+,\s*(?:0)?\()?(\w+)\)?$",
-                "call": r"(?:jal|call|tail)\s|jalr\s+-?\d+\(",
-                "branch": r"(?:j|b\w+\s+\w+,(?:\s*\w+,)?)\s*(0x[0-9a-f]+)",
-                "jump": r"j\s",
-                "return": r"ret\b|jr\s",
-            }
-            no_write = r"s[bhwd]|b\w*|j|jr|jalr|ret|fence\S*|nop|wfi"
-        else:
-            return [], []
-
-        bases = {}
-        loaded = {}
-        called = []
-        branches = []
-        materialized = []
-        # the registers at each branch are taken to its target, which is reached after an epilogue in the listing
-        pending = {}
-        dead = False
-        for line in res.splitlines():
-            m = re.match(r"\s*(?:=>\s*)?(0x[0-9a-f]+)(?:\s+<[^>]*>)?:\s*(\S+)\s*(.*)", line)
-            if not m:
-                continue
-            pc, mnemonic = int(m.group(1), 16), m.group(2)
-            insn = "{:s} {:s}".format(mnemonic, m.group(3).strip())
-            if pc in pending:
-                if dead:
-                    bases, loaded = dict(pending[pc][0]), dict(pending[pc][1])
-                else:
-                    bases, loaded = dict(pending[pc][0], **bases), dict(pending[pc][1], **loaded)
-            dead = False
-            written = None
-            m = re.match(patterns["branch"], insn)
-            if m:
-                target = int(m.group(1), 16)
-                branches.append((pc, target))
-                pending.setdefault(target, (dict(bases), dict(loaded)))
-                dead = bool(re.match(patterns["jump"], insn))
-                continue
-            if re.match(patterns["return"], insn):
-                dead = True
-                continue
-            # A call does not forget the caller-saved registers, since the blocks after it are often
-            # reached by branches with those registers restored (e.g. `ldrd r2, [r11, #-28]` on ARM32).
-            m = re.match(patterns["icall"], insn)
-            if m:
-                if m.group(1) in loaded:
-                    called.append((pc, loaded[m.group(1)]))
-                continue
-            if re.match(patterns["call"], insn):
-                continue
-            if "base" in patterns and re.match(patterns["base"], insn):
-                m = re.match(patterns["base"], insn)
-                bases[m.group(1)] = int(m.group(2), 16)
-                loaded.pop(m.group(1), None)
-                materialized.append(bases[m.group(1)])
-                continue
-            if "auipc" in patterns and re.match(patterns["auipc"], insn):
-                m = re.match(patterns["auipc"], insn)
-                hi20 = int(m.group(2), 0) & 0xfffff
-                if hi20 & 0x80000:
-                    hi20 -= 0x100000
-                bases[m.group(1)] = AddressUtil.normalize_address(pc + (hi20 << 12))
-                loaded.pop(m.group(1), None)
-                continue
-            if "movw" in patterns:
-                m = re.match(patterns["movw"], insn)
-                if m:
-                    bases[m.group(1)] = int(m.group(2), 16)
-                    loaded.pop(m.group(1), None)
-                    continue
-                m = re.match(patterns["movt"], insn)
-                if m and m.group(1) in bases:
-                    bases[m.group(1)] = (bases[m.group(1)] & 0xffff) | (int(m.group(2), 16) << 16)
-                    materialized.append(bases[m.group(1)])
-                    continue
-                m = re.match(patterns["literal"], insn)
-                if m:
-                    value = read_int_from_memory(int(m.group(2), 16), safe=True)
-                    if value is not None:
-                        bases[m.group(1)] = value
-                        loaded.pop(m.group(1), None)
-                        materialized.append(value)
-                        continue
-            m = re.match(patterns["add"], insn)
-            if m and m.group(2) in bases:
-                bases[m.group(1)] = AddressUtil.normalize_address(bases[m.group(2)] + int(m.group(3), 0))
-                loaded.pop(m.group(1), None)
-                materialized.append(bases[m.group(1)])
-                continue
-            m = re.match(patterns["load"], insn)
-            if m:
-                if is_riscv32() or is_riscv64():
-                    dst, offset, base = m.group(1), m.group(2), m.group(3)
-                else:
-                    dst, base, offset = m.group(1), m.group(2), m.group(3)
-                if base in bases:
-                    addr = AddressUtil.normalize_address(bases[base] + int(offset or "0", 0))
-                    materialized.append(addr)
-                    bases.pop(dst, None)
-                    loaded[dst] = addr
-                    continue
-            # any other instruction overwrites its first operand
-            if not re.fullmatch(no_write, mnemonic):
-                m = re.match(r"\S+\s+(\w+)", insn)
-                if m:
-                    written = re.sub(r"^w(\d+)$", r"x\1", m.group(1))
-                    bases.pop(written, None)
-                    loaded.pop(written, None)
-
-        # the block of a call is the few instructions before it
-        first_branch = {}
-        for pc, target in sorted(branches):
-            for call_pc, key in called:
-                if 0 <= call_pc - target <= 0x40:
-                    first_branch.setdefault(key, pc)
-                    break
-        keys = list(dict.fromkeys(key for _pc, key in called))
-        keys.sort(key=lambda x: (x not in first_branch, first_branch.get(x, 0)))
-        return keys, list(dict.fromkeys(materialized))
-
-    # the hook points whose dispatcher has another name, which the static call keys are named after
-    DISPATCHER_HOOK_NAMES = {
-        "bprm_check": "bprm_check_security",
-        "file_alloc": "file_alloc_security", "file_free": "file_free_security",
-        "inode_alloc": "inode_alloc_security", "inode_free": "inode_free_security",
-        "sb_alloc": "sb_alloc_security", "sb_free": "sb_free_security",
-        "msg_msg_alloc": "msg_msg_alloc_security", "msg_msg_free": "msg_msg_free_security",
-        "msg_queue_alloc": "msg_queue_alloc_security", "msg_queue_free": "msg_queue_free_security",
-        "shm_alloc": "shm_alloc_security", "shm_free": "shm_free_security",
-        "sem_alloc": "sem_alloc_security", "sem_free": "sem_free_security",
-        "sk_alloc": "sk_alloc_security", "sk_free": "sk_free_security", "sk_clone": "sk_clone_security",
-        "sock_rcv_skb": "socket_sock_rcv_skb",
-        "prepare_creds": "cred_prepare", "transfer_creds": "cred_transfer",
-        "settime64": "settime", "free_mnt_opts": "sb_free_mnt_opts", "create_user_ns": "userns_create",
-        "vm_enough_memory_mm": "vm_enough_memory",
-        "xfrm_policy_alloc": "xfrm_policy_alloc_security", "xfrm_policy_free": "xfrm_policy_free_security",
-        "xfrm_policy_delete": "xfrm_policy_delete_security", "xfrm_state_free": "xfrm_state_free_security",
-        "xfrm_state_delete": "xfrm_state_delete_security",
-    }
-
-    def collect_static_call_dispatchers(self):
-        """Return {hook name: [(slot, key address, callback), ...]} built from the keys the dispatchers load.
-        Without CONFIG_HAVE_STATIC_CALL, a static call loads `key.func` and calls it, so a dispatcher calls
-        through every key of its hook point, and the keys of a hook point are adjacent. A few dispatchers iterate
-        `static_calls_table.<hook>[]` (struct lsm_static_call {key, trampoline, hl, active}) instead, which
-        holds the keys in the slot order.
-        Some dispatchers call another hook point too (e.g. inode_xattr_skipcap from security_inode_setxattr()),
-        so a key belongs to the dispatcher that refers to the fewest keys, and a dispatcher that owns several
-        hook points is split by the number of slots."""
-        ptrsize = runtime.current_arch.ptrsize
-        refs = {}
-        table_refs = {}
-        for hook, res in self.iter_dispatchers(count=400):
-            hook = self.DISPATCHER_HOOK_NAMES.get(hook, hook)
-            called, materialized = self.trace_dispatcher_refs(res)
-            keys = []
-            for addr in called:
-                value = read_int_from_memory(addr, safe=True)
-                if value is not None and (value == 0 or self.is_kernel_text(value)):
-                    keys.append(addr)
-            for addr in materialized:
-                value = read_int_from_memory(addr, safe=True)
-                if value and not self.is_kernel_text(value) and is_valid_addr(value):
-                    table_refs.setdefault(hook, []).append(addr)
-            refs[hook] = keys
-
-        counts = collections.Counter(len(keys) for keys in refs.values() if keys)
-        if not counts:
-            return {}
-        nr_slots = counts.most_common(1)[0][0]
-
-        stride = ptrsize * 4
-        for hook, candidates in table_refs.items():
-            for addr in candidates:
-                try:
-                    entries = [slice_unpack(read_memory(addr + stride * i, stride), ptrsize) for i in range(nr_slots)]
-                    keys = [key for key, _trampoline, _hl, _active in entries]
-                    funcs = [read_int_from_memory(key) for key in keys]
-                except (gdb.MemoryError, OverflowError):
-                    continue
-                # the trampoline is NULL without CONFIG_HAVE_STATIC_CALL, and every slot has its static key
-                if any(trampoline or not is_valid_addr(active) for _key, trampoline, _hl, active in entries):
-                    continue
-                # the keys of a hook point are adjacent, while other variables may be between them
-                if len(set(keys)) != nr_slots or max(keys) - min(keys) >= stride * nr_slots:
-                    continue
-                if any(func and not self.is_kernel_text(func) for func in funcs):
-                    continue
-                refs[hook] = list(dict.fromkeys(refs[hook] + keys))
-
-        owners = {}
-        for hook, keys in sorted(refs.items(), key=lambda x: (len(x[1]), len(x[0]), x[0])):
-            for key in keys:
-                owners.setdefault(key, hook)
-
-        hooks = {}
-        for hook, keys in sorted(refs.items()):
-            keys = [key for key in keys if owners[key] == hook]
-            if not keys:
-                continue
-            # the keys of each hook point are adjacent, while the slot order is the order in `refs`
-            groups = [keys]
-            if len(keys) > nr_slots and len(keys) % nr_slots == 0:
-                by_address = sorted(keys)
-                groups = [sorted(by_address[i:i + nr_slots], key=keys.index) for i in range(0, len(keys), nr_slots)]
-            unnamed = []
-            for group in groups:
-                # the slots are filled from the first one, so the empty keys follow
-                funcs = {key: read_int_from_memory(key) for key in group}
-                group = sorted(group, key=lambda x: not funcs[x])
-                entries = [(slot, key, funcs[key]) for slot, key in enumerate(group)]
-                guessed = None
-                if len(groups) > 1 and funcs[group[0]]:
-                    name = Symbol.format(funcs[group[0]], ksym="prefer", bracket="")
-                    guessed = self.hook_name_from_callback(name, None)
-                if guessed and guessed != hook:
-                    hooks.setdefault(guessed + " (guessed)", entries)
-                else:
-                    unnamed.append(entries)
-            # the one that has callbacks is its own hook point among the ones that cannot be named
-            unnamed.sort(key=lambda x: -sum(1 for _slot, _key, func in x if func))
-            for i, entries in enumerate(unnamed):
-                hooks.setdefault(hook if i == 0 else "{:s} (another hook point {:d})".format(hook, i), entries)
-        return hooks
-
     def dump_static_calls(self):
-        sources = [
-            ("the static call keys", self.collect_static_calls),
-            ("the static call trampolines", self.collect_static_call_trampolines),
-            ("the keys the dispatchers load", self.collect_static_call_dispatchers),
-        ]
-        hooks = source = None
-        for name, collect in sources:
-            hooks = collect()
-            if hooks:
-                source = name
-                break
-        if not hooks:
+        source, resolved, lsms = self.klsm.get_static_calls()
+        if source is None:
             self.err_add_out("Could not find the static calls of the hook points")
             return
         self.quiet_info_add_out("LSM framework: static calls (v6.12 or later)")
         self.quiet_info_add_out("Static calls resolved from: {:s}".format(source))
-        self.quiet_info_add_out("Number of the hook points: {:d}".format(len(hooks)))
+        self.quiet_info_add_out("Number of the hook points: {:d}".format(len(resolved)))
         if source == "the static call trampolines":
             where = "trampoline"
         else:
             where = "key"
 
-        resolved = {}
-        lsms = set()
-        for hook, entries in hooks.items():
-            callbacks = []
-            for slot, addr, func in entries:
-                if not func:
-                    continue
-                name = Symbol.format(func, ksym="prefer", bracket="")
-                callbacks.append((slot, addr, func, name))
-                lsm = self.lsm_of_callback(name)
-                if lsm:
-                    lsms.add(lsm)
-            resolved[hook] = callbacks
         self.dump_lsm_list(lsms)
 
         for hook in sorted(resolved):
@@ -10334,10 +9881,10 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
                 continue
             if not self.match_filter(hook):
                 continue
-            self.out.append("{:s} ({:d} callback{:s})".format(hook, len(callbacks), "" if len(callbacks) == 1 else "s"))
+            self.out.append("{:s} ({:d} callbacks)".format(hook, len(callbacks)))
             for slot, addr, func, name in callbacks:
                 line = "    {:s} <{:s}>".format(self.format_addr(func), name or "NO_SYMBOL")
-                lsm = self.lsm_of_callback(name)
+                lsm = self.klsm.lsm_of_callback(name)
                 if lsm:
                     line += " [{:s}]".format(lsm)
                 if self.args.meta:
@@ -10345,309 +9892,37 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
                 self.out.append(line)
         return
 
-    def lsm_of_callback(self, name):
-        """Guess which LSM a callback belongs to from its name, or None if it is unknown."""
-        if not name:
-            return None
-        for lsm, prefix in sorted(self.LSM_PREFIXES, key=lambda x: len(x[1]), reverse=True):
-            if name.startswith(prefix):
-                return lsm
-        return None
-
-    #
-    # v4.2 - v6.11: security_hook_heads, an array of the lists of struct security_hook_list
-    #
-
-    def walk_head(self, head, is_list_head, off_head):
-        """Return the `struct security_hook_list`s linked from the head, or None if it is not a valid list.
-        Every node must link back to the previous link and to the head, and hold a kernel text callback,
-        so that a neighboring variable or a kmem_cache is never taken as a hook list."""
-        ptrsize = runtime.current_arch.ptrsize
-        first = read_int_from_memory(head, safe=True)
-        if first is None:
-            return None
-        if is_list_head:
-            last = read_int_from_memory(head + ptrsize, safe=True)
-        if is_list_head:
-            end = head
-        else:
-            end = 0
-        nodes = []
-        prev = head
-        current = first
-        while current != end:
-            if current in nodes or len(nodes) >= 64 or not is_valid_addr(current):
-                return None
-            # `list.prev` of list_head, or `list.pprev` of hlist_node that is the address of the previous `next`
-            back = read_int_from_memory(current + ptrsize, safe=True)
-            owner = read_int_from_memory(current + off_head * ptrsize, safe=True)
-            func = read_int_from_memory(current + (off_head + 1) * ptrsize, safe=True)
-            if back != prev or owner != head or not self.is_kernel_text(func):
-                return None
-            nodes.append(current)
-            prev = current
-            current = read_int_from_memory(current, safe=True)
-            if current is None:
-                return None
-        if is_list_head and last != prev:
-            return None
-        return nodes
-
-    def find_node_offsets(self, anchors):
-        """Return offsetof(security_hook_list, head) in pointers, or None."""
-        for off in range(1, 7):
-            ok = 0
-            for head, node in anchors:
-                try:
-                    if read_int_from_memory(node + off * runtime.current_arch.ptrsize) != head:
-                        break
-                    if not self.is_kernel_text(read_int_from_memory(node + (off + 1) * runtime.current_arch.ptrsize)):
-                        break
-                except gdb.MemoryError:
-                    break
-                ok += 1
-            if ok and ok == len(anchors):
-                return off
-        return None
-
-    def collect_hook_head_refs(self):
-        """Return {hook name: [candidate address, ...]} from the dispatchers' disassembly."""
-        refs = {}
-        for hook, res in self.iter_dispatchers():
-            candidates = self.extract_data_refs(res)
-            if candidates:
-                refs[hook] = candidates
-        return refs
-
-    def find_head_anchors(self, refs):
-        """Return [(head, node), ...] of the candidates that really hold a security_hook_list."""
-        ptrsize = runtime.current_arch.ptrsize
-        anchors = []
-        for candidates in refs.values():
-            for head in candidates:
-                if head % ptrsize:
-                    continue
-                node = read_int_from_memory(head, safe=True)
-                if node is None:
-                    continue
-                if not node or node == head or not is_valid_addr(node):
-                    continue
-                for off in range(1, 7):
-                    try:
-                        if read_int_from_memory(node + off * ptrsize) != head:
-                            continue
-                        if not self.is_kernel_text(read_int_from_memory(node + (off + 1) * ptrsize)):
-                            continue
-                    except gdb.MemoryError:
-                        break
-                    anchors.append((head, node))
-                    break
-        return anchors
-
-    def get_hook_heads_type(self):
-        """Return (sizeof(struct security_hook_heads), {member offset: name}) from the debug type, or (None, {})."""
-        struct_type = GefUtil.cached_lookup_type("struct security_hook_heads")
-        if struct_type is None or not struct_type.sizeof:
-            return None, {}
-        return struct_type.sizeof, {f.bitpos // 8: f.name for f in struct_type.fields()}
-
-    def get_head_array_base(self, refs, anchors, member_names):
-        """Return the address of the security_hook_heads array, or None if it is unknown."""
-        base = Ksym.get_addr("security_hook_heads")
-        if base is not None or not member_names:
-            return base
-        # The debug type tells the offset of each member, so the confirmed heads referred to by the dispatcher
-        # of the same name locate the array.
-        offset_by_name = {name: offset for offset, name in member_names.items()}
-        heads = {h for h, _n in anchors}
-        votes = {}
-        for hook, candidates in refs.items():
-            offset = offset_by_name.get(hook)
-            if offset is None:
-                continue
-            for head in candidates:
-                if head in heads:
-                    votes[head - offset] = votes.get(head - offset, 0) + 1
-        if not votes:
-            return None
-        return max(votes.items(), key=lambda kv: kv[1])[0]
-
-    def get_head_array_range(self, refs, anchors, stride, is_valid_head, is_empty_head, base, sizeof):
-        """Return [start, end) of the security_hook_heads array."""
-        if base is not None and sizeof:
-            return base, base + sizeof
-        heads = sorted({h for h, _n in anchors})
-        if not heads:
-            return None, None
-        lo, hi = heads[0], heads[-1] + stride
-        if base is not None and base <= lo:
-            # The next symbol bounds the array, but a variable that follows it can lack a symbol.
-            ret = Ksym.get_kallsyms()
-            if ret:
-                kallsyms, _kallsyms_map = ret
-            else:
-                kallsyms, _kallsyms_map = ([], {})
-            end = min([a for a, _n, _t in kallsyms if a > base], default=None)
-            if end is not None and hi <= end:
-                lo = base
-                while hi < end and is_valid_head(hi):
-                    hi += stride
-                # the alignment padding before the next variable looks like empty heads
-                referred = {x for candidates in refs.values() for x in candidates}
-                while hi - stride > heads[-1] and hi - stride not in referred and is_empty_head(hi - stride):
-                    hi -= stride
-                return lo, hi
-
-        # Without the symbol the range comes from the heads that were confirmed to hold a hook list, which misses the empty ones
-        # at both ends. Widen it to the heads the dispatchers referred to, as long as every head up to there is a valid list.
-        # A dispatcher that already refers to a head in the range may also refer to a neighbor of the array (e.g. `lsm_inode_cache`
-        # of security_inode_alloc()), so only the dispatchers that have none are used.
-        margin = stride * 0x80
-        changed = True
-        while changed:
-            changed = False
-            for candidates in refs.values():
-                if any(lo <= x < hi for x in candidates):
-                    continue
-                for x in sorted(candidates, key=lambda x: min(abs(x - lo), abs(x - hi))):
-                    if (x - lo) % stride:
-                        continue
-                    if lo - margin <= x < lo:
-                        slots = range(x, lo, stride)
-                    elif hi <= x < hi + margin:
-                        slots = range(hi, x + stride, stride)
-                    else:
-                        continue
-                    if all(is_valid_head(s) for s in slots):
-                        lo, hi = min(lo, x), max(hi, x + stride)
-                        changed = True
-                        break
-        return lo, hi
-
     def dump_hook_heads(self):
         ptrsize = runtime.current_arch.ptrsize
-        refs = self.collect_hook_head_refs()
-        anchors = self.find_head_anchors(refs)
-        # both `struct list_head list` and `struct hlist_node list` take two pointers
-        off_head = self.find_node_offsets(anchors) or 2
-
-        # v4.11 turned each head from a `struct list_head` into a `struct hlist_head`, which halves the stride.
-        # The distance between the confirmed heads shows it directly, so trust that when there are enough of them.
-        kversion = Kernel.version()
-        if kversion and kversion < "4.11":
-            stride = ptrsize * 2
-        else:
-            stride = ptrsize
-        heads = sorted({h for h, _n in anchors})
-        gaps = [b - a for a, b in zip(heads, heads[1:]) if b > a]
-        if len(gaps) >= 8:
-            if min(gaps) >= ptrsize * 2:
-                stride = ptrsize * 2
-            else:
-                stride = ptrsize
-        is_list_head = stride == ptrsize * 2
-
-        walked = {}
-
-        def walk(head):
-            if head not in walked:
-                walked[head] = self.walk_head(head, is_list_head, off_head)
-            return walked[head]
-
-        sizeof, member_names = self.get_hook_heads_type()
-        base = self.get_head_array_base(refs, anchors, member_names)
-        start, end = self.get_head_array_range(refs, anchors, stride, lambda x: walk(x) is not None, lambda x: walk(x) == [], base, sizeof)
-        if start is None:
+        heads = self.klsm.get_hook_heads()
+        if heads is None:
             self.err_add_out("Could not find `security_hook_heads`")
             return
-
-        # A dispatcher may call another hook point first (e.g. inode_xattr_skipcap from security_inode_setxattr() and
-        # security_inode_removexattr() on v6.10~), so a head that only one dispatcher refers to is taken first.
-        # A wrapper such as security_capable_noaudit() refers to the head of another hook point, and the shortest name
-        # is the canonical one among the dispatchers that refer to the head first.
-        heads_by_hook = {}
-        for hook, candidates in refs.items():
-            heads_by_hook[hook] = [x for x in candidates if start <= x < end and (x - start) % stride == 0 and walk(x) is not None]
-        users = collections.Counter(x for heads in heads_by_hook.values() for x in set(heads))
-        name_by_head = {}
-        hooks = sorted(heads_by_hook, key=lambda x: (len(x), x))
-        for hook in hooks:
-            head = next((x for x in heads_by_hook[hook] if users[x] == 1), None)
-            if head is not None:
-                name_by_head[head] = hook
-        # the head a dispatcher refers to first is its own one rather than the ones it refers to later
-        named = set(name_by_head.values())
-        for rank in range(max((len(x) for x in heads_by_hook.values()), default=0)):
-            for hook in hooks:
-                if hook in named or rank >= len(heads_by_hook[hook]):
-                    continue
-                head = heads_by_hook[hook][rank]
-                if head not in name_by_head:
-                    name_by_head[head] = hook
-                    named.add(hook)
-        if base == start and sizeof:
-            for offset, name in member_names.items():
-                name_by_head[start + offset] = name
+        start, end, off_head, stride = heads.start, heads.end, heads.off_head, heads.stride
 
         self.quiet_info_add_out("LSM framework: security_hook_heads (v4.2 - v6.11)")
         self.quiet_info_add_out("security_hook_heads: {:s}-{:s}".format(self.format_addr(start), self.format_addr(end)))
-        self.quiet_info_add_out("Number of the recovered hook point names: {:d}".format(len(name_by_head)))
+        self.quiet_info_add_out("Number of the recovered hook point names: {:d}".format(heads.nr_names))
         if self.args.meta:
             self.quiet_info_add_out("offsetof(security_hook_list, head): {:#x}".format(off_head * ptrsize))
 
         if self.args.meta:
-            self.quiet_info_add_out("sizeof(each head): {:#x} ({:s})".format(stride, "list_head" if is_list_head else "hlist_head"))
+            if heads.is_list_head:
+                head_kind = "list_head"
+            else:
+                head_kind = "hlist_head"
+            self.quiet_info_add_out("sizeof(each head): {:#x} ({:s})".format(stride, head_kind))
 
-        chains = []
-        nodes_seen = set()
-        for i in range((end - start) // stride):
-            head = start + i * stride
-            nodes = walk(head)
-            nodes_seen.update(nodes or [])
-            chains.append((i, head, nodes))
+        if self.args.meta and heads.node_size is not None:
+            if heads.has_lsm:
+                suffix = ""
+            else:
+                suffix = " (no `lsm` member)"
+            self.quiet_info_add_out("sizeof(security_hook_list): {:#x}{:s}".format(heads.node_size, suffix))
 
-        # the `lsm` member was added at v4.12, which widens `struct security_hook_list`.
-        # Each LSM registers its hooks from one static array, so the distance between the neighboring nodes is the size of the struct.
-        sorted_nodes = sorted(nodes_seen)
-        gaps = [b - a for a, b in zip(sorted_nodes, sorted_nodes[1:]) if b > a]
-        if gaps:
-            node_size = min(gaps)
-        else:
-            node_size = None
-        has_lsm = node_size is not None and node_size >= (off_head + 3) * ptrsize
-        if self.args.meta and node_size is not None:
-            self.quiet_info_add_out("sizeof(security_hook_list): {:#x}{:s}".format(node_size, "" if has_lsm else " (no `lsm` member)"))
+        self.dump_lsm_list(heads.lsms)
 
-        rows = []
-        lsms = set()
-        for i, head, nodes in chains:
-            callbacks = []
-            for node in nodes or []:
-                try:
-                    func = read_int_from_memory(node + (off_head + 1) * ptrsize)
-                    # Probe the owner slot even when neighboring-node distances could not prove that the member exists
-                    # (for example, a list with only one callback).
-                    # Old layouts simply fail the strict string/lsm_id validation in read_lsm_name().
-                    lsm = self.read_lsm_name(read_int_from_memory(node + (off_head + 2) * ptrsize))
-                except gdb.MemoryError:
-                    continue
-                if not re.fullmatch(r"[a-z][a-z0-9_]{1,15}", lsm):
-                    lsm = ""
-                name = Symbol.format(func, ksym="prefer", bracket="")
-                if not lsm:
-                    lsm = self.lsm_of_callback(name) or ""
-                if lsm:
-                    lsms.add(lsm)
-                callbacks.append((node, func, name, lsm))
-            name = name_by_head.get(head)
-            if name is None and callbacks:
-                name = self.hook_name_from_callback(callbacks[0][2], callbacks[0][3])
-                if name:
-                    name += " (guessed)"
-            rows.append((i, head, name, nodes is None, callbacks))
-        self.dump_lsm_list(lsms)
-
-        for i, head, name, broken, callbacks in rows:
+        for i, head, name, broken, callbacks in heads.rows:
             if not callbacks and not broken and not self.args.all:
                 continue
             label = name or "hook[{:d}]".format(i)
@@ -10656,7 +9931,7 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
             if broken:
                 line = "{:s} (broken list)".format(label)
             else:
-                line = "{:s} ({:d} callback{:s})".format(label, len(callbacks), "" if len(callbacks) == 1 else "s")
+                line = "{:s} ({:d} callbacks)".format(label, len(callbacks))
             if self.args.meta:
                 line += "  (head {:s})".format(self.format_addr(head))
             self.out.append(line)
@@ -10669,113 +9944,22 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
                 self.out.append(line)
         return
 
-    #
-    # v4.1 or earlier: a single struct security_operations
-    #
-
-    def find_security_ops(self):
-        """Return (the address of `security_ops`, its value, {hook name: member offset})."""
-        members = {}
-        candidates = []
-        for hook, res in self.iter_dispatchers():
-            disp = self.extract_call_displacement(res)
-            for addr in self.extract_data_refs(res):
-                candidates.append(addr)
-                if disp is not None:
-                    members.setdefault(hook, (addr, disp))
-                break
-
-        addr = Ksym.get_addr("security_ops")
-        if addr is None:
-            counter = {}
-            for x in candidates:
-                counter[x] = counter.get(x, 0) + 1
-            for x, _count in sorted(counter.items(), key=lambda kv: -kv[1]):
-                if self.validate_security_ops(x):
-                    addr = x
-                    break
-        if addr is None:
-            return None, None, {}
-        ops = read_int_from_memory(addr, safe=True)
-        if ops is None:
-            return addr, None, {}
-        offsets = {hook: disp for hook, (base, disp) in members.items() if base == addr}
-        return addr, ops, offsets
-
-    def validate_security_ops(self, addr):
-        """Return True if `addr` holds a pointer to a plausible `struct security_operations`."""
-        ptrsize = runtime.current_arch.ptrsize
-        ops = read_int_from_memory(addr, safe=True)
-        if ops is None:
-            return False
-        if not ops or not is_valid_addr(ops):
-            return False
-        if not self.read_cstring(ops, 16):
-            return False
-        text = 0
-        for i in range(2, 16):
-            func = read_int_from_memory(ops + i * ptrsize, safe=True)
-            if func is None:
-                return False
-            if self.is_kernel_text(func):
-                text += 1
-        return text >= 4
-
     def dump_security_ops(self):
-        ptrsize = runtime.current_arch.ptrsize
-        addr, ops, offsets = self.find_security_ops()
-        if addr is None or not ops:
+        security_ops = self.klsm.get_security_ops()
+        if security_ops is None:
             self.err_add_out("Could not find `security_ops`; this kernel may be CONFIG_SECURITY=n")
             return
 
-        lsm = self.read_cstring(ops, 16)
+        addr, ops, lsm, rows = security_ops
         self.quiet_info_add_out("LSM framework: security_ops (v4.1 or earlier)")
         self.quiet_info_add_out("security_ops: {:s} -> {:s}{:s}".format(
             self.format_addr(addr), self.format_addr(ops),
             " " + Symbol.format(ops, ksym="prefer", missing="NO_SYMBOL"),
         ))
-        self.dump_lsm_list({lsm} if lsm else set())
-
-        # the largest member the dispatchers touch is the tightest bound on the struct;
-        # the next symbol only bounds it when the struct itself has a symbol
-        limit = None
-        if offsets:
-            limit = max(offsets.values()) // ptrsize + 1
-        elif Ksym.get_name(ops) is not None:
-            ret = Ksym.get_kallsyms()
-            if ret is not None:
-                kallsyms, _kallsyms_map = ret
-                end = min([a for a, _n, _t in kallsyms if a > ops], default=None)
-                if end is not None and ops < end:
-                    limit = (end - ops) // ptrsize
-
-        # several dispatchers can share one member (security_capable / _capable_noaudit),
-        # and the shorter name is the canonical one
-        name_by_offset = {}
-        for hook, disp in sorted(offsets.items(), key=lambda kv: (len(kv[0]), kv[0]), reverse=True):
-            name_by_offset[disp] = hook
-        rows = []
-        miss = 0
-        i = 0
-        while limit is None or i < limit:
-            if limit is None and ((rows and miss >= 16) or i >= 0x200):
-                break
-            func = read_int_from_memory(ops + i * ptrsize, safe=True)
-            if func is None:
-                break
-            if self.is_kernel_text(func):
-                miss = 0
-                func_name = Symbol.format(func, ksym="prefer", bracket="")
-                name = name_by_offset.get(i * ptrsize)
-                if name is None:
-                    name = self.hook_name_from_callback(func_name, lsm)
-                    if name:
-                        name += " (guessed)"
-                # the capability hooks are chained into the struct of the active LSM
-                rows.append((i * ptrsize, func, func_name, name, self.lsm_of_callback(func_name) or lsm))
-            else:
-                miss += 1
-            i += 1
+        if lsm:
+            self.dump_lsm_list({lsm})
+        else:
+            self.dump_lsm_list(set())
 
         self.quiet_info_add_out("Number of the registered hooks: {:d}".format(len(rows)))
         for disp, func, func_name, name, hook_lsm in rows:
@@ -10786,605 +9970,88 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
             if self.args.meta:
                 line += " (+{:#x})".format(disp)
             self.out.append(line)
+            formatted_func = self.format_addr(func)
+            if hook_lsm:
+                hook_label = " [{:s}]".format(hook_lsm)
+            else:
+                hook_label = ""
             self.out.append("    {:s} <{:s}>{:s}".format(
-                self.format_addr(func), func_name or "NO_SYMBOL", " [{:s}]".format(hook_lsm) if hook_lsm else "",
+                formatted_func, func_name or "NO_SYMBOL", hook_label,
             ))
         return
 
-    #
-    # --task: the security blobs of task_struct, cred, file and inode
-    #
-
-    # the index of each member of `struct lsm_blob_sizes` (v5.1 or later), which holds ints
-    BLOB_SIZES_INDEX = (
-        ("7.1", {"cred": 0, "file": 1, "inode": 4, "task": 11}),
-        ("6.12", {"cred": 0, "file": 1, "inode": 3, "task": 10}),
-        ("5.13", {"cred": 0, "file": 1, "inode": 2, "task": 6}),
-        ("5.1", {"cred": 0, "file": 1, "inode": 2, "task": 5}),
-    )
-
-    # the kinds of blobs each LSM keeps, as [since, until) of the kernel version
-    BLOB_USERS = {
-        "selinux": {"cred": (None, None), "file": (None, None), "inode": (None, None), "task": ("6.18", None)},
-        "smack": {"cred": (None, None), "file": (None, None), "inode": (None, None)},
-        "apparmor": {"cred": (None, None), "file": (None, None), "task": ("5.1", None)},
-        "tomoyo": {"cred": (None, "5.1"), "task": ("5.1", None)},
-        "landlock": {"cred": ("5.13", None), "file": ("6.2", None), "inode": ("5.13", None)},
-        "bpf": {"inode": ("5.10", None), "task": ("5.11", None)},
-        "integrity": {"inode": ("6.9", None)},
-        "ima": {"inode": ("6.9", None)},
-        "evm": {"inode": ("6.9", None)},
-        "ipe": {"inode": ("6.12", None)},
-    }
-
-    # the parts of the blobs that decode_blob() understands
-    DECODABLE_BLOBS = {
-        "selinux": ("cred", "task", "file", "inode"),
-        "smack": ("cred", "file", "inode"),
-        "apparmor": ("cred", "task", "file"),
-        "tomoyo": ("cred", "task"),
-        "landlock": ("cred",),
-    }
-    # the parts that are valid with NULL pointers, which cannot be located by decoding
-    WEAK_BLOBS = (("landlock", "cred"), ("apparmor", "task"))
-
-    def is_blob_user(self, lsm, kind):
-        version_range = self.BLOB_USERS.get(lsm, {}).get(kind)
-        if version_range is None:
-            return False
-        since, until = version_range
-        kversion = Kernel.version()
-        if since is not None and kversion < since:
-            return False
-        if until is not None and kversion >= until:
-            return False
-        return True
-
-    def trace_arg_accesses(self, res):
-        """Return ([offsets stored zero], [offsets loaded]) of the pointer-sized members accessed through the first argument.
-        A register that holds the argument plus a constant is followed too, because a member far from the head is
-        reached by adding the upper part of the offset first (e.g. `lui a0, 0x1; add s1, s1, a0; sd zero, -1384(s1)`)."""
-        branch = r"b(?:\.\w+|eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?"
-        if is_x86():
-            if is_x86_64():
-                width = "QWORD"
-            else:
-                width = "DWORD"
-            mem = width + r" PTR \[(?P<base>\w+)(?P<disp>[+-]0x\w+)?\]"
-            # -mregparm=3 on x86_32
-            if is_x86_64():
-                arg, clobbered = ("rdi", "rax rcx rdx rsi rdi r8 r9 r10 r11")
-            else:
-                arg, clobbered = ("eax", "eax ecx edx")
-            rules = [
-                ("store", r"(?:mov|and)\s+" + mem + r",(?P<src>\w+)"),
-                ("call", r"call.*"),
-                ("probe", r"(?:cmp|test)\s+\w+," + mem),
-                ("skip", r"(?:j\w+|cmp|test|push|nop\w*|ret\w*|bt)(?:\s.*)?|\S+\s+\w+ PTR .*"),
-                ("load", r"(?:mov|add)\s+(?P<dst>\w+)," + mem),
-                ("move", r"mov\s+(?P<dst>\w+),(?P<src>\w+)"),
-                # `lea esi,[esi+eiz*1+0x0]` is a multi-byte nop
-                ("add", r"lea\s+(?P<dst>\w+),(?:ds:)?\[(?P<src>\w+)(?:\+eiz\*1)?(?P<imm>[+-]0x\w+)?\]"),
-                ("add", r"add\s+(?P<dst>(?P<src>\w+)),(?P<imm>0x\w+)"),
-                ("zero", r"xor\s+(?P<dst>\w+),(?P=dst)"),
-            ]
-        elif is_arm64() or is_arm32():
-            mem = r"\s+(?P<{:s}>\w+),\s*\[(?P<base>\w+)(?:,\s*#(?P<disp>-?\w+))?\]"
-            if is_arm64():
-                arg, clobbered = ("x0", " ".join("x{:d}".format(i) for i in range(19)) + " x30")
-            else:
-                arg, clobbered = ("r0", "r0 r1 r2 r3 ip lr")
-            rules = [
-                ("store", r"(?:str|stur)(?:\.w)?" + mem.format("src")),
-                ("call", r"(?:bl|blx|blr)\s.*"),
-                ("skip", r"(?:st\w*|push|cmp|cmn|tst|teq|" + branch + r"|cbn?z|tbn?z|ret|nop|bx\w*|dmb|dsb|isb|pld\w*)(?:\.[wn])?(?:\s.*)?"),
-                ("load", r"(?:ldr|ldur)(?:\.w)?" + mem.format("dst")),
-                ("move", r"movs?(?:\.w)?\s+(?P<dst>\w+),\s*(?P<src>[a-z]\w*)"),
-                ("const", r"movs?(?:\.w)?\s+(?P<dst>\w+),\s*#(?P<imm>\w+)"),
-                ("add", r"adds?(?:\.w)?\s+(?P<dst>\w+),\s*(?P<src>\w+),\s*#(?P<imm>\w+)(?:,\s*lsl\s*#(?P<shift>\d+))?"),
-            ]
-        elif is_riscv32() or is_riscv64():
-            if is_64bit():
-                size = "d"
-            else:
-                size = "w"
-            mem = r",(?P<disp>-?\d+)\((?P<base>\w+)\)"
-            arg = "a0"
-            clobbered = "ra " + " ".join("a{:d}".format(i) for i in range(8)) + " " + " ".join("t{:d}".format(i) for i in range(7))
-            rules = [
-                ("store", r"s" + size + r"\s+(?P<src>\w+)" + mem),
-                ("call", r"(?:jal|jalr|call|tail)(?:\s.*)?"),
-                ("skip", r"(?:c\.)?(?:f?s[bhwdq]|b\w+|j|jr|ret|fence\S*|nop|wfi)(?:\s.*)?"),
-                ("load", r"l" + size + r"\s+(?P<dst>\w+)" + mem),
-                ("move", r"mv\s+(?P<dst>\w+),(?P<src>\w+)"),
-                ("const", r"li\s+(?P<dst>\w+),(?P<imm>-?\w+)"),
-                ("const", r"lui\s+(?P<dst>\w+),(?P<imm>\w+)(?P<shift>)"),
-                ("add", r"addi\s+(?P<dst>\w+),(?P<src>\w+),(?P<imm>-?\w+)"),
-                ("add", r"add\s+(?P<dst>\w+),(?P<src>\w+),(?P<reg>\w+)"),
-            ]
-        else:
-            return [], []
-
-        def norm(reg):
-            # x86_64: the 32-bit name of a register refers to the same one
-            if reg and is_x86_64():
-                reg = re.sub(r"^e([abcd]x|[sd]i|[sb]p)$", r"r\1", reg)
-                reg = re.sub(r"^(r\d+)d$", r"\1", reg)
-            return reg
-
-        def imm(x):
-            try:
-                return int(x, 0)
-            except (TypeError, ValueError):
-                return None
-
-        clobbered = clobbered.split()
-        aliases = {arg: 0} # register -> the argument plus this delta
-        consts = {} # register -> value (zero, or the upper part of an offset)
-        stores, loads = [], []
-        for line in res.splitlines():
-            m = re.match(r"\s*(?:=>\s*)?0x[0-9a-f]+(?:\s+<[^>]*>)?:\s*(.*)", line)
-            if not m:
-                continue
-            insn = re.split(r"\s+(?:#|;|//|@)\s", m.group(1))[0].strip()
-            kind, g = None, {}
-            for _kind, regex in rules:
-                m = re.fullmatch(regex, insn)
-                if m:
-                    kind = _kind
-                    g = {k: norm(v) for k, v in m.groupdict().items()}
-                    break
-            else:
-                kind = None
-            if kind == "store":
-                src = g["src"]
-                # a pointer-sized store only; ARM64 has `w` registers for 32-bit
-                if g["base"] in aliases and not src.startswith("w") and (src in ("xzr", "zero") or imm(src) == 0 or consts.get(src) == 0):
-                    stores.append(aliases[g["base"]] + (imm(g["disp"]) or 0))
-                continue
-            if kind == "call":
-                for reg in clobbered:
-                    aliases.pop(reg, None)
-                    consts.pop(reg, None)
-                continue
-            if kind in ("load", "probe") and g["base"] in aliases and not g.get("dst", "").startswith("w"):
-                loads.append(aliases[g["base"]] + (imm(g["disp"]) or 0))
-            if kind in ("skip", "probe"):
-                continue
-            if kind is None:
-                m = re.match(r"\S+\s+(\w+)", insn)
-                g = {"dst": norm(m.group(1)) if m else None}
-            dst = g["dst"]
-            alias = aliases.get(g.get("src"))
-            if kind == "add" and alias is None and g.get("reg") in aliases:
-                # `add rd, rs1, rs2` is commutative
-                g["src"], g["reg"] = g["reg"], g["src"]
-                alias = aliases[g["src"]]
-            aliases.pop(dst, None)
-            consts.pop(dst, None)
-            if kind == "move" and alias is not None:
-                aliases[dst] = alias
-            elif kind == "add" and alias is not None and imm(g.get("imm")) is not None:
-                aliases[dst] = alias + (imm(g["imm"]) << int(g.get("shift") or 0))
-            elif kind == "add" and alias is not None and g.get("reg") in consts:
-                aliases[dst] = alias + consts[g["reg"]]
-            elif kind == "zero":
-                consts[dst] = 0
-            elif kind == "const" and imm(g["imm"]) is not None:
-                consts[dst] = imm(g["imm"]) << (12 if g.get("shift") == "" else 0)
-        return stores, loads
-
-    def find_arg_member_offset(self, func_names):
-        """Return the offset of the member a function clears through its first argument (e.g. `task->security = NULL`
-        in security_task_free()), or the one it reads if it clears nothing."""
-        for name in func_names:
-            addr = Ksym.get_addr(name)
-            if addr is None:
-                continue
-            try:
-                res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 80)
-            except gdb.error:
-                continue
-            stores, loads = self.trace_arg_accesses(res)
-            for offset in stores + loads:
-                if 0 < offset < 0x4000 and offset % runtime.current_arch.ptrsize == 0:
-                    return offset
-        return None
-
-    def is_blob_value(self, value):
-        return value == 0 or (value % runtime.current_arch.ptrsize == 0 and is_valid_addr(value))
-
-    def resolve_member_offset(self, type_name, member, objects, funcs=(), fallback=None):
-        """Return offsetof(type, member) from the debug type, from what `funcs` access through the first argument, or
-        `fallback`, if the member of every object is NULL or a valid address."""
-        offset = GefUtil.offsetof(type_name, member)
-        if offset is None:
-            offset = self.find_arg_member_offset(funcs)
-        if offset is None:
-            offset = fallback
-        if offset is None or not objects:
-            return None
-        # an object freed while listing is unreadable, so it is not an evidence either way
-        values = [read_int_from_memory(x + offset, safe=True) for x in objects]
-        values = [x for x in values if x is not None]
-        if not values or not all(self.is_blob_value(x) for x in values):
-            return None
-        return offset
-
-    def resolve_security_offsets(self, lsms, creds, files):
-        """Return {kind: offsetof(object, security)}; a kind that could not be found is omitted."""
-        kversion = Kernel.version()
-        offsets = {}
-        # KernelCred finds it from `user_ns`, which cred has had since v3.5
-        offsets["cred"] = self.task_command.kcred.offset_security
-        if offsets["cred"] is None:
-            funcs = ["{:s}_cred_free".format(lsm) for lsm in sorted(lsms)] + ["security_cred_free"]
-            offsets["cred"] = self.resolve_member_offset("struct cred", "security", creds, funcs)
-        # it has existed since v4.12, but nothing used it before v5.1
-        if kversion >= "5.1":
-            funcs = ["security_task_free"]
-        else:
-            funcs = []
-        offsets["task"] = self.resolve_member_offset("struct task_struct", "security", self.task_addrs, funcs)
-        if files:
-            # the LSM freed its own blob until v5.0, while some distro kernels backported the v5.1 way
-            if kversion < "5.1":
-                funcs = ["{:s}_file_free_security".format(lsm) for lsm in sorted(lsms)]
-            else:
-                funcs = []
-            offsets["file"] = self.resolve_member_offset("struct file", "f_security", files, funcs + ["security_file_free"])
-            # `i_security` follows `i_sb` and `i_mapping`
-            offset_i_sb = getattr(self.task_command.kpath, "offset_i_sb", None)
-            if offset_i_sb is None:
-                fallback = None
-            else:
-                fallback = offset_i_sb + runtime.current_arch.ptrsize * 2
-            inodes = [x for x in (self.get_file_inode(file) for file in files) if x]
-            offsets["inode"] = self.resolve_member_offset("struct inode", "i_security", inodes, fallback=fallback)
-        return {kind: offset for kind, offset in offsets.items() if offset is not None}
-
-    def get_blob_sizes_offset(self, lsm, kind):
-        """Return the offset of the part `lsm` owns in the blob of `kind`, read from `<lsm>_blob_sizes`, or None."""
-        sym = {"bpf": "bpf_lsm_blob_sizes", "ipe": "ipe_blobs"}.get(lsm, "{:s}_blob_sizes".format(lsm))
-        addr = Ksym.get_addr(sym)
-        if addr is None:
-            return None
-        offset = GefUtil.offsetof("struct lsm_blob_sizes", "lbs_{:s}".format(kind))
-        if offset is None:
-            kversion = Kernel.version()
-            for version, index in self.BLOB_SIZES_INDEX:
-                if kversion >= version:
-                    offset = index[kind] * 4
-                    break
-        if offset is None:
-            return None
-        value = read_int32_from_memory(addr + offset, safe=True)
-        # lsm_set_blob_size() aligns each part to a pointer
-        if value is None or value >= 0x1000 or value % runtime.current_arch.ptrsize:
-            return None
-        return value
-
-    def resolve_blob_layout(self, lsms, samples):
-        """Return {kind: [(lsm, offset, how), ...]}, the part each active LSM owns in the blob of each kind.
-        Until v5.0 the major LSM owns the whole blob (offset 0). From v5.1 one blob is shared by the LSMs, and
-        the offset of each part is read from `<lsm>_blob_sizes`. Without the symbol, the only user owns the head
-        of the blob, and otherwise the offset where the part decodes on most samples is taken (guessed)."""
-        kversion = Kernel.version()
-        layout = {}
-        for kind, values in samples.items():
-            users = [lsm for lsm in sorted(lsms) if self.is_blob_user(lsm, kind)]
-            entries = []
-            for lsm in users:
-                if lsm not in self.DECODABLE_BLOBS:
-                    continue
-                if kversion < "5.1":
-                    entries.append((lsm, 0, "whole"))
-                    continue
-                # a new member of `struct lsm_blob_sizes` shifts the index, so check the offset with the samples
-                decodable = kind in self.DECODABLE_BLOBS[lsm]
-                offset = self.get_blob_sizes_offset(lsm, kind)
-                if offset is not None:
-                    if not decodable or self.count_decodable(lsm, kind, offset, values) * 2 >= len([x for x in values if x[0]]):
-                        entries.append((lsm, offset, "{:s}_blob_sizes".format(lsm)))
-                        continue
-                if len(users) == 1:
-                    # the inode blob starts with a `struct rcu_head` to free it
-                    if kind == "inode":
-                        offset = runtime.current_arch.ptrsize * 2
-                    else:
-                        offset = 0
-                    if not decodable or self.count_decodable(lsm, kind, offset, values) * 2 >= len([x for x in values if x[0]]):
-                        entries.append((lsm, offset, "only user"))
-                        continue
-                    # a distro kernel may put its own data at the head (e.g. the display LSM slot of Ubuntu)
-                    offset = self.guess_blob_offset(lsm, kind, values, allow_weak=True)
-                else:
-                    if decodable:
-                        offset = self.guess_blob_offset(lsm, kind, values)
-                    else:
-                        offset = None
-                entries.append((lsm, offset, "guessed"))
-            # the part of the LSM initialized first starts at the head of the blob
-            if kind == "inode" and kversion >= "5.1":
-                base = runtime.current_arch.ptrsize * 2
-            else:
-                base = 0
-            unknown = [i for i, (_lsm, offset, _how) in enumerate(entries) if offset is None]
-            if len(unknown) == 1 and len(entries) == len(users) and all(offset != base for _lsm, offset, _how in entries):
-                entries[unknown[0]] = (entries[unknown[0]][0], base, "guessed")
-            layout[kind] = entries
-        return layout
-
-    def count_decodable(self, lsm, kind, offset, samples):
-        return sum(1 for blob, obj in samples if blob and self.decode_blob(lsm, kind, blob + offset, obj) is not None)
-
-    def guess_blob_offset(self, lsm, kind, samples, allow_weak=False):
-        """Return the lowest offset where the part decodes on the majority of the samples. The same part of the next object
-        in the slab also decodes beyond the end of the blob, and so does a later member that looks like the first one."""
-        if (lsm, kind) in self.WEAK_BLOBS and not allow_weak:
-            return None
-        blobs = [(blob, obj) for blob, obj in samples if blob]
-        if not blobs:
-            return None
-        for offset in range(0, 0x80, runtime.current_arch.ptrsize):
-            if self.count_decodable(lsm, kind, offset, blobs) * 2 > len(blobs):
-                return offset
-        return None
-
-    def read_label(self, addr, pattern=r"[\x21-\x7e][\x20-\x7e]*"):
-        """Read the string at `addr` if it looks like a label."""
-        # do not cross the page, which may be unmapped
-        name = self.read_cstring(addr, min(0x100, get_pagesize() - addr % get_pagesize()))
-        if name and re.fullmatch(pattern, name):
-            return name
-        return ""
-
-    def apparmor_label_name(self, label):
-        """Return the name of an `aa_label` (v4.13~) or an `aa_profile` (~v4.12)."""
-        if not label or not is_valid_addr(label):
-            return ""
-        # the refcount, rb_node, rcu_head and proxy come before `hname` of aa_label, and `name` is the first member of aa_profile
-        for i in range(12):
-            ptr = read_int_from_memory(label + i * runtime.current_arch.ptrsize, safe=True)
-            if ptr is None:
-                break
-            if ptr and is_valid_addr(ptr):
-                name = self.read_label(ptr)
-                if len(name) >= 2:
-                    return name
-        return ""
-
-    def smack_label_name(self, skp):
-        """Return the label of a `struct smack_known`, or of a label string of old kernels."""
-        if not skp or not is_valid_addr(skp):
-            return ""
-        # smk_known follows `struct list_head list` and `struct hlist_node smk_hashed`
-        ptr = read_int_from_memory(skp + runtime.current_arch.ptrsize * 4, safe=True)
-        if ptr and is_valid_addr(ptr):
-            name = self.read_label(ptr, r"[\x21-\x7e]{1,255}")
-            if name:
-                return name
-        return self.read_label(skp, r"[\x21-\x7e]{1,255}")
-
-    def tomoyo_domain_name(self, domain):
-        """Return the name of a `struct tomoyo_domain_info`, found through `domainname`."""
-        if not domain or not is_valid_addr(domain):
-            return ""
-        # domainname follows `list` and `acl_info_list[]`
-        for i in range(2, 10):
-            path_info = read_int_from_memory(domain + i * runtime.current_arch.ptrsize, safe=True)
-            if not path_info or not is_valid_addr(path_info):
-                continue
-            ptr = read_int_from_memory(path_info, safe=True)
-            if ptr and is_valid_addr(ptr):
-                name = self.read_label(ptr, r"<[\x20-\x7e]+")
-                if name:
-                    return name
-        return ""
-
-    def format_label_ptr(self, ptr, name):
-        if not ptr:
-            return "0x0"
-        return "{:s}{:s}".format(AddressUtil.format_address(ptr), " ({:s})".format(name) if name else "")
-
-    def decode_blob(self, lsm, kind, part, obj):
-        """Return (summary, detail) of the part of the blob `lsm` owns, or None if it does not look like one.
-        `part` is the address of the part, and `obj` is the object that owns the blob."""
-        kversion = Kernel.version()
-        ptrsize = runtime.current_arch.ptrsize
-        stacked = kversion >= "5.1"
-        if not part or not is_valid_addr(part):
-            return None
-
-        def sids(names, offset=0):
-            """Return the u32 SIDs at `part + offset` and their detail, or (None, "") if one is not a SID."""
-            type_name = "struct {:s}_security_struct".format(kind)
-            offsets = [GefUtil.offsetof(type_name, name) for name in names]
-            if None in offsets:
-                if GefUtil.type_size(type_name):
-                    return None, ""
-                configs = runtime.CommandRegistry.instances["kconfig"].get_configs()
-                if not configs or any(configs.get(key) == "y" for key in ("CONFIG_RANDSTRUCT", "CONFIG_GCC_PLUGIN_RANDSTRUCT")):
-                    return None, ""
-                offsets = [offset + i * 4 for i in range(len(names))]
-            values = [read_int32_from_memory(part + offset, safe=True) for offset in offsets]
-            if not all(x is not None and x < 0x100000 for x in values):
-                return None, ""
-            return values, " ".join("{:s}={:d}".format(n, x) for n, x in zip(names, values))
-
-        def labels(names, resolve, ptrs=None, optional=False):
-            """Return the label of the first pointer and the detail of all, or None if the first is not labeled
-            (if `optional`, if a non-NULL one is not labeled). `ptrs` defaults to the pointers at `part`."""
-            if ptrs is None:
-                ptrs = [read_int_from_memory(part + i * ptrsize, safe=True) for i in range(len(names))]
-            if not all(x is not None and self.is_blob_value(x) for x in ptrs):
-                return None
-            resolved = [resolve(x) if x else "" for x in ptrs]
-            if optional:
-                unlabeled = any(x and not y for x, y in zip(ptrs, resolved))
-            else:
-                unlabeled = not resolved[0]
-            if unlabeled:
-                return None
-            return resolved[0], " ".join("{:s}={:s}".format(n, self.format_label_ptr(x, y)) for n, x, y in zip(names, ptrs, resolved))
-
-        if lsm == "selinux":
-            if kind == "cred":
-                values, detail = sids(["osid", "sid", "exec_sid", "create_sid", "keycreate_sid", "sockcreate_sid"])
-                if values and values[0] and values[1]:
-                    return "sid={:d}".format(values[1]), detail
-            elif kind == "task":
-                values, detail = sids(["avdcache.sid", "avdcache.seqno"])
-                if values:
-                    return "", detail
-            elif kind == "file":
-                # isid is 0 for a file that was not opened through a path (e.g. a pipe)
-                values, detail = sids(["sid", "fown_sid", "isid", "pseqno"])
-                if values and values[0] and values[1]:
-                    return "sid={:d}".format(values[0]), detail
-            elif kind == "inode" and read_int_from_memory(part, safe=True) == obj:
-                # inode, list, task_sid, sid, sclass, initialized
-                values, detail = sids(["task_sid", "sid"], ptrsize * 3)
-                sclass = read_int16_from_memory(part + ptrsize * 3 + 8, safe=True)
-                initialized = read_int8_from_memory(part + ptrsize * 3 + 10, safe=True)
-                if values and sclass is not None and initialized is not None:
-                    detail = "inode={:s} {:s} sclass={:d} initialized={:d}".format(AddressUtil.format_address(obj), detail, sclass, initialized)
-                    return "sid={:d}".format(values[1]), detail
-
-        elif lsm == "apparmor":
-            if kind == "cred":
-                # a pointer to the label (v5.1~), the label itself (v4.17~), or the first member of struct aa_task_ctx (~v4.16)
-                if not stacked and kversion >= "4.17":
-                    ptrs = [part]
-                else:
-                    ptrs = None
-                return labels(["label"], self.apparmor_label_name, ptrs)
-            if kind == "task":
-                ret = labels(["nnp", "onexec", "previous"], self.apparmor_label_name, optional=True)
-                return ret and ("", ret[1])
-            if kind == "file" and kversion < "4.13":
-                allow = read_int16_from_memory(part, safe=True)
-                if allow is not None:
-                    return "", "allow={:#x}".format(allow)
-            elif kind == "file":
-                # the label follows a spinlock, which grows after SPINLOCK_MAGIC with CONFIG_DEBUG_SPINLOCK
-                for i in (range(2, 12) if read_int32_from_memory(part + 4, safe=True) == 0xdead4ead else [1]):
-                    ret = labels(["label"], self.apparmor_label_name, [read_int_from_memory(part + i * ptrsize, safe=True)])
-                    if ret is not None:
-                        return ret
-
-        elif lsm == "smack":
-            if kind == "cred":
-                return labels(["smk_task", "smk_forked"], self.smack_label_name)
-            if kind == "inode":
-                return labels(["smk_inode", "smk_task", "smk_mmap"], self.smack_label_name)
-            if kind == "file":
-                return labels(["smk_file"], self.smack_label_name, None if stacked else [part])
-
-        elif lsm == "tomoyo":
-            if kind == "cred" and not stacked:
-                return labels(["domain"], self.tomoyo_domain_name, [part])
-            if kind == "task" and stacked:
-                return labels(["domain_info", "old_domain_info"], self.tomoyo_domain_name)
-
-        elif lsm == "landlock" and kind == "cred":
-            domain = read_int_from_memory(part, safe=True)
-            if domain is not None and self.is_blob_value(domain):
-                return "domain={:#x}".format(domain) if domain else "", "domain={:s}".format(self.format_label_ptr(domain, ""))
-        return None
-
-    def get_task_files(self, task, limit=0x400):
-        """Return [(fd, file), ...] of the task."""
-        task_command = self.task_command
-        ptrsize = runtime.current_arch.ptrsize
-        files = read_int_from_memory(task + task_command.offset_files, safe=True)
-        if not files or not is_valid_addr(files):
-            return []
-        fdt = read_int_from_memory(files + task_command.offset_fdt, safe=True)
-        if not fdt or not is_valid_addr(fdt):
-            return []
-        max_fds = read_int32_from_memory(fdt, safe=True)
-        array = read_int_from_memory(fdt + ptrsize, safe=True)
-        if not max_fds or not array or not is_valid_addr(array):
-            return []
-        ret = []
-        for fd in range(min(max_fds, 0x10000)):
-            file = read_int_from_memory(array + fd * ptrsize, safe=True)
-            if file is None:
-                break
-            if file and is_valid_addr(file):
-                ret.append((fd, file))
-                if len(ret) >= limit:
-                    break
-        return ret
-
-    def get_file_inode(self, file):
-        task_command = self.task_command
-        dentry = read_int_from_memory(file + task_command.offset_dentry, safe=True)
-        if not dentry or not is_valid_addr(dentry):
-            return None
-        inode = read_int_from_memory(dentry + task_command.offset_d_inode, safe=True)
-        if not inode or not is_valid_addr(inode):
-            return None
-        return inode
-
-    def detect_lsms(self, kversion):
-        """Return the set of the active LSMs, recovered from the registered hooks."""
-        saved_out = self.out
-        self.out = []
-        self.detected_lsms = set()
-        try:
-            self.dump_hooks(kversion)
-        finally:
-            self.out = saved_out
-        return self.detected_lsms
-
     def format_parts(self, kind, obj, blob, indent):
         lines = []
-        for lsm, offset, _how in self.blob_layout.get(kind, []) if blob else []:
-            decodable = kind in self.DECODABLE_BLOBS.get(lsm, ())
+        if blob:
+            blob_entries = self.klsm.blob_layout.get(kind, [])
+        else:
+            blob_entries = []
+        for lsm, offset, _how in blob_entries:
+            decodable = kind in KernelLsm.DECODABLE_BLOBS.get(lsm, ())
             if offset is None:
                 if decodable:
                     lines.append("{:s}[{:s} +?] (unknown offset)".format(indent, lsm))
                 continue
             label = "{:s}[{:s} +{:#x}]".format(indent, lsm, offset)
-            decoded = self.decode_blob(lsm, kind, blob + offset, obj)
+            decoded = self.klsm.decode_blob(lsm, kind, blob + offset, obj)
             if decoded is not None:
                 lines.append("{:s} {:s}".format(label, decoded[1]))
                 continue
             words = [read_int_from_memory(blob + offset + i * runtime.current_arch.ptrsize, safe=True) for i in range(2)]
-            raw = " ".join("?" if x is None else AddressUtil.format_address(x) for x in words)
-            lines.append("{:s} {:s} {:s}".format(label, "(could not decode)" if decodable else "raw:", raw))
+            formatted_words = []
+            for word in words:
+                if word is None:
+                    formatted_words.append("?")
+                else:
+                    formatted_words.append(AddressUtil.format_address(word))
+            raw = " ".join(formatted_words)
+            if decodable:
+                lines.append("{:s} {:s} {:s}".format(label, "(could not decode)", raw))
+            else:
+                lines.append("{:s} {:s} {:s}".format(label, "raw:", raw))
         return lines
 
     def get_labels(self, task, cred, cred_blob, task_blob):
         """Return the short labels of a task, decoded from the blobs of its cred and task_struct."""
         labels = []
         for kind, obj, blob in [("cred", cred, cred_blob), ("task", task, task_blob)]:
-            for lsm, offset, _how in self.blob_layout.get(kind, []) if blob else []:
+            if blob:
+                blob_entries = self.klsm.blob_layout.get(kind, [])
+            else:
+                blob_entries = []
+            for lsm, offset, _how in blob_entries:
                 if offset is None:
                     decoded = None
                 else:
-                    decoded = self.decode_blob(lsm, kind, blob + offset, obj)
+                    decoded = self.klsm.decode_blob(lsm, kind, blob + offset, obj)
                 if decoded and decoded[0]:
                     labels.append("{:s}:{:s}".format(lsm, decoded[0]))
         return labels
 
     def dump_task_detail(self, entry):
         task, pid, comm, cred, cred_blob, task_blob = entry
-        offsets = self.security_offsets
+        offsets = self.klsm.security_offsets
         self.out.append('task: {:s} (pid: {:d}, comm: "{:s}")'.format(AddressUtil.format_address(task), pid, comm))
-        self.out.append("    cred->security  {:s} (cred: {:s})".format(AddressUtil.format_address(cred_blob or 0), AddressUtil.format_address(cred)))
+        self.out.append(
+            "    cred->security  {:s} (cred: {:s})".format(
+                AddressUtil.format_address(cred_blob or 0), AddressUtil.format_address(cred),
+            )
+        )
         self.out.extend(self.format_parts("cred", cred, cred_blob, " " * 8))
         if "task" in offsets:
             self.out.append("    task->security  {:s}".format(AddressUtil.format_address(task_blob or 0)))
             self.out.extend(self.format_parts("task", task, task_blob, " " * 8))
         if "file" in offsets or "inode" in offsets:
-            for fd, file in self.get_task_files(task):
-                inode = self.get_file_inode(file)
-                self.out.append("    fd {:<3d} {:s} (file: {:s}, inode: {:s})".format(
-                    fd, self.task_command.kpath.get_file_path(file), AddressUtil.format_address(file), AddressUtil.format_address(inode or 0),
-                ))
+            for fd, file in self.klsm.get_task_files(task):
+                inode = self.klsm.get_file_inode(file)
+                self.out.append(
+                    "    fd {:<3d} {:s} (file: {:s}, inode: {:s})".format(
+                        fd,
+                        self.klsm.task_command.kpath.get_file_path(file),
+                        AddressUtil.format_address(file),
+                        AddressUtil.format_address(inode or 0),
+                    )
+                )
                 for kind, member, obj in [("file", "f_security", file), ("inode", "i_security", inode)]:
                     if kind in offsets and obj:
                         blob = read_int_from_memory(obj + offsets[kind], safe=True)
@@ -11400,7 +10067,7 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
             legend = ["task", "pid", "comm", "cred->security", "task->security", "labels"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
         for task, pid, comm, cred, cred_blob, task_blob in entries:
-            if "task" not in self.security_offsets:
+            if "task" not in self.klsm.security_offsets:
                 task_blob_str = "-"
             else:
                 task_blob_str = AddressUtil.format_address(task_blob or 0)
@@ -11413,61 +10080,48 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
     def dump_task_blobs(self, kversion):
         args = self.args
         detail = bool(args.verbose or args.pid is not None or args.task_filter or args.filter)
-        self.meta = []
-        task_command = Kernel.task()
-        task_ready = task_command.initialize(files=detail)
-        self.meta.extend(Kernel.export_meta(self, task_command.meta))
-        if not task_ready:
-            task_command = None
-        if args.meta or task_command is None:
-            for func, line in self.meta:
+        task_ready = self.klsm.initialize_tasks(files=detail)
+        if args.meta or not task_ready:
+            for func, line in Kernel.export_meta(self, self.klsm.meta):
                 func(line)
-        if task_command is None:
+        if not task_ready:
             return
-        self.task_command = task_command
-        self.task_addrs = KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks)
-        lsms = self.detect_lsms(kversion)
-
-        tasks = []
-        for task in self.task_addrs:
-            pid = read_int32_from_memory(task + task_command.offset_pid, safe=True)
-            comm = read_cstring_from_memory(task + task_command.offset_comm, safe=True)
-            cred = read_int_from_memory(task + task_command.offset_cred, safe=True)
-            if pid is not None and comm is not None and cred and is_valid_addr(cred):
-                tasks.append((task, pid, comm, cred))
-        files = []
-        if detail and getattr(task_command, "kpath", None) is not None:
-            files = [file for task in tasks for _fd, file in self.get_task_files(task[0])][:0x400]
-        self.security_offsets = offsets = self.resolve_security_offsets(lsms, [x[3] for x in tasks], files)
-        if "cred" not in offsets:
+        lsms, entries = self.klsm.collect_task_blobs(kversion, detail)
+        if entries is None:
             self.err_add_out("Could not find cred->security; this kernel may be CONFIG_SECURITY=n")
             return
-
-        def read_blob(kind, obj):
-            if kind in offsets:
-                return read_int_from_memory(obj + offsets[kind], safe=True)
-            return None
-
-        entries = [(task, pid, comm, cred, read_blob("cred", cred), read_blob("task", task)) for task, pid, comm, cred in tasks]
-        inodes = [x for x in dict.fromkeys(self.get_file_inode(file) for file in files) if x]
-        samples = {"cred": [(e[4], e[3]) for e in entries], "task": [(e[5], e[0]) for e in entries]}
-        samples.update({"file": [(read_blob("file", x), x) for x in files], "inode": [(read_blob("inode", x), x) for x in inodes]})
-        self.blob_layout = self.resolve_blob_layout(lsms, {kind: v for kind, v in samples.items() if kind in offsets})
+        offsets = self.klsm.security_offsets
 
         self.dump_lsm_list(lsms)
-        members = {"task": "task_struct, security", "cred": "cred, security", "file": "file, f_security", "inode": "inode, i_security"}
+        members = {
+            "task": "task_struct, security",
+            "cred": "cred, security",
+            "file": "file, f_security",
+            "inode": "inode, i_security",
+        }
         for kind in ("task", "cred", "file", "inode"):
             if args.meta and kind in offsets:
                 self.quiet_info_add_out("offsetof({:s}): {:#x}".format(members[kind], offsets[kind]))
         for kind in ("task", "cred", "file", "inode"):
-            parts = self.blob_layout.get(kind)
+            parts = self.klsm.blob_layout.get(kind)
             if parts:
-                layout = ", ".join("{:s} {:s} ({:s})".format(
-                    lsm, "+?" if offset is None else "+{:#x}".format(offset), how) for lsm, offset, how in parts)
+                labels = []
+                for lsm, offset, how in parts:
+                    if offset is None:
+                        offset_label = "+?"
+                    else:
+                        offset_label = "+{:#x}".format(offset)
+                    labels.append("{:s} {:s} ({:s})".format(lsm, offset_label, how))
+                layout = ", ".join(labels)
                 self.quiet_info_add_out("The {:s} blob: {:s}".format(kind, layout))
 
-        selected = [e for e in entries if (args.pid is None or e[1] == args.pid) and (not args.task_filter or e[0] in args.task_filter)
-                    and GefUtil.matches_regex(e[2], args.filter)]
+        selected = [
+            e
+            for e in entries
+            if (args.pid is None or e[1] == args.pid)
+            and (not args.task_filter or e[0] in args.task_filter)
+            and GefUtil.matches_regex(e[2], args.filter)
+        ]
         if not selected:
             self.err_add_out("No task matched")
             return
@@ -11479,7 +10133,6 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_lsm_list(self, lsms):
-        self.detected_lsms = set(lsms)
         if lsms:
             self.quiet_info_add_out("LSMs detected or inferred from hooks: {:s}".format(", ".join(sorted(lsms))))
         return
@@ -11490,34 +10143,24 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
         return any(h in name for h in self.args.hook)
 
     def dump_hooks(self, kversion):
-        if Ksym.get_addrs(self.SCK_PREFIX, match="prefix"):
+        kind = self.klsm.get_hook_kind(kversion)
+        if kind == "static_calls":
             self.dump_static_calls()
-        elif not self.has_lsm_framework():
+        elif kind is None:
             self.err_add_out("No LSM dispatcher was found; this kernel may be CONFIG_SECURITY=n")
-        elif kversion >= "6.12":
-            self.dump_static_calls()
-        elif kversion >= "4.2":
+        elif kind == "hook_heads":
             self.dump_hook_heads()
         else:
             self.dump_security_ops()
         return
 
-    def has_lsm_framework(self):
-        """Return True if this kernel looks like CONFIG_SECURITY=y.
-        A kernel built without it keeps only a handful of `security_*` stubs, while the
-        framework brings one dispatcher per hook point."""
-        ret = Ksym.get_kallsyms()
-        if ret is None:
-            return True
-        kallsyms, _kallsyms_map = ret
-        count = sum(1 for _a, name, typ in kallsyms
-                    if name.startswith("security_") and typ.lower() in ("t", "w"))
-        return count >= 16
-
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     @switch_to_intel_syntax
     def do_invoke(self, args):
@@ -11531,7 +10174,8 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
             err("Could not find Linux kernel")
             return
 
-        self.klayout = Kernel.layout()
+        self.klsm = Kernel.lsm()
+        self.klsm.initialize()
 
         if args.task:
             self.dump_task_blobs(kversion)
@@ -11540,6 +10184,120 @@ class KernelLsmCommand(GenericCommand, BufferingOutput):
 
         self.print_output(check_terminal_size=True)
         return
+
+
+@register_command
+class KernelCfiHashCommand(GenericCommand, BufferingOutput):
+    """List the functions that share a kCFI type hash with a given call target."""
+
+    _cmdline_ = "kcfi-hash"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("location", metavar="LOCATION", nargs="?",
+                        help="the call target (function pointer) address or kallsyms name.")
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-H", "--hash", type=lambda x: int(x, 16) & 0xffffffff, default=None,
+                        help="list the functions carrying this 32-bit type hash instead.")
+    parser.add_argument("-l", "--limit", type=lambda x: int(x, 0), default=0x40,
+                        help="stop after this many matching functions. 0 means unlimited. (default: %(default)s)")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} commit_creds          # hash of commit_creds and every function sharing it",
+        "{0:s} 0xffffffff81234560    # same, by call-target address",
+        "{0:s} -H 0xe039e52a         # list every function carrying this hash",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "kCFI (CONFIG_CFI_CLANG) places a 32-bit type hash just before every address-taken function.",
+        "An indirect call verifies the target's hash against the one expected for the pointer's type, so a",
+        "function sharing that hash may be substituted for the original even while CFI is enforced. This",
+        "shows the hash of a call target and every function that carries the same one.",
+        "",
+        "The preamble is located from the `__cfi_<func>` prefix symbol and decoded by its first bytes, which",
+        "covers both the plain kCFI form and the FineIBT form installed by boot-time patching when the CPU",
+        "supports IBT:",
+        "",
+        "  kCFI                        FineIBT",
+        "  +-__cfi_func-------+        +-__cfi_func-------+",
+        "  | movl $hash, %eax |--hash  | endbr64          |",
+        "  | nop * 11         |        | sub  $hash, reg  |--hash",
+        "  +------------------+        | jne  func+N      |",
+        "  | func: ...        |        +------------------+",
+        "  +------------------+        | func: ...        |",
+        "                              +------------------+",
+        "",
+        "- FineIBT re-hashes each type with a per-boot seed; its values differ from a kCFI boot but stay",
+        "  consistent within one boot, so comparing functions is valid in either mode.",
+        "- x86-64 only. On a kernel without CONFIG_CFI_CLANG there is no hash to read.",
+    ])
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=("x86_64",))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.out = []
+        if args.location is None and args.hash is None:
+            err("Specify a function (LOCATION) or --hash")
+            return
+
+        self.quiet_info("Wait for memory scan")
+        if Kernel.version() is None:
+            err("Could not find Linux kernel")
+            return
+
+        self.kcfi = Kernel.cfi()
+        offset = self.kcfi.cfi_offset()
+        if offset is None:
+            err("No `__cfi_` symbols; the kernel lacks CONFIG_CFI_CLANG or CONFIG_KALLSYMS_ALL")
+            return
+
+        if args.hash is not None:
+            want = args.hash
+        else:
+            func = self.kcfi.resolve_location(args.location)
+            if func is None:
+                err("Could not resolve: {:s}".format(args.location))
+                return
+            want, mode = self.kcfi.hash_of_func(func, offset)
+            if want is None:
+                err("No kCFI preamble at {:#x} ({:s}); not an address-taken function entry?".format(func, mode))
+                return
+            name = Symbol.format(func, ksym="prefer", bracket="") or "{:#x}".format(func)
+            self.quiet_info_add_out("Target: {:s}  {:#x}".format(name, func))
+            self.quiet_info_add_out("Type hash: {:#010x}  (mode: {:s}, cfi_get_offset: {:d})".format(want, mode, offset))
+
+        hashes = self.kcfi.collect_hashes()
+        peers = hashes.get(want, [])
+        if args.hash is not None:
+            self.quiet_info_add_out("Type hash: {:#010x}  (cfi_get_offset: {:d})".format(want, offset))
+
+        if not peers:
+            self.info_add_out("No function carries this hash")
+            self.print_output(check_terminal_size=True)
+            return
+
+        if args.limit and len(peers) > args.limit:
+            shown = peers[:args.limit]
+            note = " (showing {:d})".format(len(shown))
+        else:
+            shown = peers
+            note = ""
+        self.quiet_info_add_out("Functions with this hash: {:d}{:s}".format(len(peers), note))
+        for name in shown:
+            addr = Ksym.get_addr(name)
+            if addr is None:
+                self.out.append("  {:s}".format(name))
+            else:
+                self.out.append("  {:s}  {:s}".format(AddressUtil.format_address(addr), name))
+        self.print_output(check_terminal_size=True)
+        return
+
 
 
 
@@ -12174,7 +10932,7 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                          # dump the whole nftables object graph",
         "{0:s} -R                       # dump the graph without rules and expressions",
         "{0:s} -E                       # dump the graph without set elements",
@@ -12183,10 +10941,9 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         "{0:s} -T filter -H 12 -v       # show rule handle 12 and its decoded expressions",
         "{0:s} --net 4026531840         # show only the network namespace net:[4026531840]",
         "{0:s} 0xffff888012345600       # find which nftables object owns this address",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Walks table -> chain -> rule -> expr and table -> set -> element / object / flowtable.",
         "The mainline location of the table list changed over time:",
         "",
@@ -12227,8 +10984,7 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         "and the rule genmask/userdata from the rule header even on stripped kernels. The chain, base",
         "chain hook, set, object and flowtable attributes and the expression private data are printed",
         "only when type information (e.g., vmlinux and nf_tables.ko debug info) is loaded.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     FAMILY_NAMES = {"inet": 1, "ip": 2, "ipv4": 2, "arp": 3, "netdev": 5, "bridge": 7, "ip6": 10, "ipv6": 10}
 
@@ -12275,7 +11031,7 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
             if kind not in table["kinds"] or not self.kind_selected(kind):
                 continue
             for entry in table["kinds"][kind]["entries"]:
-                name = self.knft.entry_name(entry, kind, table=table["address"])
+                name = self.knft.entry_name(entry, kind, table=table["address"], net=net)
                 if self.args.name is not None and name != self.args.name:
                     continue
                 rules, status = None, None
@@ -12307,7 +11063,7 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
                 if not self.kind_selected(kind):
                     continue
                 for entry in child_list["entries"]:
-                    name = self.knft.entry_name(entry, kind, table=table["address"])
+                    name = self.knft.entry_name(entry, kind, table=table["address"], net=net)
                     if self.args.name is not None and name != self.args.name:
                         continue
                     object_start, object_end = self.knft.entry_object_range(entry, kind)
@@ -12335,8 +11091,10 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
 
                     blob_range = self.knft.rules.chain_blob_range(entry, net)
                     if blob_range is not None:
-                        nodes.append({"address": blob_range[0], "end": blob_range[1],
-                                      "description": 'rule blob of chain "{:s}"'.format(name)})
+                        nodes.append({
+                            "address": blob_range[0], "end": blob_range[1],
+                            "description": 'rule blob of chain "{:s}"'.format(name)
+                        })
                     rules, status = self.knft.rules.chain_rules(entry, net)
                     if status and "control-plane" in status:
                         source = "control-plane "
@@ -12345,13 +11103,17 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
                     for rule in rules or []:
                         if self.args.handle is not None and rule["handle"] != self.args.handle:
                             continue
-                        nodes.append({"address": rule["address"], "end": rule["end"],
-                                      "description": '{:s}rule handle={:d} in chain "{:s}"'.format(
-                                          source, rule["handle"], name)})
+                        nodes.append({
+                            "address": rule["address"], "end": rule["end"],
+                            "description": '{:s}rule handle={:d} in chain "{:s}"'.format(
+                                source, rule["handle"], name)
+                        })
                         for expr in rule["exprs"]:
-                            nodes.append({"address": expr["address"], "end": expr["end"],
-                                          "description": '{:s}expression "{:s}" in rule handle={:d} of chain "{:s}"'.format(
-                                              source, expr["name"], rule["handle"], name)})
+                            nodes.append({
+                                "address": expr["address"], "end": expr["end"],
+                                "description": '{:s}expression "{:s}" in rule handle={:d} of chain "{:s}"'.format(
+                                    source, expr["name"], rule["handle"], name)
+                            })
         return nodes
 
     @staticmethod
@@ -12361,7 +11123,10 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         parts, rest = GefUtil.flags_to_names(value, sorted(names.items()))
         if rest:
             parts.append("{:#x}".format(rest))
-        return "{:#x}".format(value) + ("({:s})".format(",".join(parts)) if parts else "")
+        result = "{:#x}".format(value)
+        if parts:
+            result += "({:s})".format(",".join(parts))
+        return result
 
     @staticmethod
     def attrs_str(attrs):
@@ -12453,15 +11218,21 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         attrs = self.knft.sets.get_set_attrs(entry)
         if attrs is None:
             return []
-        concat = None
         if attrs["concat"] is not None:
             concat = ",".join(str(length) for length in attrs["concat"]) or None
+        else:
+            concat = None
+        flag_text = self.flags_str(attrs["flags"], self.SET_FLAGS)
+        if attrs["dtype"] is None:
+            dtype_text = None
+        else:
+            dtype_text = "{:#x}".format(attrs["dtype"])
         text = self.attrs_str([
             ("handle", attrs["handle"]),
-            ("flags", self.flags_str(attrs["flags"], self.SET_FLAGS)),
+            ("flags", flag_text),
             ("ktype", attrs["ktype"]),
             ("klen", attrs["klen"]),
-            ("dtype", None if attrs["dtype"] is None else "{:#x}".format(attrs["dtype"])),
+            ("dtype", dtype_text),
             ("dlen", attrs["dlen"]),
             ("objtype", attrs["objtype"]),
             ("policy", self.SET_POLICIES.get(attrs["policy"], attrs["policy"])),
@@ -12528,7 +11299,9 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         if xt is not None:
             info_text = "?"
             if xt["info"] is not None:
-                info_text = "0x" + xt["info"].hex() + ("..." if xt["size"] > len(xt["info"]) else "")
+                info_text = "0x" + xt["info"].hex()
+                if xt["size"] > len(xt["info"]):
+                    info_text += "..."
             lines[0] += " {:s} {:s} rev={} size={:#x} info={:s}".format(
                 xt["type"], xt["name"], xt["revision"], xt["size"], info_text)
             return lines
@@ -12562,13 +11335,13 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
             status = child["status"]
             entry_last = index == len(children) - 1
             if entry_last:
-                connector = "`- "
+                connector = "└─ "
             else:
-                connector = "|- "
+                connector = "├─ "
             if entry_last:
                 extension = "   "
             else:
-                extension = "|  "
+                extension = "│  "
             if kind == "chains":
                 if rules is None:
                     rules_text = ""
@@ -12587,16 +11360,19 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
                 control = None
                 if self.args.verbose:
                     for line in self.chain_detail(entry, table["family"]):
-                        self.out.append(prefix + extension + ("|  " if rules else "   ") + line)
+                        if rules:
+                            self.out.append(prefix + extension + "│  " + line)
+                        else:
+                            self.out.append(prefix + extension + "   " + line)
                     if rules:
                         control = self.knft.rules.control_rules(entry) or {}
                 for rule_index, rule in enumerate(rules or []):
                     names = [expr["name"] for expr in rule["exprs"]]
                     rule_last = rule_index == len(rules) - 1
                     if rule_last:
-                        rule_connector = "`- "
+                        rule_connector = "└─ "
                     else:
-                        rule_connector = "|- "
+                        rule_connector = "├─ "
                     if names:
                         suffix = " [{:s}]".format(", ".join(names))
                     else:
@@ -12613,7 +11389,10 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
                         expr_info = self.knft.rules.get_expr_info(expr["address"], expr["end"], expr["name"])
                         detail_lines += self.expr_detail(expr_info)
                     for line in detail_lines:
-                        self.out.append(prefix + extension + ("   " if rule_last else "|  ") + "   " + line)
+                        if rule_last:
+                            self.out.append(prefix + extension + "   " + "   " + line)
+                        else:
+                            self.out.append(prefix + extension + "│  " + "   " + line)
             elif kind == "sets":
                 info = self.knft.sets.parse_set(entry, elements=not self.args.no_elements)
                 expected = info["nelems"]
@@ -12634,13 +11413,16 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
                     Color.colorify(name, "bold green"), Color.colorify_hex(entry, "blue"), backend_text, element_text))
                 if self.args.verbose:
                     for line in self.set_detail(entry):
-                        self.out.append(prefix + extension + ("|  " if info["elements"] else "   ") + line)
+                        if info["elements"]:
+                            self.out.append(prefix + extension + "│  " + line)
+                        else:
+                            self.out.append(prefix + extension + "   " + line)
                 for element_index, element in enumerate(info["elements"]):
                     element_last = element_index == len(info["elements"]) - 1
                     if element_last:
-                        element_conn = "`- "
+                        element_conn = "└─ "
                     else:
-                        element_conn = "|- "
+                        element_conn = "├─ "
                     key = "0x" + element["key"].hex()
                     if element["key_end"] is not None:
                         key += "-0x" + element["key_end"].hex()
@@ -12689,13 +11471,13 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
         for table_index, (table, children) in enumerate(selected):
             table_last = table_index == len(selected) - 1
             if table_last:
-                table_connector = "`- "
+                table_connector = "└─ "
             else:
-                table_connector = "|- "
+                table_connector = "├─ "
             if table_last:
                 text = "  "
             else:
-                text = "| "
+                text = "│ "
             meta = []
             if table["family"] is not None:
                 meta.append(KernelNftables.FAMILIES.get(table["family"], "family{:d}".format(table["family"])))
@@ -12710,7 +11492,10 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
             if self.args.verbose:
                 detail = self.table_detail(table, nftables)
                 if detail:
-                    self.out.append(text + ("|  " if children else "   ") + detail)
+                    if children:
+                        self.out.append(text + "│  " + detail)
+                    else:
+                        self.out.append(text + "   " + detail)
             self.dump_table(table, text, children)
         return
 
@@ -12785,7 +11570,10 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if not self.setup(args):
@@ -12805,8 +11593,9 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
                 err("Could not find the network namespace {:#x} ({:d})".format(args.net, args.net))
                 return
         if args.verbose and GefUtil.cached_lookup_type("struct nft_chain") is None:
-            self.quiet_info("No nftables type information; "
-                            "chain/set/object/flowtable attributes and expression contents are omitted")
+            self.quiet_info(
+                "No nftables type information; chain/set/object/flowtable attributes and expression contents are omitted"
+            )
 
         self.out = []
         if args.meta:
@@ -12817,6 +11606,7 @@ class KernelNftablesCommand(GenericCommand, BufferingOutput):
             self.warn_add_out("Partial result: {:s}".format(", ".join(sorted(self.knft.partial_reasons))))
         self.print_output(check_terminal_size=not args.meta)
         return
+
 
 
 
@@ -13282,8 +12072,10 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
         raise ValueError("invalid range: {:s}".format(text))
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address, help="the address which the found pointers refer to.")
-    parser.add_argument("-d", "--data", action="store_true", help="scan the static data of the kernel image. (default if no area is given)")
+    parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
+                        help="the address which the found pointers refer to.")
+    parser.add_argument("-d", "--data", action="store_true",
+                        help="scan the static data of the kernel image. (default if no area is given)")
     parser.add_argument("-p", "--percpu", action="store_true", help="scan the per-cpu areas.")
     parser.add_argument("-c", "--cache", action="append", default=[], help="scan the slab pages of this kmem_cache.")
     parser.add_argument("-o", "--object", action="append", type=AddressUtil.parse_address, default=[],
@@ -13301,17 +12093,16 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xffff888012345600                        # scan the static data of the kernel image",
         "{0:s} -p 0xffff888012345600                     # scan the per-cpu areas too",
-        "{0:s} -c filp 0xffff888012345600                # scan the slab pages of the filp cache",
+        "{0:s} -c filp 0xffff888012345600                # scan the slab pages of the filp cache", # codespell:ignore
         "{0:s} -o 0xffff888045670000 0xffff888012345600  # scan one slab object (e.g. a task_struct)",
         "{0:s} -r 0xffff888012340000+0x1000 0xffff888012345600",
         "{0:s} -t 0x100 0xffff888012345600               # also catch the interior pointers",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "- Full-memory scans are too slow over a gdb stub, so the default search is limited to kernel static data,",
         "  where global object references commonly live.",
         "- Hits are annotated with their likely context: the preceding kallsyms symbol, per-cpu variable and CPU,",
@@ -13322,8 +12113,7 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
         "- Overlapping virtual ranges are scanned once. Physical aliases are reported at each virtual address.",
         "- The slab cache of a hit is resolved on x86 and ARM only.",
         "- Use `kobj ADDRESS` to identify the referenced object.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def get_image_symbols(self):
         """Return the kallsyms entries as a sorted ([addr, ...], [name, ...])."""
@@ -13357,7 +12147,7 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
 
     def collect_cache_ranges(self, name):
         """Return the slab page ranges of the kmem_cache `name`."""
-        pagesize = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        pagesize = Kernel.slab_page_size()
         allocator, kmem_caches = Kernel.get_slab_caches([name])
         if kmem_caches is None:
             self.err_add_out("Could not parse the kmem_caches (allocator: {!s})".format(allocator))
@@ -13372,11 +12162,7 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
         kmem_cache = kmem_caches[0]
         pages = []
         if allocator == "SLUB":
-            for kmem_cache_cpu in kmem_cache.get("kmem_cache_cpu", {}).values():
-                pages += [kmem_cache_cpu["active_page"]] + kmem_cache_cpu["partial_pages"]
-            for page_list in kmem_cache.get("nodes_partial", []) + kmem_cache.get("nodes_full", []):
-                pages += page_list
-            pages = [(p.get("virt_addr"), p.get("num_pages")) for p in pages]
+            pages = [(p.get("virt_addr"), p.get("num_pages")) for p, _ in KernelSlub.get_cache_pages(kmem_cache)]
             # v6.18~: a sheaf holds freed objects whose slab no list may reach
             for chunk in KernelSlub.get_sheaf_objects(kmem_cache):
                 if not isinstance(chunk, int) or not chunk:
@@ -13389,12 +12175,9 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                 else:
                     pages.append((chunk & -pagesize, 1))
         elif allocator == "SLUB_TINY":
-            for page_list in kmem_cache["nodes"]:
-                pages += [(p.get("virt_addr"), p.get("num_pages")) for p in page_list]
+            pages = [(p.get("virt_addr"), p.get("num_pages")) for p in KernelSlubTiny.get_cache_pages(kmem_cache)]
         elif allocator == "SLAB":
-            for slabs_list in kmem_cache["nodes"]:
-                for page_list in slabs_list.values():
-                    pages += [(p.get("s_mem_base"), kmem_cache["pagesperslab"]) for p in page_list]
+            pages = [(p.get("s_mem_base"), kmem_cache["pagesperslab"]) for p in KernelSlab.get_cache_pages(kmem_cache)]
 
         seen = set()
         for vaddr, num_pages in pages:
@@ -13524,14 +12307,12 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
                     if m > 0:
                         data = read_memory(sub, m, safe=True)
                         if data is not None:
-                            for hit in self.scan_block(sub, data, label):
-                                yield hit
+                            yield from self.scan_block(sub, data, label)
                     sub = next_page
                 bar.update(n)
                 pos += n
                 continue
-            for hit in self.scan_block(pos, data, label):
-                yield hit
+            yield from self.scan_block(pos, data, label)
             bar.update(n)
             pos += n
         return
@@ -13566,6 +12347,10 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if args.tolerance < 0:
@@ -13589,7 +12374,10 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
             return
 
         total = sum(size for _start, size, _label in ranges)
-        self.quiet_info_add_out("Target: {:#x}{:s}".format(args.address, "-{:#x}".format(self.hi) if args.tolerance else ""))
+        if args.tolerance:
+            self.quiet_info_add_out("Target: {:#x}{:s}".format(args.address, "-{:#x}".format(self.hi)))
+        else:
+            self.quiet_info_add_out("Target: {:#x}{:s}".format(args.address, ""))
         for start, size, label in ranges:
             self.quiet_info_add_out("Scan area: {:<18s} {:#x}-{:#x}".format(label, start, start + size))
 
@@ -13613,7 +12401,11 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
             self.print_output(check_terminal_size=True)
             return
 
-        self.quiet_info_add_out("Number of references: {:d}{:s}".format(len(hits), " (truncated by --limit)" if truncated else ""))
+        if truncated:
+            truncation = " (truncated by --limit)"
+        else:
+            truncation = ""
+        self.quiet_info_add_out("Number of references: {:d}{:s}".format(len(hits), truncation))
         for addr, value, label in hits:
             owner = self.resolve_owner(addr)
             line = "{:s} -> {:s}  [{:s}]".format(AddressUtil.format_address(addr), AddressUtil.format_address(value), label)
@@ -13623,6 +12415,7 @@ class KernelRefsCommand(GenericCommand, BufferingOutput):
 
         self.print_output(check_terminal_size=True)
         return
+
 
 
 @register_command
