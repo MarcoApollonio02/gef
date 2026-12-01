@@ -29,7 +29,7 @@
 - [04-a. Register - View](#04-a-register---view)
 - [04-b. Register - Modify](#04-b-register---modify)
 - [05-a. Heap - Glibc](#05-a-heap---glibc)
-- [05-b. Heap - Chromium/V8](#05-b-heap---chromiumv8)
+- [05-c. Heap - Chromium/V8](#05-c-heap---chromiumv8)
 - [05-c. Heap - Other](#05-c-heap---other)
 - [06-a. Qemu-system/KGDB Cooperation - Memory Map](#06-a-qemu-systemkgdb-cooperation---memory-map)
 - [06-b. Qemu-system/KGDB Cooperation - Register](#06-b-qemu-systemkgdb-cooperation---register)
@@ -7514,7 +7514,7 @@ options:
   -n, --no-pager        do not use the pager.
 ```
 
-# 05-b. Heap - Chromium/V8
+# 05-c. Heap - Chromium/V8
 ## cage
 
 Display v8 (Chromium and d8) ubercage area.
@@ -7540,7 +7540,7 @@ options:
 
 ## partition-alloc-dump
 
-PartitionAlloc free-list viewer for chromium stable.
+PartitionAlloc free-list viewer for Chromium v160.
 
 
 ### Syntax
@@ -7558,7 +7558,7 @@ options:
                         use heuristic roots detection.
   -r, --root ROOT       the memory address of target {buffer,array_buffer,fast_malloc}_root_.
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display also empty slots.
+  -v, --verbose         display also empty buckets, empty/decommitted slot spans, the sentinel bucket and the ring.
   --debug               [FOR DEVELOPER] enable debug print.
 ```
 
@@ -7574,7 +7574,7 @@ partition-alloc-dump ab            # same above
 ```text
 Version numbers do not identify the build layout; the fixed layout is checked against the heap.
 Requires 4 KiB system pages, 2 MiB super pages and 32-byte metadata entries.
-Settings must occupy 0x40, 0x80 or 0xc0 bytes; metadata placement is checked against the extents.
+Settings must occupy 0x80 or 0xc0 bytes; metadata placement is checked against the extents.
 
 Simplified partition alloc structure:
 
@@ -7623,7 +7623,7 @@ Simplified partition alloc structure:
      +-super_page-(2MB)-----+      +-super_page(for meta)-+ +-super_page(for chunk)+
 4KB  | Guard Page           |      | Guard Page           | | Guard Page           |
      +----------------------+      +----------------------+ +----------------------+
-4KB  | extent * 1           |      | extend * 1           | | Unused               |
+4KB  | extent * 1           |      | extent * 1           | | Unused               |
      | slot_span * 126      |      | slot_span * 126      | |                      |
      | unused * 1           |      | unused * 1           | |                      |
      +----------------------+      +----------------------+ +----------------------+
@@ -7635,7 +7635,7 @@ Simplified partition alloc structure:
      |   ...                |      |                      | |   ...                |
      +----------------------+      |                      | +----------------------+
      | ...                  |      |                      | | ...                  |
-     +----------------------+      |                      | +----------------------|
+     +----------------------+      |                      | +----------------------+
 16KB | Partition Page #126  |      |                      | | Partition Page #126  |
      |   slot               |      |                      | |   slot               |
      |   slot               |      |                      | |   slot               |
@@ -7660,14 +7660,14 @@ Print v8 tagged object, or load more commands from internet.
 usage: v8 [-h] [--revision REVISION] (-l | -L | ADDRESS)
 
 positional arguments:
-  ADDRESS               target map address.
+  ADDRESS               the tagged value to print (HeapObject, Smi or compressed pointer).
 
 options:
   -h, --help            show this help message and exit
   -l, --load-v8-gdbinit
                         load gdbinit for v8 from internet.
   -L, --list-command    show newly added commands from v8 gdbinit.
-  --revision REVISION   V8 revision or tag for the external gdbinit.
+  --revision REVISION   V8 revision or tag for the external gdbinit. (default: main, or the last loaded one for -L)
 ```
 
 ## v8-dump-space
