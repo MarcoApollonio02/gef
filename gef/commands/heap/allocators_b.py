@@ -5,6 +5,7 @@ import bisect
 import collections
 import functools
 import math
+import os
 import re
 import struct
 
@@ -26,6 +27,7 @@ from gef.core import runtime
 from gef.core.address import AddressUtil, Endian
 from gef.core.color import Color, err, titlify
 from gef.core.config import Config
+from gef.core.elf import Elf
 from gef.core.memory import (
     is_valid_addr,
     read_int16_from_memory,
@@ -36,8 +38,9 @@ from gef.core.memory import (
     read_memory,
     u64,
 )
-from gef.core.process import ProcessMap, get_pagesize, is_arm64, is_core_file, is_m68k, is_ppc64
-from gef.core.utils import GefUtil, align, slice_unpack
+from gef.core.process import Path, ProcessMap, get_pagesize, is_arm64, is_core_file, is_m68k, is_ppc64
+from gef.core.symbols import Symbol
+from gef.core.utils import GefUtil, align, align_to_ptrsize, byteswap, slice_unpack
 
 @register_command
 class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
@@ -719,6 +722,7 @@ class SupermallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.err_add_out("Cannot read {:s}: {!s}".format(name, exception))
         self.print_output()
         return
+
 
 @register_command
 class MozjemallocHeapDumpCommand(GenericCommand, BufferingOutput):
@@ -3529,5 +3533,1360 @@ class ScudoHeapDumpCommand(GenericCommand, BufferingOutput):
             self.dump_secondary(primary)
         except gdb.MemoryError:
             self.err_add_out("Cannot read the secondary at {:#x}".format(primary.secondary))
+        self.print_output()
+        return
+
+
+@register_command
+class ZendHeapDumpCommand(GenericCommand, BufferingOutput):
+    """Zend MM (the PHP allocator, PHP 7.0~) heap viewer."""
+
+    _cmdline_ = "zend-heap-dump"
+    _category_ = "05-d. Heap - Other"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("--heap", type=AddressUtil.parse_address,
+                        help="dump only the specified zend_mm_heap (e.g. alloc_globals.mm_heap).")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="also dump empty bins and the page runs of each chunk.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}                        # dump the free lists, chunks and huge blocks of all heaps",
+        "{0:s} -v                     # also dump the page runs of each chunk",
+        "{0:s} --heap 0x7ffff5600040  # dump only the specified heap",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "Simplified Zend MM structure:",
+        "",
+        "+-zend_mm_chunk (2MiB aligned)------------+",
+        "| heap                                    |--+",
+        "| next, prev (list of chunks)             |  |",
+        "| heap_slot (zend_mm_heap, main chunk)    |<-+",
+        "|   size, peak                            |     +-free slot------+   +-free slot------+",
+        "|   shadow_key (PHP 8.4~)                 |     | next_free_slot |-->| next_free_slot |--> ...",
+        "|   free_slot[30] (by bin)                |---->| ...            |   | ...            |",
+        "|   real_size, real_peak, limit           |     | shadow (8.4~)  |   | shadow (8.4~)  |",
+        "|   huge_list                             |--+  +----------------+   +----------------+",
+        "|   main_chunk, cached_chunks             |  |",
+        "| free_map (1 bit for each page, 1: used) |  |  +-zend_mm_huge_list-+",
+        "| map[512] (4 bytes for each page)        |  +->| ptr               |--> huge block (2MiB aligned)",
+        "|   SRUN: bin (1st page of a small run)   |     | size              |",
+        "|   NRUN: bin and page offset             |     | next              |--> ...",
+        "|   LRUN: pages (1st page of a large run) |     +-------------------+",
+        "| page[1] .. page[511] (4KiB each)        |",
+        "+-----------------------------------------+",
+        "",
+        "* Small sizes (up to 3072 bytes) are slots of 30 bins, and each run of a bin has 1 to 7 pages.",
+        "* Large sizes (up to 2MiB - 4KiB) are runs of pages, and huge sizes are mmapped and linked to huge_list.",
+        "* Free slots are linked only from free_slot[bin]; a run does not track its free slots.",
+        "* PHP 8.4~ keeps an encoded copy of next_free_slot at the end of each free slot, and GEF checks it.",
+        "* GEF finds the main chunks by scanning memory (chunk->heap points into itself), so debug symbols are not needed.",
+        "* The offsets of free_slot, main_chunk and free_map are derived from memory, so PHP 7.0 to 8.6 all work.",
+        "* With USE_ZEND_ALLOC=0, PHP uses the system malloc and there is nothing to dump.",
+        "* PHP 5.x and older use another structure, and are not supported.",
+    ])
+
+    CHUNK_SIZE = 0x200000
+    PAGE_SIZE = 0x1000
+    PAGES = 512
+    # heap_slot follows the 64-byte chunk header
+    HEAP_OFFSET = 0x40
+    IS_LRUN = 0x40000000
+    IS_SRUN = 0x80000000
+    # ZEND_MM_BINS_INFO: (size, elements, pages)
+    BINS = [
+        (8, 512, 1), (16, 256, 1), (24, 170, 1), (32, 128, 1), (40, 102, 1), (48, 85, 1), (56, 73, 1), (64, 64, 1),
+        (80, 51, 1), (96, 42, 1), (112, 36, 1), (128, 32, 1), (160, 25, 1), (192, 21, 1), (224, 18, 1), (256, 16, 1),
+        (320, 64, 5), (384, 32, 3), (448, 9, 1), (512, 8, 1), (640, 32, 5), (768, 16, 3), (896, 9, 2), (1024, 8, 2),
+        (1280, 16, 5), (1536, 8, 3), (1792, 16, 7), (2048, 8, 4), (2560, 8, 5), (3072, 4, 3),
+    ]
+    LIST_LIMIT = 0x100000
+
+    def read_words(self, addr, count):
+        data = read_memory(addr, self.ptrsize * count, safe=True)
+        if data is None:
+            return None
+        return slice_unpack(data, self.ptrsize)
+
+    def decode_runs(self, data, map_offset):
+        """Return [(first page, number of pages, map entry)] of the chunk, where free pages have None, or None if broken.
+        free_map (zend_ulong[]) is followed by map (uint32_t[512])."""
+        bits = self.ptrsize * 8
+        free_map = slice_unpack(data[map_offset:map_offset + 64], self.ptrsize)
+        used = [free_map[i // bits] >> (i % bits) & 1 for i in range(self.PAGES)]
+        info = slice_unpack(data[map_offset + 64:map_offset + 64 + self.PAGES * 4], 4)
+        runs = []
+        i = 0
+        while i < self.PAGES:
+            if not used[i]:
+                n = 1
+                while i + n < self.PAGES and not used[i + n]:
+                    n += 1
+                runs.append((i, n, None))
+                i += n
+                continue
+            if info[i] & 0xc0000000 == self.IS_SRUN:
+                b = info[i] & 0x1f
+                if b >= len(self.BINS):
+                    return None
+                n = self.BINS[b][2]
+                # the following pages of a small run have NRUN with the bin and the page offset
+                for j in range(1, min(n, self.PAGES - i)):
+                    if info[i + j] & 0xc1ff001f != self.IS_SRUN | self.IS_LRUN | j << 16 | b:
+                        return None
+            elif info[i] & 0xc0000000 == self.IS_LRUN:
+                n = info[i] & 0x3ff
+            else:
+                return None
+            if n == 0 or i + n > self.PAGES or not all(used[i:i + n]):
+                return None
+            runs.append((i, n, info[i]))
+            i += n
+        return runs
+
+    def find_map_offset(self, data, start):
+        # free_map follows heap_slot, whose size depends on the version and the alignment of the arch
+        # (zend_ulong is aligned to 2 bytes on m68k)
+        if is_m68k():
+            step = 2
+        else:
+            step = self.ptrsize
+        for offset in range(start, self.PAGE_SIZE - 64 - self.PAGES * 4 + 1, step):
+            # the chunk header is the large run of the first page
+            if slice_unpack(data[offset + 64:offset + 68], 4)[0] != self.IS_LRUN | 1:
+                continue
+            if self.decode_runs(data, offset) is not None:
+                return offset
+        return None
+
+    def walk_chunks(self, head, heap_addr=None):
+        """Return the chunks linked by next, and the error.
+        The chunks of a heap are a circular list, and the cached chunks are a list that ends with NULL."""
+        chunks = []
+        cur = head
+        while cur and cur not in chunks and len(chunks) < self.LIST_LIMIT:
+            words = self.read_words(cur, 2)
+            if cur % self.CHUNK_SIZE or words is None or (heap_addr is not None and words[0] != heap_addr):
+                return chunks, "{:#x} (corrupted)".format(cur)
+            chunks.append(cur)
+            cur = words[1]
+        if (heap_addr is None and cur == 0) or (heap_addr is not None and cur == head):
+            return chunks, None
+        if cur in chunks:
+            return chunks, "{:#x} (loop detected)".format(cur)
+        return chunks, "{:#x} (corrupted)".format(cur)
+
+    def read_heap(self, chunk):
+        """
+        struct _zend_mm_heap {
+            int use_custom_heap;
+            zend_mm_storage *storage;
+            size_t size;
+            size_t peak;
+            uintptr_t shadow_key;                           // 8.4~
+            zend_mm_free_slot *free_slot[ZEND_MM_BINS];
+            size_t real_size;
+            size_t real_peak;
+            size_t limit;
+            size_t hard_limit;                              // 8.2.x~ (since 2026/10)
+            zend_long hard_limit_percent;                   // 8.2.x~ (since 2026/10)
+            int overflow;
+            bool fallible;                                  // 8.2.x~ (since 2026/10)
+            zend_mm_huge_list *huge_list;
+            zend_mm_chunk *main_chunk;
+            zend_mm_chunk *cached_chunks;
+            int chunks_count;
+            int peak_chunks_count;
+            int cached_chunks_count;
+            ...
+        };
+
+        struct _zend_mm_chunk {
+            zend_mm_heap *heap;
+            zend_mm_chunk *next;
+            zend_mm_chunk *prev;
+            zend_mm_chunk *next_shadow;                     // 8.6~
+            uint32_t free_pages;
+            uint32_t free_tail;
+            uint32_t num;
+            char reserve[...];                              // up to 64 bytes
+            zend_mm_heap heap_slot;
+            zend_mm_page_map free_map;                      // zend_ulong[]
+            zend_mm_page_info map[ZEND_MM_PAGES];           // uint32_t
+        };
+        """
+        ptrsize = self.ptrsize
+        addr = chunk + self.HEAP_OFFSET
+        data = read_memory(chunk, self.PAGE_SIZE, safe=True)
+        if data is None:
+            return None
+        words = slice_unpack(data[self.HEAP_OFFSET:self.HEAP_OFFSET + ptrsize * 48], ptrsize)
+        # main_chunk is the first word pointing back to the chunk; it follows huge_list.
+        # m68k aligns int and pointers to 2 bytes, so huge_list and later follow `bool fallible` at a 2-byte boundary.
+        if is_m68k():
+            step = 2
+        else:
+            step = ptrsize
+        m = None
+        for offset in range(ptrsize * 34, ptrsize * 47 + 1, step):
+            if slice_unpack(data[self.HEAP_OFFSET + offset:self.HEAP_OFFSET + offset + ptrsize], ptrsize)[0] == chunk:
+                m = offset
+                break
+        if m is None:
+            return None
+        map_offset = self.find_map_offset(data, self.HEAP_OFFSET + m + ptrsize * 4)
+        if map_offset is None:
+            return None
+        chunks, chunks_error = self.walk_chunks(chunk, addr)
+        runs = {}
+        for c in chunks:
+            chunk_data = data
+            if c != chunk:
+                chunk_data = read_memory(c, self.PAGE_SIZE, safe=True)
+            runs[c] = None
+            if chunk_data is not None:
+                runs[c] = self.decode_runs(chunk_data, map_offset)
+        # the run of each page
+        owner = {c: [run for run in r for _ in range(run[1])] for c, r in runs.items() if r is not None}
+
+        # free_slot follows shadow_key since 8.4, so the other candidate has shadow_key or real_size as an entry
+        nbins = len(self.BINS)
+        scores = []
+        for f in (4, 5):
+            score = sum(x == 0 or self.is_slot(owner, b, x) for b, x in enumerate(words[f:f + nbins]))
+            scores.append((score, f))
+        _, f = max(scores)
+        if f == 5:
+            shadow_key = words[4]
+        else:
+            shadow_key = None
+        offset = self.HEAP_OFFSET + m + ptrsize * 2
+        counts = slice_unpack(data[offset:offset + 12], 4)
+        offset = self.HEAP_OFFSET + m - ptrsize
+        huge_list, _, cached_chunks = slice_unpack(data[offset:offset + ptrsize * 3], ptrsize)
+        return {
+            "address": addr,
+            "use_custom_heap": slice_unpack(data[self.HEAP_OFFSET:self.HEAP_OFFSET + 4], 4)[0],
+            "size": words[2],
+            "peak": words[3],
+            "shadow_key": shadow_key,
+            "free_slot_index": f,
+            "free_slot": words[f:f + nbins],
+            "real_size": words[f + nbins],
+            "real_peak": words[f + nbins + 1],
+            "limit": words[f + nbins + 2],
+            "huge_list": huge_list,
+            "main_chunk": chunk,
+            "main_chunk_offset": m,
+            "cached_chunks": cached_chunks,
+            "chunks_count": counts[0],
+            "peak_chunks_count": counts[1],
+            "cached_chunks_count": counts[2],
+            "map_offset": map_offset,
+            "chunks": chunks,
+            "chunks_error": chunks_error,
+            "runs": runs,
+            "owner": owner,
+        }
+
+    def is_slot(self, owner, b, addr):
+        chunk = addr & ~(self.CHUNK_SIZE - 1)
+        if chunk not in owner:
+            return False
+        i, _, info = owner[chunk][(addr - chunk) // self.PAGE_SIZE]
+        if info is None or info & 0xc000001f != self.IS_SRUN | b:
+            return False
+        size, elements, _ = self.BINS[b]
+        offset = addr - chunk - i * self.PAGE_SIZE
+        return offset % size == 0 and offset // size < elements
+
+    def decode_shadow(self, heap, holder, shadow):
+        # BSWAPPTR(next) ^ shadow_key (also ^ the shadow address since 8.6), and big-endian does not swap
+        values = []
+        for value in (shadow ^ heap["shadow_key"], shadow ^ heap["shadow_key"] ^ holder):
+            if Endian.is_little_endian():
+                value = byteswap(value, self.ptrsize)
+            values.append(value)
+        return values
+
+    def walk_free_list(self, heap, b):
+        size = self.BINS[b][0]
+        slots = []
+        seen = set()
+        cur = heap["free_slot"][b]
+        while cur:
+            if cur in seen:
+                return slots, "{:#x} (loop detected)".format(cur)
+            if not self.is_slot(heap["owner"], b, cur) or len(slots) >= self.LIST_LIMIT:
+                return slots, "{:#x} (corrupted)".format(cur)
+            next_slot = read_int_from_memory(cur, safe=True)
+            if next_slot is None:
+                return slots, "{:#x} (corrupted)".format(cur)
+            # the shadow of the last slot of a new run is not written
+            if next_slot and heap["shadow_key"] is not None:
+                holder = cur + size - self.ptrsize
+                shadow = read_int_from_memory(holder, safe=True)
+                if shadow is None or next_slot not in self.decode_shadow(heap, holder, shadow):
+                    return slots, "{:#x} (next_free_slot {:#x} does not match the shadow)".format(cur, next_slot)
+            seen.add(cur)
+            slots.append(cur)
+            cur = next_slot
+        return slots, None
+
+    def walk_huge_list(self, heap):
+        """
+        struct _zend_mm_huge_list {
+            void *ptr;
+            size_t size;
+            zend_mm_huge_list *next;
+            zend_mm_huge_list *prev;                        // 8.6~
+            zend_mm_debug_info dbg;                         // ZEND_DEBUG only
+        };
+        """
+        blocks = []
+        seen = set()
+        node = heap["huge_list"]
+        while node:
+            if node in seen:
+                return blocks, "{:#x} (loop detected)".format(node)
+            words = self.read_words(node, 3)
+            # huge blocks are aligned to the chunk size
+            if words is None or words[0] % self.CHUNK_SIZE or not words[1] or words[1] % self.PAGE_SIZE:
+                return blocks, "{:#x} (corrupted)".format(node)
+            if len(blocks) >= self.LIST_LIMIT:
+                return blocks, "{:#x} (corrupted)".format(node)
+            seen.add(node)
+            blocks.append((node, words[0], words[1]))
+            node = words[2]
+        return blocks, None
+
+    def scan_heaps(self):
+        if is_core_file():
+            # the maps of a core file have only the file mappings, so its writable load sections are used instead
+            ranges = ProcessMap.get_core_writable_ranges()
+        else:
+            ranges = []
+            for m in ProcessMap.get_process_maps():
+                if not m.is_writable():
+                    continue
+                # chunks are anonymous mappings, or files of hugetlbfs with USE_ZEND_ALLOC_HUGE_PAGES=1
+                if m.path.startswith("/") and not m.path.startswith("/anon_hugepage"):
+                    continue
+                ranges.append((m.page_start, m.page_end))
+        heaps = []
+        for start, end in ranges:
+            for chunk in range(start + (-start) % self.CHUNK_SIZE, end, self.CHUNK_SIZE):
+                # chunk->heap of the main chunk points to its heap_slot
+                if read_int_from_memory(chunk, safe=True) != chunk + self.HEAP_OFFSET:
+                    continue
+                heap = self.read_heap(chunk)
+                if heap is not None:
+                    heaps.append(heap)
+        return heaps
+
+    def dump_chunks(self, heap, free_counts):
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        used_address_color = Config.get("theme.heap_chunk_address_used")
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+
+        self.out.append("chunks:")
+        for chunk in heap["chunks"]:
+            runs = heap["runs"][chunk]
+            if runs is None:
+                self.out.append(" -> {:s}".format(Color.colorify("{:#x} (broken page map)".format(chunk), corrupted_msg_color)))
+                continue
+            free_pages = sum(n for _, n, info in runs if info is None)
+            msg = "free pages: {:#x}/{:#x}".format(free_pages, self.PAGES - 1)
+            if chunk == heap["main_chunk"]:
+                msg = "main chunk, " + msg
+            self.out.append(" -> {:#x} ({:s})".format(chunk, msg))
+            if not self.args.verbose:
+                continue
+            for i, n, info in runs[1:]:
+                addr = chunk + i * self.PAGE_SIZE
+                if info is None:
+                    self.out.append("        free run @ {:s} (pages: {:#x})".format(
+                        Color.colorify_hex(addr, freed_address_color), n,
+                    ))
+                elif info & self.IS_SRUN:
+                    b = info & 0x1f
+                    size, elements, _ = self.BINS[b]
+                    self.out.append("        small run @ {:s} (pages: {:#x}, bin: {:d}, size: {:s}, free: {:#x}/{:#x})".format(
+                        Color.colorify_hex(addr, used_address_color), n, b, Color.colorify_hex(size, chunk_size_color),
+                        free_counts.get(addr, 0), elements,
+                    ))
+                else:
+                    size = Color.colorify_hex(n * self.PAGE_SIZE, chunk_size_color)
+                    self.out.append("        large run @ {:s} (pages: {:#x}, size: {:s})".format(
+                        Color.colorify_hex(addr, used_address_color), n, size,
+                    ))
+        if heap["chunks_error"]:
+            self.out.append(" -> {:s}".format(Color.colorify(heap["chunks_error"], corrupted_msg_color)))
+
+        cached, error = self.walk_chunks(heap["cached_chunks"])
+        if cached or error:
+            self.out.append("cached_chunks:")
+        for chunk in cached:
+            self.out.append(" -> {:#x}".format(chunk))
+        if error:
+            self.out.append(" -> {:s}".format(Color.colorify(error, corrupted_msg_color)))
+        return
+
+    def dump_heap(self, heap):
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        used_address_color = Config.get("theme.heap_chunk_address_used")
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+
+        self.out.append(titlify("zend_mm_heap @ {:#x}".format(heap["address"]), color="bold", msg_color="bold"))
+        self.out.append("size: {:#x}, peak: {:#x}, real_size: {:#x}, real_peak: {:#x}, limit: {:#x}".format(
+            heap["size"], heap["peak"], heap["real_size"], heap["real_peak"], heap["limit"],
+        ))
+        self.out.append("chunks_count: {:d}, peak_chunks_count: {:d}, cached_chunks_count: {:d}".format(
+            heap["chunks_count"], heap["peak_chunks_count"], heap["cached_chunks_count"],
+        ))
+        if heap["shadow_key"] is not None:
+            self.out.append("shadow_key: {:#x}".format(heap["shadow_key"]))
+        if heap["use_custom_heap"]:
+            # the handlers may still allocate from this heap (e.g., poison_malloc of ZEND_MM_DEBUG, profilers)
+            self.warn_add_out("use_custom_heap is {:d}, so custom handlers are installed".format(heap["use_custom_heap"]))
+
+        lists = [self.walk_free_list(heap, b) for b in range(len(self.BINS))]
+        free_counts = collections.Counter()
+        for slots, _ in lists:
+            for slot in slots:
+                chunk = slot & ~(self.CHUNK_SIZE - 1)
+                i, _, _ = heap["owner"][chunk][(slot - chunk) // self.PAGE_SIZE]
+                free_counts[chunk + i * self.PAGE_SIZE] += 1
+        self.dump_chunks(heap, free_counts)
+
+        for b, (slots, error) in enumerate(lists):
+            if not slots and not error and not self.args.verbose:
+                continue
+            self.out.append(titlify("free_slot[{:d}] (size: {:#x}, num: {:#x}) @ {:#x}".format(
+                b, self.BINS[b][0], len(slots), heap["address"] + self.ptrsize * (heap["free_slot_index"] + b),
+            )))
+            for slot in slots:
+                self.out.append(" -> {:s}".format(Color.colorify_hex(slot, freed_address_color)))
+            if error:
+                self.out.append(" -> {:s}".format(Color.colorify(error, corrupted_msg_color)))
+
+        blocks, error = self.walk_huge_list(heap)
+        if blocks or error or self.args.verbose:
+            self.out.append(titlify("huge_list (num: {:#x}) @ {:#x}".format(
+                len(blocks), heap["address"] + heap["main_chunk_offset"] - self.ptrsize,
+            )))
+        for node, addr, size in blocks:
+            self.out.append(" -> {:s} (size: {:s}, node: {:#x})".format(
+                Color.colorify_hex(addr, used_address_color), Color.colorify_hex(size, chunk_size_color), node,
+            ))
+        if error:
+            self.out.append(" -> {:s}".format(Color.colorify(error, corrupted_msg_color)))
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    def do_invoke(self, args):
+        self.ptrsize = runtime.current_arch.ptrsize
+        if args.heap is None:
+            heaps = self.scan_heaps()
+            if not heaps:
+                err("Could not find any zend_mm_heap; specify --heap")
+                return
+        else:
+            if (args.heap - self.HEAP_OFFSET) % self.CHUNK_SIZE:
+                err("zend_mm_heap must be at a 2MiB aligned chunk + {:#x}: {:#x}".format(self.HEAP_OFFSET, args.heap))
+                return
+            heap = self.read_heap(args.heap - self.HEAP_OFFSET)
+            if heap is None:
+                err("Failed to parse zend_mm_heap at {:#x}".format(args.heap))
+                return
+            heaps = [heap]
+
+        if args.meta:
+            heap = heaps[0]
+            self.quiet_info("offsetof(zend_mm_heap, free_slot): {:#x}".format(self.ptrsize * heap["free_slot_index"]))
+            self.quiet_info("offsetof(zend_mm_heap, main_chunk): {:#x}".format(heap["main_chunk_offset"]))
+            self.quiet_info("offsetof(zend_mm_chunk, free_map): {:#x}".format(heap["map_offset"]))
+            return
+
+        self.out = []
+        for heap in heaps:
+            self.dump_heap(heap)
+        self.print_output()
+        return
+
+
+@register_command
+class ObmallocHeapDumpCommand(GenericCommand, BufferingOutput):
+    """obmalloc (pymalloc, the small object allocator of CPython) heap viewer."""
+
+    _cmdline_ = "obmalloc-heap-dump"
+    _category_ = "05-d. Heap - Other"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("--usedpools", type=AddressUtil.parse_address,
+                        help="dump only the specified usedpools (e.g. interp->obmalloc->pools.used, or "
+                             "&interp->obmalloc.pools.used on 3.12).")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="also dump empty size classes and the carved pools of each arena.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}                             # dump the arenas and the used pools with their free blocks",
+        "{0:s} -v                          # also dump the carved pools of each arena",
+        "{0:s} --usedpools 0x5555559e64e0  # dump only the specified usedpools",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "Simplified obmalloc structure:",
+        "",
+        "+-usedpools[2*classes]-+     +-pool_header (POOL_SIZE aligned)-+",
+        "| [2*i]   nextpool     |---->| ref.count (allocated blocks)    |     +-block-+   +-block-+",
+        "| [2*i+1] prevpool     |     | freeblock                       |---->| next  |-->| next  |--> NULL",
+        "+----------------------+     | nextpool                        |--+  +-------+   +-------+",
+        "                             | prevpool                        |  |",
+        "                             | arenaindex, szidx               |  |  +-pool_header-+",
+        "                             | nextoffset, maxnextoffset       |  +->| nextpool    |--> ... --> the fake pool",
+        "                             | blocks of the size class        |     | ...         |",
+        "                             +---------------------------------+     +-------------+",
+        "",
+        "+-arenas[maxarenas]----+",
+        "| address              |",
+        "| pool_address         |",
+        "| nfreepools           |",
+        "| ntotalpools          |     +-pool_header-+   +-pool_header-+",
+        "| freepools            |---->| nextpool    |-->| nextpool    |--> NULL",
+        "| nextarena, prevarena |     | ...         |   | ...         |",
+        "+----------------------+     +-------------+   +-------------+",
+        "",
+        "* A small request (up to 512 bytes, 256 bytes in old versions) is a block of a size class, ALIGNMENT bytes apart.",
+        "* A pool (4KiB, 16KiB on 64-bit 3.10~) has blocks of a class, and an arena (256KiB, 1MiB on 64-bit 3.10~,",
+        "  2MiB with PYMALLOC_USE_HUGEPAGES) has pools. Pools are carved from the arena in order up to pool_address.",
+        "* usedpools[2*i] links the pools of class i with free blocks, circularly through the fake pool 2 words before it.",
+        "  A full pool is unlinked from it, and an empty pool is linked to freepools of its arena.",
+        "* The blocks from nextoffset to maxnextoffset have never been used, and are not linked to freeblock.",
+        "* GEF finds usedpools in .data and .bss, arenas from the arenaindex of the used pools, and the sizes from them,",
+        "  so debug symbols are not needed. pool_header and arena_object have not changed since 2.5.",
+        "* Isolated subinterpreters (3.12~) have their own obmalloc on the heap. Use --usedpools for them.",
+        "* The free-threaded build (3.13~), PYTHONMALLOC=malloc, PYTHONMALLOC=mimalloc (3.13~) and --without-pymalloc",
+        "  do not use obmalloc.",
+    ])
+
+    POOL_SIZES = (0x1000, 0x4000)
+    INITIAL_ARENA_OBJECTS = 16
+    LIST_LIMIT = 0x100000
+
+    def read_words(self, addr, count):
+        data = read_memory(addr, self.ptrsize * count, safe=True)
+        if data is None:
+            return None
+        return slice_unpack(data, self.ptrsize)
+
+    def read_pool(self, addr):
+        """
+        struct pool_header {
+            union { block *_padding; uint count; } ref;
+            block *freeblock;
+            struct pool_header *nextpool;
+            struct pool_header *prevpool;
+            uint arenaindex;
+            uint szidx;
+            uint nextoffset;
+            uint maxnextoffset;
+        };
+        """
+        ptrsize = self.ptrsize
+        data = read_memory(addr, ptrsize * 4 + 16, safe=True)
+        if data is None:
+            return None
+        _, freeblock, nextpool, prevpool = slice_unpack(data[:ptrsize * 4], ptrsize)
+        arenaindex, szidx, nextoffset, maxnextoffset = slice_unpack(data[ptrsize * 4:], 4)
+        return {
+            "address": addr,
+            # count is the head of the union also on big-endian
+            "count": slice_unpack(data[:4], 4)[0],
+            "freeblock": freeblock,
+            "nextpool": nextpool,
+            "prevpool": prevpool,
+            "arenaindex": arenaindex,
+            "szidx": szidx,
+            "nextoffset": nextoffset,
+            "maxnextoffset": maxnextoffset,
+        }
+
+    def parse_arenas(self, data, pool_size):
+        """
+        struct arena_object {
+            uintptr_t address;
+            block* pool_address;
+            uint nfreepools;
+            uint ntotalpools;
+            struct pool_header* freepools;
+            struct arena_object* nextarena;
+            struct arena_object* prevarena;
+        };
+        """
+        ptrsize = self.ptrsize
+        size = ptrsize * 5 + 8
+        arenas = []
+        for i in range(0, len(data) - size + 1, size):
+            address, pool_address = slice_unpack(data[i:i + ptrsize * 2], ptrsize)
+            nfreepools, ntotalpools = slice_unpack(data[i + ptrsize * 2:i + ptrsize * 2 + 8], 4)
+            freepools, nextarena, prevarena = slice_unpack(data[i + ptrsize * 2 + 8:i + size], ptrsize)
+            arenas.append({
+                "address": address,
+                "pool_address": pool_address,
+                "nfreepools": nfreepools,
+                "ntotalpools": ntotalpools,
+                "freepools": freepools,
+                "nextarena": nextarena,
+                "prevarena": prevarena,
+                # the first pool-aligned address in the arena
+                "first": address + (-address) % pool_size,
+            })
+        return arenas
+
+    def is_arena(self, addr, arena, pool_size, arena_size):
+        size = self.ptrsize * 5 + 8
+        # an unused arena object is linked to unused_arena_objects
+        if arena["address"] == 0:
+            # it may point to &arenas[0] after arenas[0] is freed first
+            return arena["nextarena"] == 0 or (arena["nextarena"] >= addr and (arena["nextarena"] - addr) % size == 0)
+        # the pools from the first pool-aligned address
+        ntotalpools = arena_size // pool_size - (arena["address"] % pool_size != 0)
+        if arena["ntotalpools"] != ntotalpools or arena["nfreepools"] > ntotalpools:
+            return False
+        offset = arena["pool_address"] - arena["first"]
+        return 0 <= offset <= ntotalpools * pool_size and offset % pool_size == 0
+
+    def read_arenas(self, addr, pool_size, arena_size):
+        """Return the arena objects, or None.
+        maxarenas is the largest of 16, 32, 64, ... with which all arena objects are valid,
+        since the unused ones are linked to unused_arena_objects and only its tail has NULL."""
+        size = self.ptrsize * 5 + 8
+        arenas = []
+        tails = 0
+        n = self.INITIAL_ARENA_OBJECTS
+        while n <= self.LIST_LIMIT:
+            data = read_memory(addr + size * len(arenas), size * (n - len(arenas)), safe=True)
+            if data is None:
+                break
+            new = self.parse_arenas(data, pool_size)
+            tails += sum(arena["address"] == 0 and arena["nextarena"] == 0 for arena in new)
+            if tails > 1 or not all(self.is_arena(addr, arena, pool_size, arena_size) for arena in new):
+                break
+            arenas += new
+            n *= 2
+        end = addr + size * len(arenas)
+        if not arenas or any(arena["address"] == 0 and arena["nextarena"] >= end for arena in arenas):
+            return None
+        return arenas
+
+    def contains(self, arena, pool):
+        return arena["address"] and arena["first"] <= pool["address"] < arena["pool_address"]
+
+    def is_writable(self, addr):
+        index = bisect.bisect_right(self.starts, addr) - 1
+        return index >= 0 and addr < self.maps[index][1]
+
+    def find_arenas(self, candidates, pools, pool_size):
+        """Return the address of arenas, the arena objects and ARENA_SIZE, or (None, [], None).
+        The arena object at the arenaindex of each used pool contains the pool."""
+        size = self.ptrsize * 5 + 8
+        tried = set()
+        for value in candidates:
+            if value in tried or value % 4:
+                continue
+            tried.add(value)
+            if not self.is_writable(value):
+                continue
+            data = read_memory(value + size * pools[0]["arenaindex"], size, safe=True)
+            if data is None:
+                continue
+            arena = self.parse_arenas(data, pool_size)[0]
+            # 256KiB, 1MiB or 2MiB
+            arena_size = (arena["ntotalpools"] + (arena["address"] % pool_size != 0)) * pool_size
+            if not self.contains(arena, pools[0]) or arena_size < 0x40000 or arena_size & (arena_size - 1):
+                continue
+            arenas = self.read_arenas(value, pool_size, arena_size)
+            if arenas is None:
+                continue
+            if all(p["arenaindex"] < len(arenas) and self.contains(arenas[p["arenaindex"]], p) for p in pools):
+                return value, arenas, arena_size
+        return None, [], None
+
+    def walk_pools(self, state, i):
+        """Return the pools linked from usedpools[2*i], and the error.
+        The list is circular through the fake pool, which is 2 words before usedpools[2*i]."""
+        header = state["address"] + self.ptrsize * (2 * i - 2)
+        pools = []
+        seen = set()
+        prev = header
+        cur = state["used"][2 * i]
+        while cur != header:
+            if cur in seen:
+                return pools, "{:#x} (loop detected)".format(cur)
+            if cur % state["pool_size"] == 0 and len(pools) < self.LIST_LIMIT:
+                pool = self.read_pool(cur)
+            else:
+                pool = None
+            if pool is None or pool["szidx"] != i or pool["prevpool"] != prev:
+                return pools, "{:#x} (corrupted)".format(cur)
+            seen.add(cur)
+            pools.append(pool)
+            prev = cur
+            cur = pool["nextpool"]
+        if state["used"][2 * i + 1] != prev:
+            return pools, "{:#x} (usedpools[{:d}] is not the last pool)".format(state["used"][2 * i + 1], 2 * i + 1)
+        return pools, None
+
+    def is_class(self, addr, words, i, pool_size):
+        first, last = words[2 * i:2 * i + 2]
+        # an empty size class points to its fake pool
+        if first == last == addr + self.ptrsize * (2 * i - 2):
+            return True
+        return first and last and first % pool_size == 0 and last % pool_size == 0
+
+    def read_state(self, addr, region_start, region_words):
+        """Return the size classes of usedpools at addr with their pools and arenas, or None."""
+        ptrsize = self.ptrsize
+        # 32 or 64 size classes
+        words = self.read_words(addr, 128) or self.read_words(addr, 64)
+        if words is None:
+            return None
+        # the layout is derived from the first pool of a used size class
+        layout = None
+        for i in range(len(words) // 2):
+            first = words[2 * i]
+            if first % 0x1000 == 0:
+                pool = self.read_pool(first)
+            else:
+                pool = None
+            if pool is None or pool["prevpool"] != addr + ptrsize * (2 * i - 2) or pool["szidx"] != i:
+                continue
+            for shift in (3, 4):
+                pool_size = pool["maxnextoffset"] + ((i + 1) << shift)
+                if pool_size in self.POOL_SIZES and first % pool_size == 0:
+                    layout = (shift, pool_size)
+            if layout is not None:
+                break
+        if layout is None:
+            return None
+        shift, pool_size = layout
+
+        # 8 bytes apart up to 256 or 512 bytes, or 16 bytes apart up to 512 bytes
+        for nclasses in {3: (64, 32), 4: (32,)}[shift]:
+            if len(words) >= nclasses * 2 and all(self.is_class(addr, words, i, pool_size) for i in range(nclasses)):
+                break
+        else:
+            return None
+
+        state = {
+            "address": addr,
+            "nclasses": nclasses,
+            "shift": shift,
+            "pool_size": pool_size,
+            # sizeof(struct pool_header) rounded up to ALIGNMENT
+            "overhead": align(ptrsize * 4 + 16, 1 << shift),
+            "used": words[:nclasses * 2],
+        }
+        state["lists"] = [self.walk_pools(state, i) for i in range(nclasses)]
+        pools = [pool for pools, _ in state["lists"] for pool in pools]
+
+        # mgmt.arenas follows pools.used since 3.12, and arenas is a static variable in .bss before that
+        candidates = list(self.read_words(addr + ptrsize * nclasses * 2, 1) or ())
+        if region_start is not None and region_start <= addr:
+            candidates += region_words
+        arenas_addr, arenas, arena_size = self.find_arenas(candidates, pools, pool_size)
+        state["arenas_addr"] = arenas_addr
+        state["arenas"] = arenas
+        state["arena_size"] = arena_size
+        return state
+
+    def get_data_regions(self):
+        # .data and .bss of each module are the writable file mappings and the mappings that follow the module
+        # (.bss may hold the static TLS, may be named [anon:.bss] on Android or [anon: glibc: .bss ...] by ld.so,
+        # or may be merged with [heap] while ASLR is off). A large one is not .data/.bss, but a data file
+        # (e.g., numpy.memmap, multiprocessing.shared_memory) or the heap, so it is not scanned.
+        regions = []
+        if is_core_file():
+            # the maps of a core file have only the file mappings, so its writable load sections are used instead
+            for start, end in ProcessMap.get_core_writable_ranges():
+                if end - start >= 0x1000000:
+                    continue
+                section = ProcessMap.process_lookup_address(start)
+                if section is not None and section.path.startswith("/"):
+                    regions.append([start, end])
+                elif section is None and regions and regions[-1][1] == start:
+                    regions[-1][1] = end
+            return regions
+        module_end = None
+        for m in ProcessMap.get_process_maps():
+            # a mapping without a file belongs to the module only if it follows the module
+            if not m.path.startswith("/") and m.page_start != module_end:
+                continue
+            if m.size >= 0x1000000:
+                continue
+            module_end = m.page_end
+            if not m.is_writable():
+                continue
+            if regions and regions[-1][1] == m.page_start:
+                regions[-1][1] = m.page_end
+            else:
+                regions.append([m.page_start, m.page_end])
+        return regions
+
+    def scan_states(self):
+        ptrsize = self.ptrsize
+        states = []
+        tried = set()
+        for start, end in self.get_data_regions():
+            words = self.read_words(start, (end - start) // ptrsize)
+            if words is None:
+                continue
+            for k in range(len(words) - 1):
+                first = words[k]
+                # the first and the last pools of a used size class are aligned to the pool size,
+                # and the first one points back to the class
+                if not first or first % 0x1000 or not words[k + 1] or words[k + 1] % 0x1000:
+                    continue
+                if not self.is_writable(first):
+                    continue
+                pool = self.read_pool(first)
+                if pool is None or pool["prevpool"] != start + ptrsize * (k - 2) or pool["szidx"] >= 64:
+                    continue
+                addr = start + ptrsize * (k - 2 * pool["szidx"])
+                if addr in tried:
+                    continue
+                tried.add(addr)
+                state = self.read_state(addr, start, words)
+                if state is not None:
+                    states.append(state)
+        return states
+
+    def walk_free_blocks(self, state, pool):
+        """Return the blocks linked from freeblock, and the error."""
+        size = (pool["szidx"] + 1) << state["shift"]
+        blocks = []
+        seen = set()
+        cur = pool["freeblock"]
+        while cur:
+            if cur in seen:
+                return blocks, "{:#x} (loop detected)".format(cur)
+            # a linked block is below nextoffset
+            offset = cur - pool["address"]
+            if not state["overhead"] <= offset < pool["nextoffset"] or (offset - state["overhead"]) % size:
+                return blocks, "{:#x} (corrupted)".format(cur)
+            next_block = read_int_from_memory(cur, safe=True)
+            if next_block is None or len(blocks) >= self.LIST_LIMIT:
+                return blocks, "{:#x} (corrupted)".format(cur)
+            seen.add(cur)
+            blocks.append(cur)
+            cur = next_block
+        return blocks, None
+
+    def walk_freepools(self, state, index):
+        """Return the empty pools linked from freepools of arenas[index], and the error."""
+        arena = state["arenas"][index]
+        pools = []
+        seen = set()
+        cur = arena["freepools"]
+        while cur:
+            if cur in seen:
+                return pools, "{:#x} (loop detected)".format(cur)
+            pool = None
+            offset = cur - arena["first"]
+            if 0 <= offset < arena["pool_address"] - arena["first"] and offset % state["pool_size"] == 0:
+                pool = self.read_pool(cur)
+            if pool is None or pool["count"] or pool["arenaindex"] != index or len(pools) >= self.LIST_LIMIT:
+                return pools, "{:#x} (corrupted)".format(cur)
+            seen.add(cur)
+            pools.append(pool)
+            cur = pool["nextpool"]
+        return pools, None
+
+    def dump_arenas(self, state):
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        used_address_color = Config.get("theme.heap_chunk_address_used")
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+
+        pool_size = state["pool_size"]
+        used = {pool["address"] for pools, _ in state["lists"] for pool in pools}
+        self.out.append("arenas:")
+        for index, arena in enumerate(state["arenas"]):
+            if not arena["address"]:
+                continue
+            self.out.append(" -> arenas[{:d}] @ {:#x} (free pools: {:#x}/{:#x}, pool_address: {:#x})".format(
+                index, arena["address"], arena["nfreepools"], arena["ntotalpools"], arena["pool_address"],
+            ))
+            pools, error = self.walk_freepools(state, index)
+            for pool in pools:
+                size = Color.colorify_hex((pool["szidx"] + 1) << state["shift"], chunk_size_color)
+                self.out.append("        empty pool @ {:s} (size: {:s})".format(
+                    Color.colorify_hex(pool["address"], freed_address_color), size,
+                ))
+            if error:
+                self.out.append("        {:s}".format(Color.colorify(error, corrupted_msg_color)))
+            if not self.args.verbose:
+                continue
+            empty = {pool["address"] for pool in pools}
+            for addr in range(arena["first"], arena["pool_address"], pool_size):
+                pool = self.read_pool(addr)
+                if pool is None:
+                    msg = Color.colorify("{:#x} (unreadable)".format(addr), corrupted_msg_color)
+                    self.out.append("        {:s}".format(msg))
+                    continue
+                size = (pool["szidx"] + 1) << state["shift"]
+                if addr in empty:
+                    kind, color = "empty", freed_address_color
+                elif addr in used:
+                    kind, color = "used", used_address_color
+                else:
+                    kind, color = "full", used_address_color
+                self.out.append("        pool @ {:s} (size: {:s}, count: {:#x}/{:#x}, {:s})".format(
+                    Color.colorify_hex(addr, color), Color.colorify_hex(size, chunk_size_color),
+                    pool["count"], (pool_size - state["overhead"]) // size, kind,
+                ))
+        return
+
+    def dump_state(self, state):
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        used_address_color = Config.get("theme.heap_chunk_address_used")
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+
+        self.out.append(titlify("usedpools @ {:#x}".format(state["address"]), color="bold", msg_color="bold"))
+        if state["arenas_addr"] is None:
+            self.warn_add_out("Could not find arenas")
+        else:
+            self.out.append("arenas: {:#x}, maxarenas: {:#x}, POOL_SIZE: {:#x}, ARENA_SIZE: {:#x}".format(
+                state["arenas_addr"], len(state["arenas"]), state["pool_size"], state["arena_size"],
+            ))
+            self.dump_arenas(state)
+
+        for i, (pools, error) in enumerate(state["lists"]):
+            if not pools and not error and not self.args.verbose:
+                continue
+            size = (i + 1) << state["shift"]
+            self.out.append(titlify("usedpools[{:d}] (size: {:#x}, num: {:#x}) @ {:#x}".format(
+                2 * i, size, len(pools), state["address"] + self.ptrsize * 2 * i,
+            )))
+            capacity = (state["pool_size"] - state["overhead"]) // size
+            for pool in pools:
+                if pool["nextoffset"] <= pool["maxnextoffset"]:
+                    untouched = (pool["maxnextoffset"] - pool["nextoffset"]) // size + 1
+                else:
+                    untouched = 0
+                self.out.append("pool @ {:s} (arenaindex: {:#x}, count: {:#x}/{:#x}, untouched: {:#x})".format(
+                    Color.colorify_hex(pool["address"], used_address_color), pool["arenaindex"], pool["count"],
+                    capacity, untouched,
+                ))
+                blocks, block_error = self.walk_free_blocks(state, pool)
+                for block in blocks:
+                    self.out.append(" -> {:s}".format(Color.colorify_hex(block, freed_address_color)))
+                if block_error:
+                    self.out.append(" -> {:s}".format(Color.colorify(block_error, corrupted_msg_color)))
+            if error:
+                self.out.append(Color.colorify(error, corrupted_msg_color))
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
+    def do_invoke(self, args):
+        self.ptrsize = runtime.current_arch.ptrsize
+        if is_core_file():
+            # the maps of a core file are read-only, so its writable load sections are used instead
+            self.maps = sorted(ProcessMap.get_core_writable_ranges())
+        else:
+            self.maps = sorted((m.page_start, m.page_end) for m in ProcessMap.get_process_maps() if m.is_writable())
+        self.starts = [start for start, _ in self.maps]
+        if args.usedpools is None:
+            states = self.scan_states()
+            if not states:
+                err("Could not find usedpools of obmalloc")
+                return
+        else:
+            region_start, region_words = None, ()
+            for start, end in self.get_data_regions():
+                if start <= args.usedpools < end:
+                    region_start, region_words = start, self.read_words(start, (end - start) // self.ptrsize) or ()
+            state = self.read_state(args.usedpools, region_start, region_words)
+            if state is None:
+                err("Failed to parse usedpools at {:#x}".format(args.usedpools))
+                return
+            states = [state]
+
+        if args.meta:
+            for state in states:
+                self.quiet_info("usedpools: {:#x}".format(state["address"]))
+                self.quiet_info("number of size classes: {:d}".format(state["nclasses"]))
+                self.quiet_info("ALIGNMENT: {:#x}".format(1 << state["shift"]))
+                self.quiet_info("POOL_SIZE: {:#x}".format(state["pool_size"]))
+                self.quiet_info("POOL_OVERHEAD: {:#x}".format(state["overhead"]))
+                if state["arenas_addr"] is not None:
+                    self.quiet_info("ARENA_SIZE: {:#x}".format(state["arena_size"]))
+                    self.quiet_info("arenas: {:#x}".format(state["arenas_addr"]))
+                    self.quiet_info("maxarenas: {:#x}".format(len(state["arenas"])))
+            return
+
+        self.out = []
+        for state in states:
+            self.dump_state(state)
+        self.print_output()
+        return
+
+
+@register_command
+class NewlibHeapDumpCommand(GenericCommand, BufferingOutput):
+    """newlib heap free-list viewer (the default malloc and the nano malloc)."""
+
+    _cmdline_ = "newlib-heap-dump"
+    _category_ = "05-d. Heap - Other"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("--av", type=AddressUtil.parse_address, help="use specific address for __malloc_av_.")
+    parser.add_argument("--free-list", type=AddressUtil.parse_address,
+                        help="use specific address for __malloc_free_list (the nano malloc).")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="display also empty bins.")
+    _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "Simplified newlib malloc structure:",
+        "",
+        "+-__malloc_av_------------------+         +-chunk-----+   +-chunk-----+",
+        "| [0]            (unused)       |         | prev_size |   | prev_size |",
+        "| [1]            binblocks      |         | size      |   | size      |",
+        "| [2]            top            |    +--->| fd        |-->| fd        |-->bins[i]",
+        "| [3]            (unused)       |    |    | bk        |<--| bk        |",
+        "| [2*i+2,2*i+3]  bins[i] fd, bk |----+    +-----------+   +-----------+",
+        "+-------------------------------+",
+        "",
+        "Simplified newlib-nano malloc structure:",
+        "",
+        "+-__malloc_free_list-+     +-chunk-+   +-chunk-+",
+        "| head               |---->| size  |   | size  |",
+        "+--------------------+     | next  |-->| next  |--> NULL",
+        "                           +-------+   +-------+",
+        "",
+        "* newlib uses a malloc based on dlmalloc 2.6.4, or the nano malloc if built with --enable-newlib-nano-malloc.",
+        "* bins[i] is the fake chunk at &__malloc_av_[2*i], and an empty bin points to itself.",
+        "  bins[1] is last_remainder, which holds the remainder of the last split. top is the last chunk of the heap.",
+        "* Free chunks smaller than 0x200 bytes are in bins by exact size, and the larger ones are sorted by size.",
+        "* The free list of the nano malloc is sorted by address, and adjacent free chunks are merged.",
+        "* Addresses are of chunks. malloc() returns the chunk + 2 words, or the chunk + 1 word (8-byte aligned) on nano.",
+        "* Without symbols, GEF finds __malloc_av_ by the empty bins in the writable segments of the ELF (also bare-metal),",
+        "  and __malloc_free_list by walking the chunks from __malloc_sbrk_start next to it, unless the list is empty.",
+        "* Use --av or --free-list when gdb has not loaded the ELF.",
+    ])
+
+    NAV = 128
+    # bin_index(): (the size limit, the shift, the first index) of each spacing
+    BIN_SPACINGS = ((0x200, 3, 0), (0xa00, 6, 56), (0x2a00, 9, 91), (0xaa00, 12, 110), (0x2aa00, 15, 119), (0xaaa00, 18, 124))
+    HEAP_LIMIT = 0x10000000
+
+    def bin_index(self, size):
+        for limit, shift, base in self.BIN_SPACINGS:
+            if size < limit:
+                return base + (size >> shift)
+        return self.NAV - 2
+
+    def get_bin_sizes(self):
+        # the last bin has no upper limit, and bins[127] is never used
+        sizes = {}
+        start = 0
+        for limit, shift, base in self.BIN_SPACINGS:
+            for i in range(self.bin_index(start), self.bin_index(limit - 1) + 1):
+                low = sizes.get(i, (max(start, (i - base) << shift), None))[0]
+                sizes[i] = (low, min(limit, (i - base + 1) << shift))
+            start = limit
+        sizes[self.NAV - 2] = (sizes[self.NAV - 2][0], None)
+        return sizes
+
+    def parse_av(self, addr, words):
+        """
+        mbinptr __malloc_av_[NAV * 2 + 2];                  // bin_at(i) == &__malloc_av_[2 * i]
+
+        struct malloc_chunk {
+            INTERNAL_SIZE_T prev_size;                      // size_t
+            INTERNAL_SIZE_T size;
+            struct malloc_chunk* fd;
+            struct malloc_chunk* bk;
+        };
+        """
+        ptrsize = runtime.current_arch.ptrsize
+        # bin_at(0)->bk is never used and points to itself
+        if words[3] != addr:
+            return None
+        bins = [(addr + ptrsize * 2 * i, words[i * 2 + 2], words[i * 2 + 3]) for i in range(1, self.NAV - 1)]
+        return {"address": addr, "binblocks": words[1], "top": words[2], "bins": bins}
+
+    def read_free_list(self, head):
+        """
+        typedef struct malloc_chunk {
+            long size;
+            struct malloc_chunk * next;
+        } chunk;
+        """
+        ptrsize = runtime.current_arch.ptrsize
+        # CHUNK_OFFSET + MALLOC_PADDING + MALLOC_MINSIZE
+        minchunk = ptrsize + max(8, ptrsize)
+        chunks = []
+        seen = set()
+        cur = head
+        while cur:
+            if cur in seen:
+                return chunks, "{:#x} (loop detected)".format(cur)
+            # sorted by address, and adjacent free chunks are merged
+            if chunks and cur <= chunks[-1][0] + chunks[-1][1]:
+                return chunks, "{:#x} (corrupted)".format(cur)
+            data = read_memory(cur, ptrsize * 2, safe=True)
+            if data is None or cur % ptrsize:
+                return chunks, "{:#x} (corrupted)".format(cur)
+            size, next_chunk = slice_unpack(data, ptrsize)
+            if size < minchunk or size % ptrsize or size >= 0x80000000:
+                return chunks, "{:#x} (corrupted)".format(cur)
+            chunks.append((cur, size))
+            seen.add(cur)
+            cur = next_chunk
+        return chunks, None
+
+    def is_heap_start(self, sbrk_start, chunks):
+        # the chunks are carved from sbrk_start in order, so the free chunks are reached by their sizes
+        ptrsize = runtime.current_arch.ptrsize
+        cur = align_to_ptrsize(sbrk_start)
+        data, base = b"", cur
+        for addr, size in chunks:
+            # a free chunk is in the heap
+            if addr + size > sbrk_start + self.HEAP_LIMIT or not is_valid_addr(addr + size - 1):
+                return False
+            while cur < addr:
+                if cur + ptrsize > base + len(data):
+                    base = cur
+                    data = read_memory(cur, min(0x10000, addr - cur + ptrsize), safe=True)
+                    if data is None:
+                        return False
+                size = slice_unpack(data[cur - base:cur - base + ptrsize], ptrsize)[0]
+                if size == 0 or size % ptrsize:
+                    return False
+                cur += size
+            if cur != addr:
+                return False
+        return True
+
+    def get_data_regions(self):
+        # newlib is linked statically, so its variables are in the writable segments of the ELF, also on bare-metal
+        filepath = Path.get_filepath() or Path.get_remote_filepath()
+        if filepath is None or not os.access(filepath, os.R_OK):
+            return []
+        elf = Elf.get_elf(filepath)
+        if elf is None or not elf.is_valid():
+            return []
+        ptrsize = runtime.current_arch.ptrsize
+        regions = []
+        for phdr in elf.phdrs:
+            if phdr.p_type != Elf.Phdr.PT_LOAD or not phdr.p_flags & Elf.Phdr.PF_W or phdr.p_memsz < ptrsize:
+                continue
+            data = read_memory(phdr.p_vaddr, phdr.p_memsz - phdr.p_memsz % ptrsize, safe=True)
+            if data is not None:
+                regions.append((phdr.p_vaddr, slice_unpack(data, ptrsize)))
+                # pointers are aligned to 2 bytes on m68k, so -fdata-sections may place the variables there
+                if is_m68k():
+                    regions.append((phdr.p_vaddr + 2, slice_unpack(data[2:len(data) - 2], ptrsize)))
+        return regions
+
+    def find_av(self, regions):
+        ptrsize = runtime.current_arch.ptrsize
+        nwords = self.NAV * 2 + 2
+        for start, words in regions:
+            for i in range(len(words) - nwords + 1):
+                addr = start + ptrsize * i
+                if words[i + 3] != addr:
+                    continue
+                # empty bins and the unused bins[127] point to themselves, and the others to aligned chunks
+                # (__malloc_av_ itself may be aligned to 4 bytes or less, and to 2 bytes on m68k)
+                last = addr + ptrsize * 2 * (self.NAV - 1)
+                if words[i + nwords - 2] != last or words[i + nwords - 1] != last:
+                    continue
+                av = self.parse_av(addr, words[i:i + nwords])
+                valid = True
+                for bin_addr, fd, bk in av["bins"]:
+                    if fd == bk == bin_addr:
+                        continue
+                    if bin_addr in (fd, bk) or not fd or not bk or fd % 8 != 0 or bk % 8 != 0:
+                        valid = False
+                        break
+                if valid:
+                    return av
+        return None
+
+    def find_free_list(self, regions):
+        ptrsize = runtime.current_arch.ptrsize
+        found = None
+        for start, words in regions:
+            for i in range(len(words) - 1):
+                # __malloc_free_list and __malloc_sbrk_start are defined together in either order
+                for j, k in ((i, i + 1), (i + 1, i)):
+                    head, sbrk_start = words[j], words[k]
+                    if not 0 < sbrk_start <= head < sbrk_start + self.HEAP_LIMIT or head % ptrsize:
+                        continue
+                    # they have the same value while the first free chunk is at sbrk_start, and the walk proves little
+                    if found and head == sbrk_start:
+                        continue
+                    chunks, error = self.read_free_list(head)
+                    if error is None and self.is_heap_start(sbrk_start, chunks):
+                        if head != sbrk_start:
+                            return start + ptrsize * j, start + ptrsize * k, False
+                        found = (start + ptrsize * j, start + ptrsize * k, True)
+        return found
+
+    def chunk_to_str(self, addr, size):
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        size = Color.colorify_hex(size, chunk_size_color)
+        return "{:s} (size: {:s})".format(Color.colorify_hex(addr, freed_address_color), size)
+
+    def dump_av(self, av):
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        ptrsize = runtime.current_arch.ptrsize
+
+        self.out.append(titlify("__malloc_av_ @ {:#x}".format(av["address"]), color="bold", msg_color="bold"))
+        # top is initial_top (bin_at(0)) until the first sbrk
+        if av["top"] == av["address"]:
+            self.out.append("top: {:#x} (initial_top)".format(av["top"]))
+        else:
+            size = read_int_from_memory(av["top"] + ptrsize, safe=True)
+            if size is None:
+                self.out.append("top: {:s}".format(Color.colorify("{:#x} (corrupted)".format(av["top"]), corrupted_msg_color)))
+            else:
+                self.out.append("top: {:#x} (size: {:s})".format(av["top"], Color.colorify_hex(size & ~3, chunk_size_color)))
+        self.out.append("binblocks: {:#x}".format(av["binblocks"]))
+
+        sizes = self.get_bin_sizes()
+        for i, (bin_addr, fd, bk) in enumerate(av["bins"], 1):
+            # a bin whose bk is broken is not empty even if fd points to itself
+            if fd == bk == bin_addr and not self.args.verbose:
+                continue
+            lines = []
+            seen = set()
+            previous = bin_addr
+            cur = fd
+            while cur != bin_addr:
+                if cur in seen:
+                    lines.append(" -> {:s}".format(Color.colorify("{:#x} (loop detected)".format(cur), corrupted_msg_color)))
+                    break
+                if cur % 8 == 0:
+                    chunk = read_memory(cur, ptrsize * 4, safe=True)
+                else:
+                    chunk = None
+                if chunk is not None:
+                    chunk = slice_unpack(chunk, ptrsize)
+                # last_remainder holds a chunk of any size
+                if chunk is None or chunk[3] != previous or (i > 1 and self.bin_index(chunk[1] & ~3) != i):
+                    lines.append(" -> {:s}".format(Color.colorify("{:#x} (corrupted)".format(cur), corrupted_msg_color)))
+                    break
+                seen.add(cur)
+                lines.append(" -> {:s}".format(self.chunk_to_str(cur, chunk[1] & ~3)))
+                previous = cur
+                cur = chunk[2]
+            if cur == bin_addr and bk != previous:
+                lines.append(" -> {:s}".format(Color.colorify("{:#x} (corrupted bk)".format(bin_addr), corrupted_msg_color)))
+            if i == 1:
+                title = "bins[{:#x}] last_remainder (num: {:#x}) @ {:#x}".format(i, len(seen), bin_addr)
+            else:
+                low, high = sizes[i]
+                size = "{:#x}".format(low)
+                if i >= 64:
+                    size += "-"
+                    if high is not None:
+                        size += "{:#x}".format(high)
+                title = "bins[{:#x}] (size: {:s}, num: {:#x}) @ {:#x}".format(i, size, len(seen), bin_addr)
+            self.out.append(titlify(title))
+            self.out.extend(lines)
+        return
+
+    def dump_free_list(self, addr, sbrk_addr, swappable):
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+
+        self.out.append(titlify("__malloc_free_list @ {:#x}".format(addr), color="bold", msg_color="bold"))
+        if sbrk_addr is not None:
+            msg = "sbrk_start: {:#x} @ {:#x}".format(read_int_from_memory(sbrk_addr), sbrk_addr)
+            if swappable:
+                msg += " (may be swapped with __malloc_free_list, which has the same value)"
+            self.out.append(msg)
+        chunks, error = self.read_free_list(read_int_from_memory(addr))
+        self.out.append(titlify("free_list (num: {:#x})".format(len(chunks))))
+        for chunk_addr, size in chunks:
+            self.out.append(" -> {:s}".format(self.chunk_to_str(chunk_addr, size)))
+        if error:
+            self.out.append(" -> {:s}".format(Color.colorify(error, corrupted_msg_color)))
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @exclude_specific_gdb_mode(mode=("wine", "kgdb"))
+    def do_invoke(self, args):
+        ptrsize = runtime.current_arch.ptrsize
+        av_addr, free_list, sbrk_addr, swappable = args.av, args.free_list, None, False
+        if av_addr is None and free_list is None:
+            # the symbols are global, since newlib defines them in separate objects
+            try:
+                av_addr = AddressUtil.parse_address("&__malloc_av_")
+            except gdb.error:
+                try:
+                    free_list = AddressUtil.parse_address("&__malloc_free_list")
+                    sbrk_addr = AddressUtil.parse_address("&__malloc_sbrk_start")
+                except gdb.error:
+                    pass
+
+        # picolibc (a fork of newlib) has the same symbols of the nano malloc with another chunk layout,
+        # and only it has __malloc_sbrk_top
+        if Symbol.resolve_address("__malloc_sbrk_top") is not None:
+            err("picolibc is not supported")
+            return
+
+        av = None
+        if av_addr is not None:
+            data = read_memory(av_addr, ptrsize * (self.NAV * 2 + 2), safe=True)
+            if data is None:
+                err("Cannot read __malloc_av_ at {:#x}".format(av_addr))
+                return
+            av = self.parse_av(av_addr, slice_unpack(data, ptrsize))
+            if av is None:
+                err("Failed to parse __malloc_av_ at {:#x}".format(av_addr))
+                return
+        elif free_list is not None:
+            if not is_valid_addr(free_list):
+                err("Cannot read __malloc_free_list at {:#x}".format(free_list))
+                return
+        else:
+            regions = self.get_data_regions()
+            av = self.find_av(regions)
+            if av is None:
+                free_list, sbrk_addr, swappable = self.find_free_list(regions) or (None, None, False)
+            if av is None and free_list is None:
+                err("Could not find __malloc_av_ or __malloc_free_list")
+                return
+
+        self.out = []
+        if av is not None:
+            self.dump_av(av)
+        else:
+            self.dump_free_list(free_list, sbrk_addr, swappable)
         self.print_output()
         return

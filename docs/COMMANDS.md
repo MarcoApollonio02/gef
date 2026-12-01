@@ -8515,6 +8515,122 @@ Simplified musl legacy malloc structure:
   fake->next is head and fake->prev is tail, and a chunk in a bin links to it at both ends of the list.
 ```
 
+## newlib-heap-dump
+
+newlib heap free-list viewer (the default malloc and the nano malloc).
+
+
+### Syntax
+
+```text
+usage: newlib-heap-dump [-h] [-hh] [--av AV] [--free-list FREE_LIST] [-n] [-v]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --av AV               use specific address for __malloc_av_.
+  --free-list FREE_LIST
+                        use specific address for __malloc_free_list (the nano malloc).
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         display also empty bins.
+```
+
+### Notes
+
+```text
+Simplified newlib malloc structure:
+
++-__malloc_av_------------------+         +-chunk-----+   +-chunk-----+
+| [0]            (unused)       |         | prev_size |   | prev_size |
+| [1]            binblocks      |         | size      |   | size      |
+| [2]            top            |    +--->| fd        |-->| fd        |-->bins[i]
+| [3]            (unused)       |    |    | bk        |<--| bk        |
+| [2*i+2,2*i+3]  bins[i] fd, bk |----+    +-----------+   +-----------+
++-------------------------------+
+
+Simplified newlib-nano malloc structure:
+
++-__malloc_free_list-+     +-chunk-+   +-chunk-+
+| head               |---->| size  |   | size  |
++--------------------+     | next  |-->| next  |--> NULL
+                           +-------+   +-------+
+
+* newlib uses a malloc based on dlmalloc 2.6.4, or the nano malloc if built with --enable-newlib-nano-malloc.
+* bins[i] is the fake chunk at &__malloc_av_[2*i], and an empty bin points to itself.
+  bins[1] is last_remainder, which holds the remainder of the last split. top is the last chunk of the heap.
+* Free chunks smaller than 0x200 bytes are in bins by exact size, and the larger ones are sorted by size.
+* The free list of the nano malloc is sorted by address, and adjacent free chunks are merged.
+* Addresses are of chunks. malloc() returns the chunk + 2 words, or the chunk + 1 word (8-byte aligned) on nano.
+* Without symbols, GEF finds __malloc_av_ by the empty bins in the writable segments of the ELF (also bare-metal),
+  and __malloc_free_list by walking the chunks from __malloc_sbrk_start next to it, unless the list is empty.
+* Use --av or --free-list when gdb has not loaded the ELF.
+```
+
+## obmalloc-heap-dump
+
+obmalloc (pymalloc, the small object allocator of CPython) heap viewer.
+
+
+### Syntax
+
+```text
+usage: obmalloc-heap-dump [-h] [-hh] [--usedpools USEDPOOLS] [-n] [-v] [--meta]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --usedpools USEDPOOLS
+                        dump only the specified usedpools (e.g. interp->obmalloc->pools.used, or &interp->obmalloc.pools.used on 3.12).
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         also dump empty size classes and the carved pools of each arena.
+  --meta                display offset information.
+```
+
+### Examples
+
+```gdb
+obmalloc-heap-dump                             # dump the arenas and the used pools with their free blocks
+obmalloc-heap-dump -v                          # also dump the carved pools of each arena
+obmalloc-heap-dump --usedpools 0x5555559e64e0  # dump only the specified usedpools
+```
+
+### Notes
+
+```text
+Simplified obmalloc structure:
+
++-usedpools[2*classes]-+     +-pool_header (POOL_SIZE aligned)-+
+| [2*i]   nextpool     |---->| ref.count (allocated blocks)    |     +-block-+   +-block-+
+| [2*i+1] prevpool     |     | freeblock                       |---->| next  |-->| next  |--> NULL
++----------------------+     | nextpool                        |--+  +-------+   +-------+
+                             | prevpool                        |  |
+                             | arenaindex, szidx               |  |  +-pool_header-+
+                             | nextoffset, maxnextoffset       |  +->| nextpool    |--> ... --> the fake pool
+                             | blocks of the size class        |     | ...         |
+                             +---------------------------------+     +-------------+
+
++-arenas[maxarenas]----+
+| address              |
+| pool_address         |
+| nfreepools           |
+| ntotalpools          |     +-pool_header-+   +-pool_header-+
+| freepools            |---->| nextpool    |-->| nextpool    |--> NULL
+| nextarena, prevarena |     | ...         |   | ...         |
++----------------------+     +-------------+   +-------------+
+
+* A small request (up to 512 bytes, 256 bytes in old versions) is a block of a size class, ALIGNMENT bytes apart.
+* A pool (4KiB, 16KiB on 64-bit 3.10~) has blocks of a class, and an arena (256KiB, 1MiB on 64-bit 3.10~,
+  2MiB with PYMALLOC_USE_HUGEPAGES) has pools. Pools are carved from the arena in order up to pool_address.
+* usedpools[2*i] links the pools of class i with free blocks, circularly through the fake pool 2 words before it.
+  A full pool is unlinked from it, and an empty pool is linked to freepools of its arena.
+* The blocks from nextoffset to maxnextoffset have never been used, and are not linked to freeblock.
+* GEF finds usedpools in .data and .bss, arenas from the arenaindex of the used pools, and the sizes from them,
+  so debug symbols are not needed. pool_header and arena_object have not changed since 2.5.
+* Isolated subinterpreters (3.12~) have their own obmalloc on the heap. Use --usedpools for them.
+* The free-threaded build (3.13~), PYTHONMALLOC=malloc, PYTHONMALLOC=mimalloc (3.13~) and --without-pymalloc
+  do not use obmalloc.
+```
+
 ## rpmalloc-heap-dump
 
 rpmalloc heap free-list viewer.
@@ -9213,6 +9329,66 @@ Simplified TLSF structure:
 * Allocated chunks are not linked from `matrix[][]`, so this command dumps free chunks only.
 * `lock` (v2.3~) and `used_size`/`max_size` (v2.4.2~) are build options. v2.3.x always has `used_size` only.
 * `area_head` exists since v2.4. v2.2.x is 32-bit only and aligns chunks to 4 bytes.
+```
+
+## zend-heap-dump
+
+Zend MM (the PHP allocator, PHP 7.0~) heap viewer.
+
+
+### Syntax
+
+```text
+usage: zend-heap-dump [-h] [-hh] [--heap HEAP] [-n] [-v] [--meta]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --heap HEAP         dump only the specified zend_mm_heap (e.g. alloc_globals.mm_heap).
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       also dump empty bins and the page runs of each chunk.
+  --meta              display offset information.
+```
+
+### Examples
+
+```gdb
+zend-heap-dump                        # dump the free lists, chunks and huge blocks of all heaps
+zend-heap-dump -v                     # also dump the page runs of each chunk
+zend-heap-dump --heap 0x7ffff5600040  # dump only the specified heap
+```
+
+### Notes
+
+```text
+Simplified Zend MM structure:
+
++-zend_mm_chunk (2MiB aligned)------------+
+| heap                                    |--+
+| next, prev (list of chunks)             |  |
+| heap_slot (zend_mm_heap, main chunk)    |<-+
+|   size, peak                            |     +-free slot------+   +-free slot------+
+|   shadow_key (PHP 8.4~)                 |     | next_free_slot |-->| next_free_slot |--> ...
+|   free_slot[30] (by bin)                |---->| ...            |   | ...            |
+|   real_size, real_peak, limit           |     | shadow (8.4~)  |   | shadow (8.4~)  |
+|   huge_list                             |--+  +----------------+   +----------------+
+|   main_chunk, cached_chunks             |  |
+| free_map (1 bit for each page, 1: used) |  |  +-zend_mm_huge_list-+
+| map[512] (4 bytes for each page)        |  +->| ptr               |--> huge block (2MiB aligned)
+|   SRUN: bin (1st page of a small run)   |     | size              |
+|   NRUN: bin and page offset             |     | next              |--> ...
+|   LRUN: pages (1st page of a large run) |     +-------------------+
+| page[1] .. page[511] (4KiB each)        |
++-----------------------------------------+
+
+* Small sizes (up to 3072 bytes) are slots of 30 bins, and each run of a bin has 1 to 7 pages.
+* Large sizes (up to 2MiB - 4KiB) are runs of pages, and huge sizes are mmapped and linked to huge_list.
+* Free slots are linked only from free_slot[bin]; a run does not track its free slots.
+* PHP 8.4~ keeps an encoded copy of next_free_slot at the end of each free slot, and GEF checks it.
+* GEF finds the main chunks by scanning memory (chunk->heap points into itself), so debug symbols are not needed.
+* The offsets of free_slot, main_chunk and free_map are derived from memory, so PHP 7.0 to 8.6 all work.
+* With USE_ZEND_ALLOC=0, PHP uses the system malloc and there is nothing to dump.
+* PHP 5.x and older use another structure, and are not supported.
 ```
 
 ## zig-heap-dump
