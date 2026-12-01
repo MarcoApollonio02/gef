@@ -4355,7 +4355,7 @@ meminsert dst src 16 8
 
 ## meminsert
 
-Insert the contents of one memory to another.
+Insert the contents of one memory into another.
 
 
 ### Syntax
@@ -4367,7 +4367,7 @@ positional arguments:
   TO_ADDRESS    destination of meminsert.
   FROM_ADDRESS  source of meminsert.
   SIZE1         the pushed back size for meminsert.
-  SIZE2         the inserted(slided) size for meminsert.
+  SIZE2         the inserted (slid) size for meminsert.
 
 options:
   -h, --help    show this help message and exit
@@ -4431,7 +4431,7 @@ If you want to specify a large value for `VALUE`, use the `patch string` command
 
 ## memswap
 
-Swap the contents of one memory to another.
+Swap the contents of one memory with another.
 
 
 ### Syntax
@@ -4558,7 +4558,7 @@ usage: patch hex [-h] [--phys] LOCATION "hex-string" [LENGTH]
 positional arguments:
   LOCATION      the memory address to patch.
   "hex-string"  the string to write to memory.
-  LENGTH        the number of bytes to patch. (default: None)
+  LENGTH        the number of bytes to patch, repeating or truncating the input. (default: the input length)
 
 options:
   -h, --help    show this help message and exit
@@ -4632,7 +4632,7 @@ options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
   --phys              treat LOCATION as a physical address (qemu-system only).
-  -b BYTE_LENGTH      the patch length in bytes. (default: None)
+  -b BYTE_LENGTH      the patch length in bytes instead of -i.
   -i INST_COUNT       the number of instructions to patch. (default: 1)
 ```
 
@@ -4654,7 +4654,7 @@ usage: patch pattern [-h] [--phys] [-c CHARSET] [-d] LOCATION LENGTH
 
 positional arguments:
   LOCATION              the memory address to patch.
-  LENGTH                the number of bytes to patch. (default: None)
+  LENGTH                the number of bytes to patch.
 
 options:
   -h, --help            show this help message and exit
@@ -4716,7 +4716,7 @@ positional arguments:
 
 options:
   -h, --help    show this help message and exit
-  --phys        treat LOCATION as a physical address (qemu-system only).
+  --phys        treat START_ADDR and END_ADDR as physical addresses (qemu-system only).
 ```
 
 ### Examples
@@ -4759,13 +4759,13 @@ A new patch or a successful patch revert discards the redo history for the curre
 
 ## patch ret
 
-Patch the instruction(s) at the given address with return.
+Patch the instruction(s) at the given address with a return instruction.
 
 
 ### Syntax
 
 ```text
-usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed}] [--interworking | --no-interworking] [LOCATION]
+usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed,call0}] [--interworking | --no-interworking] [LOCATION]
 
 positional arguments:
   LOCATION              the memory address to patch. (default: current_arch.pc)
@@ -4774,8 +4774,8 @@ options:
   -h, --help            show this help message and exit
   --mode {arm,thumb}    select the instruction mode at LOCATION (ARM32 only).
   --phys                treat LOCATION as a physical address (qemu-system only).
-  --return-mode {leaf,windowed}
-                        select the SPARC return form: retl/nop or ret/restore.
+  --return-mode {leaf,windowed,call0}
+                        select the return form: retl/nop (leaf) or ret/restore (windowed) of SPARC, retw.n (windowed) or ret.n (call0) of Xtensa.
   --interworking        use BX LR when ARM interworking support cannot be detected.
   --no-interworking     use MOV PC, LR for ARM CPUs without interworking support.
 ```
@@ -4825,7 +4825,7 @@ positional arguments:
   LOCATION              the memory address to patch.
   "double backslash-escaped string"
                         the string to write to memory.
-  LENGTH                the number of bytes to patch. (default: None)
+  LENGTH                the number of bytes to patch, repeating or truncating the input. (default: the input length)
 
 options:
   -h, --help            show this help message and exit
@@ -4841,7 +4841,7 @@ patch string $sp "\\x41\\x41\\x41\\x41\\x42\\x42\\x42\\x42"
 
 ## patch syscall
 
-Patch the instruction(s) at the given address with syscall instruction.
+Patch the instruction(s) at the given address with a syscall instruction.
 
 
 ### Syntax
@@ -4866,7 +4866,7 @@ patch syscall $pc
 
 ## patch trap
 
-Patch the instruction(s) at the given address with breakpoint or trap (if available).
+Patch the instruction(s) at the given address with a breakpoint or trap instruction (if available).
 
 
 ### Syntax
