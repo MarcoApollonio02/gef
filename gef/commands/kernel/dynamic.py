@@ -36,7 +36,7 @@ from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, info, titlify, warn
 from gef.core.config import Config
 from gef.core.instruction import Disasm, get_insn
-from gef.core.kernel import AddrMap, Kernel, KernelPerCpu, Ksym
+from gef.core.kernel import AddrMap, Kernel, KernelPage, KernelPerCpu, Ksym
 from gef.core.memory import (
     is_valid_addr,
     p16,
@@ -3156,49 +3156,47 @@ class KuafWatchCommand(GenericCommand):
 
 
 
-class KpageWatchAllocBreakpoint(gdb.Breakpoint):
+class KpageWatchAllocBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at the page allocator entry for kpage-watch."""
 
     def __init__(self, loc, sym, index_of_order_arg, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
+        super().__init__(loc, sym, watcher)
         self.index_of_order_arg = index_of_order_arg
-        self.watcher = watcher
-        self.enabled = False
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        task_addr, task_name = KmallocTracerCommand.get_task()
+        task_addr, task_name = KernelAllocTracer.get_task()
         # the bulk allocator falls back to this one; its return records the page instead
         names = ["KpageWatchAllocRetBreakpoint", "KpageWatchAllocBulkRetBreakpoint"]
         if GefUtil.is_nested_call(self.watcher, names, task_addr):
             return False
-        order = KmallocTracerCommand.get_ith_parameter(self.index_of_order_arg)
-        caller_pc = KmallocTracerCommand.get_return_address()
+        order = Kernel.get_ith_parameter(self.index_of_order_arg)[1]
+        caller_pc = Kernel.get_return_address()
+        if is_riscv():
+            # A non-local exit can leave a return breakpoint at this reused stack slot.
+            call_context = Kernel.get_call_context(task_addr)
+            for bp in GefUtil.get_owned_breakpoints(self.watcher):
+                if (
+                    isinstance(bp, KpageWatchAllocRetBreakpoint) and bp.enabled
+                    and bp.call_context == call_context and bp.caller_pc == caller_pc
+                ):
+                    bp.delete()
         KpageWatchAllocRetBreakpoint(caller_pc, self.sym, order, caller_pc, task_addr, self.watcher)
         return False
 
 
-
-class KpageWatchAllocRetBreakpoint(gdb.Breakpoint):
+class KpageWatchAllocRetBreakpoint(KernelWatchRetBreakpoint):
     """Create a breakpoint at the page allocator return for kpage-watch."""
 
     def __init__(self, loc, sym, order, caller_pc, task_addr, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
-        self.sym = sym
+        super().__init__(loc, sym, caller_pc, task_addr, watcher)
         self.order = order
-        self.caller_pc = caller_pc
-        self.task_addr = task_addr
-        self.watcher = watcher
-        self.call_context = Kernel.get_call_context(task_addr)
-        self.interrupt_context = Kernel.get_interrupt_context()
-        KmallocTracerCommand.clear_disabled_breakpoints("KpageWatchAllocRetBreakpoint", owner=self.watcher)
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        task_addr, task_name = KmallocTracerCommand.get_task()
+        task_addr, task_name = KernelAllocTracer.get_task()
         if self.call_context != Kernel.get_call_context(task_addr, at_return=True):
             return False
         self.enabled = False
@@ -3206,57 +3204,49 @@ class KpageWatchAllocRetBreakpoint(gdb.Breakpoint):
         return self.watcher.record("alloc", self.sym, page, order=self.order, caller_pc=self.caller_pc)
 
 
-
-class KpageWatchAllocBulkBreakpoint(gdb.Breakpoint):
+class KpageWatchAllocBulkBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at the bulk page allocator entry for kpage-watch."""
 
     def __init__(self, loc, sym, has_page_list, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
+        super().__init__(loc, sym, watcher)
         self.has_page_list = has_page_list
-        self.watcher = watcher
-        self.enabled = False
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        task_addr, task_name = KmallocTracerCommand.get_task()
+        task_addr, task_name = KernelAllocTracer.get_task()
         # (gfp, preferred_nid, nodemask, int nr_pages, struct list_head *page_list (~v6.13), struct page **page_array)
-        nr_pages = u2i(KmallocTracerCommand.get_ith_parameter(3), 32)
+        nr_pages = u2i(Kernel.get_ith_parameter(3)[1], 32)
         if self.has_page_list:
-            page_list = KmallocTracerCommand.get_ith_parameter(4)
+            page_list = Kernel.get_ith_parameter(4)[1]
         else:
             page_list = 0
-        page_array = KmallocTracerCommand.get_ith_parameter(5 if self.has_page_list else 4)
+        if self.has_page_list:
+            page_array = Kernel.get_ith_parameter(5)[1]
+        else:
+            page_array = Kernel.get_ith_parameter(4)[1]
         pages_at_entry = self.watcher.watched_pages_in_bulk(page_list, page_array, nr_pages)
-        caller_pc = KmallocTracerCommand.get_return_address()
-        KpageWatchAllocBulkRetBreakpoint(caller_pc, self.sym, page_list, page_array, nr_pages, pages_at_entry, caller_pc,
-                                         task_addr, self.watcher)
+        caller_pc = Kernel.get_return_address()
+        KpageWatchAllocBulkRetBreakpoint(
+            caller_pc, self.sym, page_list, page_array, nr_pages, pages_at_entry, caller_pc, task_addr, self.watcher
+        )
         return False
 
 
-
-class KpageWatchAllocBulkRetBreakpoint(gdb.Breakpoint):
+class KpageWatchAllocBulkRetBreakpoint(KernelWatchRetBreakpoint):
     """Create a breakpoint at the bulk page allocator return for kpage-watch."""
 
     def __init__(self, loc, sym, page_list, page_array, nr_pages, pages_at_entry, caller_pc, task_addr, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
-        self.sym = sym
+        super().__init__(loc, sym, caller_pc, task_addr, watcher)
         self.page_list = page_list
         self.page_array = page_array
         self.nr_pages = nr_pages
         self.pages_at_entry = pages_at_entry
-        self.caller_pc = caller_pc
-        self.task_addr = task_addr
-        self.watcher = watcher
-        self.call_context = Kernel.get_call_context(task_addr)
-        self.interrupt_context = Kernel.get_interrupt_context()
-        KmallocTracerCommand.clear_disabled_breakpoints("KpageWatchAllocBulkRetBreakpoint", owner=self.watcher)
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        task_addr, task_name = KmallocTracerCommand.get_task()
+        task_addr, task_name = KernelAllocTracer.get_task()
         if self.call_context != Kernel.get_call_context(task_addr, at_return=True):
             return False
         self.enabled = False
@@ -3268,47 +3258,43 @@ class KpageWatchAllocBulkRetBreakpoint(gdb.Breakpoint):
         return stop
 
 
-
-class KpageWatchFreeBreakpoint(gdb.Breakpoint):
+class KpageWatchFreeBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at the buddy free entry for kpage-watch."""
 
     def __init__(self, loc, sym, index_of_page_arg, index_of_order_arg, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
+        super().__init__(loc, sym, watcher)
         self.index_of_page_arg = index_of_page_arg
         self.index_of_order_arg = index_of_order_arg
-        self.watcher = watcher
-        self.enabled = False
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        page = KmallocTracerCommand.get_ith_parameter(self.index_of_page_arg)
-        order = 0
+        page = Kernel.get_ith_parameter(self.index_of_page_arg)[1]
         if self.index_of_order_arg is not None:
-            order = KmallocTracerCommand.get_ith_parameter(self.index_of_order_arg)
-        caller_pc = KmallocTracerCommand.get_return_address()
+            order = Kernel.get_ith_parameter(self.index_of_order_arg)[1]
+        else:
+            order = 0
+        caller_pc = Kernel.get_return_address()
+        # another hooked free function calls this one (e.g., __free_pages_ok for a high order of __free_frozen_pages)
+        if KernelAllocTracer.is_called_from_hooks(caller_pc, self.watcher, ["KpageWatchFreeBreakpoint"], self):
+            return False
         return self.watcher.record("free", self.sym, page, order=order, caller_pc=caller_pc)
 
 
-
-class KpageWatchBatchFreeBreakpoint(gdb.Breakpoint):
+class KpageWatchBatchFreeBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at the batched free path (folio_batch or page list) for kpage-watch.
     These paths return order-0 pages straight to the pcp lists without going through
     free_frozen_pages/__free_pages, so a page freed here would otherwise be missed."""
 
     def __init__(self, loc, sym, mode, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
+        super().__init__(loc, sym, watcher)
         self.mode = mode
-        self.watcher = watcher
-        self.enabled = False
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        arg0 = KmallocTracerCommand.get_ith_parameter(0)
-        caller_pc = KmallocTracerCommand.get_return_address()
+        arg0 = Kernel.get_ith_parameter(0)[1]
+        caller_pc = Kernel.get_return_address()
         stop = False
         try:
             if self.mode == "folio_batch":
@@ -3317,7 +3303,7 @@ class KpageWatchBatchFreeBreakpoint(gdb.Breakpoint):
                 for i in range(min(nr, 31)):
                     folio = read_int_from_memory(arg0 + runtime.current_arch.ptrsize + runtime.current_arch.ptrsize * i)
                     # a large folio (e.g. THP) is freed here as well
-                    order = self.watcher.folio_order(folio)
+                    order = KernelPage.get_folio_order(folio, self.watcher.sizeof_struct_page)
                     stop |= self.watcher.record("free", self.sym, folio, order=order, caller_pc=caller_pc)
             else:
                 # a list_head of pages linked by page->lru; a watched page matches when a node
@@ -3329,75 +3315,58 @@ class KpageWatchBatchFreeBreakpoint(gdb.Breakpoint):
         return stop
 
 
-
-class KpageWatchSlabBreakpoint(gdb.Breakpoint):
+class KpageWatchSlabBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at allocate_slab entry for kpage-watch."""
 
     def __init__(self, loc, sym, page_kind, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
+        super().__init__(loc, sym, watcher)
         self.page_kind = page_kind
-        self.watcher = watcher
-        self.enabled = False
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        task_addr, task_name = KmallocTracerCommand.get_task()
+        task_addr, task_name = KernelAllocTracer.get_task()
         if GefUtil.is_nested_call(self.watcher, ["KpageWatchSlabRetBreakpoint"], task_addr):
             return False
-        kmem_cache = KmallocTracerCommand.get_ith_parameter(0)
-        caller_pc = KmallocTracerCommand.get_return_address()
+        kmem_cache = Kernel.get_ith_parameter(0)[1]
+        caller_pc = Kernel.get_return_address()
         KpageWatchSlabRetBreakpoint(caller_pc, self.sym, self.page_kind, kmem_cache, caller_pc, task_addr, self.watcher)
         return False
 
 
-
-class KpageWatchSlabRetBreakpoint(gdb.Breakpoint):
+class KpageWatchSlabRetBreakpoint(KernelWatchRetBreakpoint):
     """Create a breakpoint at allocate_slab return for kpage-watch."""
 
     def __init__(self, loc, sym, page_kind, kmem_cache, caller_pc, task_addr, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=True)
-        self.sym = sym
+        super().__init__(loc, sym, caller_pc, task_addr, watcher)
         self.page_kind = page_kind
         self.kmem_cache = kmem_cache
-        self.caller_pc = caller_pc
-        self.task_addr = task_addr
-        self.watcher = watcher
-        self.call_context = Kernel.get_call_context(task_addr)
-        self.interrupt_context = Kernel.get_interrupt_context()
-        KmallocTracerCommand.clear_disabled_breakpoints("KpageWatchSlabRetBreakpoint", owner=self.watcher)
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        task_addr, task_name = KmallocTracerCommand.get_task()
+        task_addr, task_name = KernelAllocTracer.get_task()
         if self.call_context != Kernel.get_call_context(task_addr, at_return=True):
             return False
         self.enabled = False
-        page = self.watcher.slab_page(AddressUtil.parse_address(runtime.current_arch.return_register), self.page_kind)
+        page = KernelAllocTracer.get_slab_hook_page(AddressUtil.parse_address(runtime.current_arch.return_register), self.page_kind)
         return self.watcher.record("slab_assign", self.sym, page, caller_pc=self.caller_pc, kmem_cache=self.kmem_cache)
 
 
-
-class KpageWatchSlabFreeBreakpoint(gdb.Breakpoint):
+class KpageWatchSlabFreeBreakpoint(KernelWatchBreakpoint):
     """Create a breakpoint at __free_slab entry for kpage-watch."""
 
     def __init__(self, loc, sym, page_kind, watcher):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False)
-        self.sym = sym
+        super().__init__(loc, sym, watcher)
         self.page_kind = page_kind
-        self.watcher = watcher
-        self.enabled = False
         return
 
     def stop(self):
         Cache.reset_gef_caches()
-        kmem_cache = KmallocTracerCommand.get_ith_parameter(0)
-        page = self.watcher.slab_page(KmallocTracerCommand.get_ith_parameter(1), self.page_kind)
-        caller_pc = KmallocTracerCommand.get_return_address()
+        kmem_cache = Kernel.get_ith_parameter(0)[1]
+        page = KernelAllocTracer.get_slab_hook_page(Kernel.get_ith_parameter(1)[1], self.page_kind)
+        caller_pc = Kernel.get_return_address()
         return self.watcher.record("slab_free", self.sym, page, caller_pc=caller_pc, kmem_cache=kmem_cache)
-
 
 
 @register_command
@@ -3419,16 +3388,15 @@ class KpageWatchCommand(GenericCommand):
     parser.add_argument("-t", "--backtrace", action="store_true", help="display a backtrace for each event.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xffff888012345600                           # watch the page backing this virtual address",
         "{0:s} 0xffff888012345600 0xffff888012346000        # watch several pages at once",
         "{0:s} -p 0xffffea000048d140 -p 0xffffea000048d180  # watch by struct page address",
         "{0:s} --pfn 0x12345 --pfn 0x12346                  # watch by PFN",
         "{0:s} 0xffff888012345600 -s                        # stop at the first reuse",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Disable `-enable-kvm` option for qemu-system (#PF may occur).",
         "Append `tsc=unstable` option for kernel cmdline.",
         "ADDRESS, --page and --pfn can be mixed; each resolves to one watched PFN.",
@@ -3436,77 +3404,26 @@ class KpageWatchCommand(GenericCommand):
         "Only events reached while continuing are recorded; the history before the command started is not.",
         "On SLAB the slab-assign hook may be missing (its helpers are inlined); page alloc/free and slab-release are still shown.",
         "This command requires CONFIG_RANDSTRUCT=n.",
-    ]
-    _note_ = "\n".join(_note_)
-
-    def resolve_offsets(self):
-        self.name_offset = None
-        allocator = Kernel.get_slab_type()
-        command = {"SLUB": "slub-dump", "SLUB_TINY": "slub-tiny-dump", "SLAB": "slab-dump"}.get(allocator)
-        if command is None:
-            return
-        ret = Color.remove_color(gdb.execute("{:s} --meta --no-pager".format(command), to_string=True))
-        r = re.search(r"offsetof\(kmem_cache, name\): (0x\S+)", ret)
-        if r:
-            self.name_offset = int(r.group(1), 16)
-        return
-
-    def get_task_info(self):
-        thread = gdb.selected_thread()
-        cpu = KernelPerCpu.get_cpu_index(thread)
-        task_addr, comm = KmallocTracerCommand.get_task()
-        return task_addr, comm, cpu
-
-    def pfn_of(self, page):
-        if not is_valid_addr(page):
-            return None
-        phys = Kernel.page2phys(page)
-        if phys is None:
-            return None
-        return phys >> self.page_shift
-
-    def cache_name(self, kmem_cache):
-        if self.name_offset is None or not kmem_cache:
-            return None
-        try:
-            name_ptr = read_int_from_memory(kmem_cache + self.name_offset)
-            return read_cstring_from_memory(name_ptr)
-        except gdb.error:
-            return None
-
-    def slab_page(self, value, page_kind):
-        # SLAB before v3.13 passes page_address(page), and its slab_destroy() takes the slab descriptor
-        if page_kind == "virt":
-            if value:
-                return Kernel.virt2page(value)
-            return None
-        if page_kind == "slab_desc":
-            # struct slab { struct list_head list; unsigned long colouroff; void *s_mem; ... }
-            colouroff = read_int_from_memory(value + runtime.current_arch.ptrsize * 2)
-            s_mem = read_int_from_memory(value + runtime.current_arch.ptrsize * 3)
-            return Kernel.virt2page(s_mem - colouroff)
-        return value
+    ])
 
     def slab_matched_pfns(self, page):
-        # sibling command module: lazy import per layering rule 1
-        from gef.commands.kernel.page import PageInfoCommand
-        base_pfn = self.pfn_of(page)
+        base_pfn = KernelPage.get_pfn(page, self.page_shift)
         if base_pfn is None:
             return []
         # a slab may be a compound page: compare the head PFN of both sides.
-        head = PageInfoCommand.get_head_page(page)
+        head = KernelPage.get_head_page(page)
         if head is None:
             head_pfn = base_pfn
         else:
-            head_pfn = self.pfn_of(head)
+            head_pfn = KernelPage.get_pfn(head, self.page_shift)
         matched = []
         for pfn, (target_page, _virt) in self.watched.items():
             # a multi-page slab of SLAB before v3.13 is not compound: use the block seen when it was allocated
             if pfn == base_pfn or self.blocks.get(pfn) == page:
                 matched.append(pfn)
                 continue
-            target_head = PageInfoCommand.get_head_page(target_page)
-            if target_head is not None and self.pfn_of(target_head) == head_pfn:
+            target_head = KernelPage.get_head_page(target_page)
+            if target_head is not None and KernelPage.get_pfn(target_head, self.page_shift) == head_pfn:
                 matched.append(pfn)
         return matched
 
@@ -3540,41 +3457,12 @@ class KpageWatchCommand(GenericCommand):
             pages.extend(page for page in slice_unpack(data, runtime.current_arch.ptrsize) if page in targets)
         return pages
 
-    def folio_order(self, folio):
-        # sibling command module: lazy import per layering rule 1
-        from gef.commands.kernel.page import PageInfoCommand
-        # folio_order(): a large folio keeps its order in the low byte of _flags_1 (the flags of page[1])
-        if not PageInfoCommand.has_flag(read_int_from_memory(folio), "PG_head"):
-            return 0
-        return read_int_from_memory(folio + self.sizeof_struct_page) & 0xff
-
-    def direct_map_virt(self, page, phys):
-        # the same resolution as buddy-dump: physmap + phys, or page2virt when it falls outside the direct map
-        consts = KernelAddressHeuristicFinder.consts()
-        page_offset = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
-        if is_arm64():
-            physmap = consts.physmap_base
-        elif is_arm32():
-            phys_offset = consts.PHYS_OFFSET
-            if page_offset is None or phys_offset is None:
-                physmap = None
-            else:
-                physmap = page_offset - phys_offset
-        else:
-            physmap = page_offset
-        if physmap is not None:
-            # check the range before normalizing, or a 32-bit PA of 4 GiB or more wraps into the direct map
-            virt = physmap + phys
-            page_offset_end = KernelAddressHeuristicFinder.get_PAGE_OFFSET_END()
-            if page_offset is None or page_offset_end is None:
-                return AddressUtil.normalize_address(virt)
-            if page_offset <= virt < page_offset_end:
-                return virt
-        return Kernel.page2virt(page)
-
     def emit_event(self, tag, pfn, api, page, order, cache, caller_pc):
-        task_addr, comm, cpu = self.get_task_info()
-        caller = Symbol.format(caller_pc, bracket="", missing="?" if caller_pc is None else "{:#x}".format(caller_pc))
+        _task_addr, comm, _pid, cpu = KernelAllocTracer.get_task_info()
+        if caller_pc is None:
+            caller = Symbol.format(caller_pc, bracket="", missing="?")
+        else:
+            caller = Symbol.format(caller_pc, bracket="", missing="{:#x}".format(caller_pc))
         if tag == "FREE":
             theme = "theme.heap_chunk_address_freed"
         else:
@@ -3594,16 +3482,18 @@ class KpageWatchCommand(GenericCommand):
         if cache:
             detail += "  cache={:s}".format(Color.colorify(cache, Config.get("theme.heap_chunk_label")))
         gef_print("[{:6s}] {:s}".format(tag, detail))
-        gef_print("         via {:s}  caller={:s}  comm={:s} cpu={:s}".format(
-            api, caller, comm, "?" if cpu is None else str(cpu),
-        ))
+        if cpu is not None:
+            cpu_s = str(cpu)
+        else:
+            cpu_s = "?"
+        gef_print("         via {:s}  caller={:s}  comm={:s} cpu={:s}".format(api, caller, comm, cpu_s))
         if self.backtrace:
-            KmallocTracerCommand.print_backtrace(True)
+            KernelAllocTracerOutput.print_backtrace(True)
         return
 
     def record(self, kind, api, page, order=None, caller_pc=None, kmem_cache=None):
         if kind in ("alloc", "free"):
-            base_pfn = self.pfn_of(page)
+            base_pfn = KernelPage.get_pfn(page, self.page_shift)
             if base_pfn is None:
                 return False
             # order comes from a register; ignore an out-of-range read so span stays sane.
@@ -3619,7 +3509,7 @@ class KpageWatchCommand(GenericCommand):
         if not matched:
             return False
 
-        cache = self.cache_name(kmem_cache)
+        cache = KernelAllocTracer.get_kmem_cache_name(kmem_cache, self.name_offset)
         tag = {"alloc": "ALLOC", "free": "FREE", "slab_assign": "SLAB", "slab_free": "UNSLAB"}[kind]
         reuse = False
         for pfn in matched:
@@ -3636,87 +3526,13 @@ class KpageWatchCommand(GenericCommand):
                 self.blocks.pop(pfn, None)
         return self.stop_on_reuse and reuse
 
-    def build_alloc_syms(self, kversion):
-        if kversion < "5.13":
-            return [["__alloc_pages_nodemask", 1]]
-        elif kversion < "6.10":
-            return [["__alloc_pages", 1]]
-        elif kversion < "6.14":
-            return [["__alloc_pages_noprof", 1]]
-        else:
-            # v6.15+: the nolock allocator (e.g. for BPF) takes pages from the freelists by itself.
-            # alloc_pages_nolock_noprof() of v6.18+ calls alloc_frozen_pages_nolock_noprof().
-            syms = [["__alloc_frozen_pages_noprof", 1]]
-            sym, func_addr = self.first_resolvable(["alloc_frozen_pages_nolock_noprof", "alloc_pages_nolock_noprof",
-                                                    "try_alloc_pages_noprof"])
-            if sym:
-                # (gfp_flags, nid, order) or (nid, order)
-                syms.append([sym, 2 if sym == "alloc_frozen_pages_nolock_noprof" else 1])
-            return syms
-
-    def build_bulk_alloc_syms(self, kversion):
-        # order-0 pages allocated in bulk (e.g. vmalloc, page_pool) are taken from the pcp lists by itself.
-        # [sym, whether page_list comes before page_array]
-        if kversion >= "6.14":
-            return ["alloc_pages_bulk_noprof", False]
-        elif kversion >= "6.10":
-            return ["alloc_pages_bulk_noprof", True]
-        elif kversion >= "5.13":
-            return ["__alloc_pages_bulk", True]
-        else:
-            return [None, None]
-
-    def build_free_syms(self, kversion):
-        # Hook the functions reached only after the refcount dropped to zero (not __free_pages,
-        # which also runs for a put that does not free). [sym, index of page, index of order or None]
-        if kversion >= "6.14":
-            # v6.15+: __free_pages -> ___free_pages -> __free_frozen_pages, skipping free_frozen_pages.
-            sym, func_addr = self.first_resolvable(["__free_frozen_pages", "free_frozen_pages"])
-            if sym:
-                return [[sym, 0, 1]]
-            return []
-        elif kversion >= "6.10":
-            return [["free_unref_page", 0, 1]]
-        elif kversion >= "5.14":
-            return [["free_unref_page", 0, 1], ["__free_pages_ok", 0, 1]]
-        elif kversion >= "4.15":
-            return [["free_unref_page", 0, None], ["__free_pages_ok", 0, 1]]
-        else:
-            return [["free_hot_cold_page", 0, None], ["__free_pages_ok", 0, 1]]
-
-    def build_batch_free_syms(self, kversion):
-        # order-0 pages freed in bulk skip the functions above and go straight to the pcp lists.
-        # Before v4.15 free_hot_cold_page_list calls free_hot_cold_page per page, so it needs no hook.
-        if kversion >= "6.9":
-            return ["free_unref_folios", "folio_batch"]
-        elif kversion >= "4.15":
-            return ["free_unref_page_list", "list"]
-        else:
-            return [None, None]
-
-    def build_slab_syms(self, allocator, kversion):
-        # The function that hands a fresh page to a cache, and the one that gives it back,
-        # as ordered candidates (the caller hooks the first that resolves). SLAB uses different
-        # symbols than SLUB, and its inner helpers are often inlined, so an outer one is tried too.
-        # {sym: how the page is passed (see slab_page)}
-        if allocator == "SLAB":
-            if kversion < "3.13":
-                return {"kmem_getpages": "virt"}, {"kmem_freepages": "virt", "slab_destroy": "slab_desc"}
-            return {"kmem_getpages": "page", "cache_grow_begin": "page"}, {"kmem_freepages": "page", "slab_destroy": "page"}
-        return {"allocate_slab": "page"}, {"__free_slab": "page"}
-
-    @staticmethod
-    def first_resolvable(syms):
-        for sym in syms:
-            func_addr = Ksym.get_addr(sym)
-            if func_addr:
-                return sym, func_addr
-        return None, None
-
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system",))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel
     @only_if_kvm_disabled
     def do_invoke(self, args):
@@ -3772,19 +3588,27 @@ class KpageWatchCommand(GenericCommand):
             if target_page is None:
                 err("Could not resolve the struct page of pfn {:#x}".format(pfn))
                 continue
-            virt = self.direct_map_virt(target_page, pfn << self.page_shift)
+            virt = KernelPage.get_direct_map_virt(target_page, pfn << self.page_shift)
             self.watched[pfn] = (target_page, virt)
-            gef_print("[WATCH ] pfn={:#x} page={:#x} virt={:s} phys={:#x}".format(
-                pfn,
-                target_page,
-                "-" if virt is None else Color.colorify_hex(virt, Config.get("theme.heap_page_address")),
-                pfn << self.page_shift,
-            ))
+            if virt is None:
+                gef_print("[WATCH ] pfn={:#x} page={:#x} virt={:s} phys={:#x}".format(
+                    pfn,
+                    target_page,
+                    "-",
+                    pfn << self.page_shift,
+                ))
+            else:
+                gef_print("[WATCH ] pfn={:#x} page={:#x} virt={:s} phys={:#x}".format(
+                    pfn,
+                    target_page,
+                    Color.colorify_hex(virt, Config.get("theme.heap_page_address")),
+                    pfn << self.page_shift,
+                ))
         if not self.watched:
             err("No page to watch")
             return
 
-        self.resolve_offsets()
+        self.name_offset = KernelAllocTracer.get_kmem_cache_name_offset(allocator)
         self.sizeof_struct_page = consts.sizeof_struct_page or (runtime.current_arch.ptrsize * 8)
         self.stop_on_reuse = args.stop_on_reuse
         self.backtrace = args.backtrace
@@ -3797,12 +3621,12 @@ class KpageWatchCommand(GenericCommand):
         # set breakpoints
         breakpoints = []
         try:
-            for sym, index_of_order_arg in self.build_alloc_syms(kversion):
+            for sym, index_of_order_arg in KernelAllocTracer.get_page_alloc_syms(kversion):
                 func_addr = Ksym.get_addr(sym)
                 if func_addr:
                     gef_print(sym + ": ", end="")
                     breakpoints.append(KpageWatchAllocBreakpoint(func_addr, sym, index_of_order_arg, self))
-            bulk_sym, has_page_list = self.build_bulk_alloc_syms(kversion)
+            bulk_sym, has_page_list = KernelAllocTracer.get_page_bulk_alloc_syms(kversion)
             if bulk_sym:
                 func_addr = Ksym.get_addr(bulk_sym)
             else:
@@ -3810,21 +3634,23 @@ class KpageWatchCommand(GenericCommand):
             if func_addr:
                 gef_print(bulk_sym + ": ", end="")
                 breakpoints.append(KpageWatchAllocBulkBreakpoint(func_addr, bulk_sym, has_page_list, self))
-            for sym, index_of_page_arg, index_of_order_arg in self.build_free_syms(kversion):
-                func_addr = Ksym.get_addr(sym)
+            for sym, index_of_page_arg, index_of_order_arg in KernelAllocTracer.get_page_free_syms(kversion):
+                # e.g., __free_pages_ok.part.66 of v3.13
+                _, func_addr = KernelAllocTracer.first_resolvable([sym], match="split")
                 if func_addr:
                     gef_print(sym + ": ", end="")
                     breakpoints.append(KpageWatchFreeBreakpoint(func_addr, sym, index_of_page_arg, index_of_order_arg, self))
-            slab_assign_syms, slab_free_syms = self.build_slab_syms(allocator, kversion)
-            sym, func_addr = self.first_resolvable(slab_assign_syms)
+            slab_assign_syms, slab_free_syms = KernelAllocTracer.get_slab_page_syms(allocator, kversion)
+            sym, func_addr = KernelAllocTracer.first_resolvable(slab_assign_syms)
             if func_addr:
                 gef_print(sym + ": ", end="")
                 breakpoints.append(KpageWatchSlabBreakpoint(func_addr, sym, slab_assign_syms[sym], self))
-            sym, func_addr = self.first_resolvable(slab_free_syms)
+            # e.g., __free_slab.constprop.0
+            sym, func_addr = KernelAllocTracer.first_resolvable(slab_free_syms, match="split")
             if func_addr:
                 gef_print(sym + ": ", end="")
                 breakpoints.append(KpageWatchSlabFreeBreakpoint(func_addr, sym, slab_free_syms[sym], self))
-            batch_sym, batch_mode = self.build_batch_free_syms(kversion)
+            batch_sym, batch_mode = KernelAllocTracer.get_page_batch_free_syms(kversion)
             if batch_sym:
                 func_addr = Ksym.get_addr(batch_sym)
             else:
