@@ -1649,19 +1649,19 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
     """mimalloc heap free-list viewer."""
 
     _cmdline_ = "mimalloc-heap-dump"
-    _category_ = "05-c. Heap - Other"
+    _category_ = "05-d. Heap - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("-m", "--mi-heap-main", type=AddressUtil.parse_address,
-                        help="address of a mi_heap_t (default: resolve the main heap).")
+                        help="address of a mi_heap_t (default: the default heap of the thread, or the main heap).")
     parser.add_argument("-f", "--force-heuristic", action="store_true", help="use heuristic detection.")
-    parser.add_argument("-D", "--dump-chunk", action="store_true", help="dump each chunks.")
+    parser.add_argument("-D", "--dump-chunk", action="store_true", help="dump each block.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Simplified mimalloc structure:",
         "",
         "+-mi_heap_t(_mi_heap_main / heap_main)-+",
@@ -1690,7 +1690,7 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "| capacity              |       +------>| next  |->| next  |->...",
         "| used                  |       |       +-------+  +-------+",
         "| block_size/xblock_size|       |",
-        "| page_start (v2.1.3~)  |---+   |       [page blocks]",
+        "| page_start (*)        |---+   |       [page blocks]",
         "| keys[0]               |   |   |       +-block-+  +-block-+",
         "| keys[1]               |   +---------->|       |  |       | ...",
         "| free                  |-------+       +-------+  +-------+",
@@ -1704,13 +1704,15 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "* In mimalloc, the member offsets of important structures vary depending on the version.",
         "* You should be able to check the version with a command like `strings libmimalloc.so | grep git`.",
         "",
-        "* GEF resolves `_mi_heap_main`, `heap_main`, or `mi_process_heap_main` from symbols when available.",
+        "* `page_start` exists since v1.8.4 and v2.1.4.",
+        "* GEF starts from `_mi_heap_default` of the selected thread (v1.x/v2.x/v3.0/v3.1, whose heaps belong to a thread),",
+        "  or from the main heap (`_mi_heap_main`, `heap_main`, `mi_process_heap_main` or `_mi_process`) when available.",
+        "* All heaps of the list are dumped from its head, since mi_heap_new() pushes a heap to the head.",
         "* If symbols are not available, GEF scans the TLS area for automatic detection.",
         "* Use -m with stripped binaries when automatic TLS detection is unavailable.",
         "* All size-class queues, including huge and full pages, are visited once per page owner.",
         "* --meta reports whether the layout comes from debug information or memory heuristics.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def read_page_field(self, addr, size):
         if not is_valid_addr(addr):
@@ -1761,6 +1763,8 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             value = read_int_from_memory(mi_page + offset)
             if self.owner_matches(value, page_owner):
                 offsets.append(offset)
+                # the following ones are of the next mi_page_t, which may be contiguous (e.g., v3.4.5 debug)
+                break
         return offsets
 
     def find_page_heap_offset(self, mi_page, heap, owner_offset):
@@ -1785,7 +1789,10 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         ptr = runtime.current_arch.ptrsize
 
         if not legacy and local_free_offset == free_offset + ptr + 8:
-            used_offset = free_offset + ptr + (ptr - 2 if Endian.is_big_endian() else 0)
+            if Endian.is_big_endian():
+                used_offset = free_offset + ptr + (ptr - 2)
+            else:
+                used_offset = free_offset + ptr
             used = read_int16_from_memory(mi_page + used_offset)
             capacity = read_int16_from_memory(mi_page + local_free_offset + ptr * 3)
             block_size = read_int_from_memory(mi_page + local_free_offset + ptr)
@@ -1809,6 +1816,24 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                        self.is_plausible_block_size(block_size):
                         return used_offset, 4, capacity_offset, 2
 
+        # v3.6~: free, local_free, block_size, xused, page_start, (capacity_size of v3.7.1 secure), capacity
+        if self.uses_theap and local_free_offset == free_offset + ptr:
+            if Endian.is_big_endian():
+                used_offset = local_free_offset + ptr * 2 + (ptr - 2)
+            else:
+                used_offset = local_free_offset + ptr * 2
+            used = read_int16_from_memory(mi_page + used_offset)
+            block_size = read_int_from_memory(mi_page + local_free_offset + ptr)
+            page_start = read_int_from_memory(mi_page + local_free_offset + ptr * 3)
+            for capacity_offset in (local_free_offset + ptr * 4, local_free_offset + ptr * 5):
+                capacity = read_int16_from_memory(mi_page + capacity_offset)
+                # reserved follows capacity
+                if read_int16_from_memory(mi_page + capacity_offset + 2) < capacity:
+                    continue
+                if self.is_plausible_counts(used, capacity) and self.is_plausible_block_size(block_size):
+                    if is_valid_addr(page_start):
+                        return used_offset, 2, capacity_offset, 2
+
         if local_free_offset == free_offset + ptr:
             used_offset = local_free_offset + ptr
             capacity_offset = free_offset - 6
@@ -1831,7 +1856,14 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if self.is_plausible_counts(used16, capacity16):
                 return used16_offset, 2, capacity16_offset, 2
 
+        # v3.4.x: free, used (uint32_t), capacity
         used_offset = free_offset + ptr
+        if self.uses_theap and is_valid_addr(mi_page + used_offset):
+            used = read_int32_from_memory(mi_page + used_offset)
+            capacity = read_int16_from_memory(mi_page + used_offset + 4)
+            if self.is_plausible_counts(used, capacity):
+                return used_offset, 4, used_offset + 4, 2
+
         capacity_offset = free_offset - 6
         if capacity_offset < 0:
             return None
@@ -1927,11 +1959,22 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         if counts is None:
             return None
         used_offset, used_size, capacity_offset, capacity_size = counts
-        if self.uses_theap and self.offset_pages_free_direct == 0 and \
-                capacity_offset != local_free_offset + runtime.current_arch.ptrsize * 3:
-            return None
+        # v3.4.x: used, capacity, local_free, xthread_free, block_size, page_ma_offset, slice_pcommitted, reserved
+        # v3.6~: local_free, block_size, xused, page_start, capacity
+        is_v34 = is_v36 = False
+        if self.uses_theap:
+            is_v34 = used_size == 4 and capacity_offset == used_offset + 4
+            # the secure build of v3.7.1 has capacity_size before capacity
+            capacity_offsets = (local_free_offset + runtime.current_arch.ptrsize * 4, local_free_offset + runtime.current_arch.ptrsize * 5)
+            is_v36 = capacity_offset in capacity_offsets
+            if self.offset_pages_free_direct == 0:
+                if not is_v36 and capacity_offset != local_free_offset + runtime.current_arch.ptrsize * 3:
+                    return None
         capacity = self.read_page_field(mi_page + capacity_offset, capacity_size)
-        reserved = read_int16_from_memory(mi_page + capacity_offset + capacity_size)
+        if is_v34:
+            reserved = read_int16_from_memory(mi_page + local_free_offset + runtime.current_arch.ptrsize * 3 + 6)
+        else:
+            reserved = read_int16_from_memory(mi_page + capacity_offset + capacity_size)
         if reserved < capacity:
             return None
 
@@ -1939,6 +1982,12 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             if owner_offset != capacity_offset + 8 + runtime.current_arch.ptrsize:
                 return None
             block = local_free_offset + runtime.current_arch.ptrsize, runtime.current_arch.ptrsize, None
+        elif is_v36:
+            if owner_offset != capacity_offset + 8 + runtime.current_arch.ptrsize:
+                return None
+            block = local_free_offset + runtime.current_arch.ptrsize, runtime.current_arch.ptrsize, local_free_offset + runtime.current_arch.ptrsize * 3
+        elif is_v34:
+            block = local_free_offset + runtime.current_arch.ptrsize * 2, runtime.current_arch.ptrsize, None
         else:
             block = self.find_block_size_offsets(
                 mi_page, free_offset, local_free_offset, owner_offset, used_offset, used_size,
@@ -1952,7 +2001,7 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 owners += (local_free_offset + runtime.current_arch.ptrsize * 4,)
             if owner_offset not in owners:
                 return None
-        elif page_start_offset is not None:
+        elif page_start_offset is not None and not is_v36:
             if self.uses_theap:
                 tail = runtime.current_arch.ptrsize
             else:
@@ -1981,15 +2030,36 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 read_int_from_memory(mi_page + owner_offset + runtime.current_arch.ptrsize, safe=True) == 0:
             heap_offset = owner_offset + runtime.current_arch.ptrsize
         next_offset, prev_offset = self.find_page_next_prev_offsets(mi_page, owner_offset, heap_offset)
-        if capacity_offset == local_free_offset + runtime.current_arch.ptrsize * 3 and prev_offset is not None:
+        is_v35 = capacity_offset == local_free_offset + runtime.current_arch.ptrsize * 3
+        if (is_v34 or is_v35 or is_v36) and prev_offset is not None:
+            # v3.4~ put keys after memid, which is the next mi_page_t without keys (Release)
             keys0_offset = keys1_offset = None
-            keys_offset = prev_offset + (runtime.current_arch.ptrsize * 4 if runtime.current_arch.ptrsize == 8 else 24)
+            if runtime.current_arch.ptrsize == 8:
+                keys_offset = prev_offset + (runtime.current_arch.ptrsize * 4)
+            else:
+                keys_offset = prev_offset + 24
             key0 = read_int_from_memory(mi_page + keys_offset, safe=True)
             key1 = read_int_from_memory(mi_page + keys_offset + runtime.current_arch.ptrsize, safe=True)
-            if key0 is not None and key0 > 0xffff and mi_page + keys_offset + runtime.current_arch.ptrsize <= page_start:
-                keys0_offset = keys_offset
-                if key1 and mi_page + keys_offset + runtime.current_arch.ptrsize * 2 <= page_start:
-                    keys1_offset = keys_offset + runtime.current_arch.ptrsize
+            # the next mi_page_t starts with `self` (v3.5~) or the same xthread_id (v3.4)
+            if key0 == mi_page + keys_offset:
+                key0 = None
+            if key0 in (read_int_from_memory(mi_page), read_int_from_memory(mi_page + runtime.current_arch.ptrsize)):
+                key0 = None
+            # an encoded list ends with the encoded page instead of NULL, so a raw NULL next tells no keys
+            for offset in (free_offset, local_free_offset):
+                block = read_int_from_memory(mi_page + offset)
+                if block and read_int_from_memory(block, safe=True) == 0:
+                    key0 = None
+            if page_start is None:
+                limit = None
+            else:
+                limit = page_start - mi_page
+            if key0 is not None and key0 > 0xffff:
+                if limit is None or keys_offset + runtime.current_arch.ptrsize <= limit:
+                    keys0_offset = keys_offset
+                    if key1:
+                        if limit is None or keys_offset + runtime.current_arch.ptrsize * 2 <= limit:
+                            keys1_offset = keys_offset + runtime.current_arch.ptrsize
 
         return {
             "owner_offset": owner_offset,
@@ -2032,8 +2102,9 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         best_score = -0x10_0000
         for owner_offset in self.find_page_owner_offsets(mi_page, page_owner):
             free_offsets = range(ptr, owner_offset, ptr)
+            # free is at 8 in v1.x and v3.0, and 16 in v2.x
             if legacy or sliced:
-                free_offsets = (16,)
+                free_offsets = (8, 16)
             for free_offset in free_offsets:
                 if not self.is_pointer_field(mi_page, free_offset):
                     continue
@@ -2151,8 +2222,7 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 continue
             if any(read_int_from_memory(sentinel + i * ptr, safe=True) != 0 for i in range(1, 4)):
                 continue
-            if any(not is_valid_addr(read_int_from_memory(owner + offset + i * ptr, safe=True))
-                   for i in range(count)):
+            if any(not is_valid_addr(read_int_from_memory(owner + offset + i * ptr, safe=True)) for i in range(count)):
                 continue
             if offset == 0:
                 following = read_int_from_memory(owner + count * ptr, safe=True)
@@ -2187,8 +2257,10 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             return layout["pages_offset"] - ptr * 2
         for distance in (4, 8):
             hnext = layout["direct_offset"] - distance * ptr
-            for offset, reverse in ((hnext - ptr * 2, hnext - ptr), (hnext - ptr, hnext - ptr * 2),
-                                    (hnext, hnext + ptr), (hnext + ptr, hnext)):
+            for offset, reverse in (
+                (hnext - ptr * 2, hnext - ptr), (hnext - ptr, hnext - ptr * 2),
+                (hnext, hnext + ptr), (hnext + ptr, hnext)
+            ):
                 linked = read_int_from_memory(theap + offset, safe=True)
                 if not linked or not is_valid_addr(linked):
                     continue
@@ -2287,11 +2359,15 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 linked = read_int_from_memory(self.heap_main_for_offsets + offset, safe=True)
                 if retired_min is None or retired_max is None:
                     continue
-                if not ((retired_min == self.pages_queue_count - 1 and retired_max == 0) or
-                        0 < retired_min <= retired_max < self.pages_queue_count - 1):
+                if not (
+                    (retired_min == self.pages_queue_count - 1 and retired_max == 0) or
+                    0 < retired_min <= retired_max < self.pages_queue_count - 1
+                ):
                     continue
-                if linked == 0 or (is_valid_addr(linked) and read_int_from_memory(linked, safe=True) ==
-                                   read_int_from_memory(self.heap_main_for_offsets)):
+                if linked == 0 or (
+                    is_valid_addr(linked) and read_int_from_memory(linked, safe=True) ==
+                    read_int_from_memory(self.heap_main_for_offsets)
+                ):
                     return offset
         return -1
 
@@ -2410,45 +2486,165 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             self.page_layout_ready = page_layout is not None
             if page_layout is not None:
                 self.setup_page_offsets(mi_page, page_owner, heap_main, page_layout)
-            elif page_owner and any(read_int_from_memory(page_owner + self.offset_pages + i * self.sizeof_page_queue +
-                                                        self.offset_queue_first, safe=True) != 0
-                                    for i in range(self.pages_queue_count)):
-                self.meta.append((err, "Not found initialized mi_page_t layout"))
-                return None
+            elif page_owner:
+                for i in range(self.pages_queue_count):
+                    queue = page_owner + self.offset_pages + i * self.sizeof_page_queue
+                    if read_int_from_memory(queue + self.offset_queue_first, safe=True) != 0:
+                        self.meta.append((err, "Not found initialized mi_page_t layout"))
+                        return None
             if not self.setup_heap_next_offset():
                 return None
         self.page_layout_ready = self.has_debug_layout or page_layout is not None
         return True
 
     def get_mi_heap_main(self):
-        for name in ("heap_main", "_mi_heap_main", "mi_process_heap_main"):
-            address = Symbol.resolve_address(name)
-            if address is not None:
-                return address
+        """Return the mi_heap_t to start from and what it is."""
+        thread_num = gdb.selected_thread().num
+
+        # The heaps of v1.x/v2.x/v3.0/v3.1 belong to a thread, so the default heap of the selected thread is used.
+        # It is the empty heap, whose tld (at 0 in all versions) is NULL, until the thread allocates.
+        try:
+            heap = AddressUtil.parse_address("*(unsigned long *)&_mi_heap_default")
+        except gdb.error:
+            heap = None
+        if heap and is_valid_addr(heap):
+            if read_int_from_memory(heap, safe=True):
+                return heap, "_mi_heap_default of thread {:d}".format(thread_num)
+
+        # v3.6 moved the main heap into _mi_process, and v3.7 into the metadata allocated by _mi_process
+        for name in (
+            "heap_main", "_mi_heap_main", "mi_process_heap_main", "_mi_process.heap_main",
+            "_mi_process.sealed_once.metadata->heap_main",
+        ):
+            try:
+                address = AddressUtil.parse_address("&" + name)
+            except gdb.error:
+                continue
+            if is_valid_addr(address):
+                return address, "mi_heap_main"
+
+        # e.g., the secure build of v3.7 puts the sealed data behind guard pages instead of _mi_process.sealed_once
+        try:
+            heap = AddressUtil.parse_address("__mi_theap_default->heap")
+        except gdb.error:
+            heap = None
+        if heap and is_valid_addr(heap):
+            return heap, "__mi_theap_default->heap of thread {:d}".format(thread_num)
 
         tls = runtime.current_arch.get_tls()
         if tls is None:
-            return None
+            return None, None
+        ptrsize = runtime.current_arch.ptrsize
         for i in range(1, 10):
-            offset = runtime.current_arch.ptrsize * i
-            if not is_valid_addr(tls - offset):
+            offset = ptrsize * i
+            candidate = read_int_from_memory(tls - offset, safe=True)
+            if not candidate or not is_valid_addr(candidate):
                 continue
 
-            mi_heap_main = read_int_from_memory(tls - offset)
-            if not is_valid_addr(mi_heap_main):
-                continue
+            # v3.2~ TLS holds a mi_theap_t that points back to its heap. The heap is the second field until v3.4,
+            # and follows tld behind pages_free_direct[MI_PAGES_DIRECT] (129, or 130 with MI_PADDING) since v3.5.
+            # The tld also has a theap list, so the subproc after the heap must be the one of the heap (at 0 until v3.6,
+            # and the second field since v3.7).
+            owners = [read_int_from_memory(candidate + ptrsize, safe=True)]
+            for offset in (ptrsize * 130, ptrsize * 131):
+                owner = read_int_from_memory(candidate + offset, safe=True)
+                if not owner or not is_valid_addr(owner):
+                    continue
+                subprocs = [read_int_from_memory(owner + x, safe=True) for x in (0, ptrsize)]
+                if read_int_from_memory(candidate + offset + ptrsize, safe=True) in subprocs:
+                    owners.append(owner)
+            for mi_heap_main in (*owners, candidate):
+                if not mi_heap_main or not is_valid_addr(mi_heap_main):
+                    continue
+                try:
+                    if not self.initialize(mi_heap_main):
+                        continue
+                    # TLS of v3.2~ holds a theap instead of a heap
+                    if mi_heap_main == candidate:
+                        if self.uses_theap:
+                            continue
+                        return mi_heap_main, "mi_heap_t in TLS of thread {:d}".format(thread_num)
+                    if not self.uses_theap or not self.is_theap_of_heap(candidate, mi_heap_main):
+                        continue
+                    # the theap must be linked from the heap, since the debug information always reads it back
+                    theap = read_int_from_memory(mi_heap_main + self.offset_heap_theaps, safe=True)
+                    for _ in range(0x100):
+                        if not theap or theap == candidate:
+                            break
+                        theap = read_int_from_memory(theap + self.offset_theap_hnext, safe=True)
+                    if theap != candidate:
+                        continue
+                except gdb.MemoryError:
+                    continue
+                return mi_heap_main, "mi_heap_t in TLS of thread {:d}".format(thread_num)
+        return None, None
 
-            tld_main = read_int_from_memory(mi_heap_main)
-            if not is_valid_addr(tld_main):
-                continue
+    def get_heap_list_head(self, heap):
+        """Return the head of the list of the heaps that `heap` is linked to."""
+        # mi_heap_new() pushes a heap to the head of tld->heaps (~v3.1) or subproc->heaps (v3.2~), so the first heap
+        # (the main or backing one) is the last. The head is the one whose chain to `heap` is the longest.
+        ptrsize = runtime.current_arch.ptrsize
+        candidates = []
+        if self.has_debug_layout:
+            for owner_name, owner_type in (("tld", "mi_tld_t"), ("subproc", "mi_subproc_t")):
+                offset_owner = GefUtil.member_offset("mi_heap_t", owner_name)
+                offset_heaps = GefUtil.member_offset(owner_type, "heaps")
+                if offset_owner is None or offset_heaps is None:
+                    continue
+                owner = read_int_from_memory(heap + offset_owner, safe=True)
+                if owner:
+                    candidates.append(read_int_from_memory(owner + offset_heaps, safe=True))
+        else:
+            # tld is at 0 (~v3.1), and subproc is at 0 (v3.2~v3.6) or the second field (v3.7~)
+            for offset_owner in (0, ptrsize):
+                owner = read_int_from_memory(heap + offset_owner, safe=True)
+                if not owner or not is_valid_addr(owner):
+                    continue
+                data = read_memory(owner, 0x600, safe=True)
+                if data is None:
+                    continue
+                for candidate in slice_unpack(data, ptrsize):
+                    if not candidate or candidate % ptrsize:
+                        continue
+                    if not is_valid_addr(candidate):
+                        continue
+                    # the heaps of the list have the same tld or subproc
+                    if read_int_from_memory(candidate + offset_owner, safe=True) == owner:
+                        candidates.append(candidate)
 
-            thread_id = read_int_from_memory(tld_main)
-            if not is_valid_addr(thread_id):
-                continue
-            return mi_heap_main
-        return None
+        # The heuristic `next` is wrong if other members precede pages_free_direct (v3.0, v1.15 debug) or theap (v3.7),
+        # so the other offsets are also tried without the debug information
+        offsets = [self.offset_heap_next]
+        if not self.has_debug_layout:
+            offsets += [x for x in range(ptrsize, 0x200, ptrsize) if x != self.offset_heap_next]
 
-    def dump_list(self, head, current, key0, key1, bs, capacity):
+        head, head_length = heap, 0
+        for offset in offsets:
+            for candidate in candidates:
+                if not candidate or candidate == heap:
+                    continue
+                current = candidate
+                length = 0
+                for _ in range(0x100):
+                    if current == heap:
+                        break
+                    if not current or current % ptrsize:
+                        break
+                    if not is_valid_addr(current):
+                        break
+                    current = read_int_from_memory(current + offset, safe=True)
+                    length += 1
+                if current == heap and length > head_length:
+                    head, head_length = candidate, length
+                    if offset != self.offset_heap_next:
+                        self.offset_heap_next = offset
+                        msg = "offsetof(mi_heap_t, next): {:#x} (by the heap list)".format(offset)
+                        self.meta.append((self.quiet_info, msg))
+            if head != heap:
+                break
+        return head
+
+    def dump_list(self, head, current, key0, key1, bs, capacity, page_start):
         corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
 
@@ -2457,6 +2653,28 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             addr = (addr - key0) & ((1 << bits) - 1)
             shift = key0 & (bits - 1)
             return ror(addr, shift, bits) ^ key1
+
+        def ptr_decode_v37(addr, baddr, relative, fast):
+            # v3.7 on 64-bit stores the offset of the next block in the low 32 bits, and a MAC of the offset and `baddr`
+            # (the address of the link) in the others. v3.7.0 uses the offset from page_start, and v3.7.1 the offset
+            # from `baddr` and the faster MAC if MI_ENCODE_FREELIST is 1 (MI_SECURE=1 without MI_DEBUG).
+            mask64 = (1 << 64) - 1
+            ofs_key = rol(key0, 32, 64)
+            d = (addr ^ ofs_key) & 0xffff_ffff
+            product = (d ^ key0) * (baddr ^ key1)
+            if fast:
+                mac = product & mask64
+            else:
+                mac = (product ^ (product >> 64)) & mask64
+            if relative:
+                valid = ((addr ^ ofs_key ^ mac) >> 32) == 0
+            else:
+                valid = ((addr ^ mac) >> 32) == 0
+            if d == 0xffff_ffff:
+                return 0, valid
+            if relative:
+                return (baddr + d - ((d & 0x8000_0000) << 1)) & mask64, valid
+            return (page_start or 0) + d, valid
 
         encoded = None
         seen = set()
@@ -2476,7 +2694,7 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             self.out.append(" -> {:s}".format(Color.colorify_hex(current, freed_address_color)))
 
             # check the end of the list
-            if current == 0 or current == head:
+            if current == 0:
                 break
 
             # dump
@@ -2493,8 +2711,22 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                      (next_block - current) % bs == 0)
                 encoded = key0 is not None and key1 is not None and \
                     not plain
-            if encoded:
+                # v3.7 is chosen by its MAC, which the other encodings fail
+                if encoded and runtime.current_arch.ptrsize == 8:
+                    for relative, fast in ((True, False), (False, False), (True, True)):
+                        if ptr_decode_v37(next_block, current, relative, fast)[1]:
+                            encoded = (relative, fast)
+                            break
+            if encoded is True:
                 current = ptr_decode(next_block, key0, key1)
+                # the end of an encoded list is the page itself instead of NULL
+                if current == head:
+                    current = 0
+            elif encoded:
+                current, valid = ptr_decode_v37(next_block, current, *encoded)
+                if not valid:
+                    self.out.append(Color.colorify(" -> {:#x} (corrupted) ".format(next_block), corrupted_msg_color))
+                    break
             else:
                 current = next_block
         return
@@ -2513,6 +2745,11 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
             key1 = ror(key0, 13, runtime.current_arch.ptrsize * 8)
         else:
             key1 = None
+
+        if self.offset_page_start is not None:
+            page_start = read_int_from_memory(mi_page + self.offset_page_start)
+        else:
+            page_start = None
 
         if bs is None:
             bs = 0
@@ -2538,13 +2775,13 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
         freelist_addr = mi_page + self.offset_free
         self.out.append("freelist @{:#x}:".format(freelist_addr))
         current = read_int_from_memory(freelist_addr)
-        self.dump_list(mi_page, current, key0, key1, bs, cap)
+        self.dump_list(mi_page, current, key0, key1, bs, cap, page_start)
 
         # local freelist
         local_freelist_addr = mi_page + self.offset_local_free
         self.out.append("local_freelist @{:#x}:".format(local_freelist_addr))
         current = read_int_from_memory(local_freelist_addr)
-        self.dump_list(mi_page, current, key0, key1, bs, cap)
+        self.dump_list(mi_page, current, key0, key1, bs, cap, page_start)
         return
 
     def read_page_link(self, mi_page, offset):
@@ -2611,10 +2848,16 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.setup_page_offsets(mi_page, page_owner, heap, layout)
                 self.page_layout_ready = True
             else:
-                occupied = any(read_int_from_memory(page_owner + self.offset_pages + i * self.sizeof_page_queue +
-                                                   self.offset_queue_first, safe=True) != 0
-                               for i in range(self.pages_queue_count))
-                self.out.append("Could not decode mi_page_t layout" if occupied else "No pages")
+                occupied = False
+                for i in range(self.pages_queue_count):
+                    queue = page_owner + self.offset_pages + i * self.sizeof_page_queue
+                    if read_int_from_memory(queue + self.offset_queue_first, safe=True) != 0:
+                        occupied = True
+                        break
+                if occupied:
+                    self.out.append("Could not decode mi_page_t layout")
+                else:
+                    self.out.append("No pages")
                 return None
         seen = set()
         for mi_page in self.get_page_list(page_owner):
@@ -2649,11 +2892,12 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         if args.mi_heap_main is not None:
-            mi_heap_main = args.mi_heap_main
+            mi_heap_main, name = args.mi_heap_main, "mi_heap_t"
         else:
-            mi_heap_main = self.get_mi_heap_main()
+            mi_heap_main, name = self.get_mi_heap_main()
             if mi_heap_main is None:
                 err("Could not find mi_heap_t; specify its address with -m")
                 return
@@ -2670,8 +2914,8 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
         self.out = []
 
-        self.out.append("mi_heap_main: {:#x}".format(mi_heap_main))
-        mi_heap = mi_heap_main
+        self.out.append("{:s}: {:#x}".format(name, mi_heap_main))
+        mi_heap = self.get_heap_list_head(mi_heap_main)
         seen = set()
         while is_valid_addr(mi_heap) and mi_heap not in seen:
             self.out.append("mi_heap_t: {:#x}".format(mi_heap))
@@ -2688,21 +2932,21 @@ class MimallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
-    """snmalloc (as of June 2025) heap free-list viewer (x64 only)."""
+    """snmalloc (as of June 2025) heap free-list viewer."""
 
     _cmdline_ = "snmalloc-heap-dump"
-    _category_ = "05-c. Heap - Other"
+    _category_ = "05-d. Heap - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("-a", "--all", action="store_true", help="dump all thread_alloc.")
     parser.add_argument("-l", "--laden", action="store_true", help="dump laden (large or inactive slabs).")
-    parser.add_argument("-r", "--remote", action="store_true", help="dump remote_alloc (WIP).")
+    parser.add_argument("-r", "--remote", action="store_true", help="dump remote_alloc message queue.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true", help="display also empty freelists.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Simplified snmalloc structure:",
         "",
         "+-Alloc (ThreadAlloc::alloc)-+",
@@ -2727,11 +2971,9 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "- small_fast_free_lists: Free list per small size class (fast path).",
         "- alloc_classes: Per size class list of active slabs.",
         "- laden: The set of all slabs and large allocations from this allocator that are full or almost full.",
-        "    - The end of the list may not be dumped correctly.",
         "- remote_alloc: Message queue for allocations being returned to this allocator.",
-        "    - Currently status: WIP.",
-    ]
-    _note_ = "\n".join(_note_)
+        "    - Entries are message links; batched objects are not expanded. The queue retains its tail.",
+    ])
 
     def get_current_thread_alloc(self):
         # fast path
@@ -2751,9 +2993,25 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         val = read_int_from_memory(tls + offset, safe=True)
         if not val or val & get_pagesize_mask_low():
             return None
-        if not is_valid_addr(val) or not is_single_link_list(val):
+        if self.get_alloc_classes_offset(val) is None:
             return None
         return val
+
+    @Cache.cache_until_next(per_inferior=True)
+    def get_alloc_classes_offset(self, thread_alloc):
+        ptrsize = runtime.current_arch.ptrsize
+        for offset in range(self.NUM_SMALL_SIZECLASSES * ptrsize, 0x4000, ptrsize):
+            entry = thread_alloc + offset
+            head = read_int_from_memory(entry, safe=True)
+            if not head or read_int_from_memory(head + ptrsize, safe=True) != entry:
+                continue
+            for i in range(self.NUM_SMALL_SIZECLASSES):
+                nodes, error = self.parse_double_link_list(entry + 3 * ptrsize * i)
+                if error:
+                    break
+            else:
+                return offset
+        return None
 
     @Cache.cache_until_next(per_inferior=True)
     def get_thread_alloc_tls_offset(self):
@@ -2770,24 +3028,34 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
               0x7ffff7f3f780|+0x0000|+000: 0x00007ffff7f3f780
               0x7ffff7f3f788|+0x0008|+001: 0x00007ffff7f40120
         """
+        # LD_PRELOAD places the TLS block of the shim beyond the one of the executable on both variants of TLS,
+        # so the TLS size of the executable is added to the range
+        window = 32
+        filepath = Path.get_filepath()
+        if filepath is not None:
+            elf = Elf.get_elf(filepath)
+            if elf is not None and elf.is_valid():
+                for phdr in elf.phdrs:
+                    if phdr.p_type == Elf.Phdr.PT_TLS:
+                        window += align(phdr.p_memsz, max(phdr.p_align, 1)) // runtime.current_arch.ptrsize
         with ContextManager.threads() as threads:
             for _thread in threads:
                 tls = runtime.current_arch.get_tls()
                 if tls is None:
                     continue
-                for i in range(1, 16):
-                    offset = -(runtime.current_arch.ptrsize * i)
+                for i in sorted(range(-window, window + 1), key=abs):
+                    offset = runtime.current_arch.ptrsize * i
                     val = read_int_from_memory(tls + offset, safe=True)
-                    if not val or val & 0xf_ffff:
+                    if not val or val & get_pagesize_mask_low():
                         continue
-                    if not is_valid_addr(val) or not is_single_link_list(val):
+                    if self.get_alloc_classes_offset(val) is None:
                         continue
                     return offset
         return None
 
     def get_thread_alloc_list(self, all_thread=False):
         if all_thread:
-            # travarse all threads
+            # traverse all threads
             thread_allocs = []
             with ContextManager.threads() as threads:
                 for thread in threads:
@@ -2803,10 +3071,13 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     @Cache.cache_this_session(cache_None=False)
     def initialize(self):
+        ptrsize = runtime.current_arch.ptrsize
         try:
             self.NUM_SMALL_SIZECLASSES = AddressUtil.parse_address('snmalloc::NUM_SMALL_SIZECLASSES')
         except gdb.error:
-            self.NUM_SMALL_SIZECLASSES = 43 # hardcoded value
+            self.NUM_SMALL_SIZECLASSES = 43
+            if ptrsize == 4:
+                self.NUM_SMALL_SIZECLASSES = 47
 
         try:
             self.INTERMEDIATE_BITS = AddressUtil.parse_address('snmalloc::INTERMEDIATE_BITS')
@@ -2816,7 +3087,7 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         try:
             self.MIN_ALLOC_BITS = AddressUtil.parse_address('snmalloc::MIN_ALLOC_STEP_BITS')
         except gdb.error:
-            self.MIN_ALLOC_BITS = 4 # hardcoded value
+            self.MIN_ALLOC_BITS = ptrsize.bit_length()
 
         """
         gef> dt 'snmalloc::Alloc'
@@ -2835,28 +3106,67 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         gef>
         """
 
+        self.check_client = None
         try:
             self.offset_alloc_classes = AddressUtil.parse_address("&((('snmalloc::Alloc'*)0)->alloc_classes)")
         except gdb.error:
-            self.offset_alloc_classes = 0x1b80 # hardcoded value
             thread_alloc = self.get_current_thread_alloc()
-            if thread_alloc:
-                for offset in (0x1b80, 0x1b78):
-                    if all(is_double_link_list(thread_alloc + offset + 0x18 * i)
-                           for i in range(self.NUM_SMALL_SIZECLASSES)):
-                        self.offset_alloc_classes = offset
-                        break
+            if not thread_alloc:
+                thread_allocs = self.get_thread_alloc_list(all_thread=True)
+                if not thread_allocs:
+                    return False
+                thread_num, thread_alloc = thread_allocs[0]
+            self.offset_alloc_classes = self.get_alloc_classes_offset(thread_alloc)
+            if self.offset_alloc_classes is None:
+                return False
+            # 25b0d609 (2026-05-01, 0.7.5~) added a size class, so count the SlabMetadataCache entries
+            # up to laden, which is also a SeqSet. The next one is LocalEntropy and fails.
+            for count in range(0x100):
+                entry = thread_alloc + self.offset_alloc_classes + 3 * ptrsize * count
+                _, error = self.parse_double_link_list(entry)
+                if error:
+                    break
+            self.NUM_SMALL_SIZECLASSES = count - 1
+            # SNMALLOC_CHECK_CLIENT makes freelist::Iter {prev, curr, key_tweak}, whose prev is a signed value
+            # that is neither 0 nor a pointer like the head of a plain list
+            self.check_client = False
+            for i in range(self.NUM_SMALL_SIZECLASSES):
+                value = read_int_from_memory(thread_alloc + ptrsize * i, safe=True)
+                if value and not is_valid_addr(value):
+                    self.check_client = True
+                    break
 
         try:
             self.offset_laden = AddressUtil.parse_address("&((('snmalloc::Alloc'*)0)->laden)")
         except gdb.error:
-            self.offset_laden = self.offset_alloc_classes + 0x18 * self.NUM_SMALL_SIZECLASSES
+            self.offset_laden = self.offset_alloc_classes + 3 * ptrsize * self.NUM_SMALL_SIZECLASSES
 
         try:
             self.offset_remote_alloc = AddressUtil.parse_address("&((('snmalloc::Alloc'*)0)->remote_alloc)")
         except gdb.error:
-            self.offset_remote_alloc = 0x2000 # hardcoded value
+            self.offset_remote_alloc = (self.offset_laden + 2 * ptrsize + 40 + 255) & ~255
+
+        # SNMALLOC_CHECK_CLIENT encodes the free lists by `next ^ key.key_next ^ key_tweak`, and freelist::Builder
+        # of a slab has two queues (random_preserve)
+        if self.check_client is None:
+            try:
+                sizeof_fast_free_lists = AddressUtil.parse_address("sizeof('snmalloc::FastFreeLists')")
+                self.check_client = sizeof_fast_free_lists == 3 * ptrsize * self.NUM_SMALL_SIZECLASSES
+            except gdb.error:
+                self.check_client = False
+        self.key_root = self.get_key_next("'snmalloc::freelist::Object::key_root'")
+        self.key_global = self.get_key_next("'snmalloc::RemoteAllocator::key_global'")
+        if self.check_client and None in (self.key_root, self.key_global):
+            self.quiet_err("Could not find the keys of SNMALLOC_CHECK_CLIENT (stripped?)")
+            return False
         return True
+
+    def get_key_next(self, name):
+        # FreeListKey {key1, key2, key_next}
+        address = Symbol.resolve_address(name)
+        if address is None:
+            return None
+        return read_int_from_memory(address + runtime.current_arch.ptrsize * 2, safe=True)
 
     @Cache.cache_this_session
     def class_to_size(self, cl):
@@ -2879,11 +3189,12 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
         return from_exp_mant(cl, self.INTERMEDIATE_BITS, self.MIN_ALLOC_BITS)
 
-    def parse_single_link_list(self, head):
-        """Return the single linked list (including the head) and error message."""
+    def parse_single_link_list(self, head, end=None, key=0):
+        """Return the single linked list (including the head) and error message.
+        `key` is XORed to decode each next (SNMALLOC_CHECK_CLIENT)."""
         corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
 
-        # travase next
+        # traverse next
         cur = head
         seen = []
         seen_addresses = set()
@@ -2899,7 +3210,13 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 return seen, Color.colorify("(loop detected)", corrupted_msg_color)
             seen.append(cur)
             seen_addresses.add(cur)
-            cur = read_int_from_memory(cur)
+            if cur == end:
+                seen.append(0)
+                break
+            next_cur = read_int_from_memory(cur, safe=True)
+            if next_cur is None:
+                return seen, Color.colorify("(corrupted)", corrupted_msg_color)
+            cur = next_cur ^ key
         return seen, None
 
     def parse_double_link_list(self, head):
@@ -2951,12 +3268,19 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
 
-        # travarse small_fast_free_lists[0-42]
+        # traverse small_fast_free_lists[0-N]
         printed_flag = False
         for i in range(self.NUM_SMALL_SIZECLASSES):
-            free_list_i = thread_alloc + runtime.current_arch.ptrsize * i
-            head = read_int_from_memory(free_list_i)
-            free_list, error = self.parse_single_link_list(head)
+            if self.check_client:
+                # Iter {prev, curr, key_tweak}
+                free_list_i = thread_alloc + runtime.current_arch.ptrsize * 3 * i
+                head = read_int_from_memory(free_list_i + runtime.current_arch.ptrsize)
+                key = self.key_root ^ read_int_from_memory(free_list_i + runtime.current_arch.ptrsize * 2)
+            else:
+                free_list_i = thread_alloc + runtime.current_arch.ptrsize * i
+                head = read_int_from_memory(free_list_i)
+                key = 0
+            free_list, error = self.parse_single_link_list(head, key=key)
 
             # skip if empty
             if not self.args.verbose:
@@ -3023,19 +3347,42 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
         """
 
         freed_address_color = Config.get("theme.heap_chunk_address_freed")
-        offset_free_queue = 0x10
-        offset_needed_ = 0x22
-        offset_sleeping_ = 0x24
-        offset_large_ = 0x25
+        ptrsize = runtime.current_arch.ptrsize
+        if self.check_client:
+            # Builder<true, true> has head[2], end[2] and length[2]
+            queue_count = 2
+            # FrontendSlabMetadata::as_key_tweak() is `this / alignof(FrontendSlabMetadata)`
+            key = self.key_root ^ (slab_meta // ptrsize)
+        else:
+            queue_count = 1
+            key = 0
+        offset_free_queue = 2 * ptrsize
+        offset_needed_ = offset_free_queue + queue_count * (2 * ptrsize + 2)
+        offset_sleeping_ = offset_needed_ + 2
+        offset_large_ = offset_needed_ + 3
+
+        needed_ = read_int16_from_memory(slab_meta + offset_needed_)
+        sleeping_ = read_int8_from_memory(slab_meta + offset_sleeping_)
+        large_ = read_int8_from_memory(slab_meta + offset_large_)
 
         free_queue = slab_meta + offset_free_queue
-        head = read_int_from_memory(free_queue)
-        free_list, error = self.parse_single_link_list(head)
+        free_lists = []
+        # The head of a large allocation is the allocation itself (initialise_large), not a free object
+        if not large_:
+            for i in range(queue_count):
+                # the head is encoded as well as the next of each object
+                head = read_int_from_memory(free_queue + ptrsize * i) ^ key
+                end = read_int_from_memory(free_queue + ptrsize * (queue_count + i))
+                # end points to the head when the queue is empty, and the stale head points to a used object
+                if end == free_queue + ptrsize * i:
+                    continue
+                free_lists.append(self.parse_single_link_list(head, end, key))
 
         # skip if empty
-        if not self.args.verbose:
-            if len(free_list) == 1 and free_list[0] == 0:
+        if not free_lists:
+            if not self.args.verbose:
                 return False
+            free_lists.append(([0], None))
 
         if cl is None:
             cl_msg = "???"
@@ -3043,36 +3390,30 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             cl_msg = Color.colorify_hex(self.class_to_size(cl), Config.get("theme.heap_chunk_size"))
         is_laden = cl is None
 
-        needed_ = read_int16_from_memory(slab_meta + offset_needed_)
-        sleeping_ = read_int8_from_memory(slab_meta + offset_sleeping_)
-        large_ = read_int8_from_memory(slab_meta + offset_large_)
-
         # print
         self.out.append("free_queue[size={:s}, needed_={:#x}, sleeping_={:#x}, large_={:#x}] @ {!s}:".format(
             cl_msg, needed_, sleeping_, large_, ProcessMap.lookup(free_queue),
         ))
-        for i, chunk in enumerate(free_list):
-            if is_laden:
-                chunk_str = hex(chunk)
-            else:
-                chunk_str = Color.colorify_hex(chunk, freed_address_color)
-
-            # skip if empty
-            if not self.args.verbose:
-                if 4 <= i < len(free_list) - 5:
-                    if i == 4:
-                        self.out.append(" ...")
-                    continue
-
-            if i < len(free_list) - 1:
-                self.out.append(" -> {:s}".format(chunk_str))
-            elif error:
+        for free_list, error in free_lists:
+            for i, chunk in enumerate(free_list):
                 if is_laden:
-                    self.out.append(" -> {:s} {:s} (but expected)".format(chunk_str, error))
+                    chunk_str = hex(chunk)
                 else:
+                    chunk_str = Color.colorify_hex(chunk, freed_address_color)
+
+                # skip if empty
+                if not self.args.verbose:
+                    if 4 <= i < len(free_list) - 5:
+                        if i == 4:
+                            self.out.append(" ...")
+                        continue
+
+                if i < len(free_list) - 1:
+                    self.out.append(" -> {:s}".format(chunk_str))
+                elif error:
                     self.out.append(" -> {:s} {:s}".format(chunk_str, error))
-            else:
-                self.out.append(" -> {:s} (num: {:#x})".format(chunk_str, len(free_list) - 1))
+                else:
+                    self.out.append(" -> {:s} (num: {:#x})".format(chunk_str, len(free_list) - 1))
         return True
 
     def dump_alloc_classes(self, thread_alloc):
@@ -3092,10 +3433,10 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
             thread_alloc + self.offset_alloc_classes,
         )))
 
-        offset_length = 0x12
-        sizeof_slab_meta = 0x18
+        offset_length = 2 * runtime.current_arch.ptrsize + 2
+        sizeof_slab_meta = 3 * runtime.current_arch.ptrsize
 
-        # travarse SlabMetadataCache[0-42]
+        # traverse SlabMetadataCache[0-N]
         printed_flag = False
         for i in range(self.NUM_SMALL_SIZECLASSES):
             entry = thread_alloc + self.offset_alloc_classes + (sizeof_slab_meta * i)
@@ -3115,7 +3456,7 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 length,
             ))
 
-            # travarse SlabMetadataCache[i].available
+            # traverse SlabMetadataCache[i].available
             for slab_meta in slab_meta_list:
                 try:
                     self.dump_slab_meta(slab_meta, cl=i)
@@ -3182,25 +3523,44 @@ class SnmallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
         offset_front = 0x40
         remote_alloc = thread_alloc + self.offset_remote_alloc
-        head = read_int_from_memory(remote_alloc + offset_front)
-        obj_list, error = self.parse_single_link_list(head)
-
-        if obj_list == [0] and error is None:
+        tail = read_int_from_memory(remote_alloc, safe=True)
+        head = read_int_from_memory(remote_alloc + offset_front, safe=True)
+        if head is None or tail is None:
+            self.err_add_out("Cannot read remote queue @ {:#x}".format(remote_alloc))
+            return
+        if not head and not tail:
             self.out.append("Nothing to dump")
             return
+        if not head or not tail:
+            self.warn_add_out("Remote queue update in progress")
+            return
 
+        # FreeListMPSCQ<key_global, 0> has no key tweak
+        if self.check_client:
+            key = self.key_global
+        else:
+            key = 0
+        obj_list, error = self.parse_single_link_list(head, end=tail, key=key)
         for obj in obj_list:
-            # TODO: WIP
-            self.out.append(" -> {:#x}".format(obj))
+            if not obj:
+                continue
+            self.out.append(" -> Message link @ {:#x}".format(obj))
+            if obj == tail:
+                self.out[-1] += " (retained tail)"
+        if error:
+            self.err_add_out(error)
+        elif tail not in obj_list:
+            self.warn_add_out("Remote queue update in progress or truncated")
         return
 
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @only_if_specific_arch(arch=("x86_64",))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         self.out = []
         if not self.initialize():
+            self.quiet_err("Could not find snmalloc allocator layout")
             return
 
         # get thread_alloc
@@ -3232,7 +3592,7 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
     """scalloc heap free-list viewer."""
 
     _cmdline_ = "scalloc-heap-dump"
-    _category_ = "05-c. Heap - Other"
+    _category_ = "05-d. Heap - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
@@ -3241,7 +3601,7 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Simplified scalloc structure:",
         "",
         "+-Arena(object_space)-+",
@@ -3254,9 +3614,8 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "                             |",
         "  +--------------------------+",
         "  v",
-        "+-Span[0]-------------+                +-Span[1]-------------+",
-        "| span_link_.next_    |--------------->| span_link_.next_    |---->...",
-        "| span_link_.prev_    |<---------------| span_link_.prev_    |<----...",
+        "+-Span[0]-------------+  (+0x200000)   +-Span[1]-------------+  (+0x200000) ...",
+        "| span_link_          |                | span_link_          |",
         "| owner_              |                | owner_              |",
         "| epoch_              |                | epoch_              |",
         "| size_class_         |                | size_class_         |",
@@ -3277,7 +3636,8 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "         +--------+   +--------+                +--------+   +--------+",
         "",
         "* `object_space` is used as the default arena pointer.",
-        "* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`.",
+        "* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`, not by `span_link_`.",
+        "* Spans in `span_pool` are shown without their stale free-lists.",
         "* `size_class_` is converted to object size and capacity by fixed tables.",
         "* `local_free_list_.list_` points to the local free-list.",
         "* `local_free_list_.bump_pointer_` points to the next unused object area (top).",
@@ -3285,14 +3645,15 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
         "* Pointers must fit in 48 bits (with bit 47 sign-extended on 64-bit targets).",
         "* Upstream scalloc targets x86-64; other architectures require a compatible allocator port.",
         "* Layouts use debug types when available, otherwise the upstream field order and target pointer size.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def initialize(self):
         ptr = runtime.current_arch.ptrsize
         self.arena_offsets = {}
-        for member, offset in (("name_", 0), ("start_", ptr), ("end_", ptr * 2),
-                               ("len_", ptr * 3), ("current_", 0x40)):
+        for member, offset in (
+            ("name_", 0), ("start_", ptr), ("end_", ptr * 2),
+            ("len_", ptr * 3), ("current_", 0x40)
+        ):
             actual = GefUtil.member_offset("scalloc::Arena", member)
             if actual is None:
                 self.arena_offsets[member] = offset
@@ -3300,9 +3661,11 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.arena_offsets[member] = actual
 
         self.span_offsets = {}
-        for member, offset in (("span_link_", 0), ("owner_", ptr * 2), ("epoch_", ptr * 2 + 8),
-                               ("size_class_", ptr * 2 + 12), ("local_free_list_", ptr * 2 + 24),
-                               ("remote_free_list_", ptr * 4 + 32)):
+        for member, offset in (
+            ("span_link_", 0), ("owner_", ptr * 2), ("epoch_", ptr * 2 + 8),
+            ("size_class_", ptr * 2 + 12), ("local_free_list_", ptr * 2 + 24),
+            ("remote_free_list_", ptr * 4 + 32)
+        ):
             actual = GefUtil.member_offset("scalloc::Span", member)
             if actual is None:
                 self.span_offsets[member] = offset
@@ -3316,6 +3679,14 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.freelist_offsets[member] = offset
             else:
                 self.freelist_offsets[member] = actual
+
+        self.span_pool_offsets = {}
+        for member, offset in (("limit_", 4), ("spans_", 0x40)):
+            actual = GefUtil.member_offset("scalloc::SpanPool", member)
+            if actual is None:
+                self.span_pool_offsets[member] = offset
+            else:
+                self.span_pool_offsets[member] = actual
         return
 
     def class_to_objects(self, cl):
@@ -3494,6 +3865,38 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def dump_spans(self, arena):
         self.out.append(titlify("Arena ({:s}) @{:#x}".format(arena.name, arena.addr)))
+        # the arena is zero until ScallocInit() runs
+        if arena.start == 0:
+            self.out.append("{:s} is not initialized.".format(arena.name))
+            return None
+        if arena.name_ != "object":
+            self.err_add_out("Not object_space at {:#x} (name_: {!s})".format(arena.addr, arena.name_))
+            return None
+        if (
+            not arena.start <= arena.current <= arena.end or arena.end - arena.start != arena.len
+            or (arena.current - arena.start) % 0x20_0000
+        ):
+            self.err_add_out("Corrupted Arena at {:#x}".format(arena.addr))
+            return None
+
+        # A span whose objects are all freed is pushed to a stack of span_pool, which links the spans by the first word.
+        # The header keeps the old lists (and the pages after it may be released), so they are not walked.
+        # The Full bit of epoch_ cannot tell such spans, since it is also left on the reused hot spans.
+        pooled = set()
+        span_pool = Symbol.resolve_address("_ZN7scalloc9span_poolE")
+        if span_pool is not None:
+            try:
+                limit = read_int32_from_memory(span_pool + self.span_pool_offsets["limit_"])
+                for slot in range(13): # kSizeClassSlots
+                    backends = read_int_from_memory(span_pool + self.span_pool_offsets["spans_"] + slot * runtime.current_arch.ptrsize)
+                    for i in range(limit):
+                        current = self.decode_top(read_int64_from_memory(backends + i * 0x40)) # sizeof(Stack<64>)
+                        while arena.start <= current < arena.current and current not in pooled:
+                            pooled.add(current)
+                            current = read_int_from_memory(current)
+            except gdb.MemoryError:
+                self.err_add_out("Cannot read span_pool at {:#x}".format(span_pool))
+
         current = arena.start
         span = None
         while current < arena.current:
@@ -3502,7 +3905,9 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
             except (gdb.MemoryError, AssertionError):
                 self.err_add_out("Corrupted span at {:#x}".format(current))
                 break
-            if span.object_size != 0:
+            if span.addr in pooled:
+                self.out.append(titlify("Span @{:#x} (size: {:#x}, in span_pool)".format(span.addr, span.object_size)))
+            elif span.object_size != 0:
                 self.out.append(titlify("Span @{:#x} (size: {:#x}, capacity: {:#x}, available: {:#x})".format(
                     span.addr, span.object_size, span.object_num, span.freelist_len,
                 )))
@@ -3520,6 +3925,7 @@ class ScallocHeapDumpCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @only_if_specific_arch(arch=("x86_64",))
     def do_invoke(self, args):
         if args.object_space is not None and not is_valid_addr(args.object_space):
             err("Cannot read object_space at {:#x}".format(args.object_space))
@@ -6194,27 +6600,37 @@ class JemallocHeapDumpCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
-    """musl mallocng heap reusable chunks viewer."""
+    """musl heap reusable chunks viewer (mallocng and the legacy malloc)."""
 
     # See https://h-noson.hatenablog.jp/entry/2021/05/03/161933#-177pts-mooosl
     _cmdline_ = "musl-heap-dump"
-    _category_ = "05-c. Heap - Other"
+    _category_ = "05-d. Heap - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    modes = ["ctx", "unused"]
+    modes = ["ctx", "unused", "find"]
     parser.add_argument("command", choices=modes, nargs="?", default="unused",
                         help="dump mode (default: %(default)s).")
+    parser.add_argument("address", nargs="?", type=AddressUtil.parse_address,
+                        help="an address inside the mallocng slot to find.")
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("--malloc-context", type=AddressUtil.parse_address,
                         help="use a specific mallocng context address.")
-    parser.add_argument("-i", "--active-idx", type=int, choices=range(48), help="the active index of dump target.")
+    parser.add_argument("--mal", type=AddressUtil.parse_address, help="use a specific address of mal (the legacy malloc).")
+    parser.add_argument("-i", "--active-idx", metavar="IDX", type=int,
+                        help="the active index (mallocng, 0-47) or the bin index (the legacy malloc, 0-63) of dump target.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
-    parser.add_argument("-v", "--verbose", action="store_true", help="also dump an empty active index.")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                        help="also dump slots in groups with a single freed slot, or empty bins (the legacy malloc).")
     _syntax_ = parser.format_help()
 
-    _note_ = [
-        "Supports musl mallocng (1.2.1 and later), not the legacy malloc implementation.",
+    _note_ = "\n".join([
+        "Supports mallocng (1.2.1~) and the legacy malloc (0.5.0~1.2.0, or 1.2.1~ built with --with-malloc=oldmalloc).",
         "Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.",
-        "Only groups on active[48] are listed; individually mapped large allocations are not enumerated.",
+        "By default, unused lists only groups on active[48]; individually mapped large allocations are not enumerated.",
+        "Use find ADDRESS to inspect the innermost slot containing its start, user address, or another address inside it.",
+        "Find scans meta areas, so it can locate full groups and individually mapped large allocations.",
+        "Without the mal symbol, GEF finds mal by a non-empty bin in the writable segments, or specify --mal.",
+        "Only free chunks on bins[64] of the legacy malloc are listed.",
         "",
         "Simplified musl mallocng structure:",
         "",
@@ -6251,8 +6667,25 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
         "                              |  chunk[2]         |      |  chunk[2]         |",
         "                              |  ...              |      |  ...              |",
         "                              +-------------------+      +-------------------+",
-    ]
-    _note_ = "\n".join(_note_)
+        "",
+        "Simplified musl legacy malloc structure:",
+        "",
+        "+-mal---------------+",
+        "| brk (~1.1.10)     |",
+        "| heap (~1.1.10)    |    +-chunk--------------+      +-chunk--------------+",
+        "| binmap            |    | psize (0.7.11~)    |      | psize (0.7.11~)    |",
+        "| bins[0]           |    | csize              |      | csize              |",
+        "|   lock[2]         |    | next (user memory) |----->| next (user memory) |----> fake chunk of bins[0]",
+        "|   head            |--->| prev               |<-----| prev               |",
+        "|   tail            |    +--------------------+      +--------------------+",
+        "| bins[1]           |",
+        "| ...               |",
+        "| bins[63]          |",
+        "+-------------------+",
+        "",
+        "* A chunk pointer is &psize, or &csize until 0.7.10. The fake chunk of a bin overlaps the bin so that",
+        "  fake->next is head and fake->prev is tail, and a chunk in a bin links to it at both ends of the list.",
+    ])
 
     def __init__(self):
         super().__init__(complete="use_user_complete")
@@ -6263,7 +6696,7 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
 
     def get_malloc_context_heuristic(self):
         if not is_x86():
-            err("Specify --malloc-context when the __malloc_context symbol is unavailable on this architecture")
+            err("Specify --malloc-context or --mal when the symbols are unavailable on this architecture")
             return None
         try:
             # search for malloc
@@ -6369,7 +6802,11 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
                     else:
                         m = re.search(r"DWORD PTR \[(e[abcd]x)([+-])(0x\w+)\]", line)
                         if m and m.group(1) in pic_bases:
-                            displacement = int(m.group(3), 16) * (1 if m.group(2) == "+" else -1)
+                            magnitude = int(m.group(3), 16)
+                            if m.group(2) == "+":
+                                displacement = magnitude
+                            else:
+                                displacement = -magnitude
                             malloc_context_init_done = pic_bases[m.group(1)] + displacement
                         else:
                             m = re.search(r"DWORD PTR (?:ds:|\[)(0x\w+)", line)
@@ -6393,15 +6830,13 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
                         continue
                     self.info_add_out("__malloc_context: {:#x}".format(malloc_context))
                     return malloc_context
-            err("Could not find &__malloc_context; specify --malloc-context")
+            err("Could not find &__malloc_context or mal; specify --malloc-context or --mal")
             return None
         except Exception:
-            err("Could not find &__malloc_context; specify --malloc-context")
+            err("Could not find &__malloc_context or mal; specify --malloc-context or --mal")
             return None
 
-    def get_malloc_context(self):
-        if self.args.malloc_context is not None:
-            return self.args.malloc_context
+    def get_malloc_context_symbol(self):
         if is_sh4():
             symbols = ("__malloc_context", "_malloc_context")
         else:
@@ -6410,6 +6845,14 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
             address = Symbol.resolve_address(symbol)
             if address is not None:
                 return address
+        return None
+
+    def get_malloc_context(self):
+        if self.args.malloc_context is not None:
+            return self.args.malloc_context
+        address = self.get_malloc_context_symbol()
+        if address is not None:
+            return address
         self.info_add_out("Could not find the symbol, GEF will use heuristic search")
         return self.get_malloc_context_heuristic()
 
@@ -6483,7 +6926,7 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
         current += ptrsize
         ctx["avail_meta_area_count"] = read_int_from_memory(current)
         current += ptrsize
-        ctx["alloc_shift"] = read_int_from_memory(current)
+        ctx["meta_alloc_shift"] = read_int_from_memory(current)
         current += ptrsize
         ctx["meta_area_head"] = read_int_from_memory(current)
         current += ptrsize
@@ -6508,7 +6951,10 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
         if brk_offset is not None:
             current = ctx["addr"] + brk_offset
         else:
-            current = current + (2 if is_m68k() else ptrsize)
+            if is_m68k():
+                current = current + 2
+            else:
+                current = current + ptrsize
         ctx["brk"] = read_int_from_memory(current)
         current += ptrsize
 
@@ -6525,17 +6971,25 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
         self.out.append("  struct meta* avail_meta:            {!s}".format(ProcessMap.lookup(ctx.avail_meta)))
         self.out.append("  size_t avail_meta_count:            {:#x}".format(ctx.avail_meta_count))
         self.out.append("  size_t avail_meta_area_count:       {:#x}".format(ctx.avail_meta_area_count))
-        self.out.append("  size_t alloc_shift:                 {:#x}".format(ctx.alloc_shift))
+        self.out.append("  size_t meta_alloc_shift:            {:#x}".format(ctx.meta_alloc_shift))
         self.out.append("  struct meta_area* meta_area_head:   {!s}".format(ProcessMap.lookup(ctx.meta_area_head)))
         self.out.append("  struct meta_area* meta_area_tail:   {!s}".format(ProcessMap.lookup(ctx.meta_area_tail)))
         self.out.append("  unsigned char* avail_meta_areas:    {!s}".format(ProcessMap.lookup(ctx.avail_meta_areas)))
         self.out.append("  struct meta* active[48]:")
         for i in range(48):
-            self.out.append("     active[{:2d}] (for chunk_size={:#7x}):     {:#x}".format(i, self.class_to_size(i), ctx.active[i]))
+            if self.args.active_idx is not None and i != self.args.active_idx:
+                continue
+            self.out.append(
+                "     active[{:2d}] (for chunk_size={:#7x}):     {:#x}".format(i, self.class_to_size(i), ctx.active[i])
+            )
         self.out.append("  size_t usage_by_class[48]:")
         for i in range(48):
+            if self.args.active_idx is not None and i != self.args.active_idx:
+                continue
             self.out.append("     usage_by_class[{:2d}]:                     {:#x}".format(i, ctx.usage_by_class[i]))
-        self.out.append("  uint8_t unmap_seq[32]:              {}".format(" ".join(["{:02x}".format(x) for x in ctx.unmap_seq])))
+        self.out.append(
+            "  uint8_t unmap_seq[32]:              {}".format(" ".join(["{:02x}".format(x) for x in ctx.unmap_seq]))
+        )
         self.out.append("  uint8_t bounces[32]:                {}".format(" ".join(["{:02x}".format(x) for x in ctx.bounces])))
         self.out.append("  uint8_t seq:                        {:#x}".format(ctx.seq))
         self.out.append("  uintptr_t brk:                      {!s}".format(ProcessMap.lookup(ctx.brk)))
@@ -6605,12 +7059,87 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
             return meta.maplen * 4096 - 16
         return self.class_to_size(meta.sizeclass)
 
-    def read_group(self, meta, offset):
+    def read_meta_area(self, addr, ctx):
+        ptrsize = runtime.current_arch.ptrsize
+        offset = (12 + ptrsize + ptrsize - 1) // ptrsize * ptrsize
+        check = read_int64_from_memory(addr)
+        next_area = read_int_from_memory(addr + 8)
+        nslots = read_int32_from_memory(addr + 8 + ptrsize)
+        capacity = (4096 - offset) // (4 * ptrsize + 8)
+        if check != ctx.secret or not 0 <= nslots <= capacity:
+            raise ValueError("Invalid mallocng meta area @ {:#x}".format(addr))
+        return GefUtil.dict_to_namedtuple("MetaArea", {
+            "addr": addr, "next": next_area, "nslots": nslots, "slots": addr + offset,
+            "meta_size": 4 * ptrsize + 8,
+        })
+
+    def iter_meta_areas(self, ctx):
+        current = ctx.meta_area_head
+        seen = set()
+        while current and current not in seen:
+            area = self.read_meta_area(current, ctx)
+            yield area
+            seen.add(current)
+            current = area.next
+
+    def iter_area_metas(self, area, ctx):
+        count = area.nslots
+        if area.addr == ctx.meta_area_tail:
+            count -= ctx.avail_meta_count
+        for index in range(max(count, 0)):
+            address = area.slots + area.meta_size * index
+            meta = self.read_meta(address)
+            if not meta.mem:
+                continue
+            if meta.sizeclass not in range(48) and meta.sizeclass != 63:
+                continue
+            if meta.last_idx > 31 or meta.avail_mask & meta.freed_mask:
+                continue
+            if read_int_from_memory(meta.mem, safe=True) != address:
+                continue
+            yield meta
+
+    def find_slot(self, ctx, address):
+        matches = []
+        for area in self.iter_meta_areas(ctx):
+            for meta in self.iter_area_metas(area, ctx):
+                stride = self.get_stride(meta)
+                for index in range(meta.last_idx + 1):
+                    start = meta.mem + 16 + stride * index
+                    if not start <= address < start + stride:
+                        continue
+                    matches.append((stride, meta, index))
+        if not matches:
+            return None
+        return min(matches, key=lambda item: item[0])[1:]
+
+    def dump_selected_slot(self, meta, index):
+        stride = self.get_stride(meta)
+        start = meta.mem + 16 + stride * index
+        state = self.make_state(meta)[-index - 1]
+        self.out.append(titlify("slot[{:d}] @ {:#x}".format(index, start)))
+        self.out.append("state:{:s} stride:{:#x}".format(state, stride))
+        self.out.append("group:{:#x} meta:{:#x}".format(meta.mem, meta.addr))
+        if state != "U":
+            self.out.append("Slot header is stale (not used)")
+            return
+        try:
+            group = self.read_group(meta, stride * index, True)
+            self.out.append("user:{:#x} reserved:{:#x} slot_offset:{:#x}".format(
+                group.user_addr, group.reserved, group.slot_offset))
+        except (gdb.MemoryError, ValueError):
+            self.out.append("Slot header is unavailable")
+        return
+
+    def read_group(self, meta, offset, used):
         stride = self.get_stride(meta)
         group = {}
         group["addr"] = meta.mem + 16 + offset
-        group["data"] = read_memory(group["addr"], stride)
         group["meta"] = read_int_from_memory(meta.mem)
+        group["user_addr"] = group["reserved"] = group["slot_idx"] = group["slot_offset"] = None
+        # an avail or freed slot keeps the stale header of the previous user, or the one written by free()
+        if not used:
+            return GefUtil.dict_to_namedtuple("Group", group)
         current = group["addr"]
         if read_int8_from_memory(current - 3) >> 5 == 7:
             current += 16 * read_int16_from_memory(current - 2)
@@ -6626,17 +7155,18 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
             group["slot_offset"] = read_int16_from_memory(current - 2)
         return GefUtil.dict_to_namedtuple("Group", group)
 
-    def dump_chunk(self, group, state):
+    def dump_chunk(self, group, data, state):
         chunk_used_color = Config.get("theme.heap_chunk_used")
         chunk_freed_color = Config.get("theme.heap_chunk_freed")
 
-        subinfo = "state:{:5s} meta:{:<#14x} reserved:{:#x}".format(state, group.meta, group.reserved)
         if state == "Used":
-            subinfo += " slot_idx:{:<#3x} slot_offset:{:#x} user:{:#x}".format(
-                group.slot_idx, group.slot_offset, group.user_addr,
+            subinfo = "state:{:5s} meta:{:<#14x} reserved:{:#x} slot_idx:{:<#3x} slot_offset:{:#x} user:{:#x}".format(
+                state, group.meta, group.reserved, group.slot_idx, group.slot_offset, group.user_addr,
             )
+        else:
+            subinfo = "state:{:5s} meta:{:#x}".format(state, group.meta)
 
-        data = slicer(group.data, runtime.current_arch.ptrsize * 2)
+        data = slicer(data, runtime.current_arch.ptrsize * 2)
         addr = group.addr
         group_line_threshold = 8
 
@@ -6660,11 +7190,13 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
                         subinfo = ""
             else:
                 dump = fmt.format(addr, d1, width, d2, width, dascii, subinfo)
-                dump += "* {:#d} lines, {:#x} bytes".format(repeat_count - 1, (repeat_count - 1) * runtime.current_arch.ptrsize * 2)
+                fold = "* {:#d} lines, {:#x} bytes".format(repeat_count - 1, (repeat_count - 1) * runtime.current_arch.ptrsize * 2)
                 if state == "Used":
                     self.out.append(Color.colorify(dump, chunk_used_color))
+                    self.out.append(Color.colorify(fold, chunk_used_color))
                 else:
                     self.out.append(Color.colorify(dump, chunk_freed_color))
+                    self.out.append(Color.colorify(fold, chunk_freed_color))
                 addr += runtime.current_arch.ptrsize * 2 * repeat_count
                 if subinfo:
                     subinfo = ""
@@ -6706,7 +7238,7 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
                 colored_next = Color.colorify_hex(meta.next, management_color)
                 text += "prev:{:s} next:{:s} ".format(colored_prev, colored_next)
                 colored_mem = Color.colorify_hex(meta.mem, management_color)
-                text += "meta:{:s} ".format(colored_mem)
+                text += "mem:{:s} ".format(colored_mem)
                 text += "avail_mask:{:#x} freed_mask:{:#x} ".format(meta.avail_mask, meta.freed_mask)
                 text += "last_idx:{:#x} freeable:{:#x} ".format(meta.last_idx, meta.freeable)
                 text += "sizeclass:{:#x} maplen:{:#x}".format(meta.sizeclass, meta.maplen)
@@ -6719,16 +7251,20 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
                 # `state` has one character per slot, so "F" means the group has a single freed slot
                 if state != "F" or self.args.verbose:
                     dic = {"A": "Avail", "F": "Freed", "U": "Used"}
+                    stride = self.get_stride(meta)
                     for i in range(meta.last_idx + 1):
-                        offset = self.get_stride(meta) * i
                         try:
-                            group = self.read_group(meta, offset)
+                            group = self.read_group(meta, stride * i, state[-i - 1] == "U")
+                            data = read_memory(group.addr, stride)
                         except (gdb.MemoryError, ValueError) as error:
                             self.out.append("Invalid slot[{:d}]: {!s}".format(i, error))
-                            break
-                        self.dump_chunk(group, dic[state[-i - 1]])
+                            continue
+                        self.dump_chunk(group, data, dic[state[-i - 1]])
                     self.out.append("")
 
+                if meta.next and read_int_from_memory(meta.next, safe=True) != current:
+                    self.out.append("Broken meta list: next.prev does not point to {:#x}".format(current))
+                    break
                 seen.add(current)
                 current = meta.next
             if not current:
@@ -6737,11 +7273,332 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
                 self.out.append("Meta list loop @ {:#x}".format(current))
         return
 
+    def bin_index(self, size):
+        x = size // (runtime.current_arch.ptrsize * 4) - 1
+        if x <= 32:
+            return x
+        if x > 0x1c00:
+            return 63
+        return (struct.unpack("<I", struct.pack("<f", x))[0] >> 21) - 496
+
+    def get_bin_sizes(self):
+        lows, highs = {}, {}
+        for x in range(1, 0x1c03):
+            size = x * runtime.current_arch.ptrsize * 4
+            i = self.bin_index(size)
+            lows.setdefault(i, size)
+            highs[i] = size
+        sizes = {}
+        for i, low in lows.items():
+            if i == 63:
+                sizes[i] = "{:#x}-".format(low)
+            elif low == highs[i]:
+                sizes[i] = "{:#x}".format(low)
+            else:
+                sizes[i] = "{:#x}-{:#x}".format(low, highs[i])
+        return sizes
+
+    def read_bins(self, addr):
+        ptrsize = runtime.current_arch.ptrsize
+        nwords = (8 + ptrsize * 2) // ptrsize
+        words = slice_unpack(read_memory(addr, ptrsize * nwords * 64), ptrsize)
+        return [(words[nwords * i + nwords - 2], words[nwords * i + nwords - 1]) for i in range(64)]
+
+    def get_next_offset(self, head_addr, head, tail):
+        # returns offsetof(struct chunk, next) if the bin is linked correctly
+        ptrsize = runtime.current_arch.ptrsize
+        for offset in (ptrsize * 2, ptrsize):
+            fake = head_addr - offset
+            if head == tail == fake:
+                return offset
+            # user memory is aligned to 4 words
+            if (head + offset) % (ptrsize * 4) or (tail + offset) % (ptrsize * 4):
+                continue
+            if read_int_from_memory(head + offset + ptrsize, safe=True) != fake:
+                continue
+            if read_int_from_memory(tail + offset, safe=True) == fake:
+                return offset
+        return None
+
+    def get_mal_layout(self, addr):
+        # returns (the size of brk and heap, offsetof(struct chunk, next)) that most bins agree with
+        ptrsize = runtime.current_arch.ptrsize
+        stride = 8 + ptrsize * 2
+        counts = {}
+        for prefix in (ptrsize * 2, 0):
+            bins_addr = addr + prefix + 8
+            try:
+                bins = self.read_bins(bins_addr)
+            except gdb.MemoryError:
+                continue
+            for i, (head, tail) in enumerate(bins):
+                if head and tail:
+                    offset = self.get_next_offset(bins_addr + stride * i + 8, head, tail)
+                    if offset is not None:
+                        counts[prefix, offset] = counts.get((prefix, offset), 0) + 1
+        if not counts:
+            return None
+        return max(counts, key=counts.get)
+
+    def is_mal(self, addr):
+        if self.get_mal_layout(addr) is not None:
+            return True
+        # no chunk has been freed yet
+        size = (8 + runtime.current_arch.ptrsize * 2) * 64
+        return any(read_memory(addr + prefix + 8, size, safe=True) == bytes(size) for prefix in (runtime.current_arch.ptrsize * 2, 0))
+
+    def is_bins(self, bins_addr, binmap, next_offset):
+        stride = 8 + runtime.current_arch.ptrsize * 2
+        try:
+            bins = self.read_bins(bins_addr)
+        except gdb.MemoryError:
+            return False
+        for i, (head, tail) in enumerate(bins):
+            fake = bins_addr + stride * i + 8 - next_offset
+            if bool(head) != bool(tail) or (head == fake) != (tail == fake):
+                return False
+            if head and head != fake and not binmap >> i & 1:
+                return False
+        return True
+
+    def find_mal(self):
+        ptrsize = runtime.current_arch.ptrsize
+        stride = 8 + ptrsize * 2
+        # .data and .bss of each module are the writable file mappings and the mappings that follow the module
+        # (.bss may have no file mapping before it, may hold the static TLS, or may be merged with [heap] while ASLR is off)
+        regions = []
+        module_end = None
+        for m in ProcessMap.get_process_maps():
+            if not m.path.startswith("/") and (m.page_start != module_end or m.size >= 0x1000000):
+                continue
+            module_end = m.page_end
+            if not m.is_writable():
+                continue
+            if regions and regions[-1][1] == m.page_start:
+                regions[-1][1] = m.page_end
+            else:
+                regions.append([m.page_start, m.page_end])
+        for start, end in regions:
+            try:
+                words = slice_unpack(read_memory(start, end - start), ptrsize)
+            except gdb.MemoryError:
+                continue
+            for i in range(len(words) - 1):
+                head, tail = words[i], words[i + 1]
+                if not head or not tail:
+                    continue
+                head_addr = start + ptrsize * i
+                next_offset = self.get_next_offset(head_addr, head, tail)
+                if next_offset is None or head == head_addr - next_offset:
+                    continue
+                # the size of the chunk tells the index of the bin
+                size = read_int_from_memory(head + next_offset - ptrsize, safe=True)
+                if size is None:
+                    continue
+                index = self.bin_index(size)
+                if not 0 <= index < 64:
+                    continue
+                bins_addr = head_addr - 8 - stride * index
+                binmap = read_int64_from_memory(bins_addr - 8, safe=True)
+                if binmap is None or not binmap >> index & 1:
+                    continue
+                if not self.is_bins(bins_addr, binmap, next_offset):
+                    continue
+                # brk is the end of the heap, where the sentinel chunk has csize = C_INUSE
+                brk = read_int_from_memory(bins_addr - 8 - ptrsize * 2, safe=True)
+                heap = read_int_from_memory(bins_addr - 8 - ptrsize, safe=True)
+                if brk and heap and heap < brk and read_int_from_memory(brk - ptrsize, safe=True) == 1:
+                    return bins_addr - 8 - ptrsize * 2
+                return bins_addr - 8
+        return None
+
+    def get_mal(self):
+        if self.args.mal is not None:
+            return self.args.mal
+        if self.args.malloc_context is not None or self.get_malloc_context_symbol() is not None:
+            return None
+        address = Symbol.resolve_address("mal")
+        if address is not None and self.is_mal(address):
+            return address
+        return self.find_mal()
+
+    def read_mal(self, addr):
+        ptrsize = runtime.current_arch.ptrsize
+        stride = 8 + ptrsize * 2
+        mal = {}
+        mal["addr"] = current = addr
+        """
+        struct chunk {
+            size_t psize;                                   // 0.7.11~
+            size_t csize;
+            struct chunk *next;
+            struct chunk *prev;
+        };
+
+        struct bin {
+            volatile int lock[2];
+            struct chunk *head;
+            struct chunk *tail;
+        };
+
+        static struct {
+            uintptr_t brk;                                  // ~1.1.10
+            size_t *heap;                                   // ~1.1.10
+            volatile uint64_t binmap;
+            struct bin bins[64];
+            volatile int brk_lock[2];                       // ~1.1.10
+            volatile int free_lock[2];                      // split_merge_lock in oldmalloc (1.2.1~)
+            unsigned mmap_step;                             // 1.0.5~1.1.10
+        } mal;
+        """
+        layout = self.get_mal_layout(addr)
+        if layout is not None:
+            prefix, mal["next_offset"] = layout
+        else:
+            # no bin is linked correctly
+            prefix, mal["next_offset"] = 0, ptrsize * 2
+            if read_int_from_memory(addr) and read_int_from_memory(addr + ptrsize):
+                prefix = ptrsize * 2
+
+        mal["brk"] = mal["heap"] = mal["brk_lock"] = None
+        if prefix:
+            mal["brk"] = read_int_from_memory(current)
+            current += ptrsize
+            mal["heap"] = read_int_from_memory(current)
+            current += ptrsize
+        mal["binmap"] = read_int64_from_memory(current)
+        current += 8
+        mal["bins_addr"] = current
+        mal["bins"] = self.read_bins(current)
+        mal["locks"] = []
+        for i in range(64):
+            lock = current + stride * i
+            mal["locks"].append((read_int32_from_memory(lock), read_int32_from_memory(lock + 4)))
+        current += stride * 64
+        if prefix:
+            mal["brk_lock"] = (read_int32_from_memory(current), read_int32_from_memory(current + 4))
+            current += 8
+        mal["free_lock"] = (read_int32_from_memory(current), read_int32_from_memory(current + 4))
+        return GefUtil.dict_to_namedtuple("Mal", mal)
+
+    def dump_mal(self, mal):
+        self.out.append(titlify("mal: {:#x}".format(mal.addr)))
+        if mal.brk is not None:
+            self.out.append("  uintptr_t brk:                      {!s}".format(ProcessMap.lookup(mal.brk)))
+            self.out.append("  size_t* heap:                       {!s}".format(ProcessMap.lookup(mal.heap)))
+        self.out.append("  uint64_t binmap:                    {:#x}".format(mal.binmap))
+        self.out.append("  struct bin bins[64]:")
+        sizes = self.get_bin_sizes()
+        for i, ((head, tail), lock) in enumerate(zip(mal.bins, mal.locks)):
+            if self.args.active_idx is not None and i != self.args.active_idx:
+                continue
+            self.out.append("     bins[{:2d}] (for chunk_size={:>17s}): lock:{:#x},{:#x} head:{:#x} tail:{:#x}".format(
+                i, sizes[i], lock[0], lock[1], head, tail,
+            ))
+        if mal.brk_lock is not None:
+            self.out.append("  int brk_lock[2]:                    {:#x},{:#x}".format(*mal.brk_lock))
+        self.out.append("  int free_lock[2]:                   {:#x},{:#x}".format(*mal.free_lock))
+        return
+
+    def dump_bins(self, mal):
+        corrupted_msg_color = Config.get("theme.heap_corrupted_msg")
+        freed_address_color = Config.get("theme.heap_chunk_address_freed")
+        chunk_size_color = Config.get("theme.heap_chunk_size")
+        ptrsize = runtime.current_arch.ptrsize
+
+        self.out.append(titlify("mal @ {:#x}".format(mal.addr), color="bold", msg_color="bold"))
+        self.out.append("binmap: {:#x}".format(mal.binmap))
+        sizes = self.get_bin_sizes()
+        for i, (head, tail) in enumerate(mal.bins):
+            if self.args.active_idx is not None and i != self.args.active_idx:
+                continue
+
+            fake = mal.bins_addr + (8 + ptrsize * 2) * i + 8 - mal.next_offset
+            lines = []
+            seen = set()
+            previous = fake
+            cur = head
+            while cur and cur != fake:
+                if cur in seen:
+                    lines.append(" -> {:s}".format(Color.colorify("{:#x} (loop detected)".format(cur), corrupted_msg_color)))
+                    break
+                user = cur + mal.next_offset
+                data = read_memory(user - ptrsize * 2, ptrsize * 4, safe=True)
+                if data is None:
+                    lines.append(" -> {:s}".format(Color.colorify("{:#x} (unreadable)".format(cur), corrupted_msg_color)))
+                    break
+                psize, csize, next_chunk, prev_chunk = slice_unpack(data, ptrsize)
+                errors = []
+                if prev_chunk != previous:
+                    errors.append("corrupted prev")
+                if csize & 1:
+                    errors.append("C_INUSE is set")
+                if self.bin_index(csize) != i:
+                    errors.append("wrong bin")
+                if read_int_from_memory(user + (csize & ~1) - ptrsize * 2, safe=True) != csize:
+                    errors.append("corrupted footer")
+                line = " -> {:s} (size: {:s}, user: {:#x}, psize: {:#x}, next: {:#x}, prev: {:#x})".format(
+                    Color.colorify_hex(cur, freed_address_color), Color.colorify_hex(csize & ~1, chunk_size_color),
+                    user, psize, next_chunk, prev_chunk,
+                )
+                if errors:
+                    line += " {:s}".format(Color.colorify("({:s})".format(", ".join(errors)), corrupted_msg_color))
+                lines.append(line)
+                seen.add(cur)
+                previous = cur
+                cur = next_chunk
+            if head and not cur:
+                lines.append(" -> {:s}".format(Color.colorify("NULL (corrupted next)", corrupted_msg_color)))
+            elif cur == fake and tail != previous:
+                lines.append(" -> {:s}".format(Color.colorify("tail is {:#x} (corrupted)".format(tail), corrupted_msg_color)))
+            if bool(seen) != bool(mal.binmap >> i & 1):
+                lines.append(Color.colorify("binmap does not match this bin", corrupted_msg_color))
+
+            if not lines and not self.args.verbose and self.args.active_idx is None:
+                continue
+            self.out.append(titlify("bins[{:2d}] (size: {:s}, num: {:#x}) @ {:#x}".format(i, sizes[i], len(seen), fake)))
+            self.out.extend(lines)
+        return
+
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
         self.out = []
+
+        if args.command == "find" and args.address is None:
+            err("An address is required for find")
+            return
+        if args.command == "find" and args.active_idx is not None:
+            err("--active-idx is only available in ctx and unused modes")
+            return
+        if args.command != "find" and args.address is not None:
+            err("An address is only accepted in find mode")
+            return
+        mal_addr = self.get_mal()
+        if mal_addr is not None:
+            if args.command == "find":
+                err("This mode requires mallocng; the selected allocator is the legacy malloc")
+                return
+            if args.active_idx is not None and not 0 <= args.active_idx < 64:
+                err("The bin index of the legacy malloc must be 0-63")
+                return
+            try:
+                mal = self.read_mal(mal_addr)
+            except gdb.MemoryError:
+                err("Could not read mal")
+                return
+            if args.command == "ctx":
+                self.dump_mal(mal)
+            elif args.command == "unused":
+                self.dump_bins(mal)
+            self.print_output()
+            return
+
+        if args.command in ("ctx", "unused") and args.active_idx is not None and not 0 <= args.active_idx < 48:
+            err("The active index of mallocng must be 0-47")
+            return
 
         try:
             ctx = self.read_ctx()
@@ -6753,10 +7610,21 @@ class MuslHeapDumpCommand(GenericCommand, BufferingOutput):
         if ctx.init_done not in (0, 1):
             err("Invalid mallocng context")
             return
-        if args.command == "ctx":
-            self.dump_ctx(ctx)
-        elif args.command == "unused":
-            self.dump_meta(ctx)
+
+        try:
+            if args.command == "ctx":
+                self.dump_ctx(ctx)
+            elif args.command == "unused":
+                self.dump_meta(ctx)
+            else:
+                match = self.find_slot(ctx, args.address)
+                if match is None:
+                    raise ValueError("No mallocng slot found for {:#x}".format(args.address))
+                meta, index = match
+                self.dump_selected_slot(meta, index)
+        except (gdb.MemoryError, ValueError) as error:
+            err(str(error))
+            return
 
         self.print_output()
         return

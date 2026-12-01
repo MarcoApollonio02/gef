@@ -7751,265 +7751,6 @@ Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be 
 ```
 
 # 05-c. Heap - Other
-## mimalloc-heap-dump
-
-mimalloc heap free-list viewer.
-
-
-### Syntax
-
-```text
-usage: mimalloc-heap-dump [-h] [-hh] [-m MI_HEAP_MAIN] [-f] [-D] [--meta] [-n]
-
-options:
-  -h, --help            show this help message and exit
-  -hh, --help-simple    show help without ASCII diagram.
-  -m, --mi-heap-main MI_HEAP_MAIN
-                        address of a mi_heap_t (default: resolve the main heap).
-  -f, --force-heuristic
-                        use heuristic detection.
-  -D, --dump-chunk      dump each chunks.
-  --meta                display offset information.
-  -n, --no-pager        do not use the pager.
-```
-
-### Notes
-
-```text
-Simplified mimalloc structure:
-
-+-mi_heap_t(_mi_heap_main / heap_main)-+
-| ...                                  |
-| next                                 |----> mi_heap_t --> ...
-| pages_free_direct[] (v2.x/v3.0/v3.1) |------+
-| pages[]                              |------+
-| theap / theaps (v3.2.x~)             |---+  |
-+--------------------------------------+   |  |
-                                           |  |
-  +----------------------------------------+  |
-  |                                           |
-  v                                           |
-+-mi_theap_t(v3.2.x~)------------------+      |
-| heap                                 |      |
-| ...                                  |      |
-| tnext / hnext                        |      |
-| pages_free_direct[]                  |------+
-| pages[]                              |      |
-+--------------------------------------+      |
-                                              |
-  +-------------------------------------------+
-  |
-  v
-+-mi_page_t-------------+               +-block-+  +-block-+
-| capacity              |       +------>| next  |->| next  |->...
-| used                  |       |       +-------+  +-------+
-| block_size/xblock_size|       |
-| page_start (v2.1.3~)  |---+   |       [page blocks]
-| keys[0]               |   |   |       +-block-+  +-block-+
-| keys[1]               |   +---------->|       |  |       | ...
-| free                  |-------+       +-------+  +-------+
-| local_free            |-------+
-| xthread_free          |       |       +-block-+  +-block-+
-| xheap / theap / heap  |       +------>| next  |->| next  |->...
-| next                  |               +-------+  +-------+
-| prev                  |
-+-----------------------+
-
-* In mimalloc, the member offsets of important structures vary depending on the version.
-* You should be able to check the version with a command like `strings libmimalloc.so | grep git`.
-
-* GEF resolves `_mi_heap_main`, `heap_main`, or `mi_process_heap_main` from symbols when available.
-* If symbols are not available, GEF scans the TLS area for automatic detection.
-* Use -m with stripped binaries when automatic TLS detection is unavailable.
-* All size-class queues, including huge and full pages, are visited once per page owner.
-* --meta reports whether the layout comes from debug information or memory heuristics.
-```
-
-## musl-heap-dump
-
-musl mallocng heap reusable chunks viewer.
-
-
-### Syntax
-
-```text
-usage: musl-heap-dump [-h] [--malloc-context MALLOC_CONTEXT] [-i {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47}] [-n] [-v] [{ctx,unused}]
-
-positional arguments:
-  {ctx,unused}          dump mode (default: unused).
-
-options:
-  -h, --help            show this help message and exit
-  --malloc-context MALLOC_CONTEXT
-                        use a specific mallocng context address.
-  -i, --active-idx {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47}
-                        the active index of dump target.
-  -n, --no-pager        do not use the pager.
-  -v, --verbose         also dump an empty active index.
-```
-
-### Notes
-
-```text
-Supports musl mallocng (1.2.1 and later), not the legacy malloc implementation.
-Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.
-Only groups on active[48] are listed; individually mapped large allocations are not enumerated.
-
-Simplified musl mallocng structure:
-
-+-malloc_context------+
-| ...                 |
-| active[0] ----------|----+
-| active[1]           |    |
-| ...                 |    |
-| active[47]          |    |
-| free_meta_head      |    |
-| avail_meta          |    |
-| meta_area_head      |    |
-| meta_area_tail      |    |
-+---------------------+    |
-                           v
-                 +-meta-------------+      +-meta-------------+
-                 | avail_mask       |      | avail_mask       |
-                 | freed_mask       |      | freed_mask       |
-                 | sizeclass        |      | sizeclass        |
-                 | last_idx         |      | last_idx         |
-                 | freeable         |      | freeable         |
-                 | maplen           |      | maplen           |
-        ...<---->| prev / next      |<---->| prev / next      |<---->...
-                 | mem              |--+   | mem              |--+
-                 +------------------+  |   +------------------+  |
-                                       v                         v
-                              +-group-------------+      +-group-------------+
-                              | meta              |      | meta              |
-                              | active_idx        |      | active_idx        |
-                              | pad               |      | pad               |
-                              | storage[]         |      | storage[]         |
-                              |  chunk[0]         |      |  chunk[0]         |
-                              |  chunk[1]         |      |  chunk[1]         |
-                              |  chunk[2]         |      |  chunk[2]         |
-                              |  ...              |      |  ...              |
-                              +-------------------+      +-------------------+
-```
-
-## scalloc-heap-dump
-
-scalloc heap free-list viewer.
-
-
-### Syntax
-
-```text
-usage: scalloc-heap-dump [-h] [-hh] [--object_space OBJECT_SPACE] [-n]
-
-options:
-  -h, --help            show this help message and exit
-  -hh, --help-simple    show help without ASCII diagram.
-  --object_space OBJECT_SPACE
-                        use specific address for object_space.
-  -n, --no-pager        do not use the pager.
-```
-
-### Notes
-
-```text
-Simplified scalloc structure:
-
-+-Arena(object_space)-+
-| name_               |--->"object"
-| start_              |------+
-| end_                |------|---->Span[N]
-| len_                |      |
-| current_            |------|---->Span[i]
-+---------------------+      |
-                             |
-  +--------------------------+
-  v
-+-Span[0]-------------+                +-Span[1]-------------+
-| span_link_.next_    |--------------->| span_link_.next_    |---->...
-| span_link_.prev_    |<---------------| span_link_.prev_    |<----...
-| owner_              |                | owner_              |
-| epoch_              |                | epoch_              |
-| size_class_         |                | size_class_         |
-| local_free_list_    |-----+          | local_free_list_    |-----+
-| remote_free_list_   |--+  |          | remote_free_list_   |--+  |
-+---------------------+  |  |          +---------------------+  |  |
-                         |  |                                   |  |
-   +---------------------+  |             +---------------------+  |
-   |                        |             |                        |
-   |  +---------------------+             |  +---------------------+
-   |  |                                   |  |
-   |  |  +-object-+   +-object-+          |  |  +-object-+   +-object-+
-   |  +->| next   |-->| next   |-->...    |  +->| next   |-->| next   |-->...
-   |     +--------+   +--------+          |     +--------+   +--------+
-   |                                      |
-   |     +-object-+   +-object-+          |     +-object-+   +-object-+
-   +---->| next   |-->| next   |-->...    +---->| next   |-->| next   |-->...
-         +--------+   +--------+                +--------+   +--------+
-
-* `object_space` is used as the default arena pointer.
-* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`.
-* `size_class_` is converted to object size and capacity by fixed tables.
-* `local_free_list_.list_` points to the local free-list.
-* `local_free_list_.bump_pointer_` points to the next unused object area (top).
-* `remote_free_list_.top_` is a tagged 64-bit value with a 48-bit pointer and a 16-bit tag.
-* Pointers must fit in 48 bits (with bit 47 sign-extended on 64-bit targets).
-* Upstream scalloc targets x86-64; other architectures require a compatible allocator port.
-* Layouts use debug types when available, otherwise the upstream field order and target pointer size.
-```
-
-## snmalloc-heap-dump
-
-snmalloc (as of June 2025) heap free-list viewer (x64 only).
-
-
-### Syntax
-
-```text
-usage: snmalloc-heap-dump [-h] [-hh] [-a] [-l] [-r] [-n] [-v]
-
-options:
-  -h, --help          show this help message and exit
-  -hh, --help-simple  show help without ASCII diagram.
-  -a, --all           dump all thread_alloc.
-  -l, --laden         dump laden (large or inactive slabs).
-  -r, --remote        dump remote_alloc (WIP).
-  -n, --no-pager      do not use the pager.
-  -v, --verbose       display also empty freelists.
-```
-
-### Notes
-
-```text
-Simplified snmalloc structure:
-
-+-Alloc (ThreadAlloc::alloc)-+
-| small_fast_free_lists[43]  |    +-free chunk-+   +-free chunk-+
-|  [0]                       |--->| next       |-->| next       |-->NULL
-|  [1]                       |    +------------+   +------------+
-|  ...                       |
-| ...                        |    +-SlabMetadataCache-+   +-SeqSet----+   +-BackendSlabMetadata-+
-| alloc_classes[43]          | +->| available         |-->| head.next |-->| node.next           |-->...
-|  [0]                       |-+  | unused            |   | head.prev |   | node.prev           |
-|  [1]                       |    | length            |   +-----------+   | free_queue.head     |-+  +-free chunk-+
-|  ...                       |    +-------------------+                   | free_queue.end      | +->| next       |-->NULL
-| laden                      |-+                                          | ...                 |    +------------+
-| ...                        | +->SeqSet (same structure as above)        +---------------------+
-| remote_alloc               |
-|   list                     |    +-RemoteMessage-+   +-RemoteMessage-+
-|     front                  |--->| next          |-->| next          |-->...
-| ...                        |    +---------------+   +---------------+
-+----------------------------+
-
-This command dumps the following four categories:
-- small_fast_free_lists: Free list per small size class (fast path).
-- alloc_classes: Per size class list of active slabs.
-- laden: The set of all slabs and large allocations from this allocator that are full or almost full.
-    - The end of the list may not be dumped correctly.
-- remote_alloc: Message queue for allocations being returned to this allocator.
-    - Currently status: WIP.
-```
-
 ## ssmalloc-heap-dump
 
 SSMalloc heap free-list viewer (x64 only).
@@ -8497,6 +8238,291 @@ Simplified jemalloc (v3.x/v4.x) structure:
 * Large allocations are read from the chunk page map (v3.x/v4.x) or the rtree (v5.x).
 * v4.x shows the run range of a large allocation, as cache-oblivious addresses are randomized in its first page.
 * v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.
+```
+
+## mimalloc-heap-dump
+
+mimalloc heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: mimalloc-heap-dump [-h] [-hh] [-m MI_HEAP_MAIN] [-f] [-D] [--meta] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -m, --mi-heap-main MI_HEAP_MAIN
+                        address of a mi_heap_t (default: the default heap of the thread, or the main heap).
+  -f, --force-heuristic
+                        use heuristic detection.
+  -D, --dump-chunk      dump each block.
+  --meta                display offset information.
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+Simplified mimalloc structure:
+
++-mi_heap_t(_mi_heap_main / heap_main)-+
+| ...                                  |
+| next                                 |----> mi_heap_t --> ...
+| pages_free_direct[] (v2.x/v3.0/v3.1) |------+
+| pages[]                              |------+
+| theap / theaps (v3.2.x~)             |---+  |
++--------------------------------------+   |  |
+                                           |  |
+  +----------------------------------------+  |
+  |                                           |
+  v                                           |
++-mi_theap_t(v3.2.x~)------------------+      |
+| heap                                 |      |
+| ...                                  |      |
+| tnext / hnext                        |      |
+| pages_free_direct[]                  |------+
+| pages[]                              |      |
++--------------------------------------+      |
+                                              |
+  +-------------------------------------------+
+  |
+  v
++-mi_page_t-------------+               +-block-+  +-block-+
+| capacity              |       +------>| next  |->| next  |->...
+| used                  |       |       +-------+  +-------+
+| block_size/xblock_size|       |
+| page_start (*)        |---+   |       [page blocks]
+| keys[0]               |   |   |       +-block-+  +-block-+
+| keys[1]               |   +---------->|       |  |       | ...
+| free                  |-------+       +-------+  +-------+
+| local_free            |-------+
+| xthread_free          |       |       +-block-+  +-block-+
+| xheap / theap / heap  |       +------>| next  |->| next  |->...
+| next                  |               +-------+  +-------+
+| prev                  |
++-----------------------+
+
+* In mimalloc, the member offsets of important structures vary depending on the version.
+* You should be able to check the version with a command like `strings libmimalloc.so | grep git`.
+
+* `page_start` exists since v1.8.4 and v2.1.4.
+* GEF starts from `_mi_heap_default` of the selected thread (v1.x/v2.x/v3.0/v3.1, whose heaps belong to a thread),
+  or from the main heap (`_mi_heap_main`, `heap_main`, `mi_process_heap_main` or `_mi_process`) when available.
+* All heaps of the list are dumped from its head, since mi_heap_new() pushes a heap to the head.
+* If symbols are not available, GEF scans the TLS area for automatic detection.
+* Use -m with stripped binaries when automatic TLS detection is unavailable.
+* All size-class queues, including huge and full pages, are visited once per page owner.
+* --meta reports whether the layout comes from debug information or memory heuristics.
+```
+
+## musl-heap-dump
+
+musl heap reusable chunks viewer (mallocng and the legacy malloc).
+
+
+### Syntax
+
+```text
+usage: musl-heap-dump [-h] [-hh] [--malloc-context MALLOC_CONTEXT] [--mal MAL] [-i IDX] [-n] [-v] [{ctx,unused,find}] [address]
+
+positional arguments:
+  {ctx,unused,find}     dump mode (default: unused).
+  address               an address inside the mallocng slot to find.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --malloc-context MALLOC_CONTEXT
+                        use a specific mallocng context address.
+  --mal MAL             use a specific address of mal (the legacy malloc).
+  -i, --active-idx IDX  the active index (mallocng, 0-47) or the bin index (the legacy malloc, 0-63) of dump target.
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         also dump slots in groups with a single freed slot, or empty bins (the legacy malloc).
+```
+
+### Notes
+
+```text
+Supports mallocng (1.2.1~) and the legacy malloc (0.5.0~1.2.0, or 1.2.1~ built with --with-malloc=oldmalloc).
+Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.
+By default, unused lists only groups on active[48]; individually mapped large allocations are not enumerated.
+Use find ADDRESS to inspect the innermost slot containing its start, user address, or another address inside it.
+Find scans meta areas, so it can locate full groups and individually mapped large allocations.
+Without the mal symbol, GEF finds mal by a non-empty bin in the writable segments, or specify --mal.
+Only free chunks on bins[64] of the legacy malloc are listed.
+
+Simplified musl mallocng structure:
+
++-malloc_context------+
+| ...                 |
+| active[0] ----------|----+
+| active[1]           |    |
+| ...                 |    |
+| active[47]          |    |
+| free_meta_head      |    |
+| avail_meta          |    |
+| meta_area_head      |    |
+| meta_area_tail      |    |
++---------------------+    |
+                           v
+                 +-meta-------------+      +-meta-------------+
+                 | avail_mask       |      | avail_mask       |
+                 | freed_mask       |      | freed_mask       |
+                 | sizeclass        |      | sizeclass        |
+                 | last_idx         |      | last_idx         |
+                 | freeable         |      | freeable         |
+                 | maplen           |      | maplen           |
+        ...<---->| prev / next      |<---->| prev / next      |<---->...
+                 | mem              |--+   | mem              |--+
+                 +------------------+  |   +------------------+  |
+                                       v                         v
+                              +-group-------------+      +-group-------------+
+                              | meta              |      | meta              |
+                              | active_idx        |      | active_idx        |
+                              | pad               |      | pad               |
+                              | storage[]         |      | storage[]         |
+                              |  chunk[0]         |      |  chunk[0]         |
+                              |  chunk[1]         |      |  chunk[1]         |
+                              |  chunk[2]         |      |  chunk[2]         |
+                              |  ...              |      |  ...              |
+                              +-------------------+      +-------------------+
+
+Simplified musl legacy malloc structure:
+
++-mal---------------+
+| brk (~1.1.10)     |
+| heap (~1.1.10)    |    +-chunk--------------+      +-chunk--------------+
+| binmap            |    | psize (0.7.11~)    |      | psize (0.7.11~)    |
+| bins[0]           |    | csize              |      | csize              |
+|   lock[2]         |    | next (user memory) |----->| next (user memory) |----> fake chunk of bins[0]
+|   head            |--->| prev               |<-----| prev               |
+|   tail            |    +--------------------+      +--------------------+
+| bins[1]           |
+| ...               |
+| bins[63]          |
++-------------------+
+
+* A chunk pointer is &psize, or &csize until 0.7.10. The fake chunk of a bin overlaps the bin so that
+  fake->next is head and fake->prev is tail, and a chunk in a bin links to it at both ends of the list.
+```
+
+## scalloc-heap-dump
+
+scalloc heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: scalloc-heap-dump [-h] [-hh] [--object_space OBJECT_SPACE] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --object_space OBJECT_SPACE
+                        use specific address for object_space.
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+Simplified scalloc structure:
+
++-Arena(object_space)-+
+| name_               |--->"object"
+| start_              |------+
+| end_                |------|---->Span[N]
+| len_                |      |
+| current_            |------|---->Span[i]
++---------------------+      |
+                             |
+  +--------------------------+
+  v
++-Span[0]-------------+  (+0x200000)   +-Span[1]-------------+  (+0x200000) ...
+| span_link_          |                | span_link_          |
+| owner_              |                | owner_              |
+| epoch_              |                | epoch_              |
+| size_class_         |                | size_class_         |
+| local_free_list_    |-----+          | local_free_list_    |-----+
+| remote_free_list_   |--+  |          | remote_free_list_   |--+  |
++---------------------+  |  |          +---------------------+  |  |
+                         |  |                                   |  |
+   +---------------------+  |             +---------------------+  |
+   |                        |             |                        |
+   |  +---------------------+             |  +---------------------+
+   |  |                                   |  |
+   |  |  +-object-+   +-object-+          |  |  +-object-+   +-object-+
+   |  +->| next   |-->| next   |-->...    |  +->| next   |-->| next   |-->...
+   |     +--------+   +--------+          |     +--------+   +--------+
+   |                                      |
+   |     +-object-+   +-object-+          |     +-object-+   +-object-+
+   +---->| next   |-->| next   |-->...    +---->| next   |-->| next   |-->...
+         +--------+   +--------+                +--------+   +--------+
+
+* `object_space` is used as the default arena pointer.
+* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`, not by `span_link_`.
+* Spans in `span_pool` are shown without their stale free-lists.
+* `size_class_` is converted to object size and capacity by fixed tables.
+* `local_free_list_.list_` points to the local free-list.
+* `local_free_list_.bump_pointer_` points to the next unused object area (top).
+* `remote_free_list_.top_` is a tagged 64-bit value with a 48-bit pointer and a 16-bit tag.
+* Pointers must fit in 48 bits (with bit 47 sign-extended on 64-bit targets).
+* Upstream scalloc targets x86-64; other architectures require a compatible allocator port.
+* Layouts use debug types when available, otherwise the upstream field order and target pointer size.
+```
+
+## snmalloc-heap-dump
+
+snmalloc (as of June 2025) heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: snmalloc-heap-dump [-h] [-hh] [-a] [-l] [-r] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -a, --all           dump all thread_alloc.
+  -l, --laden         dump laden (large or inactive slabs).
+  -r, --remote        dump remote_alloc message queue.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty freelists.
+```
+
+### Notes
+
+```text
+Simplified snmalloc structure:
+
++-Alloc (ThreadAlloc::alloc)-+
+| small_fast_free_lists[43]  |    +-free chunk-+   +-free chunk-+
+|  [0]                       |--->| next       |-->| next       |-->NULL
+|  [1]                       |    +------------+   +------------+
+|  ...                       |
+| ...                        |    +-SlabMetadataCache-+   +-SeqSet----+   +-BackendSlabMetadata-+
+| alloc_classes[43]          | +->| available         |-->| head.next |-->| node.next           |-->...
+|  [0]                       |-+  | unused            |   | head.prev |   | node.prev           |
+|  [1]                       |    | length            |   +-----------+   | free_queue.head     |-+  +-free chunk-+
+|  ...                       |    +-------------------+                   | free_queue.end      | +->| next       |-->NULL
+| laden                      |-+                                          | ...                 |    +------------+
+| ...                        | +->SeqSet (same structure as above)        +---------------------+
+| remote_alloc               |
+|   list                     |    +-RemoteMessage-+   +-RemoteMessage-+
+|     front                  |--->| next          |-->| next          |-->...
+| ...                        |    +---------------+   +---------------+
++----------------------------+
+
+This command dumps the following four categories:
+- small_fast_free_lists: Free list per small size class (fast path).
+- alloc_classes: Per size class list of active slabs.
+- laden: The set of all slabs and large allocations from this allocator that are full or almost full.
+- remote_alloc: Message queue for allocations being returned to this allocator.
+    - Entries are message links; batched objects are not expanded. The queue retains its tail.
 ```
 
 # 06-a. Qemu-system/KGDB Cooperation - Memory Map
