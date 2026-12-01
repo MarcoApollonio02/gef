@@ -1412,13 +1412,13 @@ class GefSetArchCommand(GenericCommand):
             return
 
         try:
-            if set_arch(args.arch):
-                info("set_arch({:s}) is successfully".format(args.arch))
-                Cache.reset_gef_caches(all=True)
-            else:
-                err("set_arch({:s}) is failed".format(args.arch))
+            if set_arch(args.arch) is None:
+                err("set_arch({:s}) failed".format(args.arch))
+                return
+            info("set_arch({:s}) succeeded".format(args.arch))
+            Cache.reset_gef_caches(all=True)
         except OSError:
-            err("set_arch({:s}) is failed".format(args.arch))
+            err("set_arch({:s}) failed".format(args.arch))
         return
 
 

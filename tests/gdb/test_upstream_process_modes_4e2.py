@@ -15,6 +15,7 @@ from gef import Gef  # noqa: E402
 from gef.arch.x86 import X86_64  # noqa: E402
 from gef.core import process, runtime  # noqa: E402
 from gef.core.cache import Cache  # noqa: E402
+from gef.core.color import Color  # noqa: E402
 from gef.core.qemu import QemuMonitor  # noqa: E402
 from gef.core.utils import GefUtil  # noqa: E402
 
@@ -167,6 +168,16 @@ def test_set_arch_no_elf_returns_gdb_selection():
     finally:
         process.Path.get_filepath, process.get_arch = saved
         Cache.reset_gef_caches(all=True)
+
+
+def test_set_arch_command_reports_pinned_results():
+    output = Color.remove_color(gdb.execute("gef set-arch x86-64", to_string=True))
+    assert output.splitlines()[-1] == "[+] set_arch(x86-64) succeeded", output
+
+    output = Color.remove_color(
+        gdb.execute("gef set-arch not-an-architecture", to_string=True)
+    )
+    assert output.splitlines()[-1] == "[!] set_arch(not-an-architecture) failed", output
 
 
 for _name, _fn in sorted(globals().items()):
