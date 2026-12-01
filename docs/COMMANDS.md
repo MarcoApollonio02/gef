@@ -11436,6 +11436,77 @@ Before v5.11, bd_disk is set only while the block device is opened.
 If it cannot be resolved, the name is guessed from the major/minor number and marked as `(guessed)`.
 ```
 
+## kbinder
+
+Display the binder_proc, binder_thread, binder_node, binder_ref and binder_transaction of Android binder.
+
+
+### Syntax
+
+```text
+usage: kbinder [-h] [-hh] [-p PID] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -p, --pid PID       select the binder_proc of this pid.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kbinder -q
+kbinder --pid 1337
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+binder_proc is found from file->private_data of a binder fd, and the others are linked from proc_node.
+The transactions are the ones on the stack of each thread, and the pending ones in the todo of each proc and
+thread and in the async_todo of each node, like /sys/kernel/debug/binder/state.
+The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.
+
+Simplified binder structure:
+
++-file---------+     +-binder_proc-----+       +-binder_thread-----+     +-binder_transaction-+
+| ...          |  +->| proc_node       |  +--->| proc              |  +->| debug_id           |
+| private_data |--+  | threads         |--+    | rb_node           |  |  | work               |
+| ...          |     | nodes           |----+  | pid               |  |  | from               |--->binder_thread
++--------------+     | refs_by_desc    |--+ |  | looper            |  |  | from_parent        |
+                     | refs_by_node    |  | |  | transaction_stack |--+  | to_proc            |--->binder_proc
+                     | waiting_threads |  | |  | todo              |     | to_thread          |--->binder_thread
+                     | pid             |  | |  +-------------------+     | to_parent          |
+                     | tsk             |  | |                            | buffer             |--->binder_buffer
+                     | todo            |  | |                            | code               |
+                     | ...             |  | |                            | flags              |
+                     | context         |  | |                            +--------------------+
+                     +-----------------+  | |
+                                          | |
+      +-----------------------------------+ |
+      |                                     |
+      |  +-binder_ref-------+               |  +-binder_node-------+
+      +->| data             |               +->| debug_id          |
+         |   debug_id       |                  | work              |
+         |   desc           |                  | rb_node           |
+         |   strong, weak   |                  | proc              |--->binder_proc
+         | rb_node_desc     |                  | refs              |--->node_entry of binder_ref
+         | rb_node_node     |                  | ...               |
+         | node_entry       |                  | ptr, cookie       |
+         | proc             |--->binder_proc   | async_todo        |
+         | node             |--->binder_node   +-------------------+
+         | death            |
+         +------------------+
+
+threads, nodes and refs_by_desc are rb-trees, and each entry points back to binder_proc with proc.
+waiting_threads (v4.14~) and context (v4.11~) are not in old kernels. Until v4.13, binder_node has no lock before
+work, and the members of data are in binder_ref itself (debug_id first, desc, strong and weak after node).
+```
+
 ## kbpf
 
 Dump the BPF information.
@@ -11617,6 +11688,64 @@ supports IBT:
 - FineIBT re-hashes each type with a per-boot seed; its values differ from a kCFI boot but stay
   consistent within one boot, so comparing functions is valid in either mode.
 - x86-64 only. On a kernel without CONFIG_CFI_CLANG there is no hash to read.
+```
+
+## kcgroup
+
+Display the cgroup hierarchies, the cgroups of each task and the settings of the main controllers.
+
+
+### Syntax
+
+```text
+usage: kcgroup [-h] [-hh] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kcgroup -q
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+The hierarchies are found from init_task->cgroups (init_css_set), which is linked to the root of each hierarchy.
+Hierarchy 0 is the default hierarchy (cgroup v2) since v3.15, and the dummy hierarchy before it.
+The settings of cpuset, cpu, memory, pids, devices and freezer are decoded. Only the processes are listed.
+
+Simplified cgroup structure:
+
++-task_struct-+     +-css_set----+     +-cgrp_cset_link-+     +-cgroup---------+
+| ...         |  +->| subsys[]   |--+  | cgrp           |---->| self (v3.16~)  |
+| cgroups     |--+  | ...        |  |  | cset           |     |   cgroup       |
+| cg_list     |     | cgrp_links |---->| cset_link      |     |   ss           |
+| ...         |     | ...        |  |  | cgrp_link      |     |   sibling      |
++-------------+     +------------+  |  +----------------+     |   children     |--->sibling of the children
+                                    |                         |   parent       |
+                                    |                         | kn             |--->kernfs_node (name)
+                                    |                         | subsys[]       |--->css of each controller
+                                    |                         | root           |--->cgroup_root (hierarchy_id)
+                                    |                         +----------------+
+                                    |  +-cpuset, task_group, mem_cgroup, ...-+
+                                    +->| css                                 |
+                                       |   cgroup                            |
+                                       |   ss                                |--->cgroup_subsys (name)
+                                       | (the settings of the controller)    |
+                                       +-------------------------------------+
+
+init_task->cgroups is init_css_set, which is linked to the root cgroup of every hierarchy.
+Until v3.15, struct cgroup has sibling, children and parent itself, and the name is cgroup->kn (v3.15),
+cgroup->name (v3.10~v3.14) or cgroup->dentry. Until v3.12, the link is cg_cgroup_link {cgrp_link_list, cgrp,
+cg_link_list, cg}, and until v3.10, the controllers are linked to cgroupfs_root->subsys_list.
 ```
 
 ## kclock-source
@@ -11818,7 +11947,7 @@ kdmesg -q
 ```text
 The information such as [T1] or [C0] is the caller context ID.
 Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.
-However it is always displayed because it is useful.
+However it is displayed whenever the record has it, because it is useful.
 
 prb points to the active ringbuffer; it may point to storage other than printk_rb_static.
 
@@ -12406,6 +12535,58 @@ EPT root (physical)
                      +--------------+
 ```
 
+## klocks
+
+Display mutex/rwsem owners and the locks held by each task. Useful for investigating hangs and deadlocks.
+
+
+### Syntax
+
+```text
+usage: klocks [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -p, --pid PID         select the held locks of this task pid (including threads).
+  -T, --task-filter TASK_FILTER
+                        select the held locks of this task_struct address.
+  -f, --filter FILTER   comm string REGEXP filter.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+klocks                              # list task->held_locks
+klocks --pid 1337
+klocks -f getty
+```
+
+### Notes
+
+```text
+Lists task lock records and resolves mutex/rwsem owners and waiters automatically (CONFIG_LOCKDEP=y).
+Unknown lock types keep their records; a reader-owned rwsem has no single owner.
+State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.
+
+Simplified lock structures:
+
+                               +--->+-task_struct-----------------+
++-mutex/rw_semaphore-+         |    | pid, comm                   |
+| owner              |---------+    | lockdep_depth               |
+| ...                |              | held_locks[]                |
+| dep_map            |<---------+   |   +-held_lock------------+  |
++--------------------+          +---|---| instance             |  |
+                                    |   | acquire_ip           |--|-->acquisition site
+                                    |   | read, trylock        |  |
+                                    |   +----------------------+  |
+                                    +-----------------------------+
+
+With PREEMPT_RT, the owner is in mutex.rtmutex or rw_semaphore.rwbase.rtmutex.
+```
+
 ## klsm
 
 Dump the registered Linux Security Module hooks.
@@ -12653,12 +12834,13 @@ Dump net device information.
 ### Syntax
 
 ```text
-usage: knetdev [-h] [-hh] [--meta] [-n] [-q]
+usage: knetdev [-h] [-hh] [--meta] [-v] [-n] [-q]
 
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
   --meta              display offset information.
+  -v, --verbose       display driver and queue details.
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
 ```
@@ -12666,6 +12848,11 @@ options:
 ### Notes
 
 ```text
+Fields whose layout cannot be verified are shown as '-'.
+Without type information, the address column may be &net_device.name rather than net_device.
+Each network namespace has its own list (net->dev_base_head). The one of init_net is shown.
+Use -v to show operations and queue details.
+
 Simplified net_device structure:
 
                      +-net_device--------+    +-net_device--------+
@@ -12813,6 +13000,89 @@ Supported structure:
   proc_ops, regulator_ops, seq_operations, smp_operations,
   super_operations, tty_ldisc_ops, tty_operations, tty_port_operations,
   ucsi_operations, vm_operations_struct,
+```
+
+## kpacket
+
+Display the rings (pg_vec) of AF_PACKET sockets and the AF_NETLINK sockets.
+
+
+### Syntax
+
+```text
+usage: kpacket [-h] [-hh] [-p PID] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -p, --pid PID       select the sockets of this pid.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kpacket -q
+kpacket --pid 1337
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+
+Simplified AF_PACKET structure:
+
++-packet_sock--------+     +-pgv[]--+     +-block (2^pg_vec_order pages)-+
+| sk                 |  +->| buffer |---->| frame (frame_size)           |
+| ...                |  |  | buffer |--+  | frame                        |
+| rx_ring            |  |  | ...    |  |  | ...                          |
+|   pg_vec           |--+  +--------+  |  +------------------------------+
+|   head             |                 +->+-block------------------------+
+|   frames_per_block |                    | ...                          |
+|   frame_size       |                    +------------------------------+
+|   frame_max        |
+|   pg_vec_order     |
+|   pg_vec_pages     |
+|   pg_vec_len       |
+|   ...              |
+| tx_ring            |
+|   ...              |
+| ...                |
+| tp_version         |
+| ...                |
+| prot_hook          |
+|   func             |--->packet_rcv, tpacket_rcv (while rx_ring is set up) or packet_rcv_spkt
+|   af_packet_priv   |--->packet_sock
+|   ...              |
++--------------------+
+
+pg_vec is the kmalloc()ed array of struct pgv, and the blocks are from __get_free_pages() or vzalloc().
+TPACKET_V3 uses the blocks of rx_ring instead of the frames.
+
+Simplified AF_NETLINK structure:
+
++-netlink_sock----+
+| sk              |
+|   ...           |
+|   sk_protocol   |
+|   ...           |
+| flags (v6.6~)   |
+| portid          |
+| dst_portid      |
+| dst_group       |
+| ...             |
+| ngroups         |
+| groups          |--->unsigned long[] (the bitmap of the subscribed groups)
+| ...             |
+| wait            |
+| ...             |
++-----------------+
+
+Only AF_PACKET and AF_NETLINK sockets are shown. Use `ksock` for the others such as TCP and UDP,
+e.g., `ksock -d --fd 3` hexdumps the skbs queued in the socket of fd 3.
 ```
 
 ## kpagecache
@@ -13069,6 +13339,136 @@ Simplified pipe structure:
                                                                      +-------------+
 ```
 
+## kprocfs
+
+Display the proc_dir_entry tree. It helps to find the entries a rootkit hides.
+
+
+### Syntax
+
+```text
+usage: kprocfs [-h] [-hh] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kprocfs -q
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+The tree is read from proc_root instead of readdir, so an entry hidden by hooking readdir or lookup is listed.
+/proc/<pid>, /proc/self (except v3.8), /proc/thread-self and the entries under /proc/sys are not proc_dir_entry.
+/proc/net is another tree for each network namespace (net->proc_net). The one of init_net is shown.
+proc_ops is proc_fops before v5.6, and proc_dir_ops for a directory since v5.6. Use `kops` to see the handlers.
+
+Simplified proc_dir_entry structure:
+
+[v3.19~]
++-proc_root-----+        +-proc_dir_entry-+        +-proc_dir_entry-+
+| proc_iops     |        | proc_iops      |        | ...            |
+| proc_ops      |        | proc_ops       |        | parent         |
+| ...           |        | ...            |        | subdir         |
+| parent        |        | parent         |        | subdir_node    |<-+
+| subdir        |---+    | subdir         |        |   ...          |  |
+| subdir_node   |   +--->| subdir_node    |        | name           |  |
+| name          |        |   rb_right     |---+    | mode           |  |
+| mode          |        |   rb_left      |   |    +----------------+  |
++---------------+        | name           |   |                        |
+                         | mode           |   +------------------------+
+                         +----------------+
+
+The parent of each entry points back to its directory.
+Until v3.18, subdir points to the first child, and next links the siblings.
+
++-init_net-+       +-proc_dir_entry-+
+| ...      |  +--->| ...            |
+| proc_net |--+    | parent         |--->proc_root (but not linked from proc_root)
+| ...      |       | subdir         |--->the tree of /proc/net
++----------+       | name           |--->"net"
+                   +----------------+
+```
+
+## krcu
+
+Display the RCU callbacks waiting for a grace period. Useful for tracing delayed frees.
+
+
+### Syntax
+
+```text
+usage: krcu [-h] [-hh] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         enable quiet mode.
+```
+
+### Notes
+
+```text
+Lists the callbacks of call_rcu(), call_srcu() and call_rcu_tasks*(), and the objects of kfree_rcu() and
+kvfree_rcu(). They are freed after a grace period (GP) ends, which is later than the call.
+
+state:
+  done                : the GP has ended, and the callback is invoked soon.
+  wait                : waiting for the current GP.
+  next-ready          : waiting for the next GP.
+  next                : no GP is assigned yet.
+  bypass, nocb        : queued for an offloaded cpu (rcu_nocbs=).
+  queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.
+  batch               : kvfree_rcu() has not requested a GP yet.
+object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.
+
+Simplified callback list (rcu_data, srcu_data and rcu_tasks_percpu are per-cpu):
+
++-rcu_data----+      +-rcu_head-+    +-rcu_head-+    +-rcu_head-+
+| ...         |  +-->| next     |--->| next     |--->| next     |--->NULL
+| cblist      |  |   | func     |    | func     |    | func     |
+|   head      |--+   +----------+    +----------+    +----------+
+|   tails[0]  |--+         ^                               ^
+|   tails[1]  |--|---------+                               |
+|   tails[2]  |--|-----------------------------------------+
+|   tails[3]  |--|-----------------------------------------+
+| ...         |  +--->&cblist.head while the segment is empty
++-------------+
+
+Each tail points to the last callback of its segment: done, wait, next-ready and next.
+
+Simplified kvfree_rcu() batches:
+
++-krc (per-cpu)-------+
+| head                |--->rcu_head--->rcu_head--->...       ==> state `batch`
+| bulk_head[2]        |--->kvfree_rcu_bulk_data.records[]    ==> state `batch`
+| krw_arr[2]          |
+|   rcu_work          |--->queued as a callback (rcu_work_rcufn)
+|   head_free         |--->rcu_head--->rcu_head--->...       ==> state `wait`
+|   bulk_head_free[2] |--->kvfree_rcu_bulk_data.records[]    ==> state `wait`
+|   krcp              |
+| monitor_work        |
++---------------------+
+
++-kmem_cache--+     +-slub_percpu_sheaves-+     +-slab_sheaf-+
+| cpu_sheaves |---->| main                |     | rcu_head   |--->queued as a callback (rcu_free_sheaf)
+| ...         |     | spare               |     | cache      |    when it is full
++-------------+     | rcu_free            |---->| size       |
+                    +---------------------+     | objects[]  |--->objects  ==> state `batch`
+                                                +------------+
+```
+
 ## krefs
 
 Search the kernel pointers that reference the specified address.
@@ -13174,15 +13574,14 @@ Simplified sk_buff structure:
 | ...        |
 +------------+
 
-head        data          tail          head+end
-|           |             |             |
-v           v             v             v
-+-----------+-------------+-------------+------------------+
-|  headroom | packet data |  tailroom   | skb_shared_info  |
-+-----------+-------------+-------------+------------------+
-|<-- data ->|             |             |
-|<-------- tail --------->|             |
-|<---------------- end ---------------->|
+head       data          head+tail  head+end
+|          |             |          |
+v          v             v          v
++----------+-------------+----------+-----------------+
+| headroom | packet data | tailroom | skb_shared_info |
++----------+-------------+----------+-----------------+
+|<------- tail --------->|          |
+|<--------------- end ------------->|
 
 skb_shared_info (at head + end) holds nr_frags, frag_list, frags[] ...
 On 64-bit, tail/end are u32 offsets from head; on 32-bit they are absolute pointers.
@@ -13235,22 +13634,28 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 Simplified socket structure:
 
-+-file------+  +->+-socket----+  +->+-sock--------------------+
-| ...       |  |  | state     |  |  | (sock_common)           |
-| private   |--+  | type      |  |  |   skc_family            |
-| ...       |     | flags     |  |  |   skc_state             |
-+-----------+     | file      |  |  |   skc_prot              |--->struct proto (name)
-                  | sk        |--+  | ...                     |
-                  | ops       |     | sk_receive_queue        |--->skb->skb->...
-                  | ...       |     | sk_write_queue          |--->skb->skb->...
-                  +-----------+     | sk_error_queue          |--->skb->skb->...
-                                    | sk_state_change         |
-                                    | sk_data_ready           |
-                                    | sk_write_space          |
-                                    | sk_error_report         |
-                                    | ...                     |
-                                    | sk_destruct             |
-                                    +-------------------------+
++-file---------+  +->+-socket----+  +->+-sock--------------------+
+| ...          |  |  | state     |  |  | (sock_common)           |
+| private_data |--+  | type      |  |  |   skc_daddr             |
+| ...          |     | flags     |  |  |   skc_rcv_saddr         |
++--------------+     | file      |  |  |   skc_dport, skc_num    |
+                     | sk        |--+  |   skc_family            |
+                     | ops       |     |   skc_state             |
+                     | ...       |     |   skc_prot              |--->struct proto (name)
+                     +-----------+     |   ...                   |
+                                       |   skc_v6_daddr          |
+                                       |   skc_v6_rcv_saddr      |
+                                       | ...                     |
+                                       | sk_receive_queue        |--->skb->skb->...
+                                       | sk_write_queue          |--->skb->skb->...
+                                       | sk_error_queue          |--->skb->skb->...
+                                       | sk_state_change         |
+                                       | sk_data_ready           |
+                                       | sk_write_space          |
+                                       | sk_error_report         |
+                                       | ...                     |
+                                       | sk_destruct             |
+                                       +-------------------------+
 
 The skc_state value is protocol-dependent; TCP_* names are shown only when the
 resolved protocol is TCP-like. The offsets are taken from the debug information if available,

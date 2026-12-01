@@ -2696,15 +2696,14 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} -q",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "The information such as [T1] or [C0] is the caller context ID.",
         "Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.",
-        "However it is always displayed because it is useful.",
+        "However it is displayed whenever the record has it, because it is useful.",
         "",
         "prb points to the active ringbuffer; it may point to storage other than printk_rb_static.",
         "",
@@ -2790,48 +2789,15 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         "The buffer is one circular byte array; there are no per-record headers.",
         "log_end is a byte counter; its position in the buffer is log_end % log_buf_len.",
         "log_buf points to active storage, which may differ from the initial __log_buf.",
-    ]
-    _note_ = "\n".join(_note_)
-
-    def get_vmcoreinfo(self):
-        """Read size and offset metadata from the running kernel."""
-        values = {}
-        size_addr = Ksym.get_addr("vmcoreinfo_size")
-        data_addr = Ksym.get_addr("vmcoreinfo_data")
-        if not size_addr or not data_addr:
-            return values
-        size = read_int_from_memory(size_addr, safe=True)
-        if not size or size > 0x10000:
-            return values
-        try:
-            prefix = b"OSRELEASE="[:runtime.current_arch.ptrsize]
-            if read_memory(data_addr, len(prefix)) != prefix:
-                data_addr = read_int_from_memory(data_addr, safe=True)
-                if not data_addr:
-                    return values
-            text = read_memory(data_addr, size).decode("ascii", errors="ignore")
-        except gdb.error:
-            return values
-        if not text.startswith("OSRELEASE="):
-            return values
-        for line in text.splitlines():
-            match = re.match(r"(SIZE|OFFSET)\(([^)]+)\)=(\S+)", line)
-            if not match:
-                continue
-            name = match.group(2)
-            if name.startswith("struct "):
-                name = name[7:]
-            name = name.replace(",", ".").replace(" ", "")
-            try:
-                values[(match.group(1), name)] = int(match.group(3), 0)
-            except ValueError:
-                continue
-        return values
+    ])
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if args.use_cache and not args.meta:
@@ -2843,31 +2809,12 @@ class KernelDmesgCommand(GenericCommand, BufferingOutput):
         self.quiet_info("Wait for memory scan")
 
         self.out = []
-        kversion = Kernel.version()
-        vmcoreinfo = self.get_vmcoreinfo()
-        has_ringbuffer_type = GefUtil.cached_lookup_type("struct printk_ringbuffer") is not None
-        is_modern = (
-            has_ringbuffer_type
-            or ("SIZE", "printk_ringbuffer") in vmcoreinfo
-            or (kversion is not None and kversion >= "5.10")
-        )
-        is_legacy_text = kversion is not None and kversion < "3.5"
-        if kversion is None and not is_modern:
-            log_end_addr = Ksym.get_addr("log_end")
-            log_buf_len_addr = Ksym.get_addr("log_buf_len")
-            is_legacy_text = bool((log_end_addr and log_buf_len_addr) or Ksym.get_addr("emit_log_char"))
-            has_log_type = GefUtil.cached_lookup_type("struct printk_log") is not None
-            if not has_log_type and ("SIZE", "printk_log") not in vmcoreinfo and not is_legacy_text:
-                err("Could not determine the Linux printk layout")
-                return
-
-        if is_modern:
-            ring = KernelDmesgModernRing(vmcoreinfo)
-        elif is_legacy_text:
-            ring = KernelDmesgOldestRing(vmcoreinfo)
-        else:
-            ring = KernelDmesgLegacyRing(vmcoreinfo)
-        if not ring.resolve():
+        kdmesg = Kernel.dmesg()
+        ring = kdmesg.get_ring()
+        if ring is None:
+            # the errors are shown even in quiet mode
+            for _level, line in kdmesg.meta:
+                err(line)
             return
 
         if args.meta:
@@ -3340,7 +3287,7 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n.",
         "Until v6.17, the IPC namespaces not used by any task (e.g., held only by a file descriptor) are not shown.",
         "",
@@ -3365,8 +3312,7 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
         "                                       |     ...       |            | ...          |",
         "                                       | ...           |            +--------------+",
         "                                       +---------------+",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     @staticmethod
     def format_permissions(item):
@@ -3452,7 +3398,10 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
@@ -3467,7 +3416,7 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
         self.meta = []
         try:
             task_command = Kernel.task()
-            task_ready = task_command.initialize(namespaces=True)
+            task_ready = task_command.initialize(namespaces=True, threads=True)
             self.meta.extend(Kernel.export_meta(self, task_command.meta))
             if not task_ready:
                 task_command = None
@@ -3477,6 +3426,9 @@ class KernelIpcsCommand(GenericCommand, BufferingOutput):
         task_addrs = []
         if task_command is not None and offset_nsproxy is not None:
             task_addrs = KernelTask.get_task_list(task_command.init_task, task_command.offset_tasks)
+            # a thread may unshare(CLONE_NEWIPC) alone, and the nsproxy of an exited leader is NULL
+            if task_command.lwp_available():
+                task_addrs = task_command.add_lwp_task(task_addrs)
         else:
             offset_nsproxy = None
         result = self.kipcs.get_all_ipc_ns(task_addrs, offset_nsproxy)
@@ -3947,11 +3899,17 @@ class KernelNetDeviceCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
     parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="display driver and queue details.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
+        "Fields whose layout cannot be verified are shown as '-'.",
+        "Without type information, the address column may be &net_device.name rather than net_device.",
+        "Each network namespace has its own list (net->dev_base_head). The one of init_net is shown.",
+        "Use -v to show operations and queue details.",
+        "",
         "Simplified net_device structure:",
         "",
         "                     +-net_device--------+    +-net_device--------+",
@@ -3961,138 +3919,83 @@ class KernelNetDeviceCommand(GenericCommand, BufferingOutput):
         "| dev_base_head |--->| dev_list          |--->| dev_list          |--->...",
         "| ...           |    | ...               |    | ...               |",
         "+---------------+    +-------------------+    +-------------------+",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
-    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
-    def initialize(self):
-        self.meta = []
-
-        # init_net
-        self.init_net = KernelAddressHeuristicFinder.get_init_net()
-        if self.init_net is None:
-            if KernelAddressHeuristicFinderUtil.has_networking_symbols() is False:
-                self.meta.append((self.quiet_warn, "No core networking symbols found; this kernel may be built with CONFIG_NET=n"))
-            else:
-                self.meta.append((self.quiet_err, "Could not find init_net"))
-            return None
-        self.meta.append((self.quiet_info, "init_net: {:#x}".format(self.init_net)))
-
-        """
-        struct net {
-            ...
-            struct list_head dev_base_head;
-            ...
-        };
-
-        struct net_device {
-            char name[IFNAMSIZ];
-            ...
-            struct list_head dev_list;  // dev_base_head points here
-            struct list_head napi_list;
-            struct list_head unreg_list;
-            struct list_head close_list;
-            struct list_head ptype_all;
-            struct list_head ptype_specific; // ~v6.7
-            ...
-        };
-        """
-        # net->dev_base_head, net_device->dev_list
-        offset_head = GefUtil.offsetof("net", "dev_base_head")
-        offset_name = GefUtil.offsetof("net_device", "name")
-        offset_list = GefUtil.offsetof("net_device", "dev_list")
-        distance = None
-        if offset_name is not None and offset_list is not None and offset_name <= offset_list:
-            distance = offset_list - offset_name
-
-        head_offsets = list(range(0, runtime.current_arch.ptrsize * 0x100, runtime.current_arch.ptrsize))
-        if offset_head is not None:
-            head_offsets.insert(0, offset_head)
-        name_distances = list(range(0, runtime.current_arch.ptrsize * 0x100, runtime.current_arch.ptrsize))
-        if distance is not None:
-            name_distances.insert(0, distance)
-
-        found = False
-        for candidate_offset in dict.fromkeys(head_offsets):
-            addr = self.init_net + candidate_offset
-            if not is_double_link_list(addr, min_len=1):
-                continue
-
-            nodes = KernelListHead(addr).parse()
-            if not nodes:
-                continue
-            for candidate_distance in dict.fromkeys(name_distances):
-                try:
-                    names = [read_cstring_from_memory(node - candidate_distance, 0x10) for node in nodes]
-                except gdb.MemoryError:
-                    continue
-                if any(
-                    not name
-                    or len(name) >= 0x10
-                    or name in (".", "..")
-                    or any(c.isspace() or c in "/:" for c in name)
-                    for name in names
-                ):
-                    continue
-                if "lo" not in names:
-                    continue
-
-                self.offset_dev_base_head = candidate_offset
-                self.distance_dev_list_name = candidate_distance
-                if candidate_distance == distance:
-                    self.offset_name = offset_name
-                else:
-                    self.offset_name = None
-                if self.offset_name is not None:
-                    self.offset_dev_list = offset_list
-                else:
-                    self.offset_dev_list = None
-                found = True
-                break
-            if found:
-                break
+    def dump_net(self, verbose=False):
+        if self.knetdev.offset_name is not None:
+            address_label = "net_device"
         else:
-            self.meta.append((self.quiet_err, "Could not find net->dev_base_head"))
-            return None
+            address_label = "&net_device.name"
+        legend = [address_label, "name", "ifindex", "mtu", "flags", "operstate", "admin", "carrier", "type", "hwaddr"]
+        if verbose:
+            legend.extend(("netdev_ops", "rx_handler", "txq", "rxq", "napi"))
 
-        self.meta.append((self.quiet_info, "offsetof(net, dev_base_head): {:#x}".format(self.offset_dev_base_head)))
-        if self.offset_name is not None:
-            self.meta.append((self.quiet_info, "offsetof(net_device, name): {:#x}".format(self.offset_name)))
-            self.meta.append((self.quiet_info, "offsetof(net_device, dev_list): {:#x}".format(self.offset_dev_list)))
-        else:
-            self.meta.append((self.quiet_info, "distance(dev_list, name): {:#x}".format(self.distance_dev_list_name)))
+        rows = []
+        for fields in self.knetdev.get_devices(napi=verbose):
+            state = fields["state"]
+            hwaddr = None
+            if fields["hwaddr"] is not None:
+                hwaddr = ":".join("{:02x}".format(byte) for byte in fields["hwaddr"])
+            name = fields["name"]
+            if name is None:
+                name = "-"
+            parts = ["{:#018x}".format(fields["net_device"]), name]
+            for member in ("ifindex", "mtu", "flags", "operstate"):
+                value = fields[member]
+                if value is None:
+                    shown = "-"
+                elif member == "flags":
+                    shown = "{:#x}".format(value)
+                else:
+                    shown = str(value)
+                parts.append(shown)
+            flags = fields["flags"]
+            admin = "-"
+            if flags is not None:
+                admin = "up" if flags & 1 else "down"
+            carrier = "-"
+            if state is not None:
+                carrier = "down" if state & 4 else "up"
+            parts.extend((admin, carrier))
+            kind = fields["type"]
+            parts.append("-" if kind is None else str(kind))
+            parts.append(hwaddr or "-")
 
-        return True
-
-    def dump_net(self):
-        fmt = "{:18s} {:s}"
-        legend = ["net_device" if self.offset_name is not None else "&net_device.name", "name"]
-        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
-
-        # `struct net_device` is a very complex struct, and detecting the offset of its members is very difficult.
-        # My best effort is to detect only names and addresses.
-
-        head = self.init_net + self.offset_dev_base_head
-        for name_addr in KernelListHead(head, self.distance_dev_list_name).iter_entries():
-            name = read_cstring_from_memory(name_addr, 0x10)
-            if self.offset_name is not None:
-                netdev = name_addr - self.offset_name
-            else:
-                netdev = name_addr
-            self.out.append("{:#018x} {:s}".format(netdev, name))
+            if verbose:
+                for member in ("netdev_ops", "rx_handler"):
+                    value = fields[member]
+                    parts.append("-" if value is None else "{:#x}".format(value))
+                for member in ("real_num_tx_queues", "real_num_rx_queues"):
+                    value = fields[member]
+                    parts.append("-" if value is None else str(value))
+                napi = fields["napi"]
+                parts.append("-" if napi is None else str(len(napi)))
+            rows.append(parts)
+        widths = [len(label) for label in legend]
+        for row in rows:
+            for index, value in enumerate(row):
+                widths[index] = max(widths[index], len(value))
+        header = "  ".join(label.ljust(width) for label, width in zip(legend, widths))
+        self.out.append(GefUtil.make_legend(header.rstrip()))
+        for row in rows:
+            self.out.append("  ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip())
         return
 
     @parse_args
     @only_if_gdb_running
-    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
 
-        ret = self.initialize()
+        self.knetdev = Kernel.netdev()
+        ret = self.knetdev.initialize()
         if args.meta or not ret:
-            for func, line in self.meta:
+            for func, line in Kernel.export_meta(self, self.knetdev.meta):
                 func(line)
         if not ret:
             return
@@ -4101,7 +4004,7 @@ class KernelNetDeviceCommand(GenericCommand, BufferingOutput):
             return
 
         self.out = []
-        self.dump_net()
+        self.dump_net(args.verbose)
         self.print_output(check_terminal_size=True)
         return
 
@@ -4112,10 +4015,12 @@ class KernelDmesgRing:
 
     def __init__(self, vmcoreinfo):
         self.vmcoreinfo = vmcoreinfo
+        self.meta = []
         self.address = None
         self.out = []
         self.details = []
         self.warnings = []
+        return
 
     def get_type_layout(self, type_name, members):
         """Get structure offsets and size from DWARF or live VMCOREINFO."""
@@ -4161,16 +4066,16 @@ class KernelDmesgOldestRing(KernelDmesgRing):
             KernelAddressHeuristicFinder.get_printk_text_ring_symbols()
         )
         if not log_end_addr or not log_buf_len_addr:
-            err("Could not resolve the pre-3.5 printk text ring metadata")
+            self.meta.append(("err", "Could not resolve the pre-3.5 printk text ring metadata"))
             return False
         log_buf_len = read_int32_from_memory(log_buf_len_addr, safe=True)
         log_end = read_int32_from_memory(log_end_addr, safe=True)
         if not log_buf_len or log_buf_len > 1 << 30 or log_end is None:
-            err("Invalid legacy printk ring metadata")
+            self.meta.append(("err", "Invalid legacy printk ring metadata"))
             return False
         log_buf_start = KernelAddressHeuristicFinder.get_log_buffer(log_buf_len, buffer_pointer_addr)
         if not log_buf_start:
-            err("Could not find the active log_buf")
+            self.meta.append(("err", "Could not find the active log_buf"))
             return False
         self.address = log_buf_start
         self.buf_len = log_buf_len
@@ -4227,7 +4132,7 @@ class KernelDmesgOldestRing(KernelDmesgRing):
                 text += read_memory(address, length)
             except gdb.error:
                 partial = True
-        self.out.extend(String.bytes2str(text).splitlines())
+        self.out.extend(text.decode("utf-8", errors="backslashreplace").splitlines())
         return partial
 
 
@@ -4236,6 +4141,40 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
     """Read the printk_log record ring used by Linux 3.5 through 5.9."""
 
     partial_warning = "Partial dump: the printk log ring contains unreadable or corrupt records"
+
+    @staticmethod
+    def read_log_buf():
+        """Return the bytes of the active log_buf found by the heuristic, or None."""
+        length_addr = KernelAddressHeuristicFinder.get_log_buf_len()
+        if not length_addr:
+            return None
+        length = read_int32_from_memory(length_addr, safe=True)
+        if not length or length > 1 << 30:
+            return None
+        buf = KernelAddressHeuristicFinder.get_log_buffer(length)
+        if not buf:
+            return None
+        return read_memory(buf, length, safe=True)
+
+    @staticmethod
+    def walk_indexes(data, idx):
+        """Return the indexes of the records from `idx` in the order of the ring `data` (log_buf), without the layout
+        of the header: `u16 len, text_len, dict_len` follow `u64 ts_nsec`, and the header is 16 to 24 bytes long.
+        The last one is where the walk stops (not a record), unless the walk comes back to an index."""
+        indexes = []
+        seen = set()
+        while idx not in seen and idx + 16 <= len(data):
+            indexes.append(idx)
+            seen.add(idx)
+            rec_len, text_len, dict_len = slice_unpack(data[idx + 8:idx + 14], 2)
+            if rec_len == 0:
+                # the wrap marker, or the rest of the ring that is not used yet
+                idx = 0
+                continue
+            if rec_len % 4 or rec_len > len(data) - idx or not 16 <= rec_len - text_len - dict_len < 32:
+                break
+            idx += rec_len
+        return indexes
 
     def get_legacy_layout(self, buf_start, buf_len, first_idx, next_idx):
         """Resolve and validate the printk_log record header layout."""
@@ -4249,8 +4188,7 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
         offsets.setdefault("len", 8)
         offsets.setdefault("text_len", 10)
         caller_hint = offsets.get("caller_id") is not None or Ksym.get_addr("print_caller") is not None
-        if "caller_id" not in offsets:
-            offsets["caller_id"] = 16
+        offsets.setdefault("caller_id", 16)
         candidates = ((16, 4), (16, 8), (20, 4), (24, 8))
         scored = []
         for header_size, alignment in candidates:
@@ -4306,24 +4244,24 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
         log_next_idx_ptr = Ksym.get_addr("log_next_idx") or KernelAddressHeuristicFinder.get_log_next_idx()
         log_buf_len_ptr = Ksym.get_addr("log_buf_len") or KernelAddressHeuristicFinder.get_log_buf_len()
         if not log_first_idx_ptr or not log_next_idx_ptr or not log_buf_len_ptr:
-            err("Could not resolve printk log indexes and size")
+            self.meta.append(("err", "Could not resolve printk log indexes and size"))
             return False
         log_first_idx = read_int32_from_memory(log_first_idx_ptr, safe=True)
         log_next_idx = read_int32_from_memory(log_next_idx_ptr, safe=True)
         log_buf_len = read_int32_from_memory(log_buf_len_ptr, safe=True)
         if log_first_idx is None or log_next_idx is None or not log_buf_len or log_buf_len > 1 << 30:
-            err("Invalid legacy printk ring metadata")
+            self.meta.append(("err", "Invalid legacy printk ring metadata"))
             return False
         if log_first_idx >= log_buf_len or log_next_idx >= log_buf_len:
-            err("Legacy printk ring indexes are outside log_buf_len")
+            self.meta.append(("err", "Legacy printk ring indexes are outside log_buf_len"))
             return False
         log_buf_start = KernelAddressHeuristicFinder.get_log_buffer(log_buf_len)
         if not log_buf_start:
-            err("Could not find the active log_buf")
+            self.meta.append(("err", "Could not find the active log_buf"))
             return False
         layout = self.get_legacy_layout(log_buf_start, log_buf_len, log_first_idx, log_next_idx)
         if layout is None:
-            err("Could not resolve a valid printk_log layout")
+            self.meta.append(("err", "Could not resolve a valid printk_log layout"))
             return False
         self.address = log_buf_start
         self.buf_len = log_buf_len
@@ -4360,6 +4298,10 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
         buf_end = self.address + self.buf_len
         layout = self.layout
         buf_len = buf_end - buf_start
+        # caller_id follows the 16-byte header only with CONFIG_PRINTK_CALLER=y (5.1~5.9); VMCOREINFO lacks its offset
+        caller_offset = layout["offsets"].get("caller_id", 16)
+        if layout["size"] < caller_offset + 4:
+            caller_offset = None
         pos = log_first_idx
         visited = set()
         partial = False
@@ -4383,8 +4325,17 @@ class KernelDmesgLegacyRing(KernelDmesgRing):
                     text = b""
                 sec = ts_nsec // 1_000_000_000
                 nsec = "{:09d}".format(ts_nsec % 1_000_000_000)[:6]
-                for line in String.bytes2str(text).splitlines():
-                    self.out.append("[{:5d}.{:s}] {:s}".format(sec, nsec, line))
+                if caller_offset is None:
+                    header = "[{:5d}.{:s}]".format(sec, nsec)
+                else:
+                    caller_id = read_int32_from_memory(base + caller_offset)
+                    if caller_id & 0x80000000:
+                        caller = "C{:d}".format(caller_id & 0x7fffffff)
+                    else:
+                        caller = "T{:d}".format(caller_id)
+                    header = "[{:5d}.{:s}] [{:>6s}]".format(sec, nsec, caller)
+                for line in text.decode("utf-8", errors="backslashreplace").splitlines():
+                    self.out.append("{:s} {:s}".format(header, line))
                 pos += rec_len
                 if pos >= buf_len:
                     pos = 0
@@ -4484,12 +4435,14 @@ class KernelDmesgModernRing(KernelDmesgRing):
                 tail_id = read_int_from_memory(ring_address + desc_base + desc_offsets["tail_id"] + atomic_offset) & id_mask
                 size_bits = read_int32_from_memory(ring_address + data_base + data_offsets["size_bits"])
                 data = read_int_from_memory(ring_address + data_base + data_offsets["data"])
-                count = 0
                 if 0 < count_bits <= 24:
                     count = 1 << count_bits
-                capacity = 0
+                else:
+                    count = 0
                 if 1 <= size_bits <= 30:
                     capacity = 1 << size_bits
+                else:
+                    capacity = 0
                 distance = (head_id - tail_id) & id_mask
                 if (
                     not count or not capacity or distance >= count or not descs or not infos or not data
@@ -4560,7 +4513,7 @@ class KernelDmesgModernRing(KernelDmesgRing):
             if ring:
                 break
         if ring is None:
-            err("Could not resolve a valid active printk ringbuffer")
+            self.meta.append(("err", "Could not resolve a valid active printk ringbuffer"))
             return False
         self.ring = ring
         self.address = ring["address"]
@@ -4676,7 +4629,8 @@ class KernelDmesgModernRing(KernelDmesgRing):
                                 partial = True
                                 text_len = min(text_len, available, max(data_size - text_offset, 0))
                             if text_len:
-                                entry = String.bytes2str(read_memory(ring["data"] + text_offset, text_len))
+                                text = read_memory(ring["data"] + text_offset, text_len)
+                                entry = text.decode("utf-8", errors="backslashreplace")
                             else:
                                 entry = ""
                         if caller_id & 0x80000000:
@@ -8009,13 +7963,12 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xffff888012345000",
         "{0:s} -d 0xffff888012345000",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Simplified sk_buff structure:",
         "",
         "+-sk_buff----+",
@@ -8033,23 +7986,21 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         "| ...        |",
         "+------------+",
         "",
-        "head        data          tail          head+end",
-        "|           |             |             |",
-        "v           v             v             v",
-        "+-----------+-------------+-------------+------------------+",
-        "|  headroom | packet data |  tailroom   | skb_shared_info  |",
-        "+-----------+-------------+-------------+------------------+",
-        "|<-- data ->|             |             |",
-        "|<-------- tail --------->|             |",
-        "|<---------------- end ---------------->|",
+        "head       data          head+tail  head+end",
+        "|          |             |          |",
+        "v          v             v          v",
+        "+----------+-------------+----------+-----------------+",
+        "| headroom | packet data | tailroom | skb_shared_info |",
+        "+----------+-------------+----------+-----------------+",
+        "|<------- tail --------->|          |",
+        "|<--------------- end ------------->|",
         "",
         "skb_shared_info (at head + end) holds nr_frags, frag_list, frags[] ...",
         "On 64-bit, tail/end are u32 offsets from head; on 32-bit they are absolute pointers.",
         "The offsets are taken from the debug information if available, otherwise probed from the memory.",
         "frags[] is decoded only with the debug information.",
         "truesize is an accounting value (e.g., 2 for a local TCP pure ACK), not the buffer size.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def dump_frags(self, shinfo, nr_frags):
         for item in self.kskb.get_frags(shinfo, nr_frags):
@@ -8065,10 +8016,10 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
             self.out.append(out)
         return
 
-    def dump_shared_info(self, head, end):
+    def dump_shared_info(self, head, end, source_skb):
         shinfo = head + end
         self.out.append("  skb_shared_info: {:#018x}".format(shinfo))
-        layout = self.kskb.resolve_shared_info_layout(shinfo)
+        layout = self.kskb.resolve_shared_info_layout(shinfo, trust_dwarf=source_skb == "DWARF")
         if layout is None:
             self.out.append("    nr_frags: ??? (layout could not be resolved)")
             return
@@ -8076,29 +8027,22 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         if max_frags is None:
             limit = ""
         else:
-            limit = ", CONFIG_MAX_SKB_FRAGS={:d}".format(max_frags)
+            # the older kernels (e.g., v6.1) have no CONFIG_MAX_SKB_FRAGS, so the macro name is used
+            limit = ", MAX_SKB_FRAGS={:d}".format(max_frags)
         self.out.append("    nr_frags: {:d}  (offset +{:#x}, {:s}{:s})".format(
             nr_frags, nr_offset, source, limit,
         ))
-        if source == "DWARF":
+        if source == "DWARF" and nr_frags > max_frags:
+            self.out.append("    [!] nr_frags exceeds the size of frags[] (broken or freed?)")
+        elif source == "DWARF":
             self.dump_frags(shinfo, nr_frags)
         if frag_list == 0:
             self.out.append("    frag_list: (none)")
         elif is_valid_addr(frag_list):
             self.out.append("    frag_list: {:#018x}".format(frag_list))
+        else:
+            self.out.append("    frag_list: {:#018x} (invalid)".format(frag_list))
         return
-
-    @staticmethod
-    def get_data_dump(info):
-        """Return the hexdump lines of the first 64 bytes of the linear packet data (from data to head + tail)."""
-        data, headlen, size, raw = info["address"], info["headlen"], info["size"], info["data"]
-        if headlen == 0:
-            return ["data: (no linear data)"]
-        if raw is None:
-            return ["data: ??? (unreadable @ {:#018x})".format(data)]
-        lines = ["data (first {:#x} of {:#x} linear bytes @ {:#018x}):".format(size, headlen, data)]
-        lines += hexdump(raw, 0x10, show_symbol=False, base=data, unit=1).splitlines()
-        return lines
 
     def dump_skb(self, skb, layout):
         info = self.kskb.get_skb(skb, layout)
@@ -8113,8 +8057,13 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         self.out.append("  next: {:#018x}  prev: {:#018x}".format(nxt, prv))
         self.out.append("  head: {:#018x}".format(head))
         self.out.append("  data: {:#018x}  (headroom: {:#x})".format(data, data - head))
-        self.out.append("  tail: {:#x}  (-> {:#018x})".format(tail, head + tail))
-        self.out.append("  end:  {:#x}  (-> {:#018x})".format(end, head + end))
+        if layout["tail_is_offset"]:
+            self.out.append("  tail: {:#x}  (-> {:#018x})".format(tail, head + tail))
+            self.out.append("  end:  {:#x}  (-> {:#018x})".format(end, head + end))
+        else:
+            # the pointers of 32-bit are held as the offsets from head by read_layout()
+            self.out.append("  tail: {:#018x}  (head+{:#x})".format(head + tail, tail))
+            self.out.append("  end:  {:#018x}  (head+{:#x})".format(head + end, end))
 
         # headlen from the buffer geometry (skb->len - skb->data_len)
         headlen = tail - (data - head)
@@ -8146,10 +8095,10 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
             else:
                 self.out.append("  destructor: {:#018x} (at +{:#x})".format(p, off))
 
-        self.dump_shared_info(head, end)
+        self.dump_shared_info(head, end, layout["source"])
 
         if self.args.dump:
-            for line in self.get_data_dump(self.kskb.get_data(layout)):
+            for line in self.kskb.get_data_dump(self.kskb.get_data(layout)):
                 self.out.append("  " + line)
         return
 
@@ -8158,13 +8107,19 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         for member in ["len", "data_len", "tail", "end", "head", "data", "truesize", "users", "destructor"]:
             if layout[member] is not None:
                 self.quiet_info("offsetof(sk_buff, {:s}): {:#x} ({:s})".format(member, layout[member], source))
-        self.quiet_info("sk_buff_data_t: {:s} ({:s})".format("offset" if layout["tail_is_offset"] else "pointer", source))
+        if layout["tail_is_offset"]:
+            self.quiet_info("sk_buff_data_t: {:s} ({:s})".format("offset", source))
+        else:
+            self.quiet_info("sk_buff_data_t: {:s} ({:s})".format("pointer", source))
         return
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         skb = args.skb
@@ -8184,7 +8139,9 @@ class KernelSkbCommand(GenericCommand, BufferingOutput):
         if layout["dwarf_mismatch"]:
             self.quiet_warn("The debug info of struct sk_buff does not match the memory; fall back to heuristic")
         if layout["candidates"] > 1:
-            self.quiet_warn("{:d} candidates of the sk_buff layout are found; the first one is used".format(layout["candidates"]))
+            self.quiet_warn(
+                "{:d} candidates of the sk_buff layout are found; the first one is used".format(layout["candidates"])
+            )
         if args.meta:
             self.dump_meta(layout)
 
@@ -8219,35 +8176,40 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} -q",
         "{0:s} --fd 5",
         "{0:s} -d --fd 5",
         "{0:s} 0xffff888012345000",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
         "",
         "Simplified socket structure:",
         "",
-        "+-file------+  +->+-socket----+  +->+-sock--------------------+",
-        "| ...       |  |  | state     |  |  | (sock_common)           |",
-        "| private   |--+  | type      |  |  |   skc_family            |",
-        "| ...       |     | flags     |  |  |   skc_state             |",
-        "+-----------+     | file      |  |  |   skc_prot              |--->struct proto (name)",
-        "                  | sk        |--+  | ...                     |",
-        "                  | ops       |     | sk_receive_queue        |--->skb->skb->...",
-        "                  | ...       |     | sk_write_queue          |--->skb->skb->...",
-        "                  +-----------+     | sk_error_queue          |--->skb->skb->...",
-        "                                    | sk_state_change         |",
-        "                                    | sk_data_ready           |",
-        "                                    | sk_write_space          |",
-        "                                    | sk_error_report         |",
-        "                                    | ...                     |",
-        "                                    | sk_destruct             |",
-        "                                    +-------------------------+",
+        "+-file---------+  +->+-socket----+  +->+-sock--------------------+",
+        "| ...          |  |  | state     |  |  | (sock_common)           |",
+        "| private_data |--+  | type      |  |  |   skc_daddr             |",
+        "| ...          |     | flags     |  |  |   skc_rcv_saddr         |",
+        "+--------------+     | file      |  |  |   skc_dport, skc_num    |",
+        "                     | sk        |--+  |   skc_family            |",
+        "                     | ops       |     |   skc_state             |",
+        "                     | ...       |     |   skc_prot              |--->struct proto (name)",
+        "                     +-----------+     |   ...                   |",
+        "                                       |   skc_v6_daddr          |",
+        "                                       |   skc_v6_rcv_saddr      |",
+        "                                       | ...                     |",
+        "                                       | sk_receive_queue        |--->skb->skb->...",
+        "                                       | sk_write_queue          |--->skb->skb->...",
+        "                                       | sk_error_queue          |--->skb->skb->...",
+        "                                       | sk_state_change         |",
+        "                                       | sk_data_ready           |",
+        "                                       | sk_write_space          |",
+        "                                       | sk_error_report         |",
+        "                                       | ...                     |",
+        "                                       | sk_destruct             |",
+        "                                       +-------------------------+",
         "",
         "The skc_state value is protocol-dependent; TCP_* names are shown only when the",
         "resolved protocol is TCP-like. The offsets are taken from the debug information if available,",
@@ -8255,8 +8217,7 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
         "The protocol is shown only when its `struct proto` is verified.",
         "",
         "Use `kskb ADDR` to inspect a single sk_buff in detail.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def add_meta(self, name, value, source):
         if not self.args.meta:
@@ -8275,14 +8236,17 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
     def dump_queue(self, sk, name, off):
         queue = self.ksocket.get_queue(sk, off)
         head, qlen, skbs = queue["address"], queue["qlen"], queue["skbs"]
-        self.out.append("     |- {:<14s} {:#018x} ({:d} skb)".format(name, head, qlen if qlen else 0))
+        if qlen:
+            self.out.append("     ├─ {:<14s} {:#018x} ({:d} skb)".format(name, head, qlen))
+        else:
+            self.out.append("     ├─ {:<14s} {:#018x} ({:d} skb)".format(name, head, 0))
         if self.args.list_skb and skbs:
             for idx, skb in enumerate(skbs):
-                self.out.append("     |    [{:d}] {:#018x}".format(idx, skb))
+                self.out.append("     │    [{:d}] {:#018x}".format(idx, skb))
                 if self.args.dump:
-                    self.dump_skb_data(skb, "     |        ")
+                    self.dump_skb_data(skb, "     │        ")
             if queue["truncated"]:
-                self.out.append("     |    ... (truncated by 4096-skb limit; qlen={:d})".format(qlen))
+                self.out.append("     │    ... (truncated by 4096-skb limit; qlen={:d})".format(qlen))
         return
 
     def dump_skb_data(self, skb, prefix):
@@ -8292,7 +8256,7 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
         if layout is None:
             self.out.append("{:s}data: ??? (the sk_buff layout could not be resolved)".format(prefix))
             return
-        for line in KernelSkbCommand.get_data_dump(kskb.get_data(layout)):
+        for line in KernelSkbuff.get_data_dump(kskb.get_data(layout)):
             self.out.append(prefix + line)
         return
 
@@ -8310,25 +8274,36 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
         if file:
             parts.insert(0, "file: {:#018x}".format(file))
         self.out.append("  " + "  ".join(parts))
-        self.out.append("  `- sock {:#018x}".format(sk))
+        self.out.append("  └─ sock {:#018x}".format(sk))
 
         # family / state
         fam = info["family"]
         if fam is not None:
-            self.out.append("     |- {:<14s} {:s}".format("family", self.ksocket.AF_FAMILY.get(fam, str(fam))))
+            self.out.append("     ├─ {:<14s} {:s}".format("family", self.ksocket.AF_FAMILY.get(fam, str(fam))))
             st = info["state"]
             proto_name = (info["protocol_name"] or info["protocol_symbol"] or "").lower()
             if proto_name.startswith(("tcp", "mptcp")):
                 state = self.ksocket.SK_STATE.get(st)
             else:
                 state = None
-            self.out.append("     |- {:<14s} {:s}".format("state", state or "{:#x}".format(st)))
+            self.out.append("     ├─ {:<14s} {:s}".format("state", state or "{:#x}".format(st)))
+
+        # local / peer
+        if info["addresses"]:
+            local, peer = info["addresses"]
+            self.out.append("     ├─ {:<14s} {:s}".format("local", local))
+            self.out.append("     ├─ {:<14s} {:s}".format("peer", peer))
 
         # socket->{type,state}
         if socket:
             stype, sstate = info["type"], info["socket_state"]
-            self.out.append("     |- {:<14s} {:s}".format("type", self.ksocket.SOCK_TYPE.get(stype, str(stype))))
-            self.out.append("     |- {:<14s} {:s}".format("socket_state", self.ksocket.SS_STATE.get(sstate, str(sstate))))
+            # MIPS swaps SOCK_STREAM (2) and SOCK_DGRAM (1)
+            if is_mips() and stype in (1, 2):
+                stype = 3 - stype
+            self.out.append("     ├─ {:<14s} {:s}".format("type", self.ksocket.SOCK_TYPE.get(stype, str(stype))))
+            self.out.append("     ├─ {:<14s} {:s}".format(
+                "socket_state", self.ksocket.SS_STATE.get(sstate, str(sstate)),
+            ))
 
         # protocol
         prot, prot_sym, prot_iname = info["protocol"], info["protocol_symbol"], info["protocol_name"]
@@ -8341,19 +8316,19 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
                 annot = " <{:s}>".format(prot_sym)
             else:
                 annot = ""
-            self.out.append("     |- {:<14s} {:s} ({:#x}{:s})".format("protocol", proto_disp, prot, annot))
+            self.out.append("     ├─ {:<14s} {:s} ({:#x}{:s})".format("protocol", proto_disp, prot, annot))
 
         # queues
         queues = info["queues"]
         if not queues:
-            self.out.append("     |- {:<14s} ??? (layout could not be resolved)".format("queues"))
+            self.out.append("     ├─ {:<14s} ??? (layout could not be resolved)".format("queues"))
         for name in ("receive_queue", "write_queue", "error_queue"):
             if name in queues:
                 self.dump_queue(sk, name, queues[name])
 
         # callbacks
         if info["callbacks"]:
-            self.out.append("     `- callbacks")
+            self.out.append("     └─ callbacks")
             for label, p, nm, _, _ in info["callbacks"]:
                 if nm:
                     self.out.append("        {:<16s} {:#018x} <{:s}>".format(label, p, nm))
@@ -8365,7 +8340,10 @@ class KernelSocketCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.out = []
@@ -9379,5 +9357,1016 @@ class KernelWalkMapleTreeCommand(KernelWalkCommand):
                 mt.ma_root, mt.ma_flags, mt.max_depth,
             ))
         self.dump_entries(entries, mt.broken)
+        self.print_output(check_terminal_size=True)
+        return
+
+
+@register_command
+class KernelBinderCommand(GenericCommand, BufferingOutput):
+    """Display the binder_proc, binder_thread, binder_node, binder_ref and binder_transaction of Android binder."""
+
+    _cmdline_ = "kbinder"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-p", "--pid", type=int, help="select the binder_proc of this pid.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} -q",
+        "{0:s} --pid 1337",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "binder_proc is found from file->private_data of a binder fd, and the others are linked from proc_node.",
+        "The transactions are the ones on the stack of each thread, and the pending ones in the todo of each proc and",
+        "thread and in the async_todo of each node, like /sys/kernel/debug/binder/state.",
+        "The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.",
+        "",
+        "Simplified binder structure:",
+        "",
+        "+-file---------+     +-binder_proc-----+       +-binder_thread-----+     +-binder_transaction-+",
+        "| ...          |  +->| proc_node       |  +--->| proc              |  +->| debug_id           |",
+        "| private_data |--+  | threads         |--+    | rb_node           |  |  | work               |",
+        "| ...          |     | nodes           |----+  | pid               |  |  | from               |--->binder_thread",
+        "+--------------+     | refs_by_desc    |--+ |  | looper            |  |  | from_parent        |",
+        "                     | refs_by_node    |  | |  | transaction_stack |--+  | to_proc            |--->binder_proc",
+        "                     | waiting_threads |  | |  | todo              |     | to_thread          |--->binder_thread",
+        "                     | pid             |  | |  +-------------------+     | to_parent          |",
+        "                     | tsk             |  | |                            | buffer             |--->binder_buffer",
+        "                     | todo            |  | |                            | code               |",
+        "                     | ...             |  | |                            | flags              |",
+        "                     | context         |  | |                            +--------------------+",
+        "                     +-----------------+  | |",
+        "                                          | |",
+        "      +-----------------------------------+ |",
+        "      |                                     |",
+        "      |  +-binder_ref-------+               |  +-binder_node-------+",
+        "      +->| data             |               +->| debug_id          |",
+        "         |   debug_id       |                  | work              |",
+        "         |   desc           |                  | rb_node           |",
+        "         |   strong, weak   |                  | proc              |--->binder_proc",
+        "         | rb_node_desc     |                  | refs              |--->node_entry of binder_ref",
+        "         | rb_node_node     |                  | ...               |",
+        "         | node_entry       |                  | ptr, cookie       |",
+        "         | proc             |--->binder_proc   | async_todo        |",
+        "         | node             |--->binder_node   +-------------------+",
+        "         | death            |",
+        "         +------------------+",
+        "",
+        "threads, nodes and refs_by_desc are rb-trees, and each entry points back to binder_proc with proc.",
+        "waiting_threads (v4.14~) and context (v4.11~) are not in old kernels. Until v4.13, binder_node has no lock before",
+        "work, and the members of data are in binder_ref itself (debug_id first, desc, strong and weak after node).",
+    ])
+
+    LOOPER_FLAGS = {
+        0x01: "REGISTERED",
+        0x02: "ENTERED",
+        0x04: "EXITED",
+        0x08: "INVALID",
+        0x10: "WAITING",
+    }
+
+    def dump_proc(self, proc, info):
+        quiet = self.args.quiet
+        comm = self.kbinder.task_infos.get(info["tsk"], {}).get("comm") or "?"
+        title = "binder_proc {:#x}: pid {:d} ({:s})".format(proc, info["pid"] or 0, comm)
+        if info["context"] is not None:
+            title += " context {:s}".format(info["context"])
+        self.out.append(titlify(title, color="bold", msg_color="bold"))
+
+        fmt = "{:18s} {:>7s} {:16s} {:>4s} {:18s} {:s}"
+        if not quiet:
+            self.out.append(GefUtil.make_legend(fmt.format("owner task", "pid", "task->comm", "fd", "file", "path")))
+        for owner in info["owners"]:
+            task_info = self.kbinder.task_infos.get(owner["task"], {})
+            self.out.append(fmt.format(
+                "{:#018x}".format(owner["task"]), str(task_info.get("pid", "?")),
+                task_info.get("comm") or "?", str(owner["fd"]), "{:#018x}".format(owner["file"]), owner["path"]
+            ))
+        if not info["owners"]:
+            self.out.append("(no fd; it is being released or the fd is not found)")
+
+        threads = sorted((self.kbinder.thread_pid(thread), thread) for thread in info["threads"])
+        self.out.append(titlify("threads"))
+        fmt = "{:18s} {:>7s} {:6s} {:s}"
+        if not quiet and threads:
+            self.out.append(GefUtil.make_legend(fmt.format("binder_thread", "pid", "looper", "looper flags")))
+        for pid, thread in threads:
+            looper = self.kbinder.thread_looper(thread)
+            names, _ = GefUtil.flags_to_names(looper, self.LOOPER_FLAGS)
+            self.out.append(fmt.format("{:#018x}".format(thread), str(pid), "{:#04x}".format(looper), "|".join(names) or "-"))
+        if not threads:
+            self.out.append("none")
+
+        nodes = [self.kbinder.read_node(node) for node in info["nodes"]]
+        self.out.append(titlify("nodes"))
+        fmt = "{:18s} {:>6s} {:18s} {:18s} {:>2s} {:>2s} {:>4s} {:>4s} {:>4s} {:s}"
+        if not quiet and nodes:
+            legend = ["binder_node", "id", "ptr", "cookie", "hs", "hw", "ls", "lw", "is", "refs (proc)"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        for entry in sorted(nodes, key=lambda entry: (entry["id"], entry["node"])):
+            procs = entry["procs"]
+            refs_text = str(len(procs))
+            if procs:
+                refs_text += " ({:s})".format(" ".join(str(x) for x in procs))
+            self.out.append(fmt.format(
+                "{:#018x}".format(entry["node"]), str(entry["id"]), "{:#018x}".format(entry["ptr"]),
+                "{:#018x}".format(entry["cookie"]), str(entry["flags"] & 1),
+                str(entry["flags"] >> 2 & 1), *[str(x) for x in entry["counters"]], refs_text))
+        if not nodes:
+            self.out.append("none")
+
+        refs = [self.kbinder.read_ref(ref) for ref in info["refs"]]
+        self.out.append(titlify("refs"))
+        fmt = "{:18s} {:>6s} {:>6s} {:>6s} {:>9s} {:>4s} {:>4s} {:s}"
+        if not quiet and refs:
+            legend = ["binder_ref", "id", "desc", "node", "node pid", "s", "w", "death"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        for entry in sorted(refs, key=lambda entry: (entry["desc"], entry["ref"])):
+            if entry["node_pid"] is None:
+                node_pid = "dead"
+            else:
+                node_pid = str(entry["node_pid"])
+            self.out.append(fmt.format(
+                "{:#018x}".format(entry["ref"]), str(entry["id"]), str(entry["desc"]), str(entry["node_id"]), node_pid,
+                str(entry["strong"]), str(entry["weak"]), "{:#018x}".format(entry["death"])))
+        if not refs:
+            self.out.append("none")
+
+        self.out.append(titlify("transactions"))
+        if "t_to_proc" not in self.kbinder.layout:
+            self.out.append("none")
+            return
+        transactions, others = self.kbinder.collect_works(proc, info, threads)
+        fmt = "{:18s} {:>6s} {:12s} {:8s} {:>13s} {:>13s} {:>10s} {:>6s} {:>5s} {:s}"
+        if not quiet and transactions:
+            legend = ["binder_transaction", "id", "where", "state", "from", "to", "code", "flags", "node", "size"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        for t, where, state in transactions:
+            entry = self.kbinder.read_transaction(t)
+            self.out.append(fmt.format(
+                "{:#018x}".format(t), str(entry["id"]), where, state, entry["from"], entry["to"],
+                "{:#x}".format(entry["code"]), "{:#x}".format(entry["flags"]), entry["node"], entry["size"]
+            ))
+        if not transactions:
+            self.out.append("none")
+        if others:
+            self.out.append(titlify("other works"))
+            fmt = "{:18s} {:12s} {:s}"
+            if not quiet:
+                self.out.append(GefUtil.make_legend(fmt.format("binder_work", "where", "type")))
+            for work, where, name in others:
+                self.out.append(fmt.format("{:#018x}".format(work), where, name))
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.args = args
+        self.quiet_info("Wait for memory scan")
+        self.kbinder = Kernel.binder()
+        ret = self.kbinder.initialize()
+        if args.meta or not ret:
+            for func, line in Kernel.export_meta(self, self.kbinder.meta):
+                func(line)
+        if not ret or args.meta:
+            return
+
+        self.out = []
+        procs = sorted((info["pid"] or 0, proc) for proc, info in self.kbinder.procs.items())
+        matched = False
+        for pid, proc in procs:
+            if args.pid is not None and pid != args.pid:
+                continue
+            matched = True
+            self.dump_proc(proc, self.kbinder.procs[proc])
+        for message in self.kbinder.warnings:
+            self.warn_add_out(message)
+        if args.pid is not None and not matched:
+            self.warn_add_out("No binder_proc of pid {:d}".format(args.pid))
+        self.print_output(check_terminal_size=True)
+        return
+
+
+@register_command
+class KernelCgroupCommand(GenericCommand, BufferingOutput):
+    """Display the cgroup hierarchies, the cgroups of each task and the settings of the main controllers."""
+
+    _cmdline_ = "kcgroup"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} -q",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "The hierarchies are found from init_task->cgroups (init_css_set), which is linked to the root of each hierarchy.",
+        "Hierarchy 0 is the default hierarchy (cgroup v2) since v3.15, and the dummy hierarchy before it.",
+        "The settings of cpuset, cpu, memory, pids, devices and freezer are decoded. Only the processes are listed.",
+        "",
+        "Simplified cgroup structure:",
+        "",
+        "+-task_struct-+     +-css_set----+     +-cgrp_cset_link-+     +-cgroup---------+",
+        "| ...         |  +->| subsys[]   |--+  | cgrp           |---->| self (v3.16~)  |",
+        "| cgroups     |--+  | ...        |  |  | cset           |     |   cgroup       |",
+        "| cg_list     |     | cgrp_links |---->| cset_link      |     |   ss           |",
+        "| ...         |     | ...        |  |  | cgrp_link      |     |   sibling      |",
+        "+-------------+     +------------+  |  +----------------+     |   children     |--->sibling of the children",
+        "                                    |                         |   parent       |",
+        "                                    |                         | kn             |--->kernfs_node (name)",
+        "                                    |                         | subsys[]       |--->css of each controller",
+        "                                    |                         | root           |--->cgroup_root (hierarchy_id)",
+        "                                    |                         +----------------+",
+        "                                    |  +-cpuset, task_group, mem_cgroup, ...-+",
+        "                                    +->| css                                 |",
+        "                                       |   cgroup                            |",
+        "                                       |   ss                                |--->cgroup_subsys (name)",
+        "                                       | (the settings of the controller)    |",
+        "                                       +-------------------------------------+",
+        "",
+        "init_task->cgroups is init_css_set, which is linked to the root cgroup of every hierarchy.",
+        "Until v3.15, struct cgroup has sibling, children and parent itself, and the name is cgroup->kn (v3.15),",
+        "cgroup->name (v3.10~v3.14) or cgroup->dentry. Until v3.12, the link is cg_cgroup_link {cgrp_link_list, cgrp,",
+        "cg_link_list, cg}, and until v3.10, the controllers are linked to cgroupfs_root->subsys_list.",
+    ])
+
+    def dump_hierarchy(self, hierarchy):
+        counts = collections.Counter(cgroup for info in self.memberships for cgroup in info["cgroups"] or [])
+        base = hierarchy["base"] or hierarchy["cgrp"]
+        self.out.append(titlify("{:s}: (root: {:#x})".format(hierarchy["label"], base)))
+        width = max(len(entry["label"]) for entry in hierarchy["cgroups"])
+        fmt = "{:18s} {:>5s} {:" + str(max(width, 16)) + "s} {:s}"
+        if not self.args.quiet:
+            self.out.append(GefUtil.make_legend(fmt.format("cgroup", "tasks", "name", "controllers")))
+        for entry in hierarchy["cgroups"]:
+            names = []
+            for index in range(self.kcg.layout["nr_subsys"]):
+                if self.kcg.get_css(entry["cgroup"], index):
+                    names.append(self.kcg.subsys_names[index])
+            line = fmt.format(
+                "{:#018x}".format(entry["cgroup"]), str(counts[entry["cgroup"]]), entry["label"], ",".join(names) or "-"
+            )
+            self.out.append(line)
+        return
+
+    def dump_settings(self):
+        self.out.append(titlify("controller settings"))
+        width = max(len(entry["path"]) for hierarchy in self.kcg.hierarchies for entry in hierarchy["cgroups"])
+        fmt = "{:18s} {:>4s} {:10s} {:" + str(max(width, 16)) + "s} {:s}"
+        if not self.args.quiet:
+            self.out.append(GefUtil.make_legend(fmt.format("css", "hier", "controller", "path", "settings")))
+        for hierarchy in self.kcg.hierarchies:
+            for entry in hierarchy["cgroups"]:
+                for controller in self.kcg.CONTROLLERS:
+                    index = self.kcg.subsys_index.get(controller)
+                    if index is None:
+                        continue
+                    css = self.kcg.get_css(entry["cgroup"], index)
+                    if css is None:
+                        continue
+                    settings = self.kcg.get_settings(controller, css)
+                    if settings is None:
+                        settings = "(the layout is unknown)"
+                    hierarchy_id = hierarchy["label"].split(":")[0]
+                    self.out.append(fmt.format("{:#018x}".format(css), hierarchy_id, controller, entry["path"], settings))
+        return
+
+    def dump_tasks(self):
+        self.out.append(titlify("tasks"))
+        fmt = "{:18s} {:>7s} {:16s} {:18s} {:s}"
+        if not self.args.quiet:
+            self.out.append(GefUtil.make_legend(fmt.format("task", "pid", "comm", "css_set", "cgroups (id:path)")))
+        order = {hierarchy["cgrp"]: index for index, hierarchy in enumerate(self.kcg.hierarchies)}
+        for info in self.memberships:
+            items = []
+            for cgroup in info["cgroups"] or []:
+                hierarchy, path = self.kcg.paths.get(cgroup, (None, None))
+                if hierarchy is None:
+                    items.append((len(order), "?:{:#x}".format(cgroup or 0)))
+                else:
+                    items.append((order[hierarchy["cgrp"]], "{:s}:{:s}".format(hierarchy["label"].split(":")[0], path)))
+            cgroups = " ".join(text for _, text in sorted(items))
+            if info["cgroups"] is None:
+                cgroups = "(broken css_set)"
+            self.out.append("{:#018x} {:7d} {:16s} {:#018x} {:s}".format(
+                info["task"], info["pid"], info["comm"], info["cset"] or 0, cgroups
+            ))
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.args = args
+        self.quiet_info("Wait for memory scan")
+        self.kcg = Kernel.cgroup()
+        ret = self.kcg.initialize()
+        if args.meta or not ret:
+            for func, line in Kernel.export_meta(self, self.kcg.meta):
+                func(line)
+        if not ret or args.meta:
+            return
+
+        self.memberships = self.kcg.get_memberships()
+        self.out = []
+        for message in self.kcg.warnings:
+            self.warn_add_out(message)
+        for hierarchy in self.kcg.hierarchies:
+            self.dump_hierarchy(hierarchy)
+        self.dump_settings()
+        self.dump_tasks()
+        self.print_output(check_terminal_size=True)
+        return
+
+
+@register_command
+class KernelLocksCommand(GenericCommand, BufferingOutput):
+    """Display mutex/rwsem owners and the locks held by each task. Useful for investigating hangs and deadlocks."""
+
+    _cmdline_ = "klocks"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-p", "--pid", type=int, help="select the held locks of this task pid (including threads).")
+    parser.add_argument("-T", "--task-filter", action="append", type=AddressUtil.parse_address, default=[],
+                        help="select the held locks of this task_struct address.")
+    parser.add_argument("-f", "--filter", action="append", type=re.compile, default=[], help="comm string REGEXP filter.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s}                              # list task->held_locks",
+        "{0:s} --pid 1337",
+        "{0:s} -f getty",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "Lists task lock records and resolves mutex/rwsem owners and waiters automatically (CONFIG_LOCKDEP=y).",
+        "Unknown lock types keep their records; a reader-owned rwsem has no single owner.",
+        "State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.",
+        "",
+        "Simplified lock structures:",
+        "",
+        "                               +--->+-task_struct-----------------+",
+        "+-mutex/rw_semaphore-+         |    | pid, comm                   |",
+        "| owner              |---------+    | lockdep_depth               |",
+        "| ...                |              | held_locks[]                |",
+        "| dep_map            |<---------+   |   +-held_lock------------+  |",
+        "+--------------------+          +---|---| instance             |  |",
+        "                                    |   | acquire_ip           |--|-->acquisition site",
+        "                                    |   | read, trylock        |  |",
+        "                                    |   +----------------------+  |",
+        "                                    +-----------------------------+",
+        "",
+        "With PREEMPT_RT, the owner is in mutex.rtmutex or rw_semaphore.rwbase.rtmutex.",
+    ])
+
+    def add_wrapped(self, text):
+        import textwrap
+        width = max(1, GefUtil.get_terminal_size()[1])
+        lines = textwrap.wrap(text, width, subsequent_indent=" " * min(4, width - 1), break_on_hyphens=False)
+        self.out.extend(lines)
+        return
+
+    def get_task_entries(self):
+        ktask = Kernel.task()
+        if not ktask.initialize(threads=True):
+            for func, line in Kernel.export_meta(self, ktask.meta):
+                func(line)
+            return None
+        if not ktask.lwp_available():
+            self.warn_add_out("Could not resolve the thread layout; only process leaders are shown")
+        entries = ktask.get_task_entries(threads=True)
+        self.tasks = {task: (pid, comm) for task, pid, comm in entries}
+        return entries
+
+    def dump_tasks(self):
+        resolver = Kernel.locks()
+        if not resolver.lockdep_enabled():
+            self.info_add_out("lockdep is disabled (CONFIG_LOCKDEP=n)")
+            return
+        entries = self.get_task_entries()
+        if entries is None:
+            return
+        if resolver.held_layout(entries) is None:
+            self.err_add_out("Could not resolve the lockdep layout")
+            return
+        entries = KernelTask.filter_task_entries(
+            entries, pid=self.args.pid, task_filter=self.args.task_filter, comm_filter=self.args.filter,
+        )
+        if not entries:
+            self.err_add_out("No task matched")
+        total = 0
+        for task, pid, comm in entries:
+            total += self.dump_task_locks(task, pid, comm)
+        self.quiet_info_add_out("Number of lockdep records: {:d}".format(total))
+        return
+
+    def dump_task_locks(self, task, pid, comm):
+        resolver = Kernel.locks()
+        layout = resolver.held
+        depth = read_int32_from_memory(task + layout["depth"], safe=True)
+        if depth is None:
+            self.warn_add_out("Could not read held_locks of task {:#x}".format(task))
+            return 0
+        if depth > 48:
+            self.warn_add_out("Invalid lockdep_depth {:d} of task {:#x}".format(depth, task))
+            return 0
+        entries = []
+        for index in range(depth):
+            entry = resolver.read_held_lock(task + layout["base"] + index * layout["size"])
+            if entry is None:
+                self.warn_add_out("Could not read held_locks[{:d}] of task {:#x}".format(index, task))
+            else:
+                key = entry["instance"], entry["ip"]
+                if key not in self.locks:
+                    self.locks[key] = resolver.resolve_lock(entry, self.tasks)
+                entry["lock"] = self.locks[key]
+                entries.append((index, entry))
+        if not entries:
+            return 0
+        title = "PID {:d} ({:s}), task {:#x}".format(pid, comm, task)
+        if len(title) + 2 <= GefUtil.get_terminal_size()[1]:
+            self.out.append(titlify(title, color="bold", msg_color="bold"))
+        else:
+            self.add_wrapped(title)
+        if not self.args.quiet:
+            legend = ["#", "lockdep_map", "kind", "state", "mode", "trylock", "context", "owner", "acquire_ip"]
+            self.out.append(GefUtil.make_legend(self.fmt.format(*legend)))
+        for index, entry in entries:
+            self.dump_held_lock(entry, index, task)
+        return len(entries)
+
+    def dump_held_lock(self, entry, index, task):
+        mode = {0: "exclusive", 1: "read", 2: "read-recursive"}.get(entry["read"], "?")
+        state = {"acquired": "held", "waiting": "waiting"}.get(entry["state"], "?")
+        kind, owner = "?", "-"
+        info = entry["lock"]
+        if info is not None:
+            kind = info["kind"]
+            if task in info["waiters"]:
+                state = "waiting"
+            elif info["task"] == task:
+                state = "held"
+            if info["task"]:
+                owner = "{:d}/{:s}".format(*self.tasks[info["task"]])
+            elif info["state"] == "readers":
+                owner = "shared"
+        cells = [str(index), AddressUtil.format_address(entry["instance"]), kind, state, mode]
+        context = {0: "task", 1: "softirq", 2: "hardirq", 3: "soft+hardirq"}[entry["irq_context"]]
+        trylock = "no"
+        if entry["trylock"]:
+            trylock = "yes"
+        acquire_ip = Symbol.format(entry["ip"], ksym="prefer", show_address=True, nocolor=True)
+        self.out.append(self.fmt.format(*cells, trylock, context, owner, acquire_ip))
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.args = args
+        self.locks = {}
+        width = max(11, AddressUtil.get_format_address_width())
+        self.fmt = "{:>3s} {:%ds} {:5s} {:7s} {:14s} {:7s} {:12s} {:24s} {:s}" % width
+        self.quiet_info("Wait for memory scan")
+        if not (is_kgdb() and GefUtil.sizeof("task_struct") is not None):
+            if Kernel.version() is None:
+                err("Could not find Linux kernel")
+                return
+        self.out = []
+        self.dump_tasks()
+        self.print_output(check_terminal_size=True)
+        return
+
+
+@register_command
+class KernelPacketCommand(GenericCommand, BufferingOutput):
+    """Display the rings (pg_vec) of AF_PACKET sockets and the AF_NETLINK sockets."""
+
+    _cmdline_ = "kpacket"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("-p", "--pid", type=int, help="select the sockets of this pid.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} -q",
+        "{0:s} --pid 1337",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "",
+        "Simplified AF_PACKET structure:",
+        "",
+        "+-packet_sock--------+     +-pgv[]--+     +-block (2^pg_vec_order pages)-+",
+        "| sk                 |  +->| buffer |---->| frame (frame_size)           |",
+        "| ...                |  |  | buffer |--+  | frame                        |",
+        "| rx_ring            |  |  | ...    |  |  | ...                          |",
+        "|   pg_vec           |--+  +--------+  |  +------------------------------+",
+        "|   head             |                 +->+-block------------------------+",
+        "|   frames_per_block |                    | ...                          |",
+        "|   frame_size       |                    +------------------------------+",
+        "|   frame_max        |",
+        "|   pg_vec_order     |",
+        "|   pg_vec_pages     |",
+        "|   pg_vec_len       |",
+        "|   ...              |",
+        "| tx_ring            |",
+        "|   ...              |",
+        "| ...                |",
+        "| tp_version         |",
+        "| ...                |",
+        "| prot_hook          |",
+        "|   func             |--->packet_rcv, tpacket_rcv (while rx_ring is set up) or packet_rcv_spkt",
+        "|   af_packet_priv   |--->packet_sock",
+        "|   ...              |",
+        "+--------------------+",
+        "",
+        "pg_vec is the kmalloc()ed array of struct pgv, and the blocks are from __get_free_pages() or vzalloc().",
+        "TPACKET_V3 uses the blocks of rx_ring instead of the frames.",
+        "",
+        "Simplified AF_NETLINK structure:",
+        "",
+        "+-netlink_sock----+",
+        "| sk              |",
+        "|   ...           |",
+        "|   sk_protocol   |",
+        "|   ...           |",
+        "| flags (v6.6~)   |",
+        "| portid          |",
+        "| dst_portid      |",
+        "| dst_group       |",
+        "| ...             |",
+        "| ngroups         |",
+        "| groups          |--->unsigned long[] (the bitmap of the subscribed groups)",
+        "| ...             |",
+        "| wait            |",
+        "| ...             |",
+        "+-----------------+",
+        "",
+        "Only AF_PACKET and AF_NETLINK sockets are shown. Use `ksock` for the others such as TCP and UDP,",
+        "e.g., `ksock -d --fd 3` hexdumps the skbs queued in the socket of fd 3.",
+    ])
+
+    def dump_packet(self, entry):
+        info = self.kpacket.read_packet(entry["sock"])
+        title = "packet_sock {:#x}: pid {:d} ({:s}) fd {:d}".format(
+            entry["sock"], entry["pid"] or 0, entry["comm"] or "?", entry["fd"],
+        )
+        if info["version"] is not None:
+            title += ", {:s}".format(self.kpacket.TPACKET_VERSIONS.get(info["version"], str(info["version"])))
+        self.out.append(titlify(title, color="bold", msg_color="bold"))
+
+        PAGE_SIZE = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        fmt = "{:7s} {:18s} {:>6s} {:>10s} {:>5s} {:>10s} {:>8s} {:>9s} {:>8s}"
+        if not self.args.quiet:
+            legend = ["ring", "pg_vec", "blocks", "block size", "order", "frame size", "frames", "per block", "head"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        for name, ring in info["rings"]:
+            if ring is None or not ring["pg_vec"]:
+                self.out.append("{:7s} none".format(name))
+                continue
+            self.out.append(fmt.format(
+                name, "{:#018x}".format(ring["pg_vec"]), str(ring["pg_vec_len"]),
+                "{:#x}".format(ring["pg_vec_pages"] * PAGE_SIZE), str(ring["pg_vec_order"]),
+                "{:#x}".format(ring["frame_size"]), str(ring["frame_max"] + 1), str(ring["frames_per_block"]),
+                str(ring["head"]),
+            ))
+
+        for name, ring in info["rings"]:
+            if ring is None or not ring["pg_vec"]:
+                continue
+            self.out.append(titlify("{:s} blocks".format(name)))
+            if ring["blocks"] is None:
+                self.out.append("??? (pg_vec is not readable)")
+                continue
+            fmt = "{:>6s} {:18s} {:18s}"
+            if not self.args.quiet:
+                self.out.append(GefUtil.make_legend(fmt.format("index", "&pg_vec[index]", "buffer")))
+            for index, block in enumerate(ring["blocks"]):
+                slot = ring["pg_vec"] + index * runtime.current_arch.ptrsize
+                self.out.append(fmt.format(str(index), "{:#018x}".format(slot), "{:#018x}".format(block)))
+            if ring["pg_vec_len"] > len(ring["blocks"]):
+                self.out.append("... ({:d} blocks in total)".format(ring["pg_vec_len"]))
+        return
+
+    def dump_netlinks(self, entries):
+        self.out.append(titlify("netlink_sock", color="bold", msg_color="bold"))
+        fmt = "{:18s} {:>7s} {:>4s} {:16s} {:22s} {:>10s} {:>10s} {:>9s} {:s}"
+        if not self.args.quiet:
+            legend = ["netlink_sock", "pid", "fd", "comm", "protocol", "portid", "dst_portid", "dst_group", "groups (ngroups)"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        for entry in entries:
+            info = self.kpacket.read_netlink(entry["sock"])
+            protocol = "?"
+            if info["protocol"] is not None:
+                protocol = self.kpacket.NETLINK_PROTOCOLS.get(info["protocol"], str(info["protocol"]))
+            groups = "-"
+            if info["groups"] is not None:
+                groups = "{:s} ({:d})".format(",".join("{:#x}".format(x) for x in info["groups"]), info["ngroups"])
+            self.out.append(fmt.format(
+                "{:#018x}".format(entry["sock"]), str(entry["pid"] or 0), str(entry["fd"]), entry["comm"] or "?",
+                protocol, str(info["portid"]), str(info["dst_portid"]), str(info["dst_group"]), groups,
+            ))
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.args = args
+        self.quiet_info("Wait for memory scan")
+        self.kpacket = Kernel.packet()
+        ret = self.kpacket.initialize()
+        if args.meta or not ret:
+            for func, line in Kernel.export_meta(self, self.kpacket.meta):
+                func(line)
+        if not ret or args.meta:
+            return
+
+        self.out = []
+        packets = []
+        for entry in self.kpacket.packets:
+            if args.pid is not None and entry["pid"] != args.pid:
+                continue
+            packets.append(entry)
+        netlinks = []
+        for entry in self.kpacket.netlinks:
+            if args.pid is not None and entry["pid"] != args.pid:
+                continue
+            netlinks.append(entry)
+        if not packets and not netlinks:
+            self.quiet_info("Nothing to dump")
+            return
+
+        if packets:
+            if self.kpacket.packet_layout is None:
+                self.err_add_out("Could not resolve the layout of packet_sock")
+            else:
+                for entry in packets:
+                    self.dump_packet(entry)
+        if netlinks:
+            if self.kpacket.netlink_layout is None:
+                self.err_add_out("Could not resolve the layout of netlink_sock")
+            else:
+                self.dump_netlinks(netlinks)
+        self.print_output(check_terminal_size=True)
+        return
+
+
+@register_command
+class KernelProcfsCommand(GenericCommand, BufferingOutput):
+    """Display the proc_dir_entry tree. It helps to find the entries a rootkit hides."""
+
+    _cmdline_ = "kprocfs"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    _example_ = "\n".join([
+        "{0:s} -q",
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.",
+        "The tree is read from proc_root instead of readdir, so an entry hidden by hooking readdir or lookup is listed.",
+        "/proc/<pid>, /proc/self (except v3.8), /proc/thread-self and the entries under /proc/sys are not proc_dir_entry.",
+        "/proc/net is another tree for each network namespace (net->proc_net). The one of init_net is shown.",
+        "proc_ops is proc_fops before v5.6, and proc_dir_ops for a directory since v5.6. Use `kops` to see the handlers.",
+        "",
+        "Simplified proc_dir_entry structure:",
+        "",
+        "[v3.19~]",
+        "+-proc_root-----+        +-proc_dir_entry-+        +-proc_dir_entry-+",
+        "| proc_iops     |        | proc_iops      |        | ...            |",
+        "| proc_ops      |        | proc_ops       |        | parent         |",
+        "| ...           |        | ...            |        | subdir         |",
+        "| parent        |        | parent         |        | subdir_node    |<-+",
+        "| subdir        |---+    | subdir         |        |   ...          |  |",
+        "| subdir_node   |   +--->| subdir_node    |        | name           |  |",
+        "| name          |        |   rb_right     |---+    | mode           |  |",
+        "| mode          |        |   rb_left      |   |    +----------------+  |",
+        "+---------------+        | name           |   |                        |",
+        "                         | mode           |   +------------------------+",
+        "                         +----------------+",
+        "",
+        "The parent of each entry points back to its directory.",
+        "Until v3.18, subdir points to the first child, and next links the siblings.",
+        "",
+        "+-init_net-+       +-proc_dir_entry-+",
+        "| ...      |  +--->| ...            |",
+        "| proc_net |--+    | parent         |--->proc_root (but not linked from proc_root)",
+        "| ...      |       | subdir         |--->the tree of /proc/net",
+        "+----------+       | name           |--->\"net\"",
+        "                   +----------------+",
+    ])
+
+    def append_entry(self, pde, path, label, prefix):
+        mode = self.kprocfs.read_mode(pde)
+        if mode is None:
+            mode_text = "?"
+        else:
+            mode_text = KernelPath.mode_string(mode)
+        cells = []
+        for key in ["proc_iops", "proc_ops"]:
+            value = read_int_from_memory(pde + self.kprocfs.layout[key], safe=True)
+            if value is None:
+                cells.append("?")
+            else:
+                cells.append("{:#018x}".format(value))
+        iops_text, ops_text = cells
+        self.out.append("{:#018x} {:10s} {:18s} {:18s} {:s}".format(pde, mode_text, iops_text, ops_text, label))
+        self.seen.add(pde)
+
+        children, broken = self.kprocfs.read_children(pde)
+        if broken:
+            self.warn_add_out("The children of {:s} are incomplete".format(path))
+        entries = sorted((self.kprocfs.read_name(child) or "?", child) for child in children)
+        for index, (name, child) in enumerate(entries):
+            if len(self.seen) >= KernelProcfs.MAX_ENTRIES:
+                self.warn_add_out("Stopped at the entry limit ({:#x})".format(KernelProcfs.MAX_ENTRIES))
+                return
+            if index == len(entries) - 1:
+                tree, next_prefix = "└── ", prefix + "    "
+            else:
+                tree, next_prefix = "├── ", prefix + "│   "
+            parent = read_int_from_memory(child + self.kprocfs.layout["parent"], safe=True)
+            if parent != pde or child in self.seen:
+                # not followed; the child is not linked consistently
+                self.out.append("{:#018x} {:10s} {:18s} {:18s} {:s}{:s}{:s} [broken link]".format(
+                    child, "?", "?", "?", prefix, tree, name))
+                continue
+            self.append_entry(child, path + "/" + name, prefix + tree + name, next_prefix)
+        return
+
+    def dump_tree(self, root, path, title):
+        self.out.append(titlify("{:s}: {:#x}".format(title, root)))
+        if not self.args.quiet:
+            fmt = "{:18s} {:10s} {:18s} {:18s} {:s}"
+            legend = ["proc_dir_entry", "mode", "proc_iops", self.kprocfs.ops_name, "name"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend)))
+        self.append_entry(root, path, path, "")
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.args = args
+        self.quiet_info("Wait for memory scan")
+        self.kprocfs = Kernel.procfs()
+        ret = self.kprocfs.initialize()
+        if args.meta or not ret:
+            for func, line in Kernel.export_meta(self, self.kprocfs.meta):
+                func(line)
+        if not ret or args.meta:
+            return
+
+        self.out = []
+        self.seen = set()
+        self.dump_tree(self.kprocfs.proc_root, "/proc", "proc_root")
+        if self.kprocfs.proc_net is not None:
+            self.dump_tree(self.kprocfs.proc_net, "/proc/net", "init_net->proc_net")
+        elif KernelAddressHeuristicFinderUtil.has_networking_symbols() is not False:
+            self.warn_add_out("Could not find init_net->proc_net, so /proc/net is not shown")
+        self.print_output(check_terminal_size=True)
+        return
+
+
+@register_command
+class KernelRcuCommand(GenericCommand, BufferingOutput):
+    """Display the RCU callbacks waiting for a grace period. Useful for tracing delayed frees."""
+
+    _cmdline_ = "krcu"
+    _category_ = "06-g. Qemu-system/KGDB Cooperation - Linux Advanced"
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-hh", "--help-simple", action="store_true", help="show help without ASCII diagram.")
+    parser.add_argument("--meta", action="store_true", help="display offset information.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
+    _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "Lists the callbacks of call_rcu(), call_srcu() and call_rcu_tasks*(), and the objects of kfree_rcu() and",
+        "kvfree_rcu(). They are freed after a grace period (GP) ends, which is later than the call.",
+        "",
+        "state:",
+        "  done                : the GP has ended, and the callback is invoked soon.",
+        "  wait                : waiting for the current GP.",
+        "  next-ready          : waiting for the next GP.",
+        "  next                : no GP is assigned yet.",
+        "  bypass, nocb        : queued for an offloaded cpu (rcu_nocbs=).",
+        "  queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.",
+        "  batch               : kvfree_rcu() has not requested a GP yet.",
+        "object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.",
+        "",
+        "Simplified callback list (rcu_data, srcu_data and rcu_tasks_percpu are per-cpu):",
+        "",
+        "+-rcu_data----+      +-rcu_head-+    +-rcu_head-+    +-rcu_head-+",
+        "| ...         |  +-->| next     |--->| next     |--->| next     |--->NULL",
+        "| cblist      |  |   | func     |    | func     |    | func     |",
+        "|   head      |--+   +----------+    +----------+    +----------+",
+        "|   tails[0]  |--+         ^                               ^",
+        "|   tails[1]  |--|---------+                               |",
+        "|   tails[2]  |--|-----------------------------------------+",
+        "|   tails[3]  |--|-----------------------------------------+",
+        "| ...         |  +--->&cblist.head while the segment is empty",
+        "+-------------+",
+        "",
+        "Each tail points to the last callback of its segment: done, wait, next-ready and next.",
+        "",
+        "Simplified kvfree_rcu() batches:",
+        "",
+        "+-krc (per-cpu)-------+",
+        "| head                |--->rcu_head--->rcu_head--->...       ==> state `batch`",
+        "| bulk_head[2]        |--->kvfree_rcu_bulk_data.records[]    ==> state `batch`",
+        "| krw_arr[2]          |",
+        "|   rcu_work          |--->queued as a callback (rcu_work_rcufn)",
+        "|   head_free         |--->rcu_head--->rcu_head--->...       ==> state `wait`",
+        "|   bulk_head_free[2] |--->kvfree_rcu_bulk_data.records[]    ==> state `wait`",
+        "|   krcp              |",
+        "| monitor_work        |",
+        "+---------------------+",
+        "",
+        "+-kmem_cache--+     +-slub_percpu_sheaves-+     +-slab_sheaf-+",
+        "| cpu_sheaves |---->| main                |     | rcu_head   |--->queued as a callback (rcu_free_sheaf)",
+        "| ...         |     | spare               |     | cache      |    when it is full",
+        "+-------------+     | rcu_free            |---->| size       |",
+        "                    +---------------------+     | objects[]  |--->objects  ==> state `batch`",
+        "                                                +------------+",
+    ])
+
+    # the order of the queues to display
+    KIND_ORDER = {"rcu": 0, "tiny": 1, "srcu": 2, "tasks": 3, "krc": 4, "sheaf": 5}
+
+    def resolve_object(self, address):
+        """Return (the slab object that contains `address`, the name of its cache), or (None, None)."""
+        obj = Kernel.get_slab_object(address)
+        if obj is None:
+            return None, None
+        if obj["object_base"] is None:
+            return None, None
+        return obj["object_base"], obj["name"]
+
+    def dump_queue(self, queue):
+        width = AddressUtil.get_format_address_width()
+        rows = []
+        for entry in queue["entries"]:
+            if entry["rcu_head"] is None:
+                rcu_head = "-"
+            else:
+                rcu_head = "{:#0{w}x}".format(entry["rcu_head"], w=width)
+            # the object to be freed is given, or it contains rcu_head
+            if entry["object"] is not None:
+                _, cache = self.resolve_object(entry["object"])
+                obj = entry["object"]
+            else:
+                obj, cache = self.resolve_object(entry["rcu_head"])
+            if cache is None:
+                cache = "-"
+            if obj is None:
+                obj = "-"
+            else:
+                obj = "{:#0{w}x}".format(obj, w=width)
+            # what kvfree_rcu() batches is not a callback
+            if entry["func"] is None:
+                if queue["kind"] == "sheaf":
+                    callback = "kfree_rcu"
+                else:
+                    callback = "kvfree_rcu"
+            elif entry["func"] < KernelRcu.KFREE_OFFSET_MAX:
+                callback = "kfree_rcu (rcu_head at +{:#x})".format(entry["func"])
+            else:
+                callback = Symbol.format(entry["func"], missing="NO_SYMBOL", ksym="prefer", show_address=True, nocolor=True)
+            rows.append([rcu_head, entry["state"], obj, cache, callback])
+
+            # the objects of kfree_rcu() in a full sheaf wait with it
+            if "sheaf_objects" in entry:
+                for pointer in entry["sheaf_objects"]:
+                    obj = "{:#0{w}x}".format(pointer, w=width)
+                    rows.append(["-", entry["state"], obj, entry["sheaf_cache"], "kfree_rcu (in the sheaf)"])
+
+        if queue["cpu"] is None:
+            title = "{:s}: {:#x}".format(queue["name"], queue["address"])
+        else:
+            title = "cpu{:d} {:s}: {:#x}".format(queue["cpu"], queue["name"], queue["address"])
+        self.out.append(titlify("{:s} (entries: {:d})".format(title, len(queue["entries"]))))
+        cache_width = max([20] + [len(row[3]) for row in rows])
+        fmt = "{:<{w}s} {:<10s} {:<{w}s} {:<{cw}s} {:s}"
+        if not self.args.quiet:
+            legend = ["rcu_head", "state", "object", "cache", "callback"]
+            self.out.append(GefUtil.make_legend(fmt.format(*legend, w=width, cw=cache_width)))
+        for row in rows:
+            self.out.append(fmt.format(*row, w=width, cw=cache_width).rstrip())
+        return
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.args = args
+        # the version is detected at the first command, which takes a while
+        self.quiet_info("Wait for memory scan")
+        kversion = Kernel.version()
+        if kversion is None:
+            err("Could not find Linux kernel")
+            return
+        if kversion < "3.0":
+            err("Unsupported before v3.0")
+            return
+
+        krcu = Kernel.rcu()
+        ret = krcu.initialize()
+        if args.meta or not ret:
+            for func, line in Kernel.export_meta(self, krcu.meta):
+                func(line)
+        if not ret:
+            err("Could not find any queue of RCU")
+            return
+
+        if args.meta:
+            counts = {}
+            for queue in krcu.queues:
+                counts[queue["kind"]] = counts.get(queue["kind"], 0) + 1
+            for kind in sorted(counts, key=lambda x: self.KIND_ORDER[x]):
+                self.quiet_info("{:s} queues: {:d}".format(kind, counts[kind]))
+            for reason in krcu.incomplete:
+                self.quiet_warn("Incomplete: {:s}".format(reason))
+            return
+
+        def sort_key(queue):
+            if queue["cpu"] is None:
+                cpu = -1
+            else:
+                cpu = queue["cpu"]
+            return self.KIND_ORDER[queue["kind"]], queue["name"], cpu
+
+        self.out = []
+        total = 0
+        for queue in sorted(krcu.queues, key=sort_key):
+            if not queue["entries"]:
+                continue
+            self.dump_queue(queue)
+            total += len(queue["entries"])
+        self.quiet_info_add_out("{:d} entries in {:d} queues".format(total, len(krcu.queues)))
+        for reason in krcu.incomplete:
+            self.warn_add_out("Incomplete: {:s}".format(reason))
         self.print_output(check_terminal_size=True)
         return
