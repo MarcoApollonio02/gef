@@ -26,6 +26,12 @@ try:
 
     from gef.commands.memory import calc, compare, dump, investigate
 
+    stack_address_help = next(
+        action.help for action in investigate.StackRecoverCommand.parser._actions
+        if action.dest == "address"
+    )
+    check("(default: current_arch.sp)" in stack_address_help, stack_address_help)
+
     # A short physical read must not be accepted as a complete comparison.
     memcmp = compare.MemoryCompareCommand.__new__(compare.MemoryCompareCommand)
     memcmp.args = SimpleNamespace(phys1=True, phys2=True)

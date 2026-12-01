@@ -6336,7 +6336,7 @@ Heuristically recover the call chain from the stack when `bt` is unusable.
 usage: stack-recover [-h] [-l LENGTH] [-v] [-n] [ADDRESS]
 
 positional arguments:
-  ADDRESS              the stack address to start scanning from. (default: runtime.current_arch.sp)
+  ADDRESS              the stack address to start scanning from. (default: current_arch.sp)
 
 options:
   -h, --help           show this help message and exit

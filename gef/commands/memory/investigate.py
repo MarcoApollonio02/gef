@@ -1049,7 +1049,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
-                        help="the stack address to start scanning from. (default: runtime.current_arch.sp)")
+                        help="the stack address to start scanning from. (default: current_arch.sp)")
     parser.add_argument("-l", "--length", type=AddressUtil.parse_address,
                         help="the number of bytes to scan. (default: up to the end of the stack)")
     parser.add_argument("-v", "--verbose", action="store_true",
