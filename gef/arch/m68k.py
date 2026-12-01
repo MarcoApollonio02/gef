@@ -310,12 +310,6 @@ class M68K(Architecture):
         tls = ret["reg"]["$d0"]
         return adjust_offset(tls)
 
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
-
     def decode_cookie_legacy(self, value, cookie):
         return value
 

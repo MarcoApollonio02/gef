@@ -368,12 +368,6 @@ class HPPA(Architecture):
         ret = ExecAsm(codes).exec_code()
         return ret["reg"]["$ret0"]
 
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
-
     def decode_cookie_legacy(self, value, cookie):
         return value
 

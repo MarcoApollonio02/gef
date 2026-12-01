@@ -170,12 +170,6 @@ class RISCV(Architecture):
     def get_tls(self):
         return get_register("$tp")
 
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
-
     def decode_cookie_legacy(self, value, cookie):
         return value
 

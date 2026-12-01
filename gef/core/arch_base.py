@@ -203,20 +203,23 @@ class Architecture:
     def get_ra(self, insn, frame):
         pass
 
-    @abc.abstractmethod
     def get_tls(self):
-        pass
+        return None
 
     def get_canary_offset(self):
         return None
 
-    @abc.abstractmethod
     def decode_cookie(self, value, cookie):
-        pass
+        if self.ptr_mangle_rotation is not None:
+            from gef.core.utils import ror
+            return ror(value, self.ptr_mangle_rotation, self.ptrsize * 8) ^ cookie
+        return self.decode_cookie_legacy(value, cookie)
 
-    @abc.abstractmethod
     def encode_cookie(self, value, cookie):
-        pass
+        if self.ptr_mangle_rotation is not None:
+            from gef.core.utils import rol
+            return rol(value ^ cookie, self.ptr_mangle_rotation, self.ptrsize * 8)
+        return self.encode_cookie_legacy(value, cookie)
 
     @property
     def pc(self):
@@ -301,7 +304,7 @@ class Architecture:
         # glibc 2.44 check
         libc_version = get_libc_version(silent=True)
         if libc_version is not None and libc_version >= (2, 44):
-            return runtime.current_arch.ptrsize * 2 + 1
+            return self.ptrsize * 2 + 1
         return None
 
     def decode_cookie_legacy(self, value, cookie):

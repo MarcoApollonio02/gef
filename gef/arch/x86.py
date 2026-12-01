@@ -277,12 +277,6 @@ class X86(Architecture):
     def get_canary_offset(self):
         return 0x14
 
-    def decode_cookie(self, value, cookie):
-        return ror(value, 9, 32) ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return rol(value ^ cookie, 9, 32)
-
     def get_fs(self):
         # fastest path
         fs = get_register("$fs_base")
@@ -443,12 +437,6 @@ class X86_64(X86):
 
     def get_canary_offset(self):
         return 0x28
-
-    def decode_cookie(self, value, cookie):
-        return ror(value, 17, 64) ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return rol(value ^ cookie, 17, 64)
 
     def get_fs(self):
         # fastest path

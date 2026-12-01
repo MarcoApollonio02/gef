@@ -27,8 +27,10 @@ def test_arc_v2_flags_jump_forms_and_branch_aliases():
     arch = arc.ARC()
     original_get_arch = arc.get_arch
     original_get_register = arc.get_register
+    original_rotation = arc.ARC.ptr_mangle_rotation
     arc.get_arch = lambda: "ARCV2"
     arc.get_register = lambda register: {"$status32": 1 << 11, "r0": 0b1000}.get(register)
+    arc.ARC.ptr_mangle_rotation = None
     try:
         assert arch.flags_table[31] == "ie"
         assert arch.is_jump(insn("j_s.d", ("[r0]",)))
@@ -42,6 +44,7 @@ def test_arc_v2_flags_jump_forms_and_branch_aliases():
     finally:
         arc.get_arch = original_get_arch
         arc.get_register = original_get_register
+        arc.ARC.ptr_mangle_rotation = original_rotation
 
 
 def test_cris_v32_registers_calls_returns_and_unreadable_flags():
@@ -63,19 +66,24 @@ def test_cris_v32_registers_calls_returns_and_unreadable_flags():
 
 
 def test_csky_abiv1_registers_instructions_and_pop_return():
-    arch = csky.CSKY()
-    arch.is_abiv1 = lambda: True
-    assert arch.return_register == "$r2"
-    assert arch.function_parameters == ["$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]
-    assert arch.syscall_register == "$r1"
-    assert arch.syscall_parameters == ["$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]
-    assert arch.nop_insn == b"\x00\x12"
-    assert arch.infloop_insn == b"\xff\xf7"
-    assert arch.ret_insn == b"\xcf\x00"
-    assert arch.syscall_insn == b"\x08\x00"
-    assert arch.is_ret(insn("pop"))
-    assert arch.decode_cookie(0x10, 0x3) == 0x13
-    assert arch.encode_cookie(0x10, 0x3) == 0x13
+    original_rotation = csky.CSKY.ptr_mangle_rotation
+    csky.CSKY.ptr_mangle_rotation = None
+    try:
+        arch = csky.CSKY()
+        arch.is_abiv1 = lambda: True
+        assert arch.return_register == "$r2"
+        assert arch.function_parameters == ["$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]
+        assert arch.syscall_register == "$r1"
+        assert arch.syscall_parameters == ["$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]
+        assert arch.nop_insn == b"\x00\x12"
+        assert arch.infloop_insn == b"\xff\xf7"
+        assert arch.ret_insn == b"\xcf\x00"
+        assert arch.syscall_insn == b"\x08\x00"
+        assert arch.is_ret(insn("pop"))
+        assert arch.decode_cookie(0x10, 0x3) == 0x13
+        assert arch.encode_cookie(0x10, 0x3) == 0x13
+    finally:
+        csky.CSKY.ptr_mangle_rotation = original_rotation
 
 
 def test_xtensa_endian_opcodes_windowed_parameters_and_return_address():

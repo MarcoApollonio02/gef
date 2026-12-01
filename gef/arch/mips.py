@@ -269,12 +269,6 @@ class MIPS(Architecture):
         tls = ret["reg"]["$v1"]
         return adjust_offset(tls)
 
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
-
     def decode_cookie_legacy(self, value, cookie):
         return value
 

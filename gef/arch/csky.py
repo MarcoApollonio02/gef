@@ -189,12 +189,6 @@ class CSKY(Architecture):
     def get_tls(self):
         return get_register("$r31")
 
-    def decode_cookie(self, value, cookie):
-        return value ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return value ^ cookie
-
     def decode_cookie_legacy(self, value, cookie):
         return value ^ cookie
 
