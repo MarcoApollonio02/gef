@@ -10,18 +10,18 @@ import math
 import os
 import re
 import shlex
+import signal
 import struct
 
 import gdb
 
 from gef.commands.base import (
-    ContextManager,
-    only_if_gdb_target_local,
     BufferingOutput,
     ContextManager,
     GenericCommand,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
+    only_if_gdb_target_local,
     parse_args,
     register_command,
     require_arch_set,
@@ -30,7 +30,7 @@ from gef.core import runtime
 from gef.core.address import AddressUtil
 from gef.core.color import Color, err, gef_print, info, titlify, warn
 from gef.core.instruction import Disasm, Instruction
-from gef.core.kernel import Kernel, Ksym
+from gef.core.kernel import Kernel, KernelText, Ksym
 from gef.core.memory import is_valid_addr, read_int32_from_memory, read_memory
 from gef.core.process import (
     is_remote_debug,
@@ -43,13 +43,18 @@ from gef.core.process import (
     is_in_kernel,
     is_kgdb,
     is_loongarch64,
+    is_mips,
     is_mips32,
     is_mips64,
     is_mipsn32,
     is_ppc32,
     is_ppc64,
+    is_ppc,
+    is_riscv,
     is_riscv32,
     is_riscv64,
+    is_s390x,
+    is_sparc,
     is_sparc32,
     is_sparc32plus,
     is_sparc64,
@@ -79,11 +84,10 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x555555555060                       # read pagemap of single address",
         "{0:s} -f 0x7ffffffdd000 -t 0x7ffffffff000  # read pagemap of an address range",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     ENTRY_SIZE = 8
 
@@ -172,15 +176,28 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
                 if version >= (5, 14) or self.get_bit(entry, 57):
                     uffd_wp = self.get_bit(entry, 57)
 
+        if present:
+            pfn = payload
+        else:
+            pfn = None
+        if swapped:
+            swap_type = payload & 0x1f
+            swap_offset = payload >> 5
+        else:
+            swap_type = swap_offset = None
+        if version is not None and version >= (3, 5):
+            file_mapped = self.get_bit(entry, 61)
+        else:
+            file_mapped = None
         data = {
             "address": address,
-            "pfn": payload if present else None,
-            "swap_type": payload & 0x1f if swapped else None,
-            "swap_offset": payload >> 5 if swapped else None,
+            "pfn": pfn,
+            "swap_type": swap_type,
+            "swap_offset": swap_offset,
             "entry": entry,
             "present": present,
             "swapped": swapped,
-            "file_mapped": self.get_bit(entry, 61) if version is not None and version >= (3, 5) else None,
+            "file_mapped": file_mapped,
             "page_shift": page_shift,
             "uffd_wp": uffd_wp,
             "exclusive": exclusive,
@@ -209,10 +226,18 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
         green_yes = Color.greenify("yes")
         red_no = Color.redify("no")
 
-        self.out.append("present:            {:s}".format(green_yes if present else red_no))
-        self.out.append("swapped:            {:s}".format(green_yes if swapped else red_no))
-        for label, key in (("file-mapped", "file_mapped"), ("soft-dirty", "soft_dirty"),
-                           ("exclusively-mapped", "exclusive"), ("uffd-wp", "uffd_wp")):
+        if present:
+            self.out.append("present:            {:s}".format(green_yes))
+        else:
+            self.out.append("present:            {:s}".format(red_no))
+        if swapped:
+            self.out.append("swapped:            {:s}".format(green_yes))
+        else:
+            self.out.append("swapped:            {:s}".format(red_no))
+        for label, key in (
+            ("file-mapped", "file_mapped"), ("soft-dirty", "soft_dirty"),
+            ("exclusively-mapped", "exclusive"), ("uffd-wp", "uffd_wp")
+        ):
             value = data[key]
             if value is None:
                 text = "unknown"
@@ -254,10 +279,18 @@ class PeekPageFrameCommand(GenericCommand, BufferingOutput):
                     self.append_pfn_zero_warn()
                     self.pfn_zero_warned = True
 
-            flags_str = "".join("?" if data[key] is None else flag if data[key] else "-" for key, flag in (
+            flag_parts = []
+            for key, flag in (
                 ("present", "P"), ("swapped", "S"), ("file_mapped", "F"),
                 ("soft_dirty", "D"), ("exclusive", "E"), ("uffd_wp", "U"),
-            ))
+            ):
+                if data[key] is None:
+                    flag_parts.append("?")
+                elif data[key]:
+                    flag_parts.append(flag)
+                else:
+                    flag_parts.append("-")
+            flags_str = "".join(flag_parts)
 
             if data["present"]:
                 pfn_str = "{:#x}".format(pfn)
@@ -317,10 +350,9 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x6b2ae3",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     _note_ = "\n".join([
         "PFNs always refer to the local host, including during remote debugging.",
@@ -367,6 +399,7 @@ class PeekPageFlagsCommand(GenericCommand, BufferingOutput):
                 self.host_version = tuple(map(int, match.groups()))
             else:
                 self.host_version = None
+            return
 
         def get_flag(self):
             return self.value
@@ -592,19 +625,18 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-e", "--exclude", action="append", default=[], type=lambda x: int(x, 16),
                         help="exclude character in hex.")
     parser.add_argument("-a", "--ascii-gradation", action="store_true",
-                        help="show heatmap with ascii range word.")
+                        help="use ASCII characters for the heatmap.")
     parser.add_argument("-t", "--topn", type=AddressUtil.parse_address, default=16,
                         help="outputs the top N numbers. (default: %(default)s)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
-        "{0:s} $rax 0x1000               # ragne: $rax ~ $rax + 0x1000",
+    _example_ = "\n".join([
+        "{0:s} $rax 0x1000               # range: $rax ~ $rax + 0x1000",
         "{0:s} $rax                      # range: $rax ~ end of the region to which $rax belongs",
         "{0:s} $rax 0x1000 -a            # use ascii compatible result",
         "{0:s} $rax 0x1000 -e 00 -e 01   # exclude some characters",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def hist256(self, data):
         h = [0] * 256
@@ -618,7 +650,7 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
         if self.args.ascii_gradation:
             GRAD = ".:-=+*$#%@"
         else:
-            GRAD = u" _\u2582\u2583\u2584\u2585\u2586\u2587\u2588"
+            GRAD = u" _▂▃▄▅▆▇█"
 
         def scale_to_grad(value, vmax):
             if vmax <= 0:
@@ -632,7 +664,7 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
         col_labels = "   " + " ".join(f"{x:X}" for x in range(16))
         self.out.append(col_labels)
 
-        vmax = max(h) if h else 0
+        vmax = max(h, default=0)
         for hi in range(16):
             line = [f"{hi:X} "]
             for lo in range(16):
@@ -665,7 +697,10 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
         width = 40
         self.out.append("Top frequencies:")
         for b, c in rows:
-            bar_len = int(width * c / maxc) if maxc > 0 else 0
+            if maxc > 0:
+                bar_len = int(width * c / maxc)
+            else:
+                bar_len = 0
             bar = "#" * bar_len
             self.out.append(f"  {b:02X}: {c:>10d} |{bar}")
         return
@@ -673,10 +708,14 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     def do_invoke(self, args):
+        if args.topn < 0:
+            err("Invalid top N")
+            return
 
         if args.size is None:
             loc = ProcessMap.lookup_address(args.location)
-            if loc.valid:
+            # the section is None without vmmap (e.g., qemu-system, KGDB and a core file without mappings)
+            if loc.valid and loc.section:
                 size = loc.section.page_end - args.location
             else:
                 err("The size could not be calculated")
@@ -684,16 +723,16 @@ class FrequencyAnalysisCommand(GenericCommand, BufferingOutput):
         else:
             size = args.size
 
-        try:
-            data = read_memory(args.location, size)
-        except (gdb.MemoryError, MemoryError, TypeError):
+        data = read_memory(args.location, size, safe=True)
+        if data is None:
             err("Memory read error")
             return
 
         self.out = []
         hist = self.hist256(data)
         self.print_heatmap(hist)
-        self.print_top_n(hist, self.args.topn)
+        if args.topn:
+            self.print_top_n(hist, args.topn)
 
         self.print_output()
         return
@@ -719,26 +758,25 @@ class VisualDumpCommand(GenericCommand):
                         help="convert the grayscale tone to either r,g,b.")
     parser.add_argument("-n", "--negate", action="store_true",
                         help="negate the grayscale tone.")
-    parser.add_argument("-A", "--auto-width-inclement", action="store_true",
+    parser.add_argument("-A", "--auto-width-increment", action="store_true",
                         help="repeat the display while shifting the interpretation of the width.")
-    parser.add_argument("-Ab", "--auto-inclement-begin-width", type=AddressUtil.parse_address, default=16,
-                        help="auto inclement begin width. (default: %(default)s)")
-    parser.add_argument("-Ae", "--auto-inclement-end-width", type=AddressUtil.parse_address,
-                        help="auto inclement end width. "
+    parser.add_argument("-Ab", "--auto-increment-begin-width", type=AddressUtil.parse_address, default=16,
+                        help="auto increment begin width. (default: %(default)s)")
+    parser.add_argument("-Ae", "--auto-increment-end-width", type=AddressUtil.parse_address,
+                        help="auto increment end width. "
                              "(default: max(begin_width, min(len(data) // begin_width, 512)))")
-    parser.add_argument("-As", "--auto-inclement-step-width", type=AddressUtil.parse_address, default=2,
-                        help="auto inclement step width. (default: %(default)s)")
+    parser.add_argument("-As", "--auto-increment-step-width", type=AddressUtil.parse_address, default=2,
+                        help="auto increment step width. (default: %(default)s)")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} $rsp 0x1000                                 # width =~ sqrt(len(content))",
         "{0:s} -w 0x100 $rsp 0x1000                        # use fixed width",
         "{0:s} -c r $rsp 0x1000                            # change color: gray -> red",
         "{0:s} -c r -n $rsp 0x1000                         # change color: gray -> red and negate",
         "{0:s} -A $rsp 0x1000                              # bruteforce the width",
-        "{0:s} -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<0x200; w+=0x10)",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+        "{0:s} -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<=0x200; w+=0x10)",
+    ]).format(_cmdline_)
 
     def make_command_line(self, img_width, img_height, tmp_path):
         command_options = [
@@ -758,25 +796,23 @@ class VisualDumpCommand(GenericCommand):
             # pixel dimensions of the terminal
             term_width_px = term_width * font_width_px
             term_height_px = term_height * font_height_px
-            # scaling factor to fit the terminal
-            scale_width = term_width_px * 100 / img_width
-            scale_height = term_height_px * 100 / img_height
-            resize_scale = min(scale_height, scale_width)
-            # convert option
+            # convert option; fit the image into the terminal by the pixels, since a scale under 1% truncates to 0%
             command_options.extend([
                 "-filter Box",
-                "-resize {:d}%".format(int(resize_scale)),
+                "-resize {:d}x{:d}".format(term_width_px, term_height_px),
             ])
 
-        if self.args.color == "r":
-            command_options.append("-colorspace Gray -colorize 0,100,100")
-        elif self.args.color == "g":
-            command_options.append("-colorspace Gray -colorize 100,0,100")
-        elif self.args.color == "b":
-            command_options.append("-colorspace Gray -colorize 100,100,0")
-
+        # negate the gray tone before coloring it, otherwise the hue is negated
         if self.args.negate:
             command_options.append("-negate")
+
+        # the default fill color depends on the version (e.g., white for `convert` of ImageMagick 7.1.2)
+        if self.args.color == "r":
+            command_options.append("-colorspace Gray -fill black -colorize 0,100,100")
+        elif self.args.color == "g":
+            command_options.append("-colorspace Gray -fill black -colorize 100,0,100")
+        elif self.args.color == "b":
+            command_options.append("-colorspace Gray -fill black -colorize 100,100,0")
 
         cmd = "{:s} {:s} {:s} sixel:-".format(
             shlex.quote(GefUtil.which("convert")),
@@ -795,8 +831,9 @@ class VisualDumpCommand(GenericCommand):
             return
 
         if args.size is None:
-            loc = ProcessMap.lookup(args.location)
-            if loc.valid:
+            loc = ProcessMap.lookup_address(args.location)
+            # the section is None without vmmap (e.g., qemu-system, KGDB and a core file without mappings)
+            if loc.valid and loc.section:
                 size = loc.section.page_end - args.location
             else:
                 err("The size could not be calculated")
@@ -810,15 +847,21 @@ class VisualDumpCommand(GenericCommand):
         if args.width is not None and args.width <= 0:
             err("--width must be positive")
             return
-        if args.auto_width_inclement:
-            if args.auto_inclement_begin_width <= 0:
-                err("--auto-inclement-begin-width must be positive")
+        if args.auto_width_increment:
+            if args.auto_increment_begin_width <= 0:
+                err("--auto-increment-begin-width must be positive")
                 return
-            if args.auto_inclement_end_width is not None and args.auto_inclement_end_width <= 0:
-                err("--auto-inclement-end-width must be positive")
+            if args.auto_increment_end_width is not None and args.auto_increment_end_width <= 0:
+                err("--auto-increment-end-width must be positive")
                 return
-            if args.auto_inclement_step_width <= 0:
-                err("--auto-inclement-step-width must be positive")
+            if (
+                args.auto_increment_end_width is not None and
+                args.auto_increment_end_width < args.auto_increment_begin_width
+            ):
+                err("--auto-increment-end-width must be at least --auto-increment-begin-width")
+                return
+            if args.auto_increment_step_width <= 0:
+                err("--auto-increment-step-width must be positive")
                 return
 
         data = read_memory(args.location, size, safe=True)
@@ -831,19 +874,19 @@ class VisualDumpCommand(GenericCommand):
         else:
             img_width = int(math.sqrt(len(data)))
 
-        if args.auto_width_inclement:
+        if args.auto_width_increment:
             # if the width is too large, processing will be slow
-            min_width = args.auto_inclement_begin_width
-            if args.auto_inclement_end_width is not None:
-                max_width = args.auto_inclement_end_width
+            min_width = args.auto_increment_begin_width
+            if args.auto_increment_end_width is not None:
+                max_width = args.auto_increment_end_width
             else:
                 max_width = max(min_width, min(len(data) // min_width, 512))
-            step = args.auto_inclement_step_width
+            step = args.auto_increment_step_width
             widths = range(min_width, max_width + 1, step)
         else:
             widths = (img_width,)
 
-        with ContextManager.temporary_file(data, prefix="vhexdump", suffix=".raw") as tmp_path:
+        with ContextManager.temporary_file(data, prefix="vdump", suffix=".raw") as tmp_path:
             with open(tmp_path, "r+b") as fdw:
                 for img_width in widths:
                     padding = -len(data) % img_width
@@ -856,8 +899,9 @@ class VisualDumpCommand(GenericCommand):
                     info(cmd)
                     # Ctrl+C is consumed by os.system, so it cannot escape from the python loop.
                     # Therefore, it is judged by the execution result.
+                    # The other failures of convert (e.g., the size over the policy) go to the next width.
                     e = GefUtil.os_system(cmd)
-                    if e != 0:
+                    if os.WIFSIGNALED(e) or os.WEXITSTATUS(e) == 128 + signal.SIGINT:
                         break
         return
 
@@ -878,31 +922,26 @@ class FiletypeMemoryCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     def filetype_memory(self, start_address, end_address, size):
-        try:
-            data = read_memory(start_address, size)
-        except gdb.MemoryError:
+        data = read_memory(start_address, size, safe=True)
+        if data is None:
             err("Memory read error")
             return
 
         dumpfile_name = "filetype_{:#x}-{:#x}.dat".format(start_address, end_address)
-        filepath = os.path.join(GEF_TEMP_DIR, dumpfile_name)
-        open(filepath, "wb").write(data)
+        with ContextManager.temporary_file(data, prefix=dumpfile_name[:-4], suffix=".dat") as filepath:
+            try:
+                gef_print(titlify("file {!r}".format(filepath)))
+                file_command = GefUtil.which("file")
+                GefUtil.os_system("{:s} {:s}".format(shlex.quote(file_command), shlex.quote(filepath)))
+            except FileNotFoundError as e:
+                warn("{}".format(e))
 
-        try:
-            gef_print(titlify("file {!r}".format(filepath)))
-            file_command = GefUtil.which("file")
-            os.system("{!r} {!r}".format(file_command, filepath))
-        except FileNotFoundError as e:
-            warn("{}".format(e))
-
-        try:
-            gef_print(titlify("magika {!r}".format(filepath)))
-            magika_command = GefUtil.which("magika")
-            os.system("{!r} {!r}".format(magika_command, filepath))
-        except FileNotFoundError as e:
-            warn("{}".format(e))
-
-        os.unlink(filepath)
+            try:
+                gef_print(titlify("magika {!r}".format(filepath)))
+                magika_command = GefUtil.which("magika")
+                GefUtil.os_system("{:s} {:s}".format(shlex.quote(magika_command), shlex.quote(filepath)))
+            except FileNotFoundError as e:
+                warn("{}".format(e))
         return
 
     @parse_args
@@ -919,6 +958,10 @@ class FiletypeMemoryCommand(GenericCommand):
                 size = args.end_address - args.address
             else:
                 section = ProcessMap.lookup_address(args.address).section
+                # the section is None without vmmap (e.g., a core file without mappings)
+                if section is None:
+                    err("The size could not be calculated")
+                    return
                 size = section.page_end - args.address
             end_address = start_address + size
         except (AttributeError, ValueError):
@@ -963,37 +1006,24 @@ class BinwalkMemoryCommand(GenericCommand):
             if entry.size > self.args.maxsize:
                 continue
 
-            if not entry.path.startswith(("[", "<")):
-                path = os.path.basename(entry.path)
-            else:
-                path = entry.path
-                path = path.replace("[", "").replace("]", "") # consider [heap], [stack], [vdso]
-                path = path.replace("<", "").replace(">", "") # consider <tls-th1>, <explored>
-            path = path.replace(" ", "_") # consider deleted case. e.g., /path/to/file (deleted)
+            path = GefUtil.mapping_path_to_filename(entry.path)
 
             dumpfile_name = "binwalk-{:0{}x}-{:0{}x}_{:s}_{:s}.raw".format(
                 start, addr_len, end, addr_len, perm, path,
             )
 
-            if self.args.filter and not any(filt.search(dumpfile_name) for filt in self.args.filter):
+            if not GefUtil.matches_regex(dumpfile_name, self.args.filter, self.args.exclude):
                 continue
-
-            if self.args.exclude and any(ex.search(dumpfile_name) for ex in self.args.exclude):
-                continue
-
-            filepath = os.path.join(GEF_TEMP_DIR, dumpfile_name)
 
             if self.args.commit:
                 gef_print(titlify("{:#x}-{:#x} [{}] {:s}".format(
                     entry.page_start, entry.page_end, entry.permission, entry.path,
                 )))
-                try:
-                    data = read_memory(start, end - start)
-                except gdb.MemoryError:
+                data = read_memory(start, end - start, safe=True)
+                if data is None:
                     continue
-                open(filepath, "wb").write(data)
-                binwalk.scan(filepath, signature=True)
-                os.unlink(filepath)
+                with ContextManager.temporary_file(data, prefix=dumpfile_name[:-4], suffix=".raw") as filepath:
+                    binwalk.scan(filepath, signature=True)
             else:
                 gef_print(dumpfile_name)
 
@@ -1019,7 +1049,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", metavar="ADDRESS", nargs="?", type=AddressUtil.parse_address,
-                        help="the stack address to start scanning from. (default: current_arch.sp)")
+                        help="the stack address to start scanning from. (default: runtime.current_arch.sp)")
     parser.add_argument("-l", "--length", type=AddressUtil.parse_address,
                         help="the number of bytes to scan. (default: up to the end of the stack)")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -1060,6 +1090,8 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
     WINDOW = 64
 
     X86_CALL_LENGTHS = [5, 6, 2, 3, 7, 4, 8, 9]
+    # brasl, bras/bas/bal, basr/balr; the longer first, since the tail of `brasl` may be decoded as `bal`
+    S390X_CALL_LENGTHS = [6, 4, 2]
 
     def get_thread_size(self):
         if self.in_kernel:
@@ -1135,6 +1167,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             ret = self.get_section(addr) is not None
         elif self.stack_lo <= addr < self.stack_hi:
             ret = False
+        elif self.kernel_text:
+            init_start, init_end = self.init_text
+            ret = self.kernel_text.contains(addr) or init_start <= addr < init_end
         else:
             ret = AddressUtil.is_msb_on(addr) == self.pc_msb and is_valid_addr(addr)
         self.code_cache[addr] = ret
@@ -1153,7 +1188,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
 
     def get_callsites(self, ret_addr):
         """Return [(call_address, expected_end_address), ...]."""
-        if is_sparc32() or is_sparc32plus() or is_sparc64():
+        if is_sparc():
             # %o7 (and the spilled %i7) holds the address of the call itself
             return [(ret_addr, None)]
         if is_arm32() or is_arm32_cortex_m():
@@ -1162,7 +1197,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return [(ret_addr - 4, ret_addr)]
         if is_x86():
             return [(ret_addr - n, ret_addr) for n in self.X86_CALL_LENGTHS]
-        if is_riscv32() or is_riscv64():
+        if is_s390x():
+            return [(ret_addr - n, ret_addr) for n in self.S390X_CALL_LENGTHS]
+        if is_riscv():
             return [(ret_addr - 4, ret_addr), (ret_addr - 2, ret_addr)]
         length = runtime.current_arch.instruction_length
         if length:
@@ -1176,6 +1213,9 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return self.call_cache[ret_addr]
         call_insn = None
         for addr, expected_end in self.get_callsites(ret_addr):
+            if addr < 0:
+                # a small value is regarded as code if address 0 is mapped (e.g., s390x kernel lowcore)
+                continue
             try:
                 insn = next(Disasm.gdb_disassemble(addr, nb_insn=1), None)
             except (gdb.error, ValueError, TypeError):
@@ -1208,7 +1248,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             lookup_addr = addr & ~1
         else:
             lookup_addr = addr
-        ret = Symbol.lookup(lookup_addr, ksym="cached" if self.in_kernel else "off")
+        if self.in_kernel:
+            ret = Symbol.lookup(lookup_addr, ksym="cached")
+        else:
+            ret = Symbol.lookup(lookup_addr, ksym="off")
         if ret is not None:
             name, offset = ret
             ret = name, lookup_addr - offset
@@ -1280,7 +1323,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if runtime.current_arch.is_thumb():
                 return "$r7", ["r7"], 0
             return "$r11", ["r11", "fp"], ptrsize
-        if is_riscv32() or is_riscv64():
+        if is_riscv():
             return "$fp", ["s0", "fp", "x8"], ptrsize * 2
         if is_loongarch64():
             return "$r22", ["$fp", "$r22", "fp", "r22"], ptrsize * 2
@@ -1317,13 +1360,15 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             return ["$x30"]
         if is_arm32() or is_arm32_cortex_m():
             return ["$lr"]
-        if is_riscv32() or is_riscv64() or is_mips32() or is_mips64() or is_mipsn32():
+        if is_riscv() or is_mips():
             return ["$ra"]
-        if is_ppc32() or is_ppc64():
+        if is_ppc():
             return ["$lr"]
         if is_loongarch64():
             return ["$r1"]
-        if is_sparc32() or is_sparc32plus() or is_sparc64():
+        if is_s390x():
+            return ["$r14"]
+        if is_sparc():
             return ["$o7", "$i7"]
         return []
 
@@ -1494,7 +1539,7 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             sym = " <{:s}+{:#x}>".format(Instruction.smartify_text(func[0]), pc - func[1])
         else:
             return Symbol.format(pc, missing="NO_SYMBOL", show_address=True)
-        return "{!s}{:s}".format(ProcessMap.lookup(pc), sym)
+        return "{!s}{:s}".format(ProcessMap.lookup_address(pc), sym)
 
     def format_call(self, insn, target=None):
         operands = ", ".join(insn.operands)
@@ -1502,7 +1547,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             symbol = Symbol.format(target)
             if symbol:
                 operands += " " + symbol
-        return "{:s}{:s}".format(insn.mnemonic, " " + operands if operands else "")
+        if operands:
+            return "{:s}{:s}".format(insn.mnemonic, " " + operands)
+        else:
+            return "{:s}{:s}".format(insn.mnemonic, "")
 
     @parse_args
     @only_if_gdb_running
@@ -1521,6 +1569,14 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
         if self.in_kernel and not is_kgdb():
             Ksym.get_kallsyms()
         self.pc_msb = AddressUtil.is_msb_on(pc)
+        if self.in_kernel and is_s390x():
+            # The MSB tells nothing, since the kernel also uses the low addresses, where the identity mapping
+            # makes user addresses and small values readable
+            self.kernel_text = KernelText(Kernel.layout())
+            # .init.text is out of the kernel text above. It is code during boot, and is poisoned with 0xcc after that
+            self.init_text = (Ksym.get_addr("_sinittext") or 0, Ksym.get_addr("_einittext") or 0)
+        else:
+            self.kernel_text = None
         self.exec_sections = [s for s in ProcessMap.get_process_maps() if s.is_executable()]
         self.fp_register, self.fp_names, self.fp_offset = self.get_fp_register()
         self.code_cache = {}
@@ -1537,9 +1593,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
 
         self.stack_lo = min(slots[0][0], slots[-1][0])
         self.stack_hi = max(slots[0][0], slots[-1][0]) + runtime.current_arch.ptrsize
-        fp_value = None
         if self.fp_register and self.is_fp_established(pc):
             fp_value = get_register(self.fp_register)
+        else:
+            fp_value = None
         candidates, rejected = self.collect_candidates(slots, fp_value)
         frames = [{"slot": None, "reg": "$pc", "pc": pc, "func_pc": pc, "fp_link": fp_value}] + candidates
         self.resolve_fp_links(frames)
@@ -1562,7 +1619,10 @@ class StackRecoverCommand(GenericCommand, BufferingOutput):
             if frame["fp_linked"]:
                 notes.append("fp-linked")
             if frame["edge"] == "mismatch":
-                notes.append("call target differs" if frame["fp_linked"] else "frames may be missing")
+                if frame["fp_linked"]:
+                    notes.append("call target differs")
+                else:
+                    notes.append("frames may be missing")
             if frame["pac"]:
                 notes.append("PAC stripped")
             conf_str = Color.colorify("confidence={:s}".format(frame["conf"]), conf_color[frame["conf"]])

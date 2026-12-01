@@ -4850,8 +4850,10 @@ class StringLengthCommand(GenericCommand):
                     data = read_physmem(current, read_size)
                 else:
                     data = read_memory(current, read_size)
+                if data is None or len(data) != read_size:
+                    raise gdb.MemoryError
             except (gdb.MemoryError, ValueError, OverflowError):
-                err("Read error {:#x}".format(addr))
+                err("Read error {:#x}".format(current))
                 return None
             # count
             idx = data.find(b"\0")

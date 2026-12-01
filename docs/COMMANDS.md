@@ -6067,7 +6067,7 @@ Load the file into memory.
 usage: load-file [-h] LOCATION FILE_PATH [FILE_OFFSET] [LOAD_SIZE]
 
 positional arguments:
-  LOCATION     the memory address to load.
+  LOCATION     the memory address to load into.
   FILE_PATH    the filepath to load.
   FILE_OFFSET  the offset of the file to load.
   LOAD_SIZE    the size of the data to load.
@@ -6099,7 +6099,7 @@ If there is not enough space, the load will fail halfway.
 
 ## load-file-mmap
 
-Load the file into memory that allocated by `mmap`.
+Load the file into memory that is allocated by `mmap`.
 
 
 ### Syntax
@@ -6108,7 +6108,7 @@ Load the file into memory that allocated by `mmap`.
 usage: load-file-mmap [-h] LOCATION FILE_PATH [FILE_OFFSET] [LOAD_SIZE]
 
 positional arguments:
-  LOCATION     the memory address to load.
+  LOCATION     the memory address to load into.
   FILE_PATH    the filepath to load.
   FILE_OFFSET  the offset of the file to load.
   LOAD_SIZE    the size of the data to load.
@@ -6217,7 +6217,7 @@ options:
   -e, --exclude EXCLUDE
                         exclude character in hex.
   -a, --ascii-gradation
-                        show heatmap with ascii range word.
+                        use ASCII characters for the heatmap.
   -t, --topn TOPN       outputs the top N numbers. (default: 16)
   -n, --no-pager        do not use the pager.
 ```
@@ -6225,7 +6225,7 @@ options:
 ### Examples
 
 ```gdb
-freq-analysis $rax 0x1000               # ragne: $rax ~ $rax + 0x1000
+freq-analysis $rax 0x1000               # range: $rax ~ $rax + 0x1000
 freq-analysis $rax                      # range: $rax ~ end of the region to which $rax belongs
 freq-analysis $rax 0x1000 -a            # use ascii compatible result
 freq-analysis $rax 0x1000 -e 00 -e 01   # exclude some characters
@@ -6336,7 +6336,7 @@ Heuristically recover the call chain from the stack when `bt` is unusable.
 usage: stack-recover [-h] [-l LENGTH] [-v] [-n] [ADDRESS]
 
 positional arguments:
-  ADDRESS              the stack address to start scanning from. (default: current_arch.sp)
+  ADDRESS              the stack address to start scanning from. (default: runtime.current_arch.sp)
 
 options:
   -h, --help           show this help message and exit
@@ -6378,7 +6378,7 @@ Visualize memory data like an image.
 ### Syntax
 
 ```text
-usage: vdump [-h] [-d] [-w WIDTH] [-c {r,g,b}] [-n] [-A] [-Ab AUTO_INCLEMENT_BEGIN_WIDTH] [-Ae AUTO_INCLEMENT_END_WIDTH] [-As AUTO_INCLEMENT_STEP_WIDTH] LOCATION [SIZE]
+usage: vdump [-h] [-d] [-w WIDTH] [-c {r,g,b}] [-n] [-A] [-Ab AUTO_INCREMENT_BEGIN_WIDTH] [-Ae AUTO_INCREMENT_END_WIDTH] [-As AUTO_INCREMENT_STEP_WIDTH] LOCATION [SIZE]
 
 positional arguments:
   LOCATION              start address to dump.
@@ -6391,14 +6391,14 @@ options:
   -w, --width WIDTH     the number of wrap bytes. (default: sqrt(len(content)))
   -c, --color {r,g,b}   convert the grayscale tone to either r,g,b.
   -n, --negate          negate the grayscale tone.
-  -A, --auto-width-inclement
+  -A, --auto-width-increment
                         repeat the display while shifting the interpretation of the width.
-  -Ab, --auto-inclement-begin-width AUTO_INCLEMENT_BEGIN_WIDTH
-                        auto inclement begin width. (default: 16)
-  -Ae, --auto-inclement-end-width AUTO_INCLEMENT_END_WIDTH
-                        auto inclement end width. (default: max(begin_width, min(len(data) // begin_width, 512)))
-  -As, --auto-inclement-step-width AUTO_INCLEMENT_STEP_WIDTH
-                        auto inclement step width. (default: 2)
+  -Ab, --auto-increment-begin-width AUTO_INCREMENT_BEGIN_WIDTH
+                        auto increment begin width. (default: 16)
+  -Ae, --auto-increment-end-width AUTO_INCREMENT_END_WIDTH
+                        auto increment end width. (default: max(begin_width, min(len(data) // begin_width, 512)))
+  -As, --auto-increment-step-width AUTO_INCREMENT_STEP_WIDTH
+                        auto increment step width. (default: 2)
 ```
 
 ### Examples
@@ -6409,7 +6409,7 @@ vdump -w 0x100 $rsp 0x1000                        # use fixed width
 vdump -c r $rsp 0x1000                            # change color: gray -> red
 vdump -c r -n $rsp 0x1000                         # change color: gray -> red and negate
 vdump -A $rsp 0x1000                              # bruteforce the width
-vdump -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<0x200; w+=0x10)
+vdump -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<=0x200; w+=0x10)
 ```
 
 # 04-a. Register - View
