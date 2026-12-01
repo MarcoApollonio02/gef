@@ -68,6 +68,7 @@ class KernelConstsBase:
     SZ_64M = 0x0400_0000
     SZ_128M = 0x0800_0000
     SZ_256M = 0x1000_0000
+    SZ_512M = 0x2000_0000
     SZ_1G = 0x4000_0000
     SZ_2G = 0x8000_0000
     SZ_1T = 0x0100_0000_0000
@@ -119,6 +120,61 @@ class KernelConstsBase:
         if len(linear_candidates) != 1:
             return None
         return AddressUtil.normalize_address(phys_kbase - (linear_candidates[0] - page_offset))
+
+    @property
+    def high_memory(self):
+        """Return the end of the lowmem, i.e., the linear mapping from PAGE_OFFSET (ARM32, PPC32)."""
+        if hasattr(self, "cached_high_memory"):
+            return self.cached_high_memory
+
+        page_offset = self.PAGE_OFFSET
+        if page_offset is None:
+            return None
+
+        maps = AddrMap.get_maps(command="pagewalk --quiet --no-pager --disable-color")
+        maps = [entry for entry in maps if entry.vstart >= page_offset and entry.pstart is not None]
+
+        if maps == []: # `pagewalk` failed, or stopped in user mode
+            return None
+
+        physmap = maps[0]
+        for entry in maps[1:]:
+            # the IBATs and the DBATs of PPC32 overlap at PAGE_OFFSET
+            if entry.vstart == physmap.vstart and entry.pstart == physmap.pstart:
+                physmap = max(physmap, entry, key=lambda x: x.vend)
+                continue
+            if physmap.vend != entry.vstart:
+                break
+            if physmap.pend != entry.pstart:
+                break
+            physmap = entry
+
+        self.cached_high_memory = physmap.vend
+        return self.cached_high_memory
+
+    def read_variables_from_code(self, names, gen):
+        """Return the values of the variables `names` that hold the vmalloc area decided at boot (PowerPC, s390x).
+        Without CONFIG_KALLSYMS_ALL, return the values of the two variables that `is_vmalloc_addr()` compares with
+        (it is inline before v5.6, so `__vmalloc()` that passes them is used then), whose addresses `gen` finds
+        in its code. Return None if they are not found."""
+        if KernelAddressHeuristicFinder.USE_DIRECTLY:
+            addrs = [Ksym.get_addr(name) for name in names]
+            if all(addrs):
+                values = [read_int_from_memory(addr, safe=True) for addr in addrs]
+                if None not in values:
+                    return values
+
+        for name in ["is_vmalloc_addr", "__vmalloc"]:
+            values = []
+            for addr in Ksym.get_addrs(name, match="split"):
+                res = KernelAddressHeuristicFinderUtil.disassemble_until_next_symbol(addr, 30)
+                for x in gen(res):
+                    v = read_int_from_memory(x, safe=True)
+                    if v and v not in values:
+                        values.append(v)
+            if len(values) == 2:
+                return values
+        return None
 
     def test(self): # noqa: V105
         if is_32bit():
@@ -522,11 +578,20 @@ class KernelConstsX86(KernelConstsBase):
         return None
 
     @property
+    def CONFIG_MEMCG(self):
+        # page_cgroup_init exists with SPARSEMEM until page_ext replaces it in v3.19 (CGROUP_MEM_RES_CTLR before v3.6)
+        if self.kversion < "3.19":
+            addr = Ksym.get_addr("page_cgroup_init")
+            return bool(addr)
+        return None
+
+    @property
     def sizeof_mem_section(self):
         if not self.CONFIG_SPARSEMEM:
             return None
 
-        if self.CONFIG_PAGE_EXTENSION:
+        # page_ext (v3.19~) or page_cgroup with pad (~v3.18) follows pageblock_flags
+        if self.CONFIG_PAGE_EXTENSION or self.CONFIG_MEMCG:
             return runtime.current_arch.ptrsize * 4
         return runtime.current_arch.ptrsize * 2
 
@@ -589,6 +654,8 @@ class KernelConstsX86(KernelConstsBase):
 class KernelConstsX64(KernelConstsBase):
     """A class that manages x64 constants by version."""
 
+    START_KERNEL_MAP = 0xffff_ffff_8000_0000
+
     def __init__(self, version=None, kaslr=None, level5pt=None):
         super().__init__(version)
         self.kaslr = kaslr
@@ -616,6 +683,17 @@ class KernelConstsX64(KernelConstsBase):
     def sizeof_struct_page(self):
         if hasattr(self, "cached_sizeof_struct_page"):
             return self.cached_sizeof_struct_page
+
+        size = GefUtil.sizeof("page")
+        if size:
+            self.cached_sizeof_struct_page = size
+            return size
+        # Slab-virtual metadata is outside vmemmap, so a kmalloc pair cannot measure struct page.
+        if Ksym.get_addr("slab_virt_to_phys"):
+            slab_virtual = Kernel.slab_virtual()
+            if slab_virtual.initialize():
+                self.cached_sizeof_struct_page = slab_virtual.sizeof_struct_page
+                return self.cached_sizeof_struct_page
 
         ret = Kernel.get_page_virt_pair()
         if not ret:
@@ -713,7 +791,7 @@ class KernelConstsX64(KernelConstsBase):
     @property
     def __START_KERNEL_map(self):
         if "3.0" <= self.kversion:
-            return 0xffff_ffff_8000_0000
+            return self.START_KERNEL_MAP
         return None
 
     @property
@@ -1069,6 +1147,9 @@ class KernelConstsX64(KernelConstsBase):
         if "3.0" <= self.kversion < "3.16":
             vsyscall_end = (-2 << 20)
             return AddressUtil.normalize_address(vsyscall_end)
+        elif "3.16" <= self.kversion:
+            # a page at VSYSCALL_ADDR
+            return self.VSYSCALL_ADDR + self.PAGE_SIZE
         return None
 
     @property
@@ -1307,32 +1388,6 @@ class KernelConstsArm32(KernelConstsBase):
         return self.high_memory
 
     @property
-    def high_memory(self):
-        if hasattr(self, "cached_high_memory"):
-            return self.cached_high_memory
-
-        page_offset = self.PAGE_OFFSET
-        if page_offset is None:
-            return None
-
-        maps = AddrMap.get_maps(command="pagewalk --quiet --no-pager --disable-color")
-        maps = [entry for entry in maps if entry.vstart >= page_offset and entry.pstart is not None]
-
-        if maps == []: # `pagewalk` failed, or stopped in user mode
-            return None
-
-        physmap = maps[0]
-        for entry in maps[1:]:
-            if physmap.vend != entry.vstart:
-                break
-            if physmap.pend != entry.pstart:
-                break
-            physmap = entry
-
-        self.cached_high_memory = physmap.vend
-        return self.cached_high_memory
-
-    @property
     def MODULES_VADDR(self):
         if "3.0" <= self.kversion < "3.8":
             if self.CONFIG_THUMB2_KERNEL is None:
@@ -1447,16 +1502,48 @@ class KernelConstsArm32(KernelConstsBase):
     def CONFIG_SPARSEMEM(self):
         return bool(self.mem_section)
 
+    @functools.cached_property
+    def section_bits(self):
+        # (MAX_PHYSMEM_BITS, SECTION_SIZE_BITS) is (36, 28) unless mach/memory.h overrides it, e.g., (32, 27) of sa1100,
+        # (36, 34) of keystone, (29, 26) of rpc, (32, 28) of realview (~v4.1) and exynos (v3.x), (32, 24) of clps711x
+        # and (31, 28) of s5pv210. Take the one whose section number in the flags of a known page tells its pfn.
+        # A page of section 0 matches several of them, which do not differ while the RAM fits in that section
+        # (the known page is the highest one of the kmalloc caches).
+        candidates = [(36, 28), (32, 28), (32, 27), (36, 34), (29, 26), (32, 24), (31, 28)]
+        if self.PAGE_OFFSET is None or self.PHYS_PFN_OFFSET is None:
+            return candidates[0]
+        ret = Kernel.get_page_virt_pair()
+        if not ret:
+            return candidates[0]
+        page, vaddr = ret
+        flags = read_int_from_memory(page, safe=True)
+        if flags is None:
+            return candidates[0]
+        pfn = ((vaddr - self.PAGE_OFFSET) >> self.PAGE_SHIFT) + self.PHYS_PFN_OFFSET
+        for max_physmem_bits, section_size_bits in candidates:
+            sections_width = max_physmem_bits - section_size_bits
+            section_id = (flags >> (4 * 8 - sections_width)) & ((1 << sections_width) - 1)
+            if section_id != pfn >> (section_size_bits - self.PAGE_SHIFT):
+                continue
+            # the section must have its mem_map
+            section_mem_map = read_int_from_memory(self.mem_section + self.sizeof_mem_section * section_id, safe=True)
+            if section_mem_map is None or not section_mem_map & self.SECTION_HAS_MEM_MAP:
+                continue
+            return max_physmem_bits, section_size_bits
+        return candidates[0]
+
     @property
     def MAX_PHYSMEM_BITS(self):
         if self.CONFIG_SPARSEMEM:
-            return 36
+            max_physmem_bits, _ = self.section_bits
+            return max_physmem_bits
         return None
 
     @property
     def SECTION_SIZE_BITS(self):
         if self.CONFIG_SPARSEMEM:
-            return 28
+            _, section_size_bits = self.section_bits
+            return section_size_bits
         return None
 
     @property
@@ -1530,11 +1617,20 @@ class KernelConstsArm32(KernelConstsBase):
         return None
 
     @property
+    def CONFIG_MEMCG(self):
+        # page_cgroup_init exists with SPARSEMEM until page_ext replaces it in v3.19 (CGROUP_MEM_RES_CTLR before v3.6)
+        if self.kversion < "3.19":
+            addr = Ksym.get_addr("page_cgroup_init")
+            return bool(addr)
+        return None
+
+    @property
     def sizeof_mem_section(self):
         if not self.CONFIG_SPARSEMEM:
             return None
 
-        if self.CONFIG_PAGE_EXTENSION:
+        # page_ext (v3.19~) or page_cgroup with pad (~v3.18) follows pageblock_flags
+        if self.CONFIG_PAGE_EXTENSION or self.CONFIG_MEMCG:
             return runtime.current_arch.ptrsize * 4
         return runtime.current_arch.ptrsize * 2
 
@@ -2326,6 +2422,706 @@ class KernelConstsArm64(KernelConstsBase):
     def PHYS_OFFSET(self):
         return self.memstart_addr
 
+
+
+class KernelConstsRiscv(KernelConstsBase):
+    """RISC-V kernel memory boundaries from the active page-table mode."""
+
+    sizeof_struct_page = None
+    MODULES_VADDR = None
+    MODULES_END = None
+
+    @property
+    def PAGE_SHIFT(self):
+        return 12
+
+    @property
+    def PAGE_SIZE(self):
+        return 1 << self.PAGE_SHIFT
+
+    @property
+    def VA_BITS(self):
+        if is_riscv32():
+            return 32
+        satp = get_register("$satp")
+        if satp is None:
+            return None
+        return {8: 39, 9: 48, 10: 57}.get((satp >> 60) & 15)
+
+    @property
+    def PAGE_OFFSET(self):
+        if is_riscv32():
+            configs = Kernel.config().get_configs() or {}
+            value = configs.get("CONFIG_PAGE_OFFSET")
+            if value:
+                return int(value, 0)
+            else:
+                return 0xc000_0000
+        if self.kversion < "5.17":
+            configs = Kernel.config().get_configs() or {}
+            value = configs.get("CONFIG_PAGE_OFFSET")
+            if value:
+                return int(value, 0)
+            else:
+                return None
+        if self.VA_BITS == 57:
+            return 0xff60_0000_0000_0000
+        if self.VA_BITS == 48:
+            return 0xffff_af80_0000_0000
+        if self.VA_BITS == 39:
+            if self.kversion < "6.11":
+                return 0xffff_ffd8_0000_0000
+            return 0xffff_ffd6_0000_0000
+        return None
+
+    @property
+    def KERN_VIRT_SIZE(self):
+        if self.kversion < "5.17":
+            if self.PAGE_OFFSET is None:
+                return None
+            return (1 << (runtime.current_arch.ptrsize * 8)) - self.PAGE_OFFSET
+        if self.VA_BITS is None:
+            return None
+        return 1 << (self.VA_BITS - 2)
+
+    @property
+    def PAGE_OFFSET_END(self):
+        if self.PAGE_OFFSET is None or self.KERN_VIRT_SIZE is None:
+            return None
+        return self.PAGE_OFFSET + self.KERN_VIRT_SIZE
+
+    @property
+    def VMALLOC_START(self):
+        if self.PAGE_OFFSET is None or self.KERN_VIRT_SIZE is None:
+            return None
+        return self.PAGE_OFFSET - (self.KERN_VIRT_SIZE >> 1)
+
+    @property
+    def VMALLOC_END(self):
+        if self.PAGE_OFFSET is None:
+            return None
+        return self.PAGE_OFFSET - (self.kversion < "5.17")
+
+    @property
+    def VMEMMAP_START(self):
+        if self.kversion < "5.4" or self.VMALLOC_START is None or self.VA_BITS is None:
+            return None
+        page = Kernel.page()
+        if not page.initialize():
+            return None
+        size = 1 << (self.VA_BITS - self.PAGE_SHIFT - 1 + self.order_base_2(page.sizeof_struct_page))
+        return self.VMALLOC_START - size
+
+    @property
+    def VMEMMAP_END(self):
+        if self.kversion < "5.4" or self.VMALLOC_START is None:
+            return None
+        return self.VMALLOC_START - (self.kversion < "5.17")
+
+    @property
+    def FIXADDR_TOP(self):
+        if self.VMEMMAP_START is None:
+            return None
+        return self.VMEMMAP_START - (16 << 20)
+
+    @property
+    def FIXADDR_START(self):
+        top = self.FIXADDR_TOP
+        if top is None:
+            return None
+        if is_riscv64():
+            size = 2 << 20
+        else:
+            size = 4 << 20
+        if self.kversion >= "6.3":
+            size += 4 << 20
+        return top - size
+
+
+class KernelConstsMips(KernelConstsBase):
+    """MIPS kernel memory boundaries. KSEG0 (32-bit) and XKPHYS (64-bit) are the direct mapping windows,
+    and the layout of the tables is read from the TLB refill handler that Linux generates. MIPS has no vmemmap."""
+
+    sizeof_struct_page = None
+    VMEMMAP_START = None
+    VMEMMAP_END = None
+
+    @property
+    def page_table(self):
+        if not hasattr(self, "cached_page_table"):
+            from gef.core.pagewalk import PageTableMips
+            page_table = PageTableMips()
+            if not page_table.parse_refill_handler():
+                return None
+            self.cached_page_table = page_table
+        return self.cached_page_table
+
+    @property
+    def PAGE_SHIFT(self):
+        if self.page_table is None:
+            return None
+        return self.page_table.page_shift
+
+    @property
+    def PAGE_SIZE(self):
+        if self.PAGE_SHIFT is None:
+            return None
+        return 1 << self.PAGE_SHIFT
+
+    @property
+    def PMD_SHIFT(self):
+        # the shift of the level above the page table (PGDIR_SHIFT if folded)
+        if self.page_table is None:
+            return None
+        return self.page_table.levels[-2][0]
+
+    @property
+    def CONFIG_HIGHMEM(self):
+        # v5.11~ renamed it to __nr_free_highpages
+        addr = Ksym.get_addr("nr_free_highpages") or Ksym.get_addr("__nr_free_highpages")
+        return bool(addr)
+
+    @property
+    def PAGE_OFFSET(self):
+        # CAC_BASE + PHYS_OFFSET (0). The cached XKPHYS of 64-bit uses the CCA of KSEG0 (Config0.K0).
+        if is_mips32():
+            return 0x8000_0000
+        if self.page_table is None or self.page_table.kseg0_cca is None:
+            return None
+        return (0b10 << 62) | (self.page_table.kseg0_cca << 59)
+
+    @property
+    def PAGE_OFFSET_END(self):
+        if self.PAGE_OFFSET is None:
+            return None
+        if is_mips32():
+            return self.PAGE_OFFSET + self.SZ_512M # KSEG0
+        return self.PAGE_OFFSET + (1 << 59) # XKPHYS of a CCA
+
+    @property
+    def TASK_SIZE(self):
+        if is_mips32():
+            return 0x8000_0000 # KUSEG
+        return None
+
+    @property
+    def MAP_BASE(self):
+        if is_mips32():
+            return 0xc000_0000 # KSEG2
+        return 0xc000_0000_0000_0000 # XKSEG
+
+    @property
+    def FIXADDR_TOP(self):
+        # (unsigned long)(long)(int)0xfffe0000
+        return AddressUtil.normalize_address(0xffff_ffff_fffe_0000)
+
+    @property
+    def end_of_fixed_addresses(self):
+        # FIX_CMAP_BEGIN to FIX_CMAP_END (= 8 colours * 2). HIGHMEM adds KM_MAX_IDX (KM_TYPE_NR ~v5.10) * NR_CPUS.
+        if not self.CONFIG_HIGHMEM:
+            return 17
+        configs = Kernel.config().get_configs() or {}
+        nr_cpus = configs.get("CONFIG_NR_CPUS")
+        if nr_cpus is None:
+            return None
+        if self.kversion < "5.11":
+            if configs.get("CONFIG_DEBUG_HIGHMEM") == "y":
+                km = 41
+            else:
+                km = 20
+        else:
+            if configs.get("CONFIG_DEBUG_KMAP_LOCAL") == "y":
+                km = 33
+            else:
+                km = 16
+        return 17 + km * int(nr_cpus)
+
+    @property
+    def FIXADDR_START(self):
+        end = self.end_of_fixed_addresses
+        if end is None or self.PAGE_SHIFT is None:
+            return None
+        return self.FIXADDR_TOP - (end << self.PAGE_SHIFT)
+
+    @property
+    def VMALLOC_START(self):
+        if is_mips32():
+            return self.MAP_BASE
+        if self.PAGE_SIZE is None:
+            return None
+        return self.MAP_BASE + 2 * self.PAGE_SIZE
+
+    @property
+    def VMALLOC_END(self):
+        if self.page_table is None:
+            return None
+        if is_mips64():
+            # MAP_BASE + min(the range of the tables, 1 << cpu_vmbits) - 4GB, where the tables are sized for cpu_vmbits
+            shift, count = self.page_table.levels[0]
+            return self.MAP_BASE + (count << shift) - (1 << 32)
+        if not self.CONFIG_HIGHMEM:
+            if self.FIXADDR_START is None:
+                return None
+            return self.FIXADDR_START - 2 * self.PAGE_SIZE
+        # PKMAP_BASE - 2 pages. PKMAP is a page table (LAST_PKMAP is 512 for 64-bit PTEs or CONFIG_MIPS_HUGE_TLB_SUPPORT,
+        # i.e., when a page table has PAGE_SIZE / 8 entries, otherwise 1024) whose end is FIXADDR_START aligned down
+        # to its size. The fixmap is too small to move it unless NR_CPUS is very large, so it is used if unknown.
+        if self.page_table.levels[-1][1] == self.PAGE_SIZE // 8:
+            pkmap_size = 512 << self.PAGE_SHIFT
+        else:
+            pkmap_size = 1024 << self.PAGE_SHIFT
+        fixaddr_start = self.FIXADDR_START
+        if fixaddr_start is None:
+            fixaddr_start = self.FIXADDR_TOP - (17 << self.PAGE_SHIFT)
+        pkmap_end = fixaddr_start & ~(pkmap_size - 1)
+        return pkmap_end - pkmap_size - 2 * self.PAGE_SIZE
+
+    @property
+    def MODULES_VADDR(self):
+        if is_mips32():
+            return self.VMALLOC_START
+        # CKSSEG, since the 64-bit kernel in CKSEG0 is built with -msym32
+        return AddressUtil.normalize_address(0xffff_ffff_c000_0000)
+
+    @property
+    def MODULES_END(self):
+        if is_mips32():
+            return self.VMALLOC_END
+        if self.FIXADDR_START is None:
+            return None
+        return self.FIXADDR_START - 2 * self.PAGE_SIZE
+
+
+class KernelConstsPpc(KernelConstsBase):
+    """PowerPC kernel memory boundaries. 64-bit is Book3S (Hash or Radix MMU), whose vmalloc area is decided at boot.
+    32-bit places vmalloc above the lowmem and below `ioremap_bot`."""
+
+    sizeof_struct_page = None
+
+    @property
+    def PAGE_SHIFT(self):
+        if hasattr(self, "cached_PAGE_SHIFT"):
+            return self.cached_PAGE_SHIFT
+        # the smallest mapping is a base page (4KB or 64KB on 64-bit)
+        sizes = [entry.page_size for entry in AddrMap.get_maps() if entry.page_size]
+        if not sizes:
+            return None
+        self.cached_PAGE_SHIFT = min(sizes).bit_length() - 1
+        return self.cached_PAGE_SHIFT
+
+    @property
+    def PAGE_SIZE(self):
+        if self.PAGE_SHIFT is None:
+            return None
+        return 1 << self.PAGE_SHIFT
+
+    @property
+    def PMD_SHIFT(self):
+        if self.PAGE_SHIFT is None:
+            return None
+        if is_ppc32():
+            # PGDIR_SHIFT of 2 levels with 4-byte PTEs (PTE_64BIT of Book-E is not supported)
+            return self.PAGE_SHIFT * 2 - 2
+        # PAGE_SHIFT + PTE_INDEX_SIZE, which is 8 for Hash with 64KB pages, 5 for Radix with them, and 9 for 4KB pages
+        if self.PAGE_SHIFT == 16 and not self.is_radix:
+            return 24
+        return 21
+
+    @property
+    def is_radix(self):
+        # the same check as `pagewalk ppc`
+        if get_register("$ptcr") is None:
+            return False
+        return (get_register("$lpcr") >> 20) & 1 == 1 # LPCR.HR
+
+    @property
+    def KERN_VIRT_START(self):
+        # The linear map is below it. v5.2~ maps all the kernel regions in 0xc, and 4KB Hash shrinks them
+        # (since v5.10 and backported to v5.4.y, so it is told by VMALLOC_START).
+        if is_ppc32():
+            return None
+        if self.is_radix:
+            return 0xc008_0000_0000_0000
+        if self.kversion < "5.2":
+            return 0xd000_0000_0000_0000
+        if self.PAGE_SHIFT == 16:
+            return 0xc008_0000_0000_0000
+        return self.VMALLOC_START
+
+    @property
+    def PAGE_OFFSET(self):
+        if is_ppc64():
+            return 0xc000_0000_0000_0000
+        # KERNELBASE is PAGE_OFFSET (CONFIG_PAGE_OFFSET), which is aligned to 256MB
+        klayout = Kernel.layout(use_iomem=False)
+        if klayout.text_base is None:
+            return None
+        return klayout.text_base & ~(self.SZ_256M - 1)
+
+    @property
+    def PAGE_OFFSET_END(self):
+        if is_ppc32():
+            return self.high_memory
+        return self.KERN_VIRT_START
+
+    @property
+    def TASK_SIZE(self):
+        if is_ppc64():
+            return None
+        # CONFIG_TASK_SIZE is PAGE_OFFSET (0xc0000000) by default, or lower to make room for the modules
+        configs = Kernel.config().get_configs() or {}
+        if configs.get("CONFIG_TASK_SIZE"):
+            return int(configs["CONFIG_TASK_SIZE"], 16)
+        return self.PAGE_OFFSET
+
+    def read_vmalloc_variables(self):
+        if hasattr(self, "cached_vmalloc_range"):
+            return self.cached_vmalloc_range
+        if is_ppc64():
+            names = ["__vmalloc_start", "__vmalloc_end"]
+        else:
+            names = ["ioremap_bot"]
+        self.cached_vmalloc_range = self.read_variables_from_code(names, KernelAddressHeuristicFinderUtil.ppc_addis_use)
+        return self.cached_vmalloc_range
+
+    @property
+    def VMALLOC_START(self):
+        if is_ppc32():
+            # ((high_memory + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET - 1)), where VMALLOC_OFFSET is 16MB
+            if self.high_memory is None:
+                return None
+            return (self.high_memory + self.SZ_16M) & ~(self.SZ_16M - 1)
+        values = self.read_vmalloc_variables()
+        if values is None:
+            return None
+        return min(values)
+
+    @property
+    def VMALLOC_END(self):
+        values = self.read_vmalloc_variables()
+        if values is None:
+            return None
+        # ioremap_bot of 32-bit, which may be aligned down for KASAN
+        return max(values)
+
+    @property
+    def VMEMMAP_START(self):
+        if is_ppc32():
+            return None
+        # The variable `vmemmap` is not in kallsyms without CONFIG_KALLSYMS_ALL, but the page array is
+        # SPARSEMEM_VMEMMAP, so it is the base of the page array.
+        page = Kernel.page()
+        if not page.initialize() or page.mode != "LINEAR":
+            return None
+        return page.page_base
+
+    @property
+    def VMEMMAP_END(self):
+        if self.VMEMMAP_START is None:
+            return None
+        if self.kversion < "5.2":
+            if self.is_radix:
+                return 0xc00c_0000_0000_0000 # RADIX_KERN_IO_START
+            return None # the whole region 0xf
+        # VMEMMAP_START + H_KERN_MAP_SIZE / RADIX_KERN_MAP_SIZE
+        if not self.is_radix and self.PAGE_SHIFT == 12:
+            if self.KERN_VIRT_START == 0xc000_1000_0000_0000:
+                return self.VMEMMAP_START + (1 << 44)
+            return self.VMEMMAP_START + (1 << 40)
+        return self.VMEMMAP_START + (1 << 49)
+
+    @property
+    def FIXADDR_TOP(self):
+        if is_ppc32():
+            # -PAGE_SIZE without KASAN
+            if self.PAGE_SIZE is None:
+                return None
+            return AddressUtil.normalize_address(-self.PAGE_SIZE)
+        return None
+
+    FIXADDR_START = None
+
+    @property
+    def MODULES_VADDR(self):
+        # the modules of 64-bit are in the vmalloc area
+        if is_ppc32():
+            return None
+        return self.VMALLOC_START
+
+    @property
+    def MODULES_END(self):
+        if is_ppc32():
+            return None
+        return self.VMALLOC_END
+
+
+class KernelConstsS390x(KernelConstsBase):
+    """s390x kernel memory boundaries. The kernel has its own address space, and the boot code decides the layout
+    and stores it into the variables `VMALLOC_START`, `VMALLOC_END`, `MODULES_VADDR`, `MODULES_END` and `vmemmap`.
+    The identity mapping starts at 0 (`__identity_base` on newer kernels, which may be randomized)."""
+
+    PAGE_SHIFT = 12
+    PAGE_SIZE = 1 << PAGE_SHIFT
+    PMD_SHIFT = 20 # a segment
+    sizeof_struct_page = None
+    FIXADDR_TOP = None
+    FIXADDR_START = None
+
+    @property
+    def PAGE_OFFSET(self):
+        if hasattr(self, "cached_PAGE_OFFSET"):
+            return self.cached_PAGE_OFFSET
+        # the alias of the kernel image in the identity mapping (it is the image itself before v6.2)
+        klayout = Kernel.layout(use_iomem=False)
+        if klayout.text_base is None:
+            return None
+        maps = AddrMap.get_maps()
+        phys = AddrMap.v2p(klayout.text_base, maps=maps)
+        if phys is None:
+            return None
+        aliases = [x for x in AddrMap.p2v(phys, maps=maps) if x != klayout.text_base]
+        if len(aliases) > 1:
+            return None
+        if aliases:
+            self.cached_PAGE_OFFSET = aliases[0] - phys
+        else:
+            self.cached_PAGE_OFFSET = klayout.text_base - phys
+        return self.cached_PAGE_OFFSET
+
+    @property
+    def PAGE_OFFSET_END(self):
+        if hasattr(self, "cached_PAGE_OFFSET_END"):
+            return self.cached_PAGE_OFFSET_END
+        page_offset = self.PAGE_OFFSET
+        if page_offset is None:
+            return None
+        # The physical addresses are absolute ones, so the lowcore (the first 8KB) and the prefix area (8KB) of
+        # each CPU are swapped in the identity mapping.
+        maps = AddrMap.get_maps(command="pagewalk --quiet --no-pager --disable-color")
+        end = None
+        for entry in maps:
+            if entry.vend <= page_offset + 0x2000:
+                continue
+            if end is not None and entry.vstart != end:
+                break
+            if entry.pstart is None:
+                break
+            if entry.vstart - entry.pstart != page_offset and entry.vsize > 0x2000:
+                break
+            end = entry.vend
+        if end is None:
+            return None
+        self.cached_PAGE_OFFSET_END = end
+        return self.cached_PAGE_OFFSET_END
+
+    def read_vmalloc_variables(self):
+        if not hasattr(self, "cached_vmalloc_range"):
+            gen = KernelAddressHeuristicFinderUtil.s390x_larl_use
+            self.cached_vmalloc_range = self.read_variables_from_code(["VMALLOC_START", "VMALLOC_END"], gen)
+        return self.cached_vmalloc_range
+
+    @property
+    def VMALLOC_START(self):
+        values = self.read_vmalloc_variables()
+        if values is None:
+            return None
+        return min(values)
+
+    @property
+    def VMALLOC_END(self):
+        values = self.read_vmalloc_variables()
+        if values is None:
+            return None
+        return max(values)
+
+    def read_variable(self, name):
+        if not KernelAddressHeuristicFinder.USE_DIRECTLY:
+            return None
+        addr = Ksym.get_addr(name)
+        if not addr:
+            return None
+        return read_int_from_memory(addr, safe=True)
+
+    @property
+    def MODULES_VADDR(self):
+        return self.read_variable("MODULES_VADDR")
+
+    @property
+    def MODULES_END(self):
+        return self.read_variable("MODULES_END")
+
+    @property
+    def VMEMMAP_START(self):
+        # `vmemmap` is not in kallsyms without CONFIG_KALLSYMS_ALL, but it is the base of the page array
+        page = Kernel.page()
+        if not page.initialize() or page.mode != "LINEAR":
+            return None
+        return page.page_base
+
+    @property
+    def VMEMMAP_END(self):
+        # v5.19~ (`vmemmap_size`)
+        size = self.read_variable("vmemmap_size")
+        if self.VMEMMAP_START is None or not size:
+            return None
+        return self.VMEMMAP_START + size
+
+
+class KernelConstsLoongarch(KernelConstsBase):
+    """LoongArch kernel memory boundaries. DMW1 is the cached direct mapping window, and the mapped area starts at
+    vm_map_base = 0 - (1 << cpu_vabits), where cpu_vabits is VALEN - 1 (47 on the existing CPUs).
+    PWCL and PWCH tell the layout of the tables."""
+
+    sizeof_struct_page = None
+    cpu_vabits = 47
+    cpu_pabits = 47
+    FIXADDR_TOP = None
+    FIXADDR_START = None
+
+    @property
+    def levels(self):
+        if not hasattr(self, "cached_levels"):
+            from gef.core.pagewalk import PageTableLoongarch
+            page_table = PageTableLoongarch()
+            csrs = page_table.parse_csrs(page_table.execute_monitor("info registers"))
+            if "PWCL" not in csrs or "PWCH" not in csrs:
+                return None
+            self.cached_levels = page_table.parse_layout(csrs["PWCL"], csrs["PWCH"])
+        return self.cached_levels
+
+    @property
+    def PAGE_SHIFT(self):
+        if self.levels is None:
+            return None
+        return self.levels[-1][0]
+
+    @property
+    def PMD_SHIFT(self):
+        # the shift of the level above the page table (PGDIR_SHIFT if folded)
+        if self.levels is None:
+            return None
+        return self.levels[-2][0]
+
+    @property
+    def PAGE_SIZE(self):
+        if self.PAGE_SHIFT is None:
+            return None
+        return 1 << self.PAGE_SHIFT
+
+    @property
+    def PAGE_OFFSET(self):
+        return 0x9000_0000_0000_0000 # CACHE_BASE + PHYS_OFFSET (0)
+
+    @property
+    def PAGE_OFFSET_END(self):
+        return self.PAGE_OFFSET + (1 << 48) # DMW1
+
+    @property
+    def vm_map_base(self):
+        return AddressUtil.normalize_address(-(1 << self.cpu_vabits))
+
+    @property
+    def MODULES_VADDR(self):
+        if self.PAGE_SIZE is None:
+            return None
+        return self.vm_map_base + self.SZ_32M + 2 * self.PAGE_SIZE # PCI_IOSIZE
+
+    @property
+    def MODULES_END(self):
+        if self.MODULES_VADDR is None:
+            return None
+        if self.kversion < "7.2.5":
+            return self.MODULES_VADDR + self.SZ_256M
+        return self.MODULES_VADDR + self.SZ_2G
+
+    @property
+    def VMALLOC_START(self):
+        return self.MODULES_END
+
+    @property
+    def VMEMMAP_SIZE(self):
+        # sizeof(struct page) * (1 << (cpu_pabits + 1 - PAGE_SHIFT)) for SPARSEMEM_VMEMMAP, 0 for FLATMEM
+        if not Ksym.get_addr("vmemmap_populate"):
+            return 0
+        page = Kernel.page()
+        if not page.initialize():
+            return None
+        return page.sizeof_struct_page << (self.cpu_pabits + 1 - self.PAGE_SHIFT)
+
+    @property
+    def KFENCE_AREA_SIZE(self):
+        if not Ksym.get_addr("kfence_alloc_pool_and_metadata") and not Ksym.get_addr("kfence_alloc_pool"):
+            return 0
+        configs = Kernel.config().get_configs() or {}
+        num_objects = int(configs.get("CONFIG_KFENCE_NUM_OBJECTS", "255"))
+        return ((num_objects + 1) * 2 + 2) * self.PAGE_SIZE
+
+    @property
+    def VMALLOC_END(self):
+        if self.levels is None or self.VMEMMAP_SIZE is None:
+            return None
+        # vm_map_base + min(the range of the tables, 1 << cpu_vabits (halved for KASAN)) - PMD_SIZE - VMEMMAP_SIZE
+        # - KFENCE_AREA_SIZE. PMD_SHIFT is the shift of the level above the page table (or PGDIR_SHIFT if folded).
+        shift, width = self.levels[0]
+        span = 1 << self.cpu_vabits
+        if Ksym.get_addr("kasan_init"):
+            span //= 2
+        span = min(1 << (shift + width), span)
+        pmd_size = 1 << self.levels[-2][0]
+        return self.vm_map_base + span - pmd_size - self.VMEMMAP_SIZE - self.KFENCE_AREA_SIZE
+
+    @property
+    def VMEMMAP_START(self):
+        # the base of the page array; the alignment of `vmemmap` depends on HVO since v7.1
+        if not self.VMEMMAP_SIZE:
+            return None
+        page = Kernel.page()
+        if not page.initialize() or page.mode != "LINEAR":
+            return None
+        return page.page_base
+
+    @property
+    def VMEMMAP_END(self):
+        if self.VMEMMAP_START is None:
+            return None
+        return self.VMEMMAP_START + self.VMEMMAP_SIZE - 1
+
+
+class KernelConstsSparc32(KernelConstsBase):
+    """SPARC32 (SRMMU) kernel memory boundaries."""
+
+    PAGE_SHIFT = 12
+    PAGE_SIZE = 1 << PAGE_SHIFT
+    PMD_SHIFT = 18 # SRMMU_PMD_SHIFT
+    sizeof_struct_page = None
+    PAGE_OFFSET = 0xf000_0000
+    PAGE_OFFSET_END = 0xfc00_0000 # PAGE_OFFSET + SRMMU_MAXMEM
+    TASK_SIZE = PAGE_OFFSET
+    VMALLOC_START = 0xfe60_0000
+    VMALLOC_END = 0xffc0_0000
+    MODULES_VADDR = VMALLOC_START
+    MODULES_END = VMALLOC_END
+    VMEMMAP_START = None
+    VMEMMAP_END = None
+    FIXADDR_TOP = 0xfcff_f000
+
+    @property
+    def FIXADDR_START(self):
+        # FIXADDR_TOP - ((KM_MAX_IDX (KM_TYPE_NR ~v5.10) * NR_CPUS + 1) << PAGE_SHIFT)
+        configs = Kernel.config().get_configs() or {}
+        if Kernel.per_cpu().is_up:
+            nr_cpus = 1
+        elif configs.get("CONFIG_NR_CPUS"):
+            nr_cpus = int(configs["CONFIG_NR_CPUS"])
+        else:
+            return None
+        if self.kversion < "5.11":
+            km = 20
+        elif configs.get("CONFIG_DEBUG_KMAP_LOCAL") == "y":
+            km = 33
+        else:
+            km = 16
+        return self.FIXADDR_TOP - ((km * nr_cpus + 1) << self.PAGE_SHIFT)
 
 
 class Kernel:

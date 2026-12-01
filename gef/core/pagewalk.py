@@ -31,9 +31,9 @@ from gef.core.memory import (MemoryCache, is_ascii_string, is_valid_addr, is_val
                              read_cstring_from_memory, read_int32_from_memory, read_int64_from_memory,
                              read_int8_from_memory, read_int_from_memory, read_memory, u32)
 from gef.core.process import (get_pagesize, is_32bit, is_64bit, is_arm32, is_arm64, is_in_kernel, is_in_smm,
-                              is_kgdb, is_qemu_system,
-                              is_support_secure_world, is_riscv32, is_riscv64, is_vmware, is_x86, is_x86_16,
-                              is_x86_32, is_x86_64)
+                              is_kgdb, is_loongarch64, is_mips, is_ppc, is_qemu_system, is_riscv, is_s390x,
+                              is_sparc32, is_support_secure_world, is_riscv32, is_riscv64, is_vmware, is_x86,
+                              is_x86_16, is_x86_32, is_x86_64)
 from gef.core.registers import get_register
 from gef.core.qemu import QemuMonitor, SystemManagementMemory, read_physmem
 from gef.core.registers import to_unsigned_long
@@ -77,6 +77,12 @@ KernelConstsX86 = _LateKernelModule("KernelConstsX86")
 KernelConstsX64 = _LateKernelModule("KernelConstsX64")
 KernelConstsArm32 = _LateKernelModule("KernelConstsArm32")
 KernelConstsArm64 = _LateKernelModule("KernelConstsArm64")
+KernelConstsRiscv = _LateKernelModule("KernelConstsRiscv")
+KernelConstsMips = _LateKernelModule("KernelConstsMips")
+KernelConstsPpc = _LateKernelModule("KernelConstsPpc")
+KernelConstsS390x = _LateKernelModule("KernelConstsS390x")
+KernelConstsLoongarch = _LateKernelModule("KernelConstsLoongarch")
+KernelConstsSparc32 = _LateKernelModule("KernelConstsSparc32")
 
 
 class PageMap:
@@ -1485,6 +1491,18 @@ class KernelAddressHeuristicFinder:
             return KernelConstsArm64()
         elif is_arm32():
             return KernelConstsArm32()
+        elif is_riscv():
+            return KernelConstsRiscv()
+        elif is_mips():
+            return KernelConstsMips()
+        elif is_ppc():
+            return KernelConstsPpc()
+        elif is_s390x():
+            return KernelConstsS390x()
+        elif is_loongarch64():
+            return KernelConstsLoongarch()
+        elif is_sparc32():
+            return KernelConstsSparc32()
         return None
 
     @staticmethod
