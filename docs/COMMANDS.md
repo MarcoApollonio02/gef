@@ -392,7 +392,7 @@ Set a breakpoint which breaks if branch is not taken.
 usage: break-if-not-taken [-h] [--hw] LOCATION
 
 positional arguments:
-  LOCATION    the address to set breakpoint.
+  LOCATION    the address to set a breakpoint.
 
 options:
   -h, --help  show this help message and exit
@@ -410,7 +410,7 @@ Set a breakpoint which breaks if branch is taken.
 usage: break-if-taken [-h] [--hw] LOCATION
 
 positional arguments:
-  LOCATION    the address to set breakpoint.
+  LOCATION    the address to set a breakpoint.
 
 options:
   -h, --help  show this help message and exit
@@ -437,7 +437,7 @@ options:
 
 ## command-break
 
-Set a breakpoint which executes user-defined command silently and continue, if hit.
+Set a breakpoint which executes user-defined command silently and continues, if hit.
 
 
 ### Syntax
@@ -447,7 +447,7 @@ usage: command-break [-h] [LOCATION] COMMAND
 
 positional arguments:
   LOCATION    the address to set a breakpoint. (default: current_arch.pc)
-  COMMAND     the command executed if breakpoint is hit.
+  COMMAND     the command executed when the breakpoint is hit.
 
 options:
   -h, --help  show this help message and exit
@@ -459,16 +459,36 @@ options:
 command-break 0x55555555aab9 "hexdump -n $sp+0x120"
 ```
 
+### Notes
+
+```text
+If COMMAND fails, it stops at the breakpoint instead of continuing.
+COMMAND is executed while GDB decides whether to stop, so it cannot resume the target.
+Commands that resume it (e.g., `stepi`, `continue`) fail, and calling a function of it
+(e.g., `call getpid()`, `print strlen($rdi)`) may hang GDB. Use `commands` of GDB for them.
+```
+
 ## entry-break
 
-Try to find best entry point and set a temporary breakpoint on it.
+Run the program (kill it first if running) and stop at the best entry point.
 
 - Alias: `start`
 
 ### Syntax
 
 ```text
-usage: entry-break
+usage: entry-break [ARGS ...]
+
+positional arguments:
+  ARGS  the arguments passed to `run` as is (e.g., redirections and wildcards).
+```
+
+### Notes
+
+```text
+If the program is running, it is killed and started again.
+It stops at the first symbol of entry_break.entrypoint_symbols found in the code of the main ELF,
+or at the ELF entry point (after ld.so maps a PIE).
 ```
 
 ## load-break
@@ -519,7 +539,7 @@ by allowing you to set multiple breakpoints on a single line.
 
 ## regdump-break
 
-Set a breakpoint which dumps registers silently and continue, if hit.
+Set a breakpoint which dumps registers silently and continues, if hit.
 
 
 ### Syntax
@@ -532,8 +552,8 @@ positional arguments:
 
 options:
   -h, --help       show this help message and exit
-  -t, --tag TAG    the tag if breakpoint is hit.
-  -r, --regs REGS  the register name dumped if breakpoint is hit.
+  -t, --tag TAG    the tag printed when the breakpoint is hit.
+  -r, --regs REGS  the register name dumped when the breakpoint is hit.
 ```
 
 ### Examples
