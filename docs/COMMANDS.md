@@ -7046,11 +7046,11 @@ options:
 ### Notes
 
 ```text
-In-use chunks are displayed alternately in dark gray and light gray.
-Freed chunks are displayed alternately in muted red and muted yellow.
+[4mIn-use chunks[0m are displayed alternately in [38;2;125;125;125mdark gray[0m and [38;2;212;217;223mlight gray[0m.
+[4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
 In both cases, the color is determined by whether the chunk's position from the beginning
 is odd-numbered or even-numbered.
-Corrupted chunks are displayed in red.
+[4mCorrupted chunks[0m are displayed in [31mred[0m.
 
 The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
 and then resized to the terminal; small chunks may disappear.
