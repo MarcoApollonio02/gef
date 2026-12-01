@@ -5,12 +5,15 @@ Security-related commands (canary, capabilities, pointer mangling, checksec, ASL
 Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
 """
 import argparse
+import bisect
+import functools
 import os
 import re
 import struct
 
 import gdb
 
+from gef.arch.x86 import X86
 from gef.commands.base import (
     ContextManager,
     BufferingOutput,
@@ -18,6 +21,7 @@ from gef.commands.base import (
     exclude_specific_arch,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
+    only_if_kvm_disabled,
     only_if_gdb_target_local,
     only_if_specific_arch,
     parse_args,
@@ -49,14 +53,18 @@ from gef.core.process import (
     is_arm32,
     is_arm32_cortex_m,
     is_arm64,
+    is_alpha,
     is_attach,
     is_in_kernel,
     is_pin,
+    is_mips,
     is_qemu_system,
+    is_qemu_user,
     is_qiling,
     is_remote_debug,
     is_rr,
     is_s390x,
+    is_sparc,
     is_vmware,
     is_x86,
     is_x86_32,
@@ -73,39 +81,47 @@ class CanaryCommand(GenericCommand):
     _category_ = "02-f. Process Information - Security"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-m", "--max-scan-size", type=AddressUtil.parse_address, default=0,
+                        help="maximum number of bytes to scan for canary copies (0: unlimited).")
     _syntax_ = parser.format_help()
 
     @staticmethod
-    @Cache.cache_this_session(cache_None=False, until_new_objfile=True)
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def gef_read_canary():
         """Read the current stack canary and return its value and location."""
         if is_in_kernel():
             return None
 
-        libc_version = get_libc_version(silent=True)
-        if SignalHandlersCommand.get_libc() == "musl" or (libc_version and libc_version >= (2, 44)):
-            # musl uses the TLS guard; from glibc 2.44, AT_RANDOM will be refilled
-            canary_offset = runtime.current_arch.get_canary_offset()
-            if canary_offset is not None:
-                try:
-                    tls = runtime.current_arch.get_tls()
-                    if tls is not None:
-                        canary_location = tls + canary_offset
-                        canary = read_int_from_memory(canary_location)
+        # the host libc tells nothing about a static binary, which has no interpreter
+        auxval = Auxv.get_auxiliary_values()
+        if auxval and auxval.get("AT_BASE") == 0:
+            libc_version = get_libc_version(silent=True, use_system=False)
+        else:
+            libc_version = get_libc_version(silent=True)
+        # 0 means that the guard is not set yet (e.g., ld.so before security_init) or not used (e.g., Go),
+        # so fall back to the next source
+        canary_offset = runtime.current_arch.get_canary_offset()
+        if canary_offset is not None:
+            try:
+                tls = runtime.current_arch.get_tls()
+                if tls is not None:
+                    canary = read_int_from_memory(tls + canary_offset)
+                    if canary != 0:
                         # The canary address in TLS differs between threads, so only cache its value.
                         return canary, None
-                except Exception:
-                    return None
-            else:
-                try:
-                    canary_location = Symbol.resolve_address("__stack_chk_guard")
-                    if canary_location is None:
-                        return None
-                    canary = read_int_from_memory(canary_location)
+            except Exception:
+                pass
+
+        try:
+            canary_location = Symbol.resolve_address("__stack_chk_guard")
+            if canary_location is not None:
+                canary = read_int_from_memory(canary_location)
+                if canary != 0:
                     return canary, canary_location
-                except (gdb.error, gdb.MemoryError):
-                    return None
-        else:
+        except (gdb.error, OverflowError):
+            pass
+
+        if GefUtil.get_libc() != "musl" and (libc_version is None or libc_version < (2, 44)):
             try:
                 auxval = Auxv.get_auxiliary_values()
                 if not auxval:
@@ -121,9 +137,10 @@ class CanaryCommand(GenericCommand):
                     canary &= ~0xff
                 return canary, canary_location
             except (KeyError, gdb.MemoryError):
-                return None
+                pass
+        return None
 
-    def dump_canary(self):
+    def dump_canary(self, max_scan_size=0):
         res = CanaryCommand.gef_read_canary()
         if not res:
             err("Failed to get the canary")
@@ -135,51 +152,84 @@ class CanaryCommand(GenericCommand):
             info("Found canary at {!s}, reading {:d} bytes".format(
                 ProcessMap.lookup(canary_location), runtime.current_arch.ptrsize,
             ))
+            if canary_location == Symbol.resolve_address("__stack_chk_guard"):
+                info("Source: __stack_chk_guard (may differ from this thread's TLS guard)")
+            else:
+                info("Source: AT_RANDOM (initial guard estimate)")
         info("The canary is {:s}".format(Color.colorify_hex(canary, "bold")))
 
         gef_print(titlify("Found canaries"))
+        if is_core_file():
+            # the maps of a core file come from NT_FILE, which has no permissions or anonymous regions
+            warn("Canary copies cannot be scanned in a core file")
+            return
         vmmap = ProcessMap.get_process_maps_exclude_special_regions(allow_vdso=True)
         unpack = GefUtil.get_unpack()
         sp = runtime.current_arch.sp
         printed_flag_sp = False
+        scanned = 0
         for m in vmmap:
             if not (m.permission & Permission.READ):
                 continue
             if not (m.permission & Permission.WRITE):
                 continue
-            data = read_memory(m.page_start, m.page_end - m.page_start, safe=True)
-            if data is None:
-                continue
+            if max_scan_size and scanned >= max_scan_size:
+                warn("Canary scan limit reached after {:#x} bytes".format(scanned))
+                break
+            end = m.page_end
+            if max_scan_size:
+                end = min(end, m.page_start + max_scan_size - scanned)
+            scanned += end - m.page_start
             prev_addr = -1
-            for pos in range(0, m.page_end - m.page_start, runtime.current_arch.ptrsize):
-                addr = m.page_start + pos
-                d = data[pos: pos + runtime.current_arch.ptrsize]
-                if canary != unpack(d):
-                    continue
-                if m.path == "":
-                    path = "unknown"
+            for chunk_addr in range(m.page_start, end, 0x100000):
+                chunk_end = min(chunk_addr + 0x100000, end)
+                data = read_memory(chunk_addr, chunk_end - chunk_addr, safe=True)
+                if data is not None:
+                    chunks = [(chunk_addr, data)]
                 else:
-                    path = m.path
-                if prev_addr <= sp <= addr:
-                    if printed_flag_sp is False:
-                        info("(Stack pointer is at {!s})".format(ProcessMap.lookup(sp)))
-                        printed_flag_sp = True
-                if path == "[stack]":
-                    info("Found at {!s} in {!r} (sp{:+#x})".format(
-                        ProcessMap.lookup(addr), path, addr - sp,
-                    ))
-                else:
-                    info("Found at {!s} in {!r}".format(ProcessMap.lookup(addr), path))
-                prev_addr = addr
+                    chunks = []
+                    for page in range(chunk_addr, chunk_end, get_pagesize()):
+                        page_end = min(page + get_pagesize(), chunk_end)
+                        data = read_memory(page, page_end - page, safe=True)
+                        if data is None:
+                            warn("Canary scan could not read {:#x}-{:#x}".format(page, page_end))
+                        else:
+                            chunks.append((page, data))
+                for data_addr, data in chunks:
+                    for pos in range(0, len(data) - runtime.current_arch.ptrsize + 1, runtime.current_arch.ptrsize):
+                        addr = data_addr + pos
+                        if canary != unpack(data[pos:pos + runtime.current_arch.ptrsize]):
+                            continue
+                        path = m.path or "unknown"
+                        if prev_addr <= sp <= addr and not printed_flag_sp:
+                            info("(Stack pointer is at {!s})".format(ProcessMap.lookup(sp)))
+                            printed_flag_sp = True
+                        # not "[stack]", which is the stack of the main thread
+                        if m.page_start <= sp < m.page_end:
+                            info("Found at {!s} in {!r} (sp{:+#x})".format(
+                                ProcessMap.lookup(addr), path, addr - sp,
+                            ))
+                        else:
+                            info("Found at {!s} in {!r}".format(ProcessMap.lookup(addr), path))
+                        prev_addr = addr
+            if end < m.page_end:
+                warn("Canary scan limit reached after {:#x} bytes".format(scanned))
+                break
         return
-
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
-        self.dump_canary()
+        # Refresh on explicit `canary`; keep implicit reads cached across stops for slow targets such as Pin.
+        Cache.clear_cache_for(CanaryCommand.gef_read_canary)
+        if args.max_scan_size < 0:
+            err("Maximum scan size must not be negative")
+            return
+        self.dump_canary(args.max_scan_size)
         return
+
 
 
 
@@ -195,6 +245,13 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
+    _note_ = "\n".join([
+        "Reads dispositions by running rt_sigaction in the inferior; seccomp may block or terminate it.",
+    ])
+
+    # the architectures whose struct sigaction has sa_restorer (__ARCH_HAS_SA_RESTORER)
+    RESTORER_ARCHS = ("X86", "ARM", "ARM64", "PPC", "SPARC", "S390X", "SH4", "M68K", "XTENSA", "NIOS2", "ARC")
+
     @staticmethod
     def get_rt_sigaction_number():
         syscall_table = Syscall.get_syscall_table()
@@ -208,51 +265,53 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
         return None
 
     @staticmethod
-    def get_libc():
-        """Return the inferior's libc ("glibc" or "musl"), or None if it is unknown."""
-        for objfile in gdb.objfiles():
-            name = os.path.basename(objfile.filename or "")
-            if re.fullmatch(r"libc\.so\.6|libc-2\.\d+\.so", name):
-                return "glibc"
-            if re.fullmatch(r"(?:ld-musl|libc\.musl)-\w+\.so\.1", name):
-                return "musl"
-        if is_alive():
-            if Symbol.resolve_address("__init_libc") and Symbol.resolve_address("__libc"):
-                return "musl"
-            if is_x86_64():
-                try:
-                    tls = runtime.current_arch.get_tls()
-                    if tls is not None and read_int_from_memory(tls + 0x30) == gdb.selected_thread().ptid[1]:
-                        return "musl"
-                except (gdb.error, gdb.MemoryError, AttributeError):
-                    pass
-        return None
-
-    @staticmethod
     def get_layout():
-        if is_64bit():
-            return {"size": 32, "handler": 0, "flags": 8, "restorer": 16, "mask": 24}
-        return {"size": 20, "handler": 0, "flags": 4, "restorer": 8, "mask": 12}
-
-    @staticmethod
-    def unpack_word(data, offset):
-        size = runtime.current_arch.ptrsize
-        unpack = GefUtil.get_unpack(size)
-        return unpack(data[offset:offset + size])
+        # the kernel struct sigaction, whose layout compat_sigaction of a 32-bit process shares
+        ptrsize = runtime.current_arch.ptrsize
+        if is_mips():
+            # the 32-bit flags come first (__ARCH_HAS_IRIX_SIGACTION), and the mask has 128 signals
+            return {"size": ptrsize * 2 + 16, "flags": 0, "flags_size": 4, "handler": ptrsize, "mask": ptrsize * 2, "nsig": 128}
+        layout = {"handler": 0, "flags": ptrsize, "flags_size": ptrsize, "mask": ptrsize * 2, "nsig": 64}
+        if runtime.current_arch.arch in SignalHandlersCommand.RESTORER_ARCHS:
+            layout["mask"] += ptrsize # sa_restorer
+        layout["size"] = layout["mask"] + 8
+        return layout
 
     def query(self, syscall_number, signal_number, address, layout):
-        write_memory(address, b"\x00" * layout["size"])
-        state = ExecSyscall(syscall_number, [signal_number, 0, address, 8]).exec_code()
-        result = state["reg"][runtime.current_arch.return_register]
-        result = u2i(result, runtime.current_arch.ptrsize * 8)
-        if result != 0:
-            return result, None
+        # not zeros, which look like SIG_DFL when seccomp skips the syscall (SECCOMP_RET_TRAP or SECCOMP_RET_ERRNO|0)
+        sentinel = b"\xff" * layout["size"]
+        write_memory(address, sentinel)
+        sigsetsize = layout["nsig"] // 8
+        if is_alpha():
+            args = [signal_number, 0, address, sigsetsize, 0] # the restorer follows sigsetsize
+        elif is_sparc():
+            args = [signal_number, 0, address, 0, sigsetsize] # the restorer precedes sigsetsize
+        else:
+            args = [signal_number, 0, address, sigsetsize]
+        state = ExecSyscall(syscall_number, args).exec_code()
+        errno = ExecSyscall.get_errno(state)
+        if errno is not None:
+            return errno, None
 
         data = read_memory(address, layout["size"])
-        action = {name: self.unpack_word(data, offset) for name, offset in layout.items() if name != "size"}
-        if runtime.current_arch.ptrsize == 4:
-            action["mask"] = u64(data[layout["mask"]:layout["mask"] + 8])
-        return 0, action
+        if data == sentinel:
+            return None, None
+        ptrsize = runtime.current_arch.ptrsize
+        unpack = GefUtil.get_unpack(ptrsize)
+        unpack_flags = GefUtil.get_unpack(layout["flags_size"])
+        mask = 0
+        # sigset_t is an array of unsigned long, the lowest signals first
+        for i in range(layout["nsig"] // (ptrsize * 8)):
+            offset = layout["mask"] + i * ptrsize
+            mask |= unpack(data[offset:offset + ptrsize]) << (i * ptrsize * 8)
+        # the libc sign-extends its int sa_flags (e.g., SA_RESETHAND), and old kernels and qemu-user return it as is
+        flags = unpack_flags(data[layout["flags"]:layout["flags"] + layout["flags_size"]]) & 0xffff_ffff
+        action = {
+            "handler": unpack(data[layout["handler"]:layout["handler"] + ptrsize]),
+            "flags": flags,
+            "mask": mask,
+        }
+        return None, action
 
     @staticmethod
     def format_handler(handler):
@@ -267,16 +326,38 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "rr", "wine"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @exclude_specific_arch(arch=("CRIS", "x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
+        if is_core_file():
+            err("sighands cannot query signal handlers from a core file")
+            return
         syscall_number = self.get_rt_sigaction_number()
         if syscall_number is None:
             err("Could not find the rt_sigaction system call")
             return
 
         layout = self.get_layout()
-        address = runtime.current_arch.sp
+        libc = GefUtil.get_libc()
+        if runtime.current_arch.arch in LinuxSignal.ARCH_NAMES:
+            names = dict(enumerate(LinuxSignal.ARCH_NAMES[runtime.current_arch.arch], 1))
+        else:
+            names = {number: name for number, name in LinuxSignal.NAMES.items() if number < 32}
+        if layout["nsig"] == 128:
+            names.update(LinuxSignal.get_libc_names(libc, rtmax=127)) # the libc leaves the 128th signal unused
+        else:
+            names.update(LinuxSignal.get_libc_names(libc))
+
+        # ExecSyscall runs in the innermost frame even if another frame is selected
+        frame = gdb.newest_frame()
+        sp = int(frame.read_register("sp")) & AddressUtil.get_vmem_end_mask()
+        # below the stack pointer, since ExecSyscall restores the stack argument slots above it on MIPS o32
+        address = (sp - 0x100) & ~0xf
+        # apart from the code that ExecSyscall writes at pc and restores (e.g., shellcode on the stack)
+        pc = frame.pc()
+        code_size = len(ExecSyscall(syscall_number, []).code)
+        if address < pc + code_size and pc < address + layout["size"]:
+            address = (pc - layout["size"]) & ~0xf
         with ContextManager.temporary_memory(address, length=layout["size"], safe=True) as backup:
             if backup is None:
                 err("Could not reserve scratch space on the inferior stack")
@@ -284,30 +365,30 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
 
             actions = []
             with ContextManager.gdb_parameter("suppress-cli-notifications", "on", ignore_error=True):
-                for signal_number in range(1, 65):
-                    result, action = self.query(syscall_number, signal_number, address, layout)
-                    if result == -22 and signal_number in (9, 19): # SIGKILL and SIGSTOP cannot be queried.
-                        action = {"handler": 0, "flags": 0, "restorer": 0, "mask": 0}
-                    elif result != 0:
-                        err("rt_sigaction({:d}) failed with errno {:d}".format(signal_number, -result))
+                for signal_number in range(1, layout["nsig"] + 1):
+                    errno, action = self.query(syscall_number, signal_number, address, layout)
+                    if errno == 22 and names[signal_number] in ("SIGKILL", "SIGSTOP"): # they cannot be queried
+                        action = {"handler": 0, "flags": 0, "mask": 0}
+                    elif errno is not None:
+                        err("rt_sigaction({:d}) failed with errno {:d}".format(signal_number, errno))
+                        return
+                    elif action is None:
+                        err("rt_sigaction({:d}) did not write the result (blocked by seccomp?)".format(signal_number))
                         return
                     actions.append((signal_number, action))
-
-        libc = self.get_libc()
-        names = {number: name for number, name in LinuxSignal.NAMES.items() if number < 32}
-        names.update(LinuxSignal.LIBC_NAMES.get(libc, {}))
 
         rows = []
         for signal_number, action in actions:
             rows.append((
                 str(signal_number), names.get(signal_number, "SIG{:d}".format(signal_number)),
                 self.format_handler(action["handler"]), LinuxSignal.format_flags(action["flags"]),
-                LinuxSignal.format_mask(action["mask"], names),
+                LinuxSignal.format_mask(action["mask"], names, nsig=layout["nsig"]),
             ))
 
         handler_width = max(30, max(len(Color.remove_color(row[2])) for row in rows))
-        fmt = "{:<3s} {:<14s} {:s}{:s} {:<42s} {:s}"
-        header = fmt.format("Num", "Signal", "Handler", " " * (handler_width - len("Handler")), "Flags", "Mask")
+        flags_width = max(42, max(len(row[3]) for row in rows))
+        fmt = "{:<3s} {:<14s} {:s}{:s} {:<{:d}s} {:s}"
+        header = fmt.format("Num", "Signal", "Handler", " " * (handler_width - len("Handler")), "Flags", flags_width, "Mask")
         if libc:
             title = "Signal dispositions ({:s})".format(libc)
         else:
@@ -315,14 +396,15 @@ class SignalHandlersCommand(GenericCommand, BufferingOutput):
         self.out = [titlify(title), GefUtil.make_legend(header)]
         for number, name, handler, flags, mask in rows:
             padding = " " * (handler_width - len(Color.remove_color(handler)))
-            self.out.append(fmt.format(number, name, handler, padding, flags, mask).rstrip())
+            self.out.append(fmt.format(number, name, handler, padding, flags, flags_width, mask).rstrip())
         self.print_output(check_terminal_size=True)
         return
 
 
+
 @register_command
 class CapabilityCommand(GenericCommand, BufferingOutput):
-    """Display the capabilities of the debugging process."""
+    """Display the capabilities of the debugged process."""
 
     _cmdline_ = "capability"
     _category_ = "02-f. Process Information - Security"
@@ -330,7 +412,7 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     parser.add_argument("-v", "--verbose", action="store_true",
-                        help="also display detailed bit information other than cap_eff.")
+                        help="also display detailed bit information.")
     _syntax_ = parser.format_help()
 
     def get_thread_ids(self, pid):
@@ -344,15 +426,15 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
         bit_info = [
             [40, "CAP_CHECKPOINT_RESTORE", "Update /proc/sys/kernel/ns_last_pid; read /proc/[another_pid]/map_files; etc."],
             [39, "CAP_BPF", "Allow privileged BPF operations"],
-            [38, "CAP_PERFMON", "Allow various performance-monitoring mechanisms; allow perf_event_open(2); allow some BPF operations"],
+            [38, "CAP_PERFMON", "Allow performance monitoring via perf_event_open(2) and some BPF operations"],
             [37, "CAP_AUDIT_READ", "Allow reading the audit log via a multicast netlink socket"],
             [36, "CAP_BLOCK_SUSPEND", "Allow features that can block system suspend"],
             [35, "CAP_WAKE_ALARM", "Trigger something that will wake up the system"],
-            [34, "CAP_SYSLOG", "Allow privileged syslog(2) operations; View kernel addresses exposed via /proc even if kptr_restrict=1"],
+            [34, "CAP_SYSLOG", "Allow privileged syslog(2); view kernel addresses in /proc despite kptr_restrict=1"],
             [33, "CAP_MAC_ADMIN", "Allow MAC configuration or state changes"],
             [32, "CAP_MAC_OVERRIDE", "Override MAC"],
             [31, "CAP_SETFCAP", "Set arbitrary capabilities on a file"],
-            [30, "CAP_AUDIT_CONTROL", "Enable/disable kernel audit; change audit filter rules; retrieve audit status and filter rules"],
+            [30, "CAP_AUDIT_CONTROL", "Enable/disable kernel audit; manage audit rules and status"],
             [29, "CAP_AUDIT_WRITE", "Write records to kernel audit log"],
             [28, "CAP_LEASE", "Establish leases"],
             [27, "CAP_MKNOD", "Create special files using mknod(2)"],
@@ -361,7 +443,7 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
             [24, "CAP_SYS_RESOURCE", "Override disk quota limits; override RLIMIT_NPROC resource limit; etc."],
             [23, "CAP_SYS_NICE", "Lower the process nice value and change the nice value for arbitrary processes; etc."],
             [22, "CAP_SYS_BOOT", "Allow reboot(2) and kexec_load(2)"],
-            [21, "CAP_SYS_ADMIN", "Allow various privileges operations"],
+            [21, "CAP_SYS_ADMIN", "Allow various privileged operations"],
             [20, "CAP_SYS_PACCT", "Allow acct(2)"],
             [19, "CAP_SYS_PTRACE", "Trace arbitrary processes using ptrace(2); etc."],
             [18, "CAP_SYS_CHROOT", "Allow chroot(2); change mount namespaces using setns(2)"],
@@ -400,40 +482,40 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
             self.out.append(titlify("Thread capability set [PID={:d}, TID={:d}]".format(pid, tid)))
             try:
                 status_path = "/proc/{:d}/task/{:d}/status".format(pid, tid)
-                status = open(status_path, "r").read()
+                status = open(status_path, "r", errors="backslashreplace").read()
             except (FileNotFoundError, OSError):
-                self.err_add_out("Failed to get the information of capability from {:s}".format(status_path))
+                self.err_add_out("Failed to read capabilities from {:s}".format(status_path))
                 continue
 
             caps = {}
-            m = re.search(r"CapInh:\s+(.+)", status)
+            m = re.search(r"^CapInh:[ \t]+([0-9a-fA-F]+)$", status, re.MULTILINE)
             if m:
                 caps["cap_inh"] = int(m.group(1), 16)
-            m = re.search(r"CapPrm:\s+(.+)", status)
+            m = re.search(r"^CapPrm:[ \t]+([0-9a-fA-F]+)$", status, re.MULTILINE)
             if m:
                 caps["cap_prm"] = int(m.group(1), 16)
-            m = re.search(r"CapEff:\s+(.+)", status)
+            m = re.search(r"^CapEff:[ \t]+([0-9a-fA-F]+)$", status, re.MULTILINE)
             if m:
                 caps["cap_eff"] = int(m.group(1), 16)
-            m = re.search(r"CapBnd:\s+(.+)", status)
+            m = re.search(r"^CapBnd:[ \t]+([0-9a-fA-F]+)$", status, re.MULTILINE)
             if m:
                 caps["cap_bnd"] = int(m.group(1), 16)
-            m = re.search(r"CapAmb:\s+(.+)", status)
+            m = re.search(r"^CapAmb:[ \t]+([0-9a-fA-F]+)$", status, re.MULTILINE)
             if m:
                 caps["cap_amb"] = int(m.group(1), 16)
 
             if "cap_prm" in caps:
-                msg = "Capability set that Effective and Inheritable are allowed to have"
+                msg = "Upper bound for Effective, and for the bits added to Inheritable without CAP_SETPCAP"
                 self.out.append("Permitted  : {:#018x} - {:s}".format(caps["cap_prm"], msg))
                 if self.args.verbose:
                     self.print_cap_details("cap_prm", caps["cap_prm"])
             if "cap_inh" in caps:
-                msg = "Capability set that can be inherited when execve(2)"
+                msg = "Capability set that can be inherited across execve(2)"
                 self.out.append("Inheritable: {:#018x} - {:s}".format(caps["cap_inh"], msg))
                 if self.args.verbose:
                     self.print_cap_details("cap_inh", caps["cap_inh"])
             if "cap_amb" in caps:
-                msg = "Capability set that inherited when execve(2) not suid/sgid program"
+                msg = "Capability set that is kept across execve(2) of a program without set-ID or file capabilities"
                 self.out.append("Ambient    : {:#018x} - {:s}".format(caps["cap_amb"], msg))
                 if self.args.verbose:
                     self.print_cap_details("cap_amb", caps["cap_amb"])
@@ -443,10 +525,13 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
                 if self.args.verbose:
                     self.print_cap_details("cap_eff", caps["cap_eff"])
             if "cap_bnd" in caps:
-                msg = "Capability set that limits the capabilities set that can be acquired"
+                msg = "Capability set that limits the capabilities that can be acquired"
                 self.out.append("Bounding   : {:#018x} - {:s}".format(caps["cap_bnd"], msg))
                 if self.args.verbose:
                     self.print_cap_details("cap_bnd", caps["cap_bnd"])
+        if tids:
+            self.out.append("Namespace scope: Effective bits alone do not prove access to another namespace.")
+            self.out.append("See `proc-info` for USER/NET namespace separation.")
         return
 
     def print_capability_from_file(self):
@@ -457,8 +542,12 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
         self.out.append(titlify("File capability set [{:s}]".format(filepath)))
         try:
             raw_caps = os.getxattr(filepath, "security.capability")
-        except OSError:
-            self.err_add_out("No data available")
+        except OSError as e:
+            import errno
+            if e.errno == errno.ENODATA:
+                self.out.append("No file capabilities")
+            else:
+                self.err_add_out("Failed to read capabilities from {:s}: {:s}".format(filepath, e.strerror))
             return
 
         caps = {}
@@ -477,24 +566,24 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
             cap_inh = (cap_inh_high << 32) | cap_inh_low
             caps["rootid"] = rootid
         else:
-            self.err_add_out("Invalid magic values: {:#x}".format(magic))
+            self.err_add_out("Invalid magic value: {:#x}".format(magic))
             return
         caps["cap_prm"] = cap_prm
         caps["cap_inh"] = cap_inh
 
         if "magic" in caps:
-            msg = "Magic number: ver1: 0x01000000, ver2:0x02000000, ver3:0x03000000"
+            msg = "Magic number: ver1: 0x01000000, ver2: 0x02000000, ver3: 0x03000000"
             self.out.append("Magic      : {:#010x} - {:s}".format(caps["magic"], msg))
         if "cap_eff" in caps:
             msg = "If 1, new cap_prm are added to new cap_eff after execve(2)"
             self.out.append("Effective  : {:#03x} - {:s}".format(caps["cap_eff"], msg))
         if "cap_prm" in caps:
-            msg = "Capability set that permitted to the thread, regardless of the thread's cap_inh"
+            msg = "Capability set that is permitted to the thread, regardless of the thread's cap_inh"
             self.out.append("Permitted  : {:#018x} - {:s}".format(caps["cap_prm"], msg))
             if self.args.verbose:
                 self.print_cap_details("cap_prm", caps["cap_prm"])
         if "cap_inh" in caps:
-            msg = "Capability set that is ANDed with thread cap_inh to determine cap_inh after execve(2)"
+            msg = "ANDed with thread Inheritable to contribute to Permitted after execve(2)"
             self.out.append("Inheritable: {:#018x} - {:s}".format(caps["cap_inh"], msg))
             if self.args.verbose:
                 self.print_cap_details("cap_inh", caps["cap_inh"])
@@ -513,6 +602,7 @@ class CapabilityCommand(GenericCommand, BufferingOutput):
         self.print_capability_from_file()
         self.print_output(check_terminal_size=True)
         return
+
 
 
 @register_command
@@ -695,12 +785,23 @@ class PtrDemangleCommand(GenericCommand):
     def get_cookie(force_heuristic=False):
         if is_in_kernel():
             return None
-        if SignalHandlersCommand.get_libc() == "musl":
+        if GefUtil.get_libc() == "musl":
             return None
         if is_arm32_cortex_m():
             return None
         if is_qiling():
             return None
+
+        libc_version = get_libc_version(silent=True)
+
+        # Before glibc 2.44, s390x libc used the stack guard in the TCB as the pointer guard.
+        # rtld also set __pointer_chk_guard_local, but used it only within rtld.
+        if is_s390x() and libc_version is not None and libc_version < (2, 44):
+            res = CanaryCommand.gef_read_canary()
+            if res is None:
+                return None
+            cookie, _ = res
+            return cookie
 
         if not force_heuristic:
             # glibc 2.44 stores the pointer guard in a RELRO variable on every architecture.
@@ -708,20 +809,29 @@ class PtrDemangleCommand(GenericCommand):
             for symbol in PtrDemangleCommand.get_cookie_symbols():
                 try:
                     cookie_ptr = AddressUtil.parse_address(symbol)
+                    section = ProcessMap.lookup(cookie_ptr).section
+                    binary_path = Path.get_binary_map_path()
+                    if section is not None and section.path == binary_path:
+                        binary_base = ProcessMap.get_section_base_address(binary_path)
+                        if binary_base is None:
+                            continue
+                        elf = Elf.get_elf(binary_base)
+                        if elf is None or not elf.is_static():
+                            continue
                     return read_int_from_memory(cookie_ptr)
                 except (gdb.error, OverflowError):
                     pass
 
-        libc_version = get_libc_version(silent=True)
         if libc_version is None:
             return None
 
-        # rtld keeps a RELRO copy of the pointer guard.
-        cookie = PtrDemangleCommand.get_cookie_from_rtld_relro(libc_version)
-        if cookie is not None:
-            return cookie
-
         if libc_version >= (2, 44):
+            # rtld keeps a RELRO copy of the pointer guard.
+            # Before 2.44, AT_RANDOM[1] is used instead, since the slot next to _dl_argv is estimated from
+            # the x86 layout (e.g., ppc64 has __libc_stack_end there).
+            cookie = PtrDemangleCommand.get_cookie_from_rtld_relro(libc_version)
+            if cookie is not None:
+                return cookie
             return PtrDemangleCommand.get_cookie_from_static_relro()
 
         # fast path for x86/x64
@@ -746,11 +856,7 @@ class PtrDemangleCommand(GenericCommand):
                 auxv = Auxv.get_auxiliary_values()
             # The pointer guard is derived from the second uintptr_t at AT_RANDOM.
             if auxv and "AT_RANDOM" in auxv:
-                # Old s390x instead reused the stack guard with its least significant byte cleared.
-                if is_s390x():
-                    cookie = read_int_from_memory(auxv["AT_RANDOM"]) & 0x00ff_ffff_ffff_ffff
-                else:
-                    cookie = read_int_from_memory(auxv["AT_RANDOM"] + runtime.current_arch.ptrsize)
+                cookie = read_int_from_memory(auxv["AT_RANDOM"] + runtime.current_arch.ptrsize)
                 if cookie != 0:
                     return cookie
         except gdb.error:
@@ -761,9 +867,20 @@ class PtrDemangleCommand(GenericCommand):
             return PtrDemangleCommand.get_cookie_from_static_relro()
         return None
 
+    @staticmethod
+    def print_cookie_error():
+        if GefUtil.get_libc() == "musl":
+            err("musl does not mangle pointers")
+        elif get_libc_version(silent=True) is None:
+            err("Failed to get the cookie of PTR_MANGLE since the libc version could not be determined")
+            err("Please specify it with the following command: `gef config libc.assume_version (2,39)`")
+        else:
+            err("Failed to get the cookie of PTR_MANGLE")
+        return
+
     @parse_args
-    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
-    @exclude_specific_arch(arch=("XTENSA", "CRIS"))
+    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "qiling"))
+    @exclude_specific_arch(arch=("XTENSA", "CRIS", "x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         if args.source:
@@ -778,18 +895,26 @@ class PtrDemangleCommand(GenericCommand):
             warn("No debugging session active")
             return
 
+        width = runtime.current_arch.ptrsize * 8
+        if not AddressUtil.fits_width(args.value, width):
+            err("Value out of range for {:d}-bit target".format(width))
+            return
+        value = args.value & ((1 << width) - 1)
+
         cookie = PtrDemangleCommand.get_cookie(force_heuristic=args.force_heuristic)
         if cookie is None:
+            PtrDemangleCommand.print_cookie_error()
             return
         info("Cookie is {:s}".format(Color.colorify_hex(cookie, "bold")))
 
-        decoded = runtime.current_arch.decode_cookie(args.value, cookie)
+        decoded = runtime.current_arch.decode_cookie(value, cookie)
         if is_valid_addr(decoded):
             valid_msg = Color.colorify("valid", "bold green")
         else:
             valid_msg = Color.colorify("invalid", "bold red")
         info("Decoded value is {:s} [{:s}]".format(Symbol.format(decoded, show_address=True), valid_msg))
         return
+
 
 
 
@@ -810,8 +935,8 @@ class PtrMangleCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     @parse_args
-    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware"))
-    @exclude_specific_arch(arch=("XTENSA", "CRIS"))
+    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "qiling"))
+    @exclude_specific_arch(arch=("XTENSA", "CRIS", "x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         if args.source:
@@ -826,14 +951,22 @@ class PtrMangleCommand(GenericCommand):
             warn("No debugging session active")
             return
 
+        width = runtime.current_arch.ptrsize * 8
+        if not AddressUtil.fits_width(args.value, width):
+            err("Value out of range for {:d}-bit target".format(width))
+            return
+        value = args.value & ((1 << width) - 1)
+
         cookie = PtrDemangleCommand.get_cookie(force_heuristic=args.force_heuristic)
         if cookie is None:
+            PtrDemangleCommand.print_cookie_error()
             return
         info("Cookie is {:s}".format(Color.colorify_hex(cookie, "bold")))
 
-        encoded = runtime.current_arch.encode_cookie(args.value, cookie)
+        encoded = runtime.current_arch.encode_cookie(value, cookie)
         info("Encoded value is {:#x}".format(encoded))
         return
+
 
 
 
@@ -849,6 +982,9 @@ class SearchMangledPtrCommand(GenericCommand):
     parser.add_argument("-f", "--force-heuristic", action="store_true", help="do not use symbols to detect PTR_MANGLE")
     parser.add_argument("-v", "--verbose", action="store_true",
                         help="shows the section currently being searched.")
+    parser.add_argument("-s", "--start", type=AddressUtil.parse_address, help="start address of the search.")
+    parser.add_argument("-l", "--length", type=AddressUtil.parse_address, help="length of the search.")
+    parser.add_argument("-m", "--max-results", type=int, default=0, help="stop after this many matches (0: unlimited).")
     _syntax_ = parser.format_help()
 
     def print_section(self, section):
@@ -860,7 +996,7 @@ class SearchMangledPtrCommand(GenericCommand):
 
         title = "In "
         if section.path:
-            title += "'{}' ".format(Color.blueify(section.path))
+            title += "{} ".format(Color.blueify(repr(section.path)))
 
         title += "({:#x}-{:#x} [{}])".format(section.page_start, section.page_end, section.permission)
         ok(title)
@@ -887,7 +1023,7 @@ class SearchMangledPtrCommand(GenericCommand):
         ))
         return
 
-    def search_mangled_ptr(self, start_address, end_address, cookie):
+    def search_mangled_ptr(self, start_address, end_address, cookie, max_results=0):
         """Search for a mangled pointer within a range defined by arguments."""
         if is_qemu_system():
             step = get_pagesize()
@@ -895,63 +1031,80 @@ class SearchMangledPtrCommand(GenericCommand):
             step = 0x400 * get_pagesize()
         locations = []
 
-        for chunk_addr in range(start_address, end_address, step):
-            if chunk_addr + step > end_address:
-                chunk_size = end_address - chunk_addr
-            else:
-                chunk_size = step
+        # check the decoded value with the maps, since reading it grows the stack if it is just below [stack]
+        starts, maps = ProcessMap.get_process_map_index()
 
-            mem = read_memory(chunk_addr, chunk_size, safe=True)
-            if mem is not None:
-                mems = [(chunk_addr, mem)]
-            else:
-                # part of the range may have been unmapped after the maps were read, so retry per page
-                mems = []
-                for page in range(chunk_addr, chunk_addr + chunk_size, get_pagesize()):
-                    mem = read_memory(page, min(get_pagesize(), chunk_addr + chunk_size - page), safe=True)
-                    if mem is not None:
-                        mems.append((page, mem))
-
-            for mem_addr, mem in mems:
-                for i, value in enumerate(slice_unpack(mem, runtime.current_arch.ptrsize)):
-                    decoded = runtime.current_arch.decode_cookie(value, cookie)
-                    if not is_valid_addr(decoded):
+        # part of the range may have been unmapped after the maps were read, so retry per page
+        reader = functools.partial(read_memory, safe=True)
+        for mem_addr, mem in GefUtil.iter_readable_chunks(start_address, end_address, step, reader):
+            if mem is None:
+                continue
+            for i, value in enumerate(slice_unpack(mem, runtime.current_arch.ptrsize)):
+                decoded = runtime.current_arch.decode_cookie(value, cookie)
+                if starts is None:
+                    # regions overlap
+                    if not any(section.page_start <= decoded < section.page_end for section in maps):
                         continue
-                    addr = mem_addr + i * runtime.current_arch.ptrsize
-                    locations.append((addr, value, decoded))
-            del mems
+                else:
+                    index = bisect.bisect_right(starts, decoded) - 1
+                    if index < 0 or maps[index].page_end <= decoded:
+                        continue
+                addr = mem_addr + i * runtime.current_arch.ptrsize
+                locations.append((addr, value, decoded))
+                if max_results and len(locations) >= max_results:
+                    return locations
         return locations
 
     @parse_args
     @only_if_gdb_running
-    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
-    @exclude_specific_arch(arch=("XTENSA", "CRIS"))
+    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine", "qiling"))
+    @exclude_specific_arch(arch=("XTENSA", "CRIS", "x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
-        # init
-        cookie = PtrDemangleCommand.get_cookie(force_heuristic=args.force_heuristic)
-        if cookie is None:
+        if args.length is not None and (args.start is None or args.length <= 0):
+            err("A positive length requires a start address")
             return
-        info("Cookie is {:s}".format(Color.colorify_hex(cookie, "bold")))
+        if args.max_results < 0:
+            err("Maximum results must not be negative")
+            return
 
         # check
         if runtime.current_arch.decode_cookie(0, 1) == 0:
             err("In this architecture, the value is not encrypted with cookies")
             return
 
+        # init
+        cookie = PtrDemangleCommand.get_cookie(force_heuristic=args.force_heuristic)
+        if cookie is None:
+            PtrDemangleCommand.print_cookie_error()
+            return
+        info("Cookie is {:s}".format(Color.colorify_hex(cookie, "bold")))
+
         # search
         maps_generator = ProcessMap.get_process_maps()
+        found = 0
         for section in maps_generator:
             if not section.permission & Permission.READ:
                 continue
             if not section.permission & Permission.WRITE:
                 continue
-            if args.verbose:
-                self.print_section(section) # verbose: always print section before search
-
+            # mangled pointers are aligned to the pointer size
             start = section.page_start
+            if args.start is not None:
+                start = max(start, align_to_ptrsize(args.start))
             end = section.page_end
-            ret = self.search_mangled_ptr(start, end, cookie)
+            if args.length is not None:
+                end = min(end, args.start + args.length)
+                end -= end % runtime.current_arch.ptrsize
+            if start >= end:
+                continue
+            if args.verbose:
+                self.print_section(section) # verbose: print each searched section
+            if args.max_results:
+                limit = args.max_results - found
+            else:
+                limit = 0
+            ret = self.search_mangled_ptr(start, end, cookie, limit)
 
             if ret:
                 if not args.verbose:
@@ -959,6 +1112,9 @@ class SearchMangledPtrCommand(GenericCommand):
 
             for addr, value, decoded in ret:
                 self.print_loc(addr, value, decoded)
+            found += len(ret)
+            if args.max_results and found >= args.max_results:
+                break
 
             if not is_alive():
                 err("The process is dead")
@@ -967,9 +1123,10 @@ class SearchMangledPtrCommand(GenericCommand):
 
 
 
+
 @register_command
 class ChecksecCommand(GenericCommand):
-    """Check the security properties of the current executable or passed as argument."""
+    """Check the security properties of the current executable or the one passed as an argument."""
 
     _cmdline_ = "checksec"
     _category_ = "02-f. Process Information - Security"
@@ -980,11 +1137,10 @@ class ChecksecCommand(GenericCommand):
     parser.add_argument("-f", "--file", help="the file path to parse.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} -f /bin/ls",
         "{0:s} -r",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
@@ -1001,11 +1157,17 @@ class ChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s}".format("CET SHSTK feature flag (via Ehdr)", Color.colorify("Not found", "bold red")))
 
         # gdb mode check
-        if not runtime or not is_x86():
+        # X86_USER_SHADOW_STACK depends on X86_64, and ARCH_SHSTK_* is handled only by the 64-bit arch_prctl
+        if not runtime or not is_x86_64():
             return
         if not is_alive():
             return
         if is_rr() or is_core_file():
+            return
+        if is_qemu_user():
+            # qemu-user implements neither ARCH_SHSTK_STATUS nor the procfs of the guest
+            msg = Color.colorify("Unsupported", "bold red") + " (qemu-user does not emulate the shadow stack)"
+            gef_print("{:<40s}: {:s}".format("CET SHSTK status", msg))
             return
 
         # Intel CET SHSTK status via arch_prctl
@@ -1014,13 +1176,15 @@ class ChecksecCommand(GenericCommand):
             r = Checksec.get_cet_status_old_interface()
             if r is None:
                 msg = Color.colorify("Disabled", "bold red") + " (kernel does not support; Intel SDE has no `-cet` option)"
-                gef_print("{:<40s}: {:s}".format("CET IBT status (via old arch_prctl IF)", msg))
+                gef_print("{:<40s}: {:s}".format("CET SHSTK status (via old arch_prctl IF)", msg))
             else:
                 if r & 0b10:
                     msg = Color.colorify("Enabled", "bold green") + " (kernel supports; Intel SDE has `-cet` option)"
                     gef_print("{:<40s}: {:s}".format("CET SHSTK status (via old arch_prctl IF)", msg))
                 else:
-                    msg = Color.colorify("Disabled", "bold red") + " (kernel supports but disabled; Intel SDE has `-cet` option)"
+                    msg = (
+                        Color.colorify("Disabled", "bold red") + " (kernel supports but disabled; Intel SDE has `-cet` option)"
+                    )
                     gef_print("{:<40s}: {:s}".format("CET SHSTK status (via old arch_prctl IF)", msg))
         else:
             # kernel 6.6 or after supports userspace CET SHSTK
@@ -1055,7 +1219,7 @@ class ChecksecCommand(GenericCommand):
             if r["shstk lock"]:
                 gef_print("{:<40s}: {:s}".format("CET SHSTK Lock status (via procfs)", Color.colorify("Enabled", "bold green")))
             else:
-                msg = Color.colorify("Disabled", "bold red") + " (kernel supports but no locked)"
+                msg = Color.colorify("Disabled", "bold red") + " (kernel supports but not locked)"
                 gef_print("{:<40s}: {:s}".format("CET SHSTK Lock status (via procfs)", msg))
         return
 
@@ -1089,7 +1253,9 @@ class ChecksecCommand(GenericCommand):
                     msg = Color.colorify("Enabled", "bold green") + " (kernel supports; Intel SDE has `-cet` option)"
                     gef_print("{:<40s}: {:s}".format("CET IBT status (via old arch_prctl IF)", msg))
                 else:
-                    msg = Color.colorify("Disabled", "bold red") + " (kernel supports but disabled; Intel SDE has `-cet` option)"
+                    msg = (
+                        Color.colorify("Disabled", "bold red") + " (kernel supports but disabled; Intel SDE has `-cet` option)"
+                    )
                     gef_print("{:<40s}: {:s}".format("CET IBT status (via old arch_prctl IF)", msg))
         else:
             # kernel does not support userspace CET IBT yet, only supports kernel space CET IBT.
@@ -1124,7 +1290,11 @@ class ChecksecCommand(GenericCommand):
             msg = Color.colorify("Disabled", "bold red") + " (kernel does not support PAC)"
             gef_print("{:<40s}: {:s}".format("PAC", msg))
         elif r < 0:
-            msg = Color.grayify("Unknown") + " (kernel supports PAC but does not support PR_PAC_GET_ENABLED_KEYS prctl option)"
+            if is_qemu_user():
+                reason = "qemu-user does not support"
+            else:
+                reason = "kernel supports PAC but does not support"
+            msg = Color.grayify("Unknown") + " ({:s} PR_PAC_GET_ENABLED_KEYS prctl option)".format(reason)
             gef_print("{:<40s}: {:s}".format("PAC", msg))
         elif r == 0:
             msg = Color.colorify("Disabled", "bold red") + " (kernel supports PAC but no keys are enabled)"
@@ -1161,23 +1331,26 @@ class ChecksecCommand(GenericCommand):
             msg = Color.colorify("Disabled", "bold red") + " (kernel does not support MTE)"
             gef_print("{:<40s}: {:s}".format("MTE", msg))
         elif r < 0:
-            msg = Color.grayify("Unknown") + " (kernel supports MTE but does not support PR_SET_TAGGED_ADDR_CTRL)"
-            gef_print("{:<40s}: {:s}".format("MTE", msg))
-        elif (r & 0b1) == 0:
-            msg = Color.colorify("Disabled", "bold red") + " (kernel supports MTE but disabled)"
-            gef_print("{:<40s}: {:s}".format("MTE", msg))
-        elif (r & 0b1) == 1 and (r & 0b110) == 0:
-            msg = Color.colorify("Disabled", "bold red") + " (MTE is enabled, but fault is ignored)"
+            msg = Color.grayify("Unknown") + " (kernel supports MTE but does not support PR_GET_TAGGED_ADDR_CTRL)"
             gef_print("{:<40s}: {:s}".format("MTE", msg))
         else:
-            keys = []
-            if r & 0b010:
-                keys.append("PR_MTE_TCF_SYNC")
-            if r & 0b100:
-                keys.append("PR_MTE_TCF_ASYNC")
-            keys = ", ".join(keys)
-            msg = Color.colorify("Enabled", "bold green") + " (MTE is enabled as: {:s})".format(keys)
-            gef_print("{:<40s}: {:s}".format("MTE", msg))
+            # PR_MTE_TCF_* decides the tag check, and PR_TAGGED_ADDR_ENABLE (bit 0) is only the tagged address ABI
+            if r & 0b1:
+                abi = "tagged address ABI: enabled"
+            else:
+                abi = "tagged address ABI: disabled"
+            if (r & 0b110) == 0:
+                msg = Color.colorify("Disabled", "bold red") + " (tag check faults are ignored, {:s})".format(abi)
+                gef_print("{:<40s}: {:s}".format("MTE", msg))
+            else:
+                keys = []
+                if r & 0b010:
+                    keys.append("PR_MTE_TCF_SYNC")
+                if r & 0b100:
+                    keys.append("PR_MTE_TCF_ASYNC")
+                keys = ", ".join(keys)
+                msg = Color.colorify("Enabled", "bold green") + " (MTE is enabled as: {:s}, {:s})".format(keys, abi)
+                gef_print("{:<40s}: {:s}".format("MTE", msg))
         return
 
     def check_AARCH64_ELF(self, sec):
@@ -1210,7 +1383,10 @@ class ChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s}".format("MTE ELF policy", Color.colorify("Not requested", "bold red")))
         else:
             modes = {0: "sync", 1: "async"}
-            mode = modes.get(mte_mode, "unspecified" if mte_mode is None else "{:#x}".format(mte_mode))
+            if mte_mode is None:
+                mode = modes.get(mte_mode, "unspecified")
+            else:
+                mode = modes.get(mte_mode, "{:#x}".format(mte_mode))
             if mte_regions:
                 regions = ", ".join(mte_regions)
             else:
@@ -1251,6 +1427,9 @@ class ChecksecCommand(GenericCommand):
     def check_runtime_wx(self):
         if not is_alive():
             return
+        if is_pin():
+            # the maps also have the RWX regions of Pin itself (e.g., the code cache)
+            return
 
         sections = [
             section for section in (ProcessMap.get_process_maps() or [])
@@ -1275,7 +1454,7 @@ class ChecksecCommand(GenericCommand):
     def check_system_ASLR(self):
         if is_remote_debug() or is_core_file():
             msg = Color.grayify("Unknown")
-            gef_print("{:<40s}: {:s} (remote process or core file)".format("System-ASLR", msg))
+            gef_print("{:<40s}: {:s} (remote process or core file)".format("System ASLR", msg))
         else:
             try:
                 system_aslr = int(open("/proc/sys/kernel/randomize_va_space").read())
@@ -1290,7 +1469,7 @@ class ChecksecCommand(GenericCommand):
                     gef_print("{:<40s}: {:s} (randomize_va_space: 2)".format("System ASLR", msg))
             except (FileNotFoundError, OSError):
                 msg = Color.grayify("Unknown")
-                gef_print("{:<40s}: {:s} (randomize_va_space: error)".format("System-ASLR", msg))
+                gef_print("{:<40s}: {:s} (randomize_va_space: error)".format("System ASLR", msg))
         return
 
     def check_gdb_ASLR(self):
@@ -1321,7 +1500,7 @@ class ChecksecCommand(GenericCommand):
 
     def print_security_properties(self, filename, runtime=True):
         elf = Elf.get_elf(filename)
-        if elf is None or not elf.is_valid():
+        if elf is None or not elf.is_valid() or elf.e_class not in (Elf.ELF_32_BITS, Elf.ELF_64_BITS):
             err("checksec is failed")
             return
 
@@ -1343,7 +1522,13 @@ class ChecksecCommand(GenericCommand):
         gef_print("{:<40s}: {:s}".format("Canary", msg))
 
         # NX
-        gef_print("{:<40s}: {:s}".format("NX", self.get_colored_msg(sec["NX"])))
+        msg = self.get_colored_msg(sec["NX"])
+        if sec["NX"] is None and runtime and is_alive():
+            # PT_GNU_STACK is not found, so show what the kernel decided
+            stack = [x for x in ProcessMap.get_process_maps() or [] if x.path == "[stack]"]
+            if stack:
+                msg += " ([stack]: {!s})".format(stack[0].permission)
+        gef_print("{:<40s}: {:s}".format("NX", msg))
 
         # PIE
         if sec["Shared object"]:
@@ -1463,8 +1648,9 @@ class ChecksecCommand(GenericCommand):
             gdb.execute("kchecksec")
             return
 
-        with ContextManager.local_elf(args.file, remote=args.remote,
-                                      prefix=self._cmdline_) as (local_filepath, remote_filepath):
+        with ContextManager.local_elf(
+            args.file, remote=args.remote, prefix=self._cmdline_
+        ) as (local_filepath, remote_filepath):
             if local_filepath is None:
                 return
 
@@ -1481,6 +1667,7 @@ class ChecksecCommand(GenericCommand):
 
 
 
+
 @register_command
 class ExploitableCommand(GenericCommand):
     """Heuristically classify the exploitability of the current crash."""
@@ -1493,15 +1680,16 @@ class ExploitableCommand(GenericCommand):
                         help="show every signal/heuristic detail that fed the risk rating.")
     _syntax_ = parser.format_help()
 
-    _example_ = "{:s}".format(_cmdline_)
+    _example_ = "\n".join([
+        "{:s}",
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Inspects the current stop (a fatal signal) and gives an MSEC !exploitable-style",
         "rating: EXPLOITABLE / PROBABLY_EXPLOITABLE / PROBABLY_NOT_EXPLOITABLE / UNKNOWN.",
         "It is a heuristic triage hint (signal, $_siginfo fault address, $pc mapping, and",
         "faulting instruction class), not a proof. Userland x86/x86-64 only.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     RISK = {
         "exploitable": "EXPLOITABLE",
@@ -1522,26 +1710,31 @@ class ExploitableCommand(GenericCommand):
 
     def current_signal_name(self):
         """Return the stop signal name (e.g. 'SIGSEGV')"""
-        try:
-            res = gdb.execute("info program", to_string=True).splitlines()
-        except gdb.error:
+        stop = GefUtil.get_stop_reason()
+        if stop is None or not stop["selected_thread"]:
             return None
-        for line in res:
-            line = line.strip()
-            if line.startswith("It stopped with signal "):
-                return line.replace("It stopped with signal ", "").split(",", 1)[0].strip()
-        return None
+        return stop["signal"]
 
-    def fault_address(self):
+    def fault_address(self, si_code):
         """Return the faulting address from siginfo, or None if unavailable."""
+
+        # si_addr is valid only for a fault reported by the kernel (si_code > 0). kill and tgkill (SI_USER, SI_TKILL)
+        # put si_pid and si_uid there, and SI_KERNEL (e.g., #GP of a non-canonical address) gives 0.
+        if si_code is not None:
+            if si_code <= 0 or si_code == 0x80: # SI_KERNEL
+                return None
 
         # $_siginfo is a gdb convenience variable whose siginfo type is built into gdb,
         # so the member access works even on stripped binaries (it does not rely on the
         # target's debug symbols). It has no memory address, so there is no raw-memory
         # fallback; we just try the known member paths.
-        for expr in ("$_siginfo._sifields._sigfault.si_addr", "$_siginfo.si_addr"):
+        siginfo = GefUtil.get_siginfo()
+        for fields in (("_sifields", "_sigfault", "si_addr"), ("si_addr",)):
             try:
-                return AddressUtil.normalize_address(int(gdb.parse_and_eval(expr)))
+                value = siginfo
+                for field in fields:
+                    value = value[field]
+                return AddressUtil.normalize_address(int(value))
             except Exception:
                 continue
         return None
@@ -1552,34 +1745,64 @@ class ExploitableCommand(GenericCommand):
             return False
         return addr < 0x1000
 
-    def insn_is_control_transfer(self, insn):
-        """True if the $pc instruction is a call/jmp/ret-style control transfer."""
+    def insn_has_memory_operand(self, insn):
+        """True if the $pc instruction has a memory operand (e.g., `mov rax, QWORD PTR [rax]`)."""
         if insn is None:
             return False
-        return (runtime.current_arch.is_call(insn) or runtime.current_arch.is_jump(insn)
-                or runtime.current_arch.is_ret(insn))
+        _, operands = X86.get_mnemonic_operands(insn)
+        return "[" in operands
+
+    def insn_is_indirect_branch(self, insn):
+        """True if the $pc instruction is a call/jmp that loads its target from memory."""
+        if insn is None:
+            return False
+        # a direct call/jmp and the one by a register fault at the target, or in pushing the return address
+        if not (runtime.current_arch.is_call(insn) or runtime.current_arch.is_jump(insn)):
+            return False
+        return self.insn_has_memory_operand(insn)
 
     def classify(self):
         """Return (risk_key, headline) and fill self.details."""
         signame = self.current_signal_name()
         pc = runtime.current_arch.pc
         sp = runtime.current_arch.sp
-        fault = self.fault_address()
+        try:
+            si_code = int(GefUtil.get_siginfo()["si_code"])
+        except (gdb.error, TypeError):
+            si_code = None
+        fault = self.fault_address(si_code)
         pc_addr = Address(pc)
         pc_mapped = pc_addr.section is not None
-        pc_exec = pc_addr.is_in_executable()
+        pc_exec = bool(pc_addr.is_in_executable())
+        if is_core_file():
+            # the maps of a core file come from NT_FILE, which has no permissions (all r--) and no anonymous regions
+            pc_mapped = is_valid_addr(pc)
+            pc_exec = any(start <= pc < end for start, end in ProcessMap.get_core_code_ranges())
+        elif not any(section.is_executable() for section in ProcessMap.get_process_maps()):
+            # no permission is known: context.disable_vmmap (no maps), or `info proc mappings` without Perms (e.g., rr of
+            # GDB 11 and earlier) gives r-- to all
+            pc_mapped = is_valid_addr(pc)
+            pc_exec = None
+        elif pc_mapped and pc_addr.section.path == "<explored>":
+            # the explored region of qemu-user and Qiling is rw- by default
+            pc_exec = None
         try:
             insn = get_insn()
         except Exception:
             insn = None
 
-        self.details.append("signal: {}".format(signame if signame else "none/unknown"))
+        if signame:
+            self.details.append("signal: {}".format(signame))
+        else:
+            self.details.append("signal: {}".format("none/unknown"))
+        if si_code is not None:
+            self.details.append("si_code = {:d}".format(si_code))
         self.details.append("$pc = {:#x} (mapped={}, executable={})".format(pc, pc_mapped, pc_exec))
         self.details.append("$sp = {:#x}".format(sp))
         if fault is not None:
             fault_addr = Address(fault)
             self.details.append("fault address (si_addr) = {:#x} (mapped={}, writable={})".format(
-                fault, fault_addr.section is not None, fault_addr.is_in_writable()))
+                fault, fault_addr.section is not None, bool(fault_addr.is_in_writable())))
         else:
             self.details.append("fault address (si_addr) = unavailable")
 
@@ -1590,24 +1813,41 @@ class ExploitableCommand(GenericCommand):
             self.details.append("=> $pc points to unmapped memory: corrupted/controlled control flow.")
             return "exploitable", "Execution reached an unmapped address ($pc not in any mapping)."
 
-        if signame in ("SIGSEGV", "SIGILL", "SIGBUS") and pc_mapped and not pc_exec:
+        if signame in ("SIGSEGV", "SIGILL", "SIGBUS") and pc_mapped and pc_exec is False:
             self.details.append("=> $pc is in a non-executable mapping: control flow corrupted.")
             return "exploitable", "$pc is in a non-executable mapping (corrupted control flow)."
 
         if signame == "SIGILL":
-            self.details.append("=> SIGILL: illegal instruction executed.")
-            return "exploitable", "Illegal instruction executed (SIGILL)."
+            if insn is not None and insn.mnemonic.lower() in ("ud2", "ud2a", "ud1", "ud0"):
+                self.details.append("=> explicit undefined-instruction trap (possibly compiler-generated).")
+                return "probably_not", "Explicit instruction trap; check assertions or unreachable code."
+            self.details.append("=> invalid instruction, unsupported CPU extension, or corrupted instruction stream.")
+            return "unknown", "SIGILL alone cannot distinguish CPU/emulator incompatibility from corruption."
 
         if signame == "SIGSEGV" and fault is not None and fault == pc:
             self.details.append("=> fault address equals $pc: bad instruction fetch (controlled execution).")
             return "exploitable", "Faulted fetching an instruction at $pc (controlled jump target)."
 
-        if signame == "SIGSEGV" and self.insn_is_control_transfer(insn):
-            if runtime.current_arch.is_ret(insn):
-                self.details.append("=> faulting instruction is RET: possibly a corrupted return address.")
-                return "exploitable", "RET to a faulting address (possible return-address corruption)."
-            self.details.append("=> faulting instruction is a call/jmp to a faulting target.")
-            return "probably", "Indirect call/jump to a faulting target (possible pointer corruption)."
+        if signame == "SIGSEGV" and insn is not None and runtime.current_arch.is_ret(insn):
+            self.details.append("=> faulting instruction is RET: possibly a corrupted return address.")
+            return "exploitable", "RET to a faulting address (possible return-address corruption)."
+
+        # e.g., `call` pushing the return address, or a write to the new frame after unbounded recursion
+        if signame == "SIGSEGV" and fault is not None and abs(fault - sp) < get_pagesize():
+            self.details.append("=> fault address is within a page of $sp: stack exhaustion.")
+            return "probably_not", "Stack exhaustion (e.g., unbounded recursion)."
+
+        if signame == "SIGSEGV" and self.insn_is_indirect_branch(insn):
+            self.details.append("=> faulting instruction is a call/jmp that loads its target from a faulting address.")
+            return "probably", "Indirect call/jump through a faulting pointer (possible pointer corruption)."
+
+        # #GP has no fault address, e.g., a non-canonical address of x86-64 or a privileged instruction
+        if signame == "SIGSEGV" and si_code == 0x80: # SI_KERNEL
+            if self.insn_has_memory_operand(insn):
+                self.details.append("=> general protection fault on a memory operand: possibly a non-canonical address.")
+                return "probably", "General protection fault on a memory access (possible controlled pointer)."
+            self.details.append("=> general protection fault without a memory operand.")
+            return "unknown", "General protection fault (e.g., a privileged instruction)."
 
         if signame == "SIGABRT":
             self.details.append("=> SIGABRT: libc aborted (stack canary / heap check / assert).")
@@ -1634,7 +1874,14 @@ class ExploitableCommand(GenericCommand):
     @only_if_specific_arch(arch=("x86_32", "x86_64"))
     def do_invoke(self, args):
         self.details = []
-        key, headline = self.classify()
+        # judge by the newest frame also after `up`, since $pc, $sp and the stop thread check of GDB 13 and earlier
+        # (`Program stopped at` of `info program`) are of the selected frame
+        orig_frame = gdb.selected_frame()
+        gdb.newest_frame().select()
+        try:
+            key, headline = self.classify()
+        finally:
+            orig_frame.select()
 
         gef_print(titlify("exploitability triage"))
         gef_print("Risk: {} (HEURISTIC)".format(self.risk_color(key)))
@@ -1647,6 +1894,7 @@ class ExploitableCommand(GenericCommand):
         return
 
 
+
 @register_command
 class ASLRCommand(GenericCommand):
     """View / modify the ASLR setting of GDB."""
@@ -1655,7 +1903,7 @@ class ASLRCommand(GenericCommand):
     _category_ = "02-f. Process Information - Security"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    modes = [None, "on", "off"]
+    modes = ["on", "off"]
     parser.add_argument("command", nargs="?", default=None, choices=modes, metavar="{on,off}",
                         help="set gdb aslr settings.")
     _syntax_ = parser.format_help()
@@ -1664,39 +1912,49 @@ class ASLRCommand(GenericCommand):
         super().__init__(complete="use_user_complete")
         return
 
-    def complete(self, text, word): # noqa
-        if text.strip() in self.modes:
-            # already matched
-            return []
-
-        if text == "":
-            # no prefix
-            return [s for s in self.modes if ((word is None) or (s and word in s))]
-
-        # finally, look for possible values for given prefix
-        return [s for s in self.modes if s and s.startswith(text.strip())]
+    def complete(self, text, word):
+        return GefUtil.complete_candidates(self.modes, text, word)
 
     @parse_args
     @only_if_gdb_target_local
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     def do_invoke(self, args):
-        if is_attach() or is_remote_debug():
-            warn("ASLR setting is ignored because it is remote or attached process")
+        if is_attach() or is_remote_debug() or is_core_file():
+            warn("ASLR setting is ignored because it is remote, attached process or core file")
+        elif "unsupported" in gdb.execute("show disable-randomization", to_string=True):
+            # gdb without the native target (e.g., a cross gdb) cannot set it, but keeps the value
+            err("Disabling randomization is unsupported on this platform")
+            return
 
         if args.command is None:
             aslr = gdb.parameter("disable-randomization")
             if aslr:
-                msg = "ASLR is currently " + Color.redify("disabled")
+                msg = "ASLR setting of GDB is currently " + Color.redify("disabled")
             else:
-                msg = "ASLR is currently " + Color.greenify("enabled")
+                msg = "ASLR setting of GDB is currently " + Color.greenify("enabled")
             gef_print(msg)
+
+            # the setting takes effect from the next run, so show the state of the running process too
+            pid = Pid.get_pid()
+            if pid is not None:
+                personality = int(open("/proc/{:d}/personality".format(pid)).read(), 16)
+                system_aslr = int(open("/proc/sys/kernel/randomize_va_space").read())
+                if personality & 0x0040000 or system_aslr == 0: # ADDR_NO_RANDOMIZE
+                    msg = "ASLR of the current process is " + Color.redify("disabled")
+                else:
+                    msg = "ASLR of the current process is " + Color.greenify("enabled")
+                gef_print("{:s} (personality: {:#x}, randomize_va_space: {:d})".format(msg, personality, system_aslr))
         elif args.command == "on":
             info("Enabling ASLR")
             gdb.execute("set disable-randomization off")
         elif args.command == "off":
             info("Disabling ASLR")
             gdb.execute("set disable-randomization on")
+
+        if args.command is not None and is_alive():
+            info("It takes effect from the next run")
         return
+
 
 
 @register_command
@@ -1709,14 +1967,15 @@ class MteTagsCommand(GenericCommand):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("address", metavar="ADDRESS", type=AddressUtil.parse_address,
                         help="the start address to display the MTE tag.")
-    parser.add_argument("count", metavar="COUNT", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("count", metavar="COUNT", nargs="?", type=AddressUtil.parse_address, default=1,
                         help="repeat count for MTE tag displaying (every 16 bytes).")
     _syntax_ = parser.format_help()
 
     @parse_args
     @only_if_gdb_running
-    @exclude_specific_gdb_mode(mode=("rr",))
+    @exclude_specific_gdb_mode(mode=("core", "rr", "kgdb"))
     @only_if_specific_arch(arch=("ARM64",))
+    @only_if_kvm_disabled
     def do_invoke(self, args):
         auxv = Auxv.get_auxiliary_values()
         HWCAP2_MTE = 1 << 18
@@ -1724,13 +1983,21 @@ class MteTagsCommand(GenericCommand):
             err("MTE is unsupported")
             return
 
+        if args.count < 1:
+            err("COUNT must be positive")
+            return
+
         codes = [b"\x00\x00\x60\xD9"] # ldg x0, [x0]
-        count = args.count or 1
-        for i in range(count):
-            address = args.address + 16 * i
+        granule = args.address & ~0xf # LDG reads the tag of the 16-byte granule
+        for i in range(args.count):
+            address = granule + 16 * i
             if not is_valid_addr(address):
-                break
-            ret = ExecAsm(codes, regs={"$x0": address}).exec_code()
-            tag = (ret["reg"]["$x0"] >> 56) & 0xff
-            gef_print("{!s}: {:#04x} ({:#018x})".format(ProcessMap.lookup_address(address), tag, tag << 56))
+                err("Invalid address: {:#x}".format(address))
+                return
+            ret = ExecAsm(codes, regs={"$x0": address}).exec_code(check_complete=True)
+            if ret is None:
+                err("Failed to read MTE tag at {:#x}".format(address))
+                return
+            tag = (ret["reg"]["$x0"] >> 56) & 0xf
+            gef_print("{!s}: {:#04x} ({:#018x})".format(ProcessMap.lookup(address), tag, tag << 56))
         return

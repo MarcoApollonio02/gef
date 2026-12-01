@@ -3441,15 +3441,17 @@ Display the canary value of the current process.
 ### Syntax
 
 ```text
-usage: canary [-h]
+usage: canary [-h] [-m MAX_SCAN_SIZE]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help            show this help message and exit
+  -m, --max-scan-size MAX_SCAN_SIZE
+                        maximum number of bytes to scan for canary copies (0: unlimited).
 ```
 
 ## capability
 
-Display the capabilities of the debugging process.
+Display the capabilities of the debugged process.
 
 
 ### Syntax
@@ -3460,12 +3462,12 @@ usage: capability [-h] [-n] [-v]
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
-  -v, --verbose   also display detailed bit information other than cap_eff.
+  -v, --verbose   also display detailed bit information.
 ```
 
 ## checksec
 
-Check the security properties of the current executable or passed as argument.
+Check the security properties of the current executable or the one passed as an argument.
 
 - Alias: `cs`
 
@@ -3584,13 +3586,17 @@ Search for mangled values in RW memory.
 ### Syntax
 
 ```text
-usage: search-mangled-ptr [-h] [-f] [-v]
+usage: search-mangled-ptr [-h] [-f] [-v] [-s START] [-l LENGTH] [-m MAX_RESULTS]
 
 options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
                         do not use symbols to detect PTR_MANGLE
   -v, --verbose         shows the section currently being searched.
+  -s, --start START     start address of the search.
+  -l, --length LENGTH   length of the search.
+  -m, --max-results MAX_RESULTS
+                        stop after this many matches (0: unlimited).
 ```
 
 ## sighands
@@ -3607,6 +3613,12 @@ usage: sighands [-h] [-n]
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
+```
+
+### Notes
+
+```text
+Reads dispositions by running rt_sigaction in the inferior; seccomp may block or terminate it.
 ```
 
 # 02-g. Process Information - Symbol
