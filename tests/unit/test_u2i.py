@@ -86,3 +86,26 @@ def test_get_unpack_defaults_to_the_pointer_size():
 def test_u2i_is_cached_per_argument():
     assert u2i(0xFFFF_FFFF, 32) == -1
     assert u2i(0xFFFF_FFFF, 64) == 0xFFFF_FFFF
+
+
+def test_which_python_prefers_preserved_dot_venv_installer_path(monkeypatch, tmp_path):
+    install = tmp_path / "install"
+    current = install / ".venv-gef" / "bin" / "python"
+    upstream_compatible = install / "venv-gef" / "bin" / "python"
+    current.parent.mkdir(parents=True)
+    upstream_compatible.parent.mkdir(parents=True)
+    current.write_text("")
+    upstream_compatible.write_text("")
+    monkeypatch.setattr("gef.core.utils.GEF_FILEPATH", str(install / "gef-bootstrap.py"))
+
+    assert GefUtil.which_python() == str(current)
+
+
+def test_which_python_retains_upstream_venv_path_fallback(monkeypatch, tmp_path):
+    install = tmp_path / "install"
+    upstream_compatible = install / "venv-gef" / "bin" / "python"
+    upstream_compatible.parent.mkdir(parents=True)
+    upstream_compatible.write_text("")
+    monkeypatch.setattr("gef.core.utils.GEF_FILEPATH", str(install / "gef-bootstrap.py"))
+
+    assert GefUtil.which_python() == str(upstream_compatible)

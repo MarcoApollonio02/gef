@@ -1,16 +1,20 @@
 #!/bin/sh
-set -ex
+set -eu
+
+fail() { echo "[-] $*" >&2; exit 1; }
 
 echo "[+] Initialize"
-GDBINIT_PATH="/root/.gdbinit"
-GEF_DIR="/root/.gef"
+GDBINIT_PATH="${GEF_GDBINIT_PATH:-/root/.gdbinit}"
+GEF_DIR="${GEF_INSTALL_DIR:-/root/.gef}"
 GEF_PKGDIR="${GEF_DIR}/gef"
 GEF_REPO="MarcoApollonio02/gef"
 GEF_REF="dev"
 GEF_ARCHIVE_URL="https://github.com/${GEF_REPO}/archive/refs/heads/${GEF_REF}.tar.gz"
-GEF_VENV_CONF_PATH="${GEF_DIR}/gef.venv.conf"
 GEF_VENV_PATH="${GEF_DIR}/.venv-gef"
 GEF_VENV_BIN_PATH="${GEF_VENV_PATH}/bin"
+
+case "${GEF_DIR}" in /*) ;; *) fail "GEF_INSTALL_DIR must be an absolute path: ${GEF_DIR}" ;; esac
+case "${GDBINIT_PATH}" in /*) ;; *) fail "GEF_GDBINIT_PATH must be an absolute path: ${GDBINIT_PATH}" ;; esac
 
 echo "[+] User check"
 if [ "$(id -u)" != "0" ]; then
@@ -52,11 +56,16 @@ if [ -z "$(command -v uv)" ]; then
     . $HOME/.local/bin/env
 fi
 
+echo "[+] Check GDB Python version"
+GDB_BIN="$(command -v gdb-multiarch || command -v gdb)" || fail "gdb is not installed."
+GDB_PYTHON_VERSION="$("${GDB_BIN}" -q -nx -batch -ex 'python import sys; print("%d.%d" % sys.version_info[:2])')"
+
 echo "[+] Setup venv"
 if [ ! -e "${GEF_VENV_PATH}" ]; then
-    uv venv "${GEF_VENV_PATH}"
+    uv venv --no-project --python "cpython${GDB_PYTHON_VERSION}" "${GEF_VENV_PATH}"
 fi
-. "${GEF_VENV_PATH}/bin/activate"
+GEF_VENV_PYTHON_VERSION="$("${GEF_VENV_PATH}/bin/python" -c 'import sys; print("%d.%d" % sys.version_info[:2])')"
+[ "${GEF_VENV_PYTHON_VERSION}" = "${GDB_PYTHON_VERSION}" ] || fail "${GEF_VENV_PATH} uses Python ${GEF_VENV_PYTHON_VERSION}, but GDB uses Python ${GDB_PYTHON_VERSION}. Recreate the environment."
 
 echo "[+] pip3"
 uv pip install "filebytes @ git+https://github.com/sashs/filebytes.git" # for Ubuntu 26.04
@@ -85,6 +94,8 @@ fi
 
 echo "[+] Download gef"
 TMPDIR_GEF="$(mktemp -d)"
+cleanup() { rm -rf "${TMPDIR_GEF}"; }
+trap cleanup 0 HUP INT TERM
 wget -q "${GEF_ARCHIVE_URL}" -O "${TMPDIR_GEF}/gef.tar.gz"
 if [ ! -s "${TMPDIR_GEF}/gef.tar.gz" ]; then
     echo "[-] Downloading ${GEF_ARCHIVE_URL} failed."
@@ -94,24 +105,19 @@ if [ ! -s "${TMPDIR_GEF}/gef.tar.gz" ]; then
 fi
 tar -xzf "${TMPDIR_GEF}/gef.tar.gz" -C "${TMPDIR_GEF}"
 GEF_SRC="$(find "${TMPDIR_GEF}" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+[ -d "${GEF_SRC}/gef" ] || fail "Archive does not contain the gef package."
+[ -f "${GEF_SRC}/gef-bootstrap.py" ] || fail "Archive does not contain gef-bootstrap.py."
 rm -rf "${GEF_PKGDIR}"
 cp -r "${GEF_SRC}/gef" "${GEF_PKGDIR}"
 cp "${GEF_SRC}/gef-bootstrap.py" "${GEF_DIR}/gef-bootstrap.py"
 rm -f "${GEF_DIR}/gef.py"
 sha512sum "${TMPDIR_GEF}/gef.tar.gz" | awk '{print $1}' > "${GEF_DIR}/.gef-archive.sha512"
-rm -rf "${TMPDIR_GEF}"
 
 echo "[+] Setup gef"
 STARTUP_COMMAND="python sys.path.insert(0, \"${GEF_DIR}\"); from gef import *; Gef.main()"
-if [ ! -e "${GDBINIT_PATH}" ] || [ -z "$(grep "from gef import" "${GDBINIT_PATH}")" ]; then
-    echo "${STARTUP_COMMAND}" >> "${GDBINIT_PATH}"
+if ! grep -Fqx "${STARTUP_COMMAND}" "${GDBINIT_PATH}" 2>/dev/null; then
+    printf '%s\n' "${STARTUP_COMMAND}" >> "${GDBINIT_PATH}"
 fi
-
-echo "[+] Setup venv path hint file"
-GEF_VENV_SYS_PATH=$(python3 -c 'import sys,subprocess;a=subprocess.getoutput("gdb-multiarch -q -nx -ex \"pi sys.path\" -ex q");print(":".join(set(sys.path)-set(eval(a))-set([""])))')
-echo "GEF_VENV_GEM_HOME=${GEF_VENV_PATH}" >> ${GEF_VENV_CONF_PATH}
-echo "GEF_VENV_SYS_PATH=${GEF_VENV_SYS_PATH}" >> ${GEF_VENV_CONF_PATH}
-echo "GEF_VENV_BIN_PATH=${GEF_VENV_BIN_PATH}" >> ${GEF_VENV_CONF_PATH}
 
 echo "[+] INSTALLATION SUCCESSFUL"
 exit 0

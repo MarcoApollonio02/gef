@@ -1291,9 +1291,11 @@ class GefUtil:
     @staticmethod
     def which_python():
         """Locate the Python whose packages Gef.fix_venv loads (the dedicated environment of the installers first)."""
-        pythonbin = os.path.join(os.path.dirname(GEF_FILEPATH), "venv-gef", "bin", "python")
-        if os.path.isfile(pythonbin):
-            return pythonbin
+        install_dir = os.path.dirname(GEF_FILEPATH)
+        for dirname in (".venv-gef", "venv-gef"):
+            pythonbin = os.path.join(install_dir, dirname, "bin", "python")
+            if os.path.isfile(pythonbin):
+                return pythonbin
         return GefUtil.which("python3")
 
     @staticmethod
