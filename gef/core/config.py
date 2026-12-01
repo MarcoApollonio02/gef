@@ -36,7 +36,8 @@ class Config:
         setting = Config.__gef_config__.get(name)
         if setting is None:
             return None
-        return {"value": setting[0], "type": setting[1], "description": setting[2]}
+        original = Config.__gef_config_orig__.get(name, setting)
+        return {"value": setting[0], "type": setting[1], "description": setting[2], "original": original[0]}
 
     @staticmethod
     def names(prefix=""):
@@ -69,6 +70,33 @@ class Config:
         # set existing setting
         func = Config.__gef_config__[name][1]
         Config.__gef_config__[name][0] = func(value)
+        return
+
+    @staticmethod
+    def save(filepath):
+        cfg = configparser.RawConfigParser()
+        cfg.optionxform = str # noqa: V101
+        old_sect = None
+
+        for key in sorted(Config.__gef_config__):
+            sect, optname = key.split(".", 1)
+            value = Config.__gef_config__[key][0]
+            if old_sect != sect:
+                cfg.add_section(sect)
+                old_sect = sect
+            cfg.set(sect, optname, value)
+
+        cfg.add_section("user-defined-aliases")
+        cfg.add_section("user-defined-aliases.repeat")
+        from gef.core import runtime
+        for alias in runtime.alias_instances.values():
+            if alias._pre_defined_:
+                continue
+            cfg.set("user-defined-aliases", alias._alias_, alias._command_)
+            cfg.set("user-defined-aliases.repeat", alias._alias_, str(alias._repeat_))
+
+        with open(filepath, "w") as fd:
+            cfg.write(fd)
         return
 
     @staticmethod

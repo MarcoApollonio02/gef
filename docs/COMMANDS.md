@@ -14236,7 +14236,7 @@ Display a list of commands available for the current architecture and gdb execut
 ### Syntax
 
 ```text
-usage: gef avail-comm-list [-h] [-s] [-a] [-u] [-n]
+usage: gef avail-comm-list [-h] [-s] [-a] [-u] [-v] [-A] [-M] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -14244,6 +14244,9 @@ options:
   -a, --only-available  show only available commands.
   -u, --only-unavailable
                         show only unavailable commands.
+  -v, --verbose         show full reasons and deferred checks.
+  -A, --arch-table      show the table of supported architectures. (-a and -v are ignored)
+  -M, --mode-table      show the table of supported GDB modes. (-a and -v are ignored)
   -n, --no-pager        do not use the pager.
 ```
 
@@ -14550,7 +14553,7 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  -c, --color-sample  print available name of colors.
+  -c, --color-sample  print available color names.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -14560,10 +14563,11 @@ options:
 theme                         # show all theme settings
 theme address_code            # show specified theme setting
 theme address_code bold cyan  # set new theme
+theme address_code ""         # clear the color
 ```
 
 ### Notes
 
 ```text
-GDB 17 do not allow multiple color specifications (such as "bold red"). This bug had fixed in GDB 18.
+--color-sample explicitly emits ANSI colors even when gef.disable_color or NO_COLOR is set.
 ```
