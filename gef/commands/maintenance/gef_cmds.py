@@ -1030,7 +1030,10 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
 
         def get_name(node):
             if isinstance(node, ast.Name):
-                return node.id
+                name = node.id
+                if name.startswith(("only_if_", "exclude_specific_", "require_arch_set")):
+                    return "Decorator." + name
+                return name
             if isinstance(node, ast.Attribute):
                 return get_name(node.value) + "." + node.attr
             return ""

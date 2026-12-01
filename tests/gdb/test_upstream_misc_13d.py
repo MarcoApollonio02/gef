@@ -12,7 +12,7 @@ sys.path.insert(0, os.getcwd())
 import gdb
 
 from gef import Gef
-from gef.commands.base import GefAlias
+from gef.commands.base import GefAlias, exclude_specific_arch, only_if_specific_arch
 from gef.commands.maintenance import gef_cmds
 from gef.core import runtime
 from gef.core.config import Config
@@ -82,10 +82,34 @@ def test_availability_evaluator_and_arch_table():
     ], {})
     assert available is False
     assert reason == "use definitely-missing", reason
-    command.out = []
-    command.listup_table("Architecture", ["x86", "arm"],
-                         "Decorator.only_if_specific_arch", "Decorator.exclude_specific_arch")
-    assert command.out and "Architecture" in command.out[0]
+
+    @only_if_specific_arch(arch=("x86",))
+    def x86_only(_args):
+        return
+
+    @exclude_specific_arch(arch=("arm",))
+    def not_arm(_args):
+        return
+
+    names = ("task13d-table-x86", "task13d-table-not-arm")
+    previous = {name: runtime.CommandRegistry.instances.get(name) for name in names}
+    runtime.CommandRegistry.instances[names[0]] = SimpleNamespace(do_invoke=x86_only)
+    runtime.CommandRegistry.instances[names[1]] = SimpleNamespace(do_invoke=not_arm)
+    try:
+        command.out = []
+        command.listup_table("Architecture", ["x86", "arm"],
+                             "Decorator.only_if_specific_arch", "Decorator.exclude_specific_arch")
+        plain = [gef_cmds.Color.remove_color(line) for line in command.out]
+        x86_row = next(line for line in plain if line.startswith(names[0]))
+        not_arm_row = next(line for line in plain if line.startswith(names[1]))
+        assert x86_row.split()[-2:] == ["O", "."], x86_row
+        assert not_arm_row.split()[-2:] == ["O", "."], not_arm_row
+    finally:
+        for name, old in previous.items():
+            if old is None:
+                runtime.CommandRegistry.instances.pop(name, None)
+            else:
+                runtime.CommandRegistry.instances[name] = old
 
 
 def test_csky_architecture_rendering():
