@@ -9900,8 +9900,8 @@ usage: gdtinfo [-h] [--only-gdt] [--only-ldt] [--ldt-base ADDRESS] [-q] [-v] [-n
 
 options:
   -h, --help          show this help message and exit
-  --only-gdt          show only GDT entries (qemu-system only).
-  --only-ldt          show only LDT entries (qemu-system only).
+  --only-gdt          show only GDT entries (qemu-system/VMware only).
+  --only-ldt          show only LDT entries (qemu-system/VMware only).
   --ldt-base ADDRESS  supply a known full cached LDT base instead of inferring it from the GDT.
   -q, --quiet         enable quiet mode.
   -v, --verbose       also display bit information of gdt entries.
@@ -9911,7 +9911,7 @@ options:
 ### Notes
 
 ```text
-This command is intended to dump the GDTR and LDTR when working with qemu-system.
+This command is intended to dump the GDTR and LDTR when working with qemu-system or VMware.
 When you're debugging a normal userland app you can't read the GDTR or LDTR,
 so this is just to show you an example of what information is stored there.
 However, the segment registers show the correct (real) values.
@@ -10047,6 +10047,7 @@ read-system-register-for-qemu-arm TTBR0
 
 ```text
 Attempting to read a non-existing register raises an undefined exception.
+So does a register that the current mode cannot access (e.g., PL1 registers when stopped in USR mode).
 Context-dependent EL0 timer aliases CNTHPS_*, CNTHV_* and CNTHVS_* are not accepted.
 ```
 
