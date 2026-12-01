@@ -9712,8 +9712,8 @@ options:
   -h, --help            show this help message and exit
   -U, --exclude-user    exclude userland memory.
   -i, --include-aliased-pages
-                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).
-  -v, --verbose         increase output verbosity. (-v, -vv, -vvv)
+                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/LoongArch only).
+  -v, --verbose         -v: also resolve buddy, slab, vdso and zero pages. -vv: also full slabs and device physmem.
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet execution.
 ```
@@ -9727,13 +9727,13 @@ The base command to dump page tables.
 ### Syntax
 
 ```text
-usage: pagewalk [-h] {x64,x86,arm,arm64,riscv} ...
+usage: pagewalk [-h] {x64,x86,arm,arm64,riscv,mips,ppc,s390x,loongarch,sparc} ...
 
 options:
   -h, --help            show this help message and exit
 
 command:
-  {x64,x86,arm,arm64,riscv}
+  {x64,x86,arm,arm64,riscv,mips,ppc,s390x,loongarch,sparc}
 ```
 
 ## pagewalk arm
@@ -9783,10 +9783,10 @@ Dump page tables for ARM64 Cortex-A (ARM v8.7 base).
 ### Syntax
 
 ```text
-usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [-D] [-c] [-n] [-q] [TARGET_EL]
+usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [--ttbr0 USER_SPECIFIED_TTBR0] [-D] [-c] [-n] [-q] [TARGET_EL]
 
 positional arguments:
-  TARGET_EL             target Exception Level. (default: current EL)
+  TARGET_EL             target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)
 
 options:
   -h, --help            show this help message and exit
@@ -9802,6 +9802,100 @@ options:
   --optee               show the secure world memory maps if used OP-TEE.
   -0, --only-TTBR0_EL1  Display only TTBR0_EL1 (if target==EL1)
   -1, --only-TTBR1_EL1  display only TTBR1_EL1 (if target==EL1)
+  --ttbr0 USER_SPECIFIED_TTBR0
+                        use specified value as TTBR0_EL1.
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk loongarch
+
+Dump page tables for LoongArch 64.
+
+- Alias: `pagewalk loongarch64`
+
+### Syntax
+
+```text
+usage: pagewalk loongarch [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgdl USER_SPECIFIED_PGDL] [-i] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --pgdl USER_SPECIFIED_PGDL
+                        use specified value as PGDL.
+  -i, --include-aliased-pages
+                        include aliased pages such as KASAN shadow (heavy memory use).
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk mips
+
+Dump Linux page tables for MIPS 32/64, whose layout is read from the TLB refill handler.
+
+- Alias: `pagewalk mips32`, `pagewalk mips64`
+
+### Syntax
+
+```text
+usage: pagewalk mips [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --pgd USER_SPECIFIED_PGD
+                        use specified physical address as PGD.
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk ppc
+
+Dump page tables for PowerPC 32/64.
+
+- Alias: `pagewalk ppc32`, `pagewalk ppc64`
+
+### Syntax
+
+```text
+usage: pagewalk ppc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --pgd USER_SPECIFIED_PGD
+                        use specified physical address as PGD of Linux (the root table of the user).
   -D, --disable-color   disable RWX colored output
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -9817,7 +9911,7 @@ Dump page tables for RISC-V 32/64.
 ### Syntax
 
 ```text
-usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [-D] [-c] [-n] [-q]
+usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp USER_SPECIFIED_SATP] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -9830,6 +9924,68 @@ options:
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
+  --satp USER_SPECIFIED_SATP
+                        use specified value as satp.
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk s390x
+
+Dump page tables for s390x.
+
+- Alias: `pagewalk s390`
+
+### Syntax
+
+```text
+usage: pagewalk s390x [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--asce USER_SPECIFIED_ASCE] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --asce USER_SPECIFIED_ASCE
+                        walk only the specified ASCE as the user space.
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk sparc
+
+Dump page tables for SPARC 32 (SPARC Reference MMU).
+
+- Alias: `pagewalk sparc32`
+
+### Syntax
+
+```text
+usage: pagewalk sparc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --pgd USER_SPECIFIED_PGD
+                        use specified physical address as PGD (the level 3 table) instead of the current context.
   -D, --disable-color   disable RWX colored output
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
