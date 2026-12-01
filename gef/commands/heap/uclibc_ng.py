@@ -1464,6 +1464,11 @@ class UclibcNgSnapshotCompareCommand(UclibcNgSnapshotCommand, BufferingOutput):
     @parse_args
     @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
+        from gef.commands.heap.glibc import (
+            GlibcHeapSnapshotCommand,
+            GlibcHeapSnapshotCompareCommand,
+        )
+
         if args.file_path is not None and args.file_path2 is not None:
             ret1 = GlibcHeapSnapshotCommand.read_snapshot(args.file_path)
             ret2 = GlibcHeapSnapshotCommand.read_snapshot(args.file_path2)
@@ -1551,6 +1556,8 @@ class UclibcNgDumpImageCommand(UclibcNgHeapDumpCommand):
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
+        from gef.commands.heap.glibc import GlibcHeapDumpImageCommand
+
         if not math.isfinite(args.scale) or args.scale <= 0:
             err("Invalid scale")
             return

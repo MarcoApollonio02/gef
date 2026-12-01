@@ -12,6 +12,8 @@ import gdb  # noqa: E402
 gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
+from gef.commands import base as command_base  # noqa: E402
+from gef.commands.heap import glibc  # noqa: E402
 from gef.commands.heap import uclibc_ng  # noqa: E402
 from gef.core import runtime  # noqa: E402
 
@@ -63,10 +65,65 @@ def test_arena_rejects_malformed_bin_links_after_address_validation():
         uclibc_ng.read_int_from_memory = original_read_int
 
 
+def test_snapshot_compare_registered_path_loads_glibc_helpers():
+    reads = []
+    comparisons = []
+    original_read = glibc.GlibcHeapSnapshotCommand.read_snapshot
+    original_compare = glibc.GlibcHeapSnapshotCompareCommand.compare_snapshots
+    try:
+        glibc.GlibcHeapSnapshotCommand.read_snapshot = staticmethod(
+            lambda path: reads.append(path) or (b"", {"chunks": []})
+        )
+        glibc.GlibcHeapSnapshotCompareCommand.compare_snapshots = (
+            lambda self, *args: comparisons.append(args)
+        )
+        gdb.execute("uclibc-ng-snapshot-compare /tmp/one.raw /tmp/two.raw")
+        assert reads == ["/tmp/one.raw", "/tmp/two.raw"]
+        assert comparisons and comparisons[0][1:3] == ("one.raw", (b"", {"chunks": []}))
+    finally:
+        glibc.GlibcHeapSnapshotCommand.read_snapshot = original_read
+        glibc.GlibcHeapSnapshotCompareCommand.compare_snapshots = original_compare
+
+
+def test_dump_image_registered_path_loads_glibc_helpers():
+    command = runtime.CommandRegistry.instances["uclibc-ng-dump-image"]
+    calls = []
+    originals = {
+        "alive": command_base.is_alive,
+        "read_malloc_state": command.read_malloc_state,
+        "check_heap_base": command.check_heap_base,
+        "init_bins_info": command.init_bins_info,
+        "iter_chunks": command.iter_chunks,
+        "make_raw_image": glibc.GlibcHeapDumpImageCommand.make_raw_image,
+    }
+    try:
+        command_base.is_alive = lambda: True
+        command.read_malloc_state = lambda _address: type(
+            "MallocState", (), {"heap_base": 0x1000, "top": 0x2000}
+        )()
+        command.check_heap_base = lambda _state: True
+        command.init_bins_info = lambda _state: None
+        command.iter_chunks = lambda _state, _start: iter(())
+        glibc.GlibcHeapDumpImageCommand.make_raw_image = staticmethod(
+            lambda lines, states: calls.append((lines, states))
+        )
+        gdb.execute("uclibc-ng-dump-image")
+        assert calls == [([], [])]
+    finally:
+        command_base.is_alive = originals["alive"]
+        command.read_malloc_state = originals["read_malloc_state"]
+        command.check_heap_base = originals["check_heap_base"]
+        command.init_bins_info = originals["init_bins_info"]
+        command.iter_chunks = originals["iter_chunks"]
+        glibc.GlibcHeapDumpImageCommand.make_raw_image = originals["make_raw_image"]
+
+
 failed = False
 for test in (
     test_commands_are_registered,
     test_arena_rejects_malformed_bin_links_after_address_validation,
+    test_snapshot_compare_registered_path_loads_glibc_helpers,
+    test_dump_image_registered_path_loads_glibc_helpers,
 ):
     try:
         test()
