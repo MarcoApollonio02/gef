@@ -12,6 +12,7 @@ gdb.execute("set pagination off")
 
 from gef import Gef  # noqa: E402
 from gef.core import process  # noqa: E402
+from gef.core.utils import GefUtil  # noqa: E402
 
 Gef.main()
 
@@ -100,6 +101,53 @@ def test_no_live_inferior_returns_none_without_caching_it():
             process.Pid.get_pid,
             process.Pid.get_pid_from_tcp_session,
         ) = saved
+        process.Cache.reset_gef_caches(all=True)
+
+
+def test_live_serial_detection_uses_canonical_device_lookup():
+    saved = (process.is_alive, GefUtil.get_serial_device)
+    try:
+        process.is_alive = lambda: True
+        GefUtil.get_serial_device = staticmethod(lambda: "/dev/ttyACM0")
+        process.Cache.reset_gef_caches(all=True)
+
+        assert process.is_over_serial() is True
+    finally:
+        process.is_alive, GefUtil.get_serial_device = saved
+        process.Cache.reset_gef_caches(all=True)
+
+
+def test_rr_and_wine_reject_core_files_before_pid_lookup():
+    saved = (process.is_alive, process.is_core_file, process.Pid.get_pid_from_tcp_session)
+    try:
+        process.is_alive = lambda: True
+        process.is_core_file = lambda: True
+
+        def unexpected_lookup(*args, **kwargs):
+            raise AssertionError("PID lookup reached for a core file")
+
+        process.Pid.get_pid_from_tcp_session = unexpected_lookup
+        process.Cache.reset_gef_caches(all=True)
+
+        assert process.is_rr() is False
+        assert process.is_wine() is False
+    finally:
+        process.is_alive, process.is_core_file, process.Pid.get_pid_from_tcp_session = saved
+        process.Cache.reset_gef_caches(all=True)
+
+
+def test_rr_and_wine_use_pid_lookup_for_non_core_inferiors():
+    saved = (process.is_alive, process.is_core_file, process.Pid.get_pid_from_tcp_session)
+    try:
+        process.is_alive = lambda: True
+        process.is_core_file = lambda: False
+        process.Pid.get_pid_from_tcp_session = lambda filepath: 1234 if filepath == "rr" else None
+        process.Cache.reset_gef_caches(all=True)
+
+        assert process.is_rr() is True
+        assert process.is_wine() is False
+    finally:
+        process.is_alive, process.is_core_file, process.Pid.get_pid_from_tcp_session = saved
         process.Cache.reset_gef_caches(all=True)
 
 
