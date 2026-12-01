@@ -1925,14 +1925,16 @@ Redirect the file descriptor during execution.
 ### Syntax
 
 ```text
-usage: hijack-fd [-h] [-q] OLD_FD NEW_OUTPUT
+usage: hijack-fd [-h] [--file | --socket] [-q] OLD_FD NEW_OUTPUT
 
 positional arguments:
   OLD_FD       file descriptor number to redirect.
-  NEW_OUTPUT   the location redirected data is stored.
+  NEW_OUTPUT   the location where redirected data is stored.
 
 options:
   -h, --help   show this help message and exit
+  --file       treat NEW_OUTPUT as a file path.
+  --socket     treat NEW_OUTPUT as a host:port socket.
   -q, --quiet  quiet execution.
 ```
 
@@ -1946,7 +1948,9 @@ hijack-fd 2 localhost:8000  # determined as the socket by the presence of `:`.
 ### Notes
 
 ```text
-`socketcall` is not supported; on i386 with Linux < 4.3 (or old qemu-user), the socket redirection fails with ENOSYS.
+`socketcall` is not supported; on i386, s390x and m68k with Linux < 4.3, SPARC32 with Linux < 4.4,
+or old qemu-user, the socket redirection fails with ENOSYS.
+IPv6 socket destinations accept `::1:PORT` and `[::1]:PORT`.
 ```
 
 ## kill-threads
@@ -1967,13 +1971,21 @@ options:
   -a, --all             kill all threads except current thread.
   -e, --exclude EXCLUDE
                         the thread id not to kill.
-  -c, --commit          commit to kill.
+  -c, --commit          actually perform the kill.
 ```
 
 ### Examples
 
 ```gdb
-kill-threads 2 3   # kill threads that `Thread Id` is 2 or 3
+kill-threads 2 3            # show threads that `Thread Id` is 2 or 3 without killing them
+kill-threads 2 3 --commit   # kill threads that `Thread Id` is 2 or 3
+```
+
+### Notes
+
+```text
+-e alone selects all non-current threads except excluded IDs.
+-a takes precedence over explicit THREAD_IDs; -e still excludes IDs.
 ```
 
 ## mmap
@@ -2004,7 +2016,7 @@ mmap 0 0x1000 _wx        # '_' means '-'
 
 ## mprotect
 
-Change a page permission (default: RWX).
+Change the permission of a memory mapping (default: rwx).
 
 
 ### Syntax
@@ -2018,7 +2030,7 @@ positional arguments:
 
 options:
   -h, --help       show this help message and exit
-  -s, --size SIZE  the size to change the permission (0x1000 align).
+  -s, --size SIZE  the size to change the permission (must be a multiple of the page size).
 ```
 
 ### Examples
@@ -2032,13 +2044,13 @@ mprotect 0x7ffff7e1b000 ___ -s 0x1000 # change only first 0x1000 bytes
 ### Notes
 
 ```text
-By default, the permissions will be changed for the entire map including the specified address.
-If a size is specified, the permissions will only be changed for the range of the specified address up to the size.
+By default, the permissions will be changed for the entire mapping containing the specified address.
+If a size is specified, the permissions will only be changed for SIZE bytes starting at the specified address.
 ```
 
 ## munmap
 
-Unmap a mapped memory.
+Unmap a memory mapping.
 
 
 ### Syntax
@@ -2048,7 +2060,7 @@ usage: munmap [-h] LOCATION [SIZE]
 
 positional arguments:
   LOCATION    the address to unmap.
-  SIZE        the size to unmap.
+  SIZE        the size to unmap (must be a multiple of the page size). (default: the entire map)
 
 options:
   -h, --help  show this help message and exit
@@ -2057,15 +2069,15 @@ options:
 ### Examples
 
 ```gdb
-munmap $sp                    # unmap whole stack area
+munmap 0x7ffff7ff8000         # unmap the entire map containing the address
 munmap 0x7ffffffde000 0x1000  # unmap specified area
 ```
 
 ### Notes
 
 ```text
-By default, the entire map containing the specified address is freed.
-If a size is specified, the area from the specified address to that size will be unmapped.
+By default, the entire map containing the specified address is unmapped.
+If a size is specified, the area of that size starting at the specified address will be unmapped.
 ```
 
 ## syscall-search
@@ -2086,7 +2098,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -a ARCH               specify the architecture. (default: current_arch.arch)
-  -m MODE               specify the mode. (default: current_arch.mode)
+  -m MODE               specify the mode. (default: the mode of the current process)
   -n, --no-pager        do not use the pager.
   -v, --verbose         display prototype of syscall.
 ```
@@ -2158,8 +2170,9 @@ xtap 4 --max 0x40    # tap fd 4, dump at most 0x40 bytes per transfer
 
 ```text
 Hooked syscalls:
-  read-like: read, recvfrom, recvmsg, recvmmsg, recvmmsg_time64, pread64, preadv, preadv2, readv
-  write-like: write, sendto, sendmsg, sendmmsg, pwrite64, pwritev, pwritev2, writev
+  read-like: read, recv, recvfrom, recvmsg, recvmmsg, recvmmsg_time64, pread64, preadv, preadv2, readv
+  write-like: write, send, sendto, sendmsg, sendmmsg, pwrite64, pwritev, pwritev2, writev
+  i386: socketcall suboperations for socket transfers
 
 - Relies on `catch syscall`.
 - Auto-continues; stops on a user breakpoint, signal, or Ctrl+C.
