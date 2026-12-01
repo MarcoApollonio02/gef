@@ -5340,7 +5340,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## base-n-encode file
 
-Encode baseN from file.
+Encode file to baseN.
 
 
 ### Syntax
@@ -5373,7 +5373,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## base-n-encode memory
 
-Encode baseN from memory values.
+Encode memory values to baseN.
 
 
 ### Syntax
@@ -5404,7 +5404,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## base-n-encode value
 
-Encode baseN from specified values.
+Encode specified values to baseN.
 
 
 ### Syntax

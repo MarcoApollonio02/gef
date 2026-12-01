@@ -875,10 +875,9 @@ class HashMemoryCommand(HashCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} $rsp 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -3607,6 +3606,10 @@ class BaseNCodec:
         "base64": UPPER + LOWER + DIGITS + "+/",
         "base64-url": UPPER + LOWER + DIGITS + "-_",
     }
+    # these do not have the padding of RFC 4648
+    UNPADDED = ("base32-crockford", "base32-geohash", "base32-z")
+    # the integer bases (CHARSETS) take the square of the length to convert (e.g., 0x2000 bytes take a second)
+    GENERIC_SIZE_LIMIT = 0x2000
     BASE45 = DIGITS + UPPER + " $%*+-./:"
     BASE91 = UPPER + LOWER + DIGITS + "!#$%&()*+,./:;<=>?@[]^_`{|}~\""
     BASE85_ASCII = "!\"#$%&'()*+,-./" + DIGITS + ":;<=>?@" + UPPER + "[\\]^_`" + LOWER[:21]
@@ -3652,16 +3655,11 @@ class BaseNCodec:
             if value > 1024 * 1024 * 1024:
                 raise ValueError("Input exceeded size limit")
             return (charset * value).encode("latin-1")
-        if len(charset) == 10:
-            if value:
-                result = str(value)
-            else:
-                result = ""
-        else:
-            result = ""
-            while value:
-                value, digit = divmod(value, len(charset))
-                result = charset[digit] + result
+        # base10 does not use str(), which Python 3.11 and later limit to 4300 digits
+        result = ""
+        while value:
+            value, digit = divmod(value, len(charset))
+            result = charset[digit] + result
         result = charset[0] * (len(data) - len(data.lstrip(b"\0"))) + result
         return result.encode("latin-1")
 
@@ -3675,31 +3673,33 @@ class BaseNCodec:
             if invalid:
                 raise ValueError("Invalid base character {!r}".format(invalid[0]))
             return BaseNCodec.int_to_bytes(len(text))
-        if len(charset) == 10:
-            value = int(text)
-            text = text.strip()
-        else:
-            value = 0
-            text = text.replace("\r\n", "").replace("\n", "")
-            if not text:
-                return b""
-            for char in text:
-                try:
-                    digit = charset.index(char)
-                except ValueError as exc:
-                    raise ValueError("Invalid base character {!r}".format(char)) from exc
-                value = value * len(charset) + digit
+        # base10 does not use int(), which Python 3.11 and later limit to 4300 digits
+        value = 0
+        text = text.replace("\r\n", "").replace("\n", "")
+        if not text:
+            return b""
+        for char in text:
+            try:
+                digit = charset.index(char)
+            except ValueError as exc:
+                raise ValueError("Invalid base character {!r}".format(char)) from exc
+            value = value * len(charset) + digit
         zeros = len(text) - len(text.lstrip(charset[0]))
-        return b"\0" * zeros + (BaseNCodec.int_to_bytes(value) if value or not zeros else b"")
+        if value or not zeros:
+            return b"\0" * zeros + BaseNCodec.int_to_bytes(value)
+        else:
+            return b"\0" * zeros
 
     @staticmethod
-    def encode_power(data, charset):
+    def encode_power(data, charset, padded=True):
         bits_per_char = int(math.log2(len(charset)))
         bits = "".join("{:08b}".format(value) for value in data)
         result = ""
         for pos in range(0, len(bits), bits_per_char):
             chunk = bits[pos:pos + bits_per_char]
             result += charset[int(chunk.ljust(bits_per_char, "0"), 2)]
+        if not padded:
+            return result.encode()
         quantum = bits_per_char
         while quantum % 8:
             quantum += bits_per_char
@@ -3708,18 +3708,24 @@ class BaseNCodec:
         return result.encode()
 
     @staticmethod
-    def decode_power(text, charset):
+    def decode_power(text, charset, padded=True):
         text = re.sub(r"\s", "", text)
         if not text:
             return b""
         if len(charset) == 16:
             text = text.upper()
         bits_per_char = int(math.log2(len(charset)))
-        padding = len(text) - len(text.rstrip("="))
         quantum = 8 // math.gcd(bits_per_char, 8)
+        # the unpadded text is checked as the padded one
+        if not padded:
+            text = text.rstrip("=")
+            text += "=" * (-len(text) % quantum)
+        padding = len(text) - len(text.rstrip("="))
         payload = text.rstrip("=")
-        if ("=" in payload or len(text) % quantum or padding >= quantum
-                or len(payload) * bits_per_char % 8 >= bits_per_char):
+        if (
+            "=" in payload or len(text) % quantum or padding >= quantum
+            or len(payload) * bits_per_char % 8 >= bits_per_char
+        ):
             raise ValueError("Incorrect padding")
         bits = ""
         for char in text:
@@ -3785,8 +3791,6 @@ class BaseNCodec:
 
     @staticmethod
     def encode85(data, name):
-        if not data:
-            return b""
         if name == "base85-zeromq" and len(data) % 4:
             raise ValueError("Incorrect Z85 length")
         charset = BaseNCodec.BASE85[name]
@@ -3801,6 +3805,10 @@ class BaseNCodec:
             if len(block) == 4 and block == b"\0\0\0\0" and charset.endswith("stu"):
                 result += "z"
                 continue
+            # xbtoa does not truncate the last block, so it is also z if all zero
+            if xbtoa and block.ljust(4, b"\0") == b"\0\0\0\0":
+                result += "z"
+                continue
             if len(block) == 4 and block == b"    " and xbtoa:
                 result += "y"
                 continue
@@ -3812,16 +3820,15 @@ class BaseNCodec:
             result += encoded
         if not xbtoa and padding:
             result = result[:-padding]
-        if charset.endswith("stu") and result.endswith("!!!!!"):
-            result = result[:-5] + "z"
         if name == "base85-adobe":
             result = "<~" + result + "~>"
         elif xbtoa:
             check_xor, check_sum, check_rot = checks
-            body = "\n".join(result[pos:pos + 78] for pos in range(0, len(result), 78))
-            result = "xbtoa Begin\n{:s}\nxbtoa End N {:d} {:x} E {:x} S {:x} R {:x}".format(
-                body, len(data), len(data), check_xor, check_sum, check_rot,
+            lines = [result[pos:pos + 78] for pos in range(0, len(result), 78)]
+            end = "xbtoa End N {:d} {:x} E {:x} S {:x} R {:x}".format(
+                len(data), len(data), check_xor, check_sum, check_rot,
             )
+            result = "\n".join(["xbtoa Begin"] + lines + [end])
         return result.encode()
 
     @staticmethod
@@ -3839,7 +3846,8 @@ class BaseNCodec:
             text = text[2:-2]
         elif xbtoa:
             match = re.search(
-                r"\nxbtoa\s+[eE]nd N (\d+) ([0-9a-fA-F]+) E ([0-9a-fA-F]+) S ([0-9a-fA-F]+) R ([0-9a-fA-F]+)\s*$",
+                r"\nxbtoa\s+[eE]nd N (\d+) ([0-9a-fA-F]+) " # codespell:ignore
+                r"E ([0-9a-fA-F]+) S ([0-9a-fA-F]+) R ([0-9a-fA-F]+)\s*$",
                 text,
             )
             if not re.match(r"^xbtoa\s+[bB]egin\n", text) or match is None:
@@ -3869,7 +3877,7 @@ class BaseNCodec:
                     values.append(charset.index(char))
                 except ValueError as exc:
                     raise ValueError("Invalid base85 character {!r}".format(char)) from exc
-            if len(block) == 1 or xbtoa and padding:
+            if len(block) == 1 or (xbtoa and padding):
                 raise ValueError("Incorrect base85 length")
             values.extend([84] * padding)
             value = sum(digit * 85 ** power for power, digit in enumerate(reversed(values)))
@@ -4023,12 +4031,13 @@ class BaseNCodec:
     @staticmethod
     def encode(data, name):
         data = BaseNCodec.as_bytes(data)
-        if not data:
+        # base85-adobe and base85-xbtoa have the frame even for the empty data
+        if not data and name not in ("base85-adobe", "base85-xbtoa"):
             return b""
         if name in BaseNCodec.CHARSETS:
             return BaseNCodec.encode_generic(data, BaseNCodec.CHARSETS[name])
         if name in BaseNCodec.POWER_CHARSETS:
-            return BaseNCodec.encode_power(data, BaseNCodec.POWER_CHARSETS[name])
+            return BaseNCodec.encode_power(data, BaseNCodec.POWER_CHARSETS[name], name not in BaseNCodec.UNPADDED)
         if name == "base45":
             return BaseNCodec.encode45(data)
         if name in BaseNCodec.BASE85:
@@ -4044,6 +4053,11 @@ class BaseNCodec:
     @staticmethod
     def decode(data, name):
         data = BaseNCodec.as_bytes(data)
+        # LF and CR are in no charset, so the line breaks (e.g., at the end of a file) are ignored
+        if name == "base85-xbtoa":
+            data = data.replace(b"\r\n", b"\n")
+        else:
+            data = data.replace(b"\r", b"").replace(b"\n", b"")
         if not data:
             return b""
         if name == "base100":
@@ -4054,7 +4068,10 @@ class BaseNCodec:
         if name in BaseNCodec.CHARSETS:
             return BaseNCodec.decode_generic(text, BaseNCodec.CHARSETS[name])
         if name in BaseNCodec.POWER_CHARSETS:
-            return BaseNCodec.decode_power(text, BaseNCodec.POWER_CHARSETS[name])
+            # Crockford also accepts the lower case, I and L for 1, O for 0, and hyphens
+            if name == "base32-crockford":
+                text = text.upper().replace("-", "").translate(str.maketrans("ILO", "110"))
+            return BaseNCodec.decode_power(text, BaseNCodec.POWER_CHARSETS[name], name not in BaseNCodec.UNPADDED)
         if name == "base45":
             return BaseNCodec.decode45(text)
         if name in BaseNCodec.BASE85:
@@ -4073,7 +4090,7 @@ class BaseNDecodeCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
@@ -4090,7 +4107,9 @@ class BaseNDecodeCommand(GenericCommand, BufferingOutput):
         "base91", "base100", "base122",
     ]
 
-    _note_ = "For integer bases other than base1, each leading zero symbol represents one zero byte."
+    _note_ = "\n".join([
+        "For integer bases other than base1, each leading zero symbol represents one zero byte.",
+    ])
 
     def __init__(self, *args, **kwargs):
         prefix = kwargs.get("prefix", True)
@@ -4126,10 +4145,9 @@ class BaseNDecodeMemoryCommand(BaseNDecodeCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} $rsp 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -4148,6 +4166,10 @@ class BaseNDecodeMemoryCommand(BaseNDecodeCommand):
             return False
 
         for bname, bfunc in self.get_valid_base_decode_funcs():
+            # the integer bases take the square of the length to convert
+            if bname != "base1" and bname in BaseNCodec.CHARSETS and len(mem) > BaseNCodec.GENERIC_SIZE_LIMIT:
+                self.out.append("{:17s}: Skipped because too long".format(bname))
+                continue
             try:
                 b = bfunc(mem)
                 self.out.append("{:17s}: {!s}".format(bname, b))
@@ -4174,11 +4196,10 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} /tmp/data.bin",
         "{0:s} /tmp/data.bin 0x10 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_FILENAME)
@@ -4189,28 +4210,43 @@ class BaseNDecodeFileCommand(BaseNDecodeCommand):
         if args.start < 0 or (args.size is not None and args.size < 0):
             err("Invalid range")
             return
-        if not os.path.exists(args.filename):
+        # gdb completes the path with ~ left
+        filename = os.path.expanduser(args.filename)
+        if not os.path.exists(filename):
             err("File not found")
             return
-        if not os.path.isfile(args.filename):
+        if not os.path.isfile(filename):
             err("Not a regular file")
             return
         try:
-            with open(args.filename, "rb") as f:
+            with open(filename, "rb") as f:
                 file_size = os.fstat(f.fileno()).st_size
-                size = max(0, file_size - args.start)
-                if args.size is not None:
-                    size = min(size, args.size)
-                f.seek(min(args.start, file_size))
-                value = f.read(size)
-        except OSError as exc:
+                # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read until EOF.
+                # A position after EOF is empty, while seek() fails at 2^63 or more.
+                if file_size == 0 or args.start < file_size:
+                    f.seek(args.start)
+                    if args.size is None:
+                        value = f.read()
+                    else:
+                        value = f.read(args.size)
+                else:
+                    value = b""
+        except (OSError, ValueError) as exc:
             err(str(exc))
             return
+        size = len(value)
 
         self.out = []
-        self.out.append("Path: {:s}".format(args.filename))
+        self.out.append("Path: {:s}".format(filename))
         self.out.append("FileSize: {:#x}".format(file_size))
+        self.out.append("Range: {:#x}-{:#x} ({:d} bytes)".format(args.start, args.start + size, size))
+        if args.size is not None and size < args.size:
+            self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
         for bname, bfunc in self.get_valid_base_decode_funcs():
+            # the integer bases take the square of the length to convert
+            if bname != "base1" and bname in BaseNCodec.CHARSETS and len(value) > BaseNCodec.GENERIC_SIZE_LIMIT:
+                self.out.append("{:17s}: Skipped because too long".format(bname))
+                continue
             try:
                 b = bfunc(value)
                 self.out.append("{:17s}: {!s}".format(bname, b))
@@ -4234,11 +4270,10 @@ class BaseNDecodeValueCommand(BaseNDecodeCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         '{0:s} "\\\\x51\\\\x55\\\\x46\\\\x42"',
         '{0:s} --hex "51 55 46 42"',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False)
@@ -4278,7 +4313,7 @@ class BaseNEncodeCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
@@ -4295,7 +4330,9 @@ class BaseNEncodeCommand(GenericCommand, BufferingOutput):
         "base91", "base100", "base122",
     ]
 
-    _note_ = "For integer bases other than base1, each leading zero symbol represents one zero byte."
+    _note_ = "\n".join([
+        "For integer bases other than base1, each leading zero symbol represents one zero byte.",
+    ])
 
     def __init__(self, *args, **kwargs):
         prefix = kwargs.get("prefix", True)
@@ -4318,7 +4355,7 @@ class BaseNEncodeCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
-    """Encode baseN from memory values."""
+    """Encode memory values to baseN."""
 
     _cmdline_ = "base-n-encode memory"
     _category_ = "03-e. Memory - Calculation"
@@ -4331,10 +4368,9 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} $rsp 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -4353,7 +4389,8 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
             return False
 
         for bname, bfunc in self.get_valid_base_encode_funcs():
-            if bname == "base1":
+            # base1 is too long, and the integer bases take the square of the length to convert
+            if bname == "base1" or (bname in BaseNCodec.CHARSETS and len(mem) > BaseNCodec.GENERIC_SIZE_LIMIT):
                 self.out.append("{:17s}: Skipped because too long".format(bname))
                 continue
             try:
@@ -4368,7 +4405,7 @@ class BaseNEncodeMemoryCommand(BaseNEncodeCommand):
 
 @register_command
 class BaseNEncodeFileCommand(BaseNEncodeCommand):
-    """Encode baseN from file."""
+    """Encode file to baseN."""
 
     _cmdline_ = "base-n-encode file"
     _category_ = "03-e. Memory - Calculation"
@@ -4382,11 +4419,10 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} /tmp/data.bin",
         "{0:s} /tmp/data.bin 0x10 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_FILENAME)
@@ -4397,29 +4433,41 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
         if args.start < 0 or (args.size is not None and args.size < 0):
             err("Invalid range")
             return
-        if not os.path.exists(args.filename):
+        # gdb completes the path with ~ left
+        filename = os.path.expanduser(args.filename)
+        if not os.path.exists(filename):
             err("File not found")
             return
-        if not os.path.isfile(args.filename):
+        if not os.path.isfile(filename):
             err("Not a regular file")
             return
         try:
-            with open(args.filename, "rb") as f:
+            with open(filename, "rb") as f:
                 file_size = os.fstat(f.fileno()).st_size
-                size = max(0, file_size - args.start)
-                if args.size is not None:
-                    size = min(size, args.size)
-                f.seek(min(args.start, file_size))
-                value = f.read(size)
-        except OSError as exc:
+                # st_size is not the length of the content in procfs (0) and sysfs (the page size), so read until EOF.
+                # A position after EOF is empty, while seek() fails at 2^63 or more.
+                if file_size == 0 or args.start < file_size:
+                    f.seek(args.start)
+                    if args.size is None:
+                        value = f.read()
+                    else:
+                        value = f.read(args.size)
+                else:
+                    value = b""
+        except (OSError, ValueError) as exc:
             err(str(exc))
             return
+        size = len(value)
 
         self.out = []
-        self.out.append("Path: {:s}".format(args.filename))
+        self.out.append("Path: {:s}".format(filename))
         self.out.append("FileSize: {:#x}".format(file_size))
+        self.out.append("Range: {:#x}-{:#x} ({:d} bytes)".format(args.start, args.start + size, size))
+        if args.size is not None and size < args.size:
+            self.out.append("Requested {:d} bytes; truncated at EOF".format(args.size))
         for bname, bfunc in self.get_valid_base_encode_funcs():
-            if bname == "base1":
+            # base1 is too long, and the integer bases take the square of the length to convert
+            if bname == "base1" or (bname in BaseNCodec.CHARSETS and len(value) > BaseNCodec.GENERIC_SIZE_LIMIT):
                 self.out.append("{:17s}: Skipped because too long".format(bname))
                 continue
             try:
@@ -4434,7 +4482,7 @@ class BaseNEncodeFileCommand(BaseNEncodeCommand):
 
 @register_command
 class BaseNEncodeValueCommand(BaseNEncodeCommand):
-    """Encode baseN from specified values."""
+    """Encode specified values to baseN."""
 
     _cmdline_ = "base-n-encode value"
     _category_ = "03-e. Memory - Calculation"
@@ -4445,11 +4493,10 @@ class BaseNEncodeValueCommand(BaseNEncodeCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         '{0:s} "\\\\x41\\\\x42\\\\x43\\\\x44"',
         '{0:s} --hex "41 42 43 44"',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False)
@@ -4492,17 +4539,16 @@ class MorseDecodeCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
     subparsers.add_parser("value")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Uses one space between letters and three spaces between words.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self, *args, **kwargs):
         prefix = kwargs.get("prefix", True)
@@ -4531,10 +4577,9 @@ class MorseDecodeMemoryCommand(MorseDecodeCommand):
                         help="the size for morse code decoding.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} $rsp 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -4550,6 +4595,8 @@ class MorseDecodeMemoryCommand(MorseDecodeCommand):
         if mem is None:
             err("Memory read error")
             return False
+        # SIZE may be longer than the string
+        mem = mem.split(b"\0")[0]
 
         decoded = String.morse_decode(mem)
         gef_print("{!s}".format(decoded))
@@ -4568,10 +4615,9 @@ class MorseDecodeValueCommand(MorseDecodeCommand):
     parser.add_argument("value", metavar="VALUE", help="the string for morse code decoding.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         '{0:s} -- ".- -... -.-. -.."',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False)
@@ -4594,17 +4640,16 @@ class MorseEncodeCommand(GenericCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
     subparsers.add_parser("value")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Uses one space between letters and three spaces between words.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self, *args, **kwargs):
         prefix = kwargs.get("prefix", True)
@@ -4633,10 +4678,9 @@ class MorseEncodeMemoryCommand(MorseEncodeCommand):
                         help="the size for morse code encoding.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} $rsp 0x20",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False, complete=gdb.COMPLETE_LOCATION)
@@ -4652,6 +4696,8 @@ class MorseEncodeMemoryCommand(MorseEncodeCommand):
         if mem is None:
             err("Memory read error")
             return False
+        # SIZE may be longer than the string
+        mem = mem.split(b"\0")[0]
 
         encoded = String.morse_encode(mem)
         gef_print("{!s}".format(encoded))
@@ -4670,10 +4716,9 @@ class MorseEncodeValueCommand(MorseEncodeCommand):
     parser.add_argument("value", metavar="VALUE", help="the string for morse code encoding.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         '{0:s} AAAA',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(prefix=False)
