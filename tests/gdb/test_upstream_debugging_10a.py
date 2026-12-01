@@ -10,6 +10,24 @@ import gdb
 
 from gef import Gef
 
+
+class BlockContextImport:
+    """Prove utility command discovery does not require its sibling module."""
+
+    @staticmethod
+    def find_spec(fullname, path=None, target=None):
+        if fullname == "gef.commands.debugging.context":
+            raise ImportError("blocked sibling context command module")
+        return None
+
+
+blocker = BlockContextImport()
+sys.meta_path.insert(0, blocker)
+try:
+    import gef.commands.debugging.other
+finally:
+    sys.meta_path.remove(blocker)
+
 Gef.main()
 
 from gef.commands.debugging.other import TimeoutCommand

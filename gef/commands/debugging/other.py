@@ -40,7 +40,6 @@ from gef.commands.base import (
     register_command,
     require_arch_set,
 )
-from gef.commands.debugging.context import ContextCodeCommand, ContextExtraCommand
 from gef.arch.ppc import PPC64
 from gef.core import runtime
 from gef.core.address import AddressUtil, Endian, Permission
@@ -186,6 +185,8 @@ class NextiForQemuUserCommand(GenericCommand):
     ])
 
     def ni_set_bp_for_branch(self, group):
+        from gef.commands.debugging.context import ContextCodeCommand
+
         target = None
         delay_slot = False
 
@@ -314,6 +315,8 @@ class StepiForQemuUserCommand(GenericCommand):
     ])
 
     def si_set_bp_for_branch(self, group):
+        from gef.commands.debugging.context import ContextCodeCommand
+
         target = None
         delay_slot = False
 
@@ -1785,6 +1788,8 @@ class ExtraAddCommand(ExtraCommand):
 
     # Need not @parse_args because argparse can't stop interpreting options for user specified command.
     def do_invoke(self, argv):
+        from gef.commands.debugging.context import ContextExtraCommand
+
         if not argv or argv in (["-h"], ["--help"]):
             self.usage()
             return
@@ -1816,6 +1821,8 @@ class ExtraListCommand(ExtraCommand):
 
     @parse_args
     def do_invoke(self, args):
+        from gef.commands.debugging.context import ContextExtraCommand
+
         if not ContextExtraCommand.context_extra_commands:
             warn("Nothing to display")
             return
@@ -1843,6 +1850,8 @@ class ExtraRemoveCommand(ExtraCommand):
 
     @parse_args
     def do_invoke(self, args):
+        from gef.commands.debugging.context import ContextExtraCommand
+
         if 0 <= args.index < len(ContextExtraCommand.context_extra_commands):
             ContextExtraCommand.context_extra_commands.pop(args.index)
         else:
@@ -1867,6 +1876,8 @@ class ExtraClearCommand(ExtraCommand):
 
     @parse_args
     def do_invoke(self, args):
+        from gef.commands.debugging.context import ContextExtraCommand
+
         ContextExtraCommand.context_extra_commands = []
         return
 
@@ -1947,6 +1958,8 @@ class CommentAddCommand(CommentCommand):
     @parse_args
     @require_arch_set
     def do_invoke(self, args):
+        from gef.commands.debugging.context import ContextCodeCommand
+
         if not is_alive():
             filepath = Path.get_filepath()
             if filepath:
@@ -1996,6 +2009,8 @@ class CommentLsCommand(CommentCommand):
     @parse_args
     @require_arch_set
     def do_invoke(self, args):
+        from gef.commands.debugging.context import ContextCodeCommand
+
         if not ContextCodeCommand.context_comments:
             warn("Nothing to display")
             return
@@ -2026,6 +2041,8 @@ class CommentRemoveCommand(CommentCommand):
     @parse_args
     @require_arch_set
     def do_invoke(self, args):
+        from gef.commands.debugging.context import ContextCodeCommand
+
         location = CommentCommand.parse_location(args.location)
         if location not in ContextCodeCommand.context_comments:
             err("Invalid location")
@@ -2060,6 +2077,8 @@ class CommentClearCommand(CommentCommand):
     @parse_args
     @require_arch_set
     def do_invoke(self, args):
+        from gef.commands.debugging.context import ContextCodeCommand
+
         ContextCodeCommand.context_comments = {}
         return
 
@@ -2561,6 +2580,8 @@ class FormatStringBreakpoint(gdb.Breakpoint):
         return String.repr_os_path(data.decode(encoding, errors="backslashreplace")) + suffix
 
     def stop(self):
+        from gef.commands.debugging.context import ContextExtraCommand
+
         Cache.reset_gef_caches()
         msg = []
         ptr, addr = runtime.current_arch.get_ith_parameter(self.num_args)
