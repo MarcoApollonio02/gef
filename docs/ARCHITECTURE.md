@@ -97,7 +97,7 @@ gef/
 │   ├── sparc.py         # SPARC, SPARC32PLUS, SPARC64
 │   ├── mips.py          # MIPS, MIPS64, MIPSN32
 │   ├── arc.py           # ARC, ARCv3, ARC64
-│   ├── hppa.py          # HPPA, HPPA64
+│   ├── hppa.py          # HPPA (32-bit; pinned upstream removed HPPA64)
 │   └── alpha.py  cris.py  csky.py  loongarch64.py  m68k.py  microblaze.py
 │       nios2.py  or1k.py  s390x.py  sh4.py  xtensa.py
 └── commands/            # Layer 2–3: base + category subpackages
