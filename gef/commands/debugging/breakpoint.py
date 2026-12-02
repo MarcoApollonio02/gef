@@ -4,10 +4,13 @@ Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
 """
 import argparse
 import os
+import re
 
 import gdb
 
+from gef.arch.ppc import PPC64
 from gef.commands.base import (
+    ContextManager,
     GenericCommand,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
@@ -15,7 +18,6 @@ from gef.commands.base import (
     register_command,
     require_arch_set,
 )
-from gef.commands.debugging.context import ContextCommand
 from gef.core import runtime
 from gef.core.address import AddressUtil, Permission
 from gef.core.cache import Cache
@@ -23,9 +25,24 @@ from gef.core.color import Color, err, gef_print, info, titlify, warn
 from gef.core.config import Config
 from gef.core.elf import Elf
 from gef.core.events import EventHandler, EventHooking
-from gef.core.instruction import get_insn, get_insn_next
-from gef.core.process import Path, ProcessMap, is_alive, is_remote_debug
+from gef.core.instruction import Disasm, get_insn, get_insn_next
+from gef.core.memory import is_valid_addr, read_int_from_memory
+from gef.core.process import (
+    Path,
+    ProcessMap,
+    is_alive,
+    is_arm32,
+    is_arm32_cortex_m,
+    is_core_file,
+    is_hppa32,
+    is_ppc32,
+    is_ppc64,
+    is_remote_debug,
+    is_x86_32,
+)
 from gef.core.registers import get_register
+from gef.core.symbols import Symbol
+from gef.core.utils import GefUtil
 
 @register_command
 class BreakRelativeVirtualAddressCommand(GenericCommand):
@@ -36,7 +53,7 @@ class BreakRelativeVirtualAddressCommand(GenericCommand):
     _aliases_ = ["brva"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("offset", metavar="OFFSET", type=AddressUtil.parse_address,
+    parser.add_argument("offset", metavar="OFFSET", type=lambda x: AddressUtil.parse_address(x, signed=True),
                         help="the offset from codebase to set a breakpoint.")
     _syntax_ = parser.format_help()
 
@@ -49,16 +66,19 @@ class BreakRelativeVirtualAddressCommand(GenericCommand):
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     @require_arch_set
     def do_invoke(self, args):
-        elf = Elf.get_elf()
-        if elf is None or not elf.is_valid():
-            err("Invalid ELF")
+        if not 0 <= args.offset <= AddressUtil.get_vmem_end_mask():
+            err("Invalid offset")
             return
 
-        if not elf.is_pie():
-            err("Non-PIE ELF is unsupported")
+        if is_alive() and ProcessMap.get_codebase() is None:
+            err("Could not find the codebase")
             return
 
-        gdb.execute("b *$gef_rva({:#x})".format(args.offset))
+        try:
+            gdb.execute("b *$gef_rva({:#x})".format(args.offset))
+        except gdb.error as e:
+            err("{}".format(e))
+            return
         if not is_alive():
             info("Add delayed breakpoint to codebase+{:#x}".format(args.offset))
         return
@@ -73,20 +93,22 @@ class MultiBreakCommand(GenericCommand):
     _category_ = "01-b. Debugging Support - Breakpoint"
 
     parser = argparse.ArgumentParser(prog=_cmdline_, add_help=False)
-    parser.add_argument("location", metavar="LOCATION", nargs="+", type=AddressUtil.parse_address,
+    parser.add_argument("location", metavar="LOCATION", nargs="+",
                         help="the address(es) to set breakpoint.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command is intended to improve the readability of history",
         "by allowing you to set multiple breakpoints on a single line.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     @parse_args
     def do_invoke(self, args):
         for bp in args.location:
-            gdb.execute("b *{:#x}".format(bp))
+            try:
+                gdb.execute("b {:s}".format(AddressUtil.breakpoint_spec(bp)))
+            except (gdb.error, ValueError) as e:
+                err(str(e))
         return
 
 @register_command
@@ -101,9 +123,15 @@ class MainBreakCommand(GenericCommand):
 
     def get_libc_start_main(self):
         try:
-            return AddressUtil.parse_address("__libc_start_main")
+            libc_start_main = AddressUtil.parse_address("__libc_start_main")
         except gdb.error:
-            pass
+            libc_start_main = None
+        if libc_start_main is not None:
+            if is_ppc32() or is_ppc64():
+                symbol = Symbol.lookup_gdb(libc_start_main)
+                if symbol and symbol[0].endswith("@plt"):
+                    return 0
+            return libc_start_main
 
         ret = gdb.execute("got --no-pager --quiet __libc_start_main", to_string=True)
         ret = ret.strip()
@@ -112,9 +140,12 @@ class MainBreakCommand(GenericCommand):
             return None
         elem = Color.remove_color(ret).splitlines()[0].split()
         if elem[-1].endswith(">"):
-            return int(elem[-2], 16)
+            value = int(elem[-2], 16)
         else:
-            return int(elem[-1], 16)
+            value = int(elem[-1], 16)
+        if not is_valid_addr(value):
+            return 0
+        return value
 
     def search_main(self):
         libc_start_main = self.get_libc_start_main()
@@ -132,47 +163,135 @@ class MainBreakCommand(GenericCommand):
                 if codebase is None:
                     return None
                 entry += codebase
-            EntryBreakBreakpoint("*{:#x}".format(entry))
-            ContextCommand.hide_context()
-            gdb.execute("continue") # do not use c wrapper
-            ContextCommand.unhide_context()
+            if is_arm32() or is_arm32_cortex_m():
+                entry &= ~1
+            if is_ppc64():
+                if PPC64.is_elfv1():
+                    entry = read_int_from_memory(entry)
+                    if elf.is_pie() and entry < codebase:
+                        entry += codebase
+            bp = EntryBreakBreakpoint("*{:#x}".format(entry))
+            try:
+                with ContextManager.hidden_context():
+                    gdb.execute("continue") # do not use c wrapper
+            except gdb.error as e:
+                err(str(e))
+                return None
+            finally:
+                if bp.is_valid():
+                    bp.delete()
+            if not bp.hit:
+                if is_alive():
+                    gdb.execute("context")
+                    warn("Stopped before the entry point")
+                return None
             libc_start_main = self.get_libc_start_main()
 
-        if libc_start_main == 0:
+        if libc_start_main is None or libc_start_main == 0:
             # something is wrong
             return None
 
-        EntryBreakBreakpoint("*{:#x}".format(libc_start_main))
-        ContextCommand.hide_context()
-        gdb.execute("continue") # do not use c wrapper
-        ContextCommand.unhide_context()
+        bp = EntryBreakBreakpoint("*{:#x}".format(libc_start_main))
+        try:
+            with ContextManager.hidden_context():
+                gdb.execute("continue") # do not use c wrapper
+        except gdb.error as e:
+            err(str(e))
+            return None
+        finally:
+            if bp.is_valid():
+                bp.delete()
+        if not bp.hit:
+            if is_alive():
+                gdb.execute("context")
+                warn("Stopped before __libc_start_main")
+            return None
 
         # get first arg when break at __libc_start_main
         _, val = runtime.current_arch.get_ith_parameter(0)
+        if is_ppc32() or is_ppc64():
+            if GefUtil.get_libc() != "musl":
+                val = read_int_from_memory(get_register("$r8") + runtime.current_arch.ptrsize)
+        if is_x86_32():
+            try:
+                insn = get_insn(val)
+            except gdb.error:
+                insn = None
+            if insn is not None and insn.mnemonic == "jmp" and len(insn.operands) == 1:
+                try:
+                    target = AddressUtil.parse_address(insn.operands[0])
+                    section = ProcessMap.lookup(val).section
+                    if section is not None and ProcessMap.lookup(target).section is section:
+                        val = target
+                except (gdb.error, ValueError):
+                    pass
+        if is_ppc64():
+            if PPC64.is_elfv1():
+                val = read_int_from_memory(val)
+        elif is_hppa32():
+            if val & 2:
+                val = read_int_from_memory(val & ~3)
+        elif is_arm32() or is_arm32_cortex_m():
+            val &= ~1
         return val
 
     @parse_args
     @only_if_gdb_running
-    @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_gdb_mode(mode=("core", "qemu-system", "kgdb", "vmware", "wine"))
     def do_invoke(self, args):
         try:
             main_address = AddressUtil.parse_address("main")
         except gdb.error:
+            main_address = None
+
+        if main_address is not None and gdb.newest_frame().pc() == main_address:
+            info("Already at main")
+            return
+
+        startup_functions = ("__libc_start_call_main", "__libc_start_main", "__libc_start_main_impl")
+        try:
+            frame = gdb.newest_frame()
+            while frame:
+                caller = frame.older()
+                if frame.name() == "main":
+                    break
+                if frame.name() not in startup_functions and caller is not None:
+                    if caller.name() in startup_functions:
+                        break
+                frame = caller
+        except gdb.error:
+            frame = None
+        if frame is not None:
+            info("Already in main")
+            return
+
+        if main_address is None:
             main_address = self.search_main()
 
         if main_address is None:
             err("Failed to set a breakpoint to main")
             return
 
-        EntryBreakBreakpoint("*{:#x}".format(main_address))
-        ContextCommand.hide_context()
+        bp = EntryBreakBreakpoint("*{:#x}".format(main_address))
         try:
-            gdb.execute("continue") # do not use c wrapper
+            with ContextManager.hidden_context():
+                gdb.execute("continue") # do not use c wrapper
         except gdb.error as e:
+            if bp.is_valid():
+                bp.delete()
             err(str(e))
-            ContextCommand.unhide_context()
             return
-        ContextCommand.unhide_context()
+        if not bp.hit:
+            if is_alive():
+                gdb.execute("context")
+                warn("Stopped before main; temporary breakpoint remains at {:#x}".format(main_address))
+                return
+            if bp.is_valid():
+                bp.delete()
+            err("Did not reach main")
+            return
+        if bp.is_valid():
+            bp.delete()
         gdb.execute("context")
         return
 
@@ -189,20 +308,19 @@ class LoadBreakCommand(GenericCommand):
 
     @parse_args
     @only_if_gdb_running
+    @exclude_specific_gdb_mode(mode=("core",))
     def do_invoke(self, args):
         if gdb.parameter("stop-on-solib-events"):
             err("stop-on-solib-events is already 1")
             return
 
         before = gdb.execute("vmmap --quiet --no-pager", to_string=True)
-        gdb.execute("set stop-on-solib-events 1")
-
-        gdb.execute("continue")
+        with ContextManager.gdb_parameter("stop-on-solib-events", "1"):
+            gdb.execute("continue")
 
         if not is_alive():
             return
 
-        gdb.execute("set stop-on-solib-events 0")
         after = gdb.execute("vmmap --quiet --no-pager", to_string=True)
 
         import difflib
@@ -219,9 +337,11 @@ class EntryBreakBreakpoint(gdb.Breakpoint):
     def __init__(self, location):
         super().__init__(location, gdb.BP_BREAKPOINT, internal=True, temporary=True)
         self.silent = True
+        self.hit = False
         return
 
     def stop(self):
+        self.hit = True
         EventHandler.__gef_check_disabled_bp__ = True
         self.enabled = False
         Cache.reset_gef_caches()
@@ -229,14 +349,22 @@ class EntryBreakBreakpoint(gdb.Breakpoint):
 
 @register_command
 class EntryBreakCommand(GenericCommand):
-    """Try to find best entry point and set a temporary breakpoint on it."""
+    """Run the program (kill it first if running) and stop at the best entry point."""
 
     _cmdline_ = "entry-break"
     _category_ = "01-b. Debugging Support - Breakpoint"
     _aliases_ = ["start"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_, add_help=False)
+    parser.add_argument("args", metavar="ARGS", nargs="*",
+                        help="the arguments passed to `run` as is (e.g., redirections and wildcards).")
     _syntax_ = parser.format_help()
+
+    _note_ = "\n".join([
+        "If the program is running, it is killed and started again.",
+        "It stops at the first symbol of entry_break.entrypoint_symbols found in the code of the main ELF,",
+        "or at the ELF entry point (after ld.so maps a PIE).",
+    ])
 
     def __init__(self, *args, **kwargs):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
@@ -256,9 +384,8 @@ class EntryBreakCommand(GenericCommand):
         return
 
     @staticmethod
-    def stop_callback(_):
-        # unhook
-        EventHooking.gef_on_new_unhook(EntryBreakCommand.stop_callback)
+    def stop_callback(event):
+        from gef.commands.debugging.context import ContextCommand
         ContextCommand.unhide_context()
 
         # get section
@@ -286,14 +413,23 @@ class EntryBreakCommand(GenericCommand):
         # automatically continue
         return
 
+    def run(self):
+        try:
+            gdb.execute("run {:s}".format(self.command_args))
+        except gdb.error as e:
+            err(str(e))
+        if not is_alive():
+            for bp in gdb.breakpoints():
+                if isinstance(bp, EntryBreakBreakpoint) and not bp.hit:
+                    bp.delete()
+        return
+
     # Need not @parse_args because argparse can't stop interpreting argument for start.
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
     def do_invoke(self, argv):
-        if is_alive():
-            if is_remote_debug():
-                err("Unsupported gdb mode")
-                return
-            gdb.execute("kill", to_string=True)
+        if is_alive() and is_remote_debug():
+            err("Unsupported gdb mode")
+            return
 
         fpath = Path.get_filepath()
         if fpath is None:
@@ -310,17 +446,29 @@ class EntryBreakCommand(GenericCommand):
             return
 
         # use symbol if loaded
-        entrypoints = Config.get_gef_setting("entry_break.entrypoint_symbols").split()
+        if is_alive() and not is_core_file():
+            gdb.execute("kill", to_string=True)
+
+        entrypoints = Config.get("entry_break.entrypoint_symbols").split()
         for sym in entrypoints:
             try:
                 value = AddressUtil.parse_address(sym)
             except gdb.error:
                 continue
 
-            # symbol found
-            info("Breaking at {:#x} ({:s})".format(value, sym))
+            where = gdb.execute("info symbol {:#x}".format(value), to_string=True).strip()
+            section = re.search(r" in section (\S+)(?: of (.+))?$", where)
+            if section is None:
+                continue
+            section_name, objfile_name = section.groups()
+            if objfile_name is not None and objfile_name != gdb.current_progspace().filename:
+                continue
+            if section_name.startswith(".plt"):
+                continue
+
+            info("Breaking at {:s}".format(sym))
             EntryBreakBreakpoint(sym)
-            gdb.execute("run {:s}".format(" ".join(argv)))
+            self.run()
             return
 
         # no symbols. use elf entry point
@@ -329,7 +477,7 @@ class EntryBreakCommand(GenericCommand):
             entry = elf.e_entry
             info("Breaking at entry-point: {:#x}".format(entry))
             EntryBreakBreakpoint("*{:#x}".format(entry))
-            gdb.execute("run {}".format(" ".join(argv)))
+            self.run()
             return
 
         # PIE
@@ -338,16 +486,16 @@ class EntryBreakCommand(GenericCommand):
         # So use gef_on_new_hook (use gdb.events.new_objfile internally),
         # instead of `set stop-on-solib-events 1` because shared object are never loaded.
         # At least gdb 10.1 (Ubuntu 18.04) supports gdb.events.new_objfile.
-        ContextCommand.hide_context()
-        EventHooking.gef_on_new_hook(EntryBreakCommand.stop_callback)
-        gdb.execute("run {}".format(" ".join(argv)))
+        with ContextManager.hidden_context(), \
+                EventHooking.temporary("new_objfile", EntryBreakCommand.stop_callback, once=True):
+            self.run()
         return
 
 class CommandBreakBreakpoint(gdb.Breakpoint):
-    """Breakpoint which executes user-defined command silently and continue."""
+    """Breakpoint which executes user-defined command silently and continues."""
 
     def __init__(self, loc, cmd):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False, temporary=False)
+        super().__init__(AddressUtil.breakpoint_spec(loc), gdb.BP_BREAKPOINT, internal=False, temporary=False)
         self.cmd = cmd
         return
 
@@ -358,36 +506,47 @@ class CommandBreakBreakpoint(gdb.Breakpoint):
 
 @register_command
 class CommandBreakCommand(GenericCommand):
-    """Set a breakpoint which executes user-defined command silently and continue, if hit."""
+    """Set a breakpoint which executes user-defined command silently and continues, if hit."""
 
     _cmdline_ = "command-break"
     _category_ = "01-b. Debugging Support - Breakpoint"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("location", metavar="LOCATION", nargs="?",
                         help="the address to set a breakpoint. (default: current_arch.pc)")
-    parser.add_argument("command", metavar="COMMAND", type=str, help="the command executed if breakpoint is hit.")
+    parser.add_argument("command", metavar="COMMAND", type=str, help="the command executed when the breakpoint is hit.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         '{0:s} 0x55555555aab9 "hexdump -n $sp+0x120"',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
+
+    _note_ = "\n".join([
+        "If COMMAND fails, it stops at the breakpoint instead of continuing.",
+        "COMMAND is executed while GDB decides whether to stop, so it cannot resume the target.",
+        "Commands that resume it (e.g., `stepi`, `continue`) fail, and calling a function of it",
+        "(e.g., `call getpid()`, `print strlen($rdi)`) may hang GDB. Use `commands` of GDB for them.",
+    ])
 
     @parse_args
     def do_invoke(self, args):
         location = args.location
         if location is None:
-            location = runtime.current_arch.pc
+            if runtime.current_arch:
+                location = runtime.current_arch.pc
+            else:
+                location = None
+        if location is None:
+            err("Specify a location")
+            return
         CommandBreakBreakpoint(location, args.command)
         return
 
 class RegisterDumpBreakBreakpoint(gdb.Breakpoint):
-    """Breakpoint which dump registers silently and continue."""
+    """Breakpoint which dumps registers silently and continues."""
 
     def __init__(self, loc, tag, regs):
-        super().__init__("*{:#x}".format(loc), gdb.BP_BREAKPOINT, internal=False, temporary=False)
-        self.loc = loc
+        super().__init__(AddressUtil.breakpoint_spec(loc), gdb.BP_BREAKPOINT, internal=False, temporary=False)
         self.tag = tag
         self.regs = regs
         return
@@ -397,37 +556,54 @@ class RegisterDumpBreakBreakpoint(gdb.Breakpoint):
         out = []
         for r in self.regs:
             try:
-                v = get_register(r)
+                value = gdb.parse_and_eval("$" + r.lstrip("$"))
             except gdb.error:
                 continue
-            out.append("{:s}={:#x}".format(r, v))
+            if value.type.code == gdb.TYPE_CODE_VOID:
+                continue
+            if value.type.strip_typedefs().code == gdb.TYPE_CODE_FLT:
+                v = None
+            else:
+                v = get_register(r)
+            if v is None:
+                text = value.format_string(pretty_structs=False, pretty_arrays=False, array_indexes=False)
+                out.append("{:s}={:s}".format(r, text))
+            else:
+                out.append("{:s}={:#x}".format(r, v))
 
-        colored_addr = Color.colorify_hex(self.loc, "bold yellow")
-        tag = ""
+        if not out:
+            warn("No requested registers could be read: {:s}".format(", ".join(self.regs)))
+            return False
+
+        pc = runtime.current_arch.pc
+        if is_arm32() or is_arm32_cortex_m():
+            pc &= ~1
+        colored_addr = Color.colorify_hex(pc, "bold yellow")
         if self.tag:
             tag = "{:s}: ".format(self.tag)
+        else:
+            tag = ""
         gef_print("{:s}: {:s}{:s}".format(colored_addr, tag, ", ".join(out)))
         return False
 
 @register_command
 class RegisterDumpBreakCommand(GenericCommand):
-    """Set a breakpoint which dumps registers silently and continue, if hit."""
+    """Set a breakpoint which dumps registers silently and continues, if hit."""
 
     _cmdline_ = "regdump-break"
     _category_ = "01-b. Debugging Support - Breakpoint"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("location", metavar="LOCATION", nargs="?", type=AddressUtil.parse_address,
+    parser.add_argument("location", metavar="LOCATION", nargs="?",
                         help="the address to set a breakpoint. (default: current_arch.pc)")
-    parser.add_argument("-t", "--tag", help="the tag if breakpoint is hit.")
-    parser.add_argument("-r", "--regs", action="append", help="the register name dumped if breakpoint is hit.")
+    parser.add_argument("-t", "--tag", help="the tag printed when the breakpoint is hit.")
+    parser.add_argument("-r", "--regs", action="append", help="the register name dumped when the breakpoint is hit.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x55555555aab9 -r rax",
         '{0:s} 0x55555555aab9 -t "state changed" -r rax',
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     @parse_args
     @require_arch_set
@@ -435,33 +611,58 @@ class RegisterDumpBreakCommand(GenericCommand):
         if not args.regs:
             self.usage()
             return
+        if is_alive():
+            for r in args.regs:
+                try:
+                    value = gdb.parse_and_eval("$" + r.lstrip("$"))
+                except gdb.error:
+                    value = None
+                if value is None or value.type.code == gdb.TYPE_CODE_VOID:
+                    err("Invalid register name: {:s}".format(r))
+                    return
         location = args.location
         if location is None:
             location = runtime.current_arch.pc
+        if location is None:
+            err("Specify a location")
+            return
         RegisterDumpBreakBreakpoint(location, args.tag, args.regs)
         return
 
 class TakenOrNotBreakpoint(gdb.Breakpoint):
-    """Breakpoint which only branch is taken or not."""
+    """Breakpoint which stops only if the branch is taken (or not taken)."""
 
     def __init__(self, loc, taken, is_hwbp):
         if is_hwbp:
             bp_type = gdb.BP_HARDWARE_BREAKPOINT
         else:
             bp_type = gdb.BP_BREAKPOINT
-        super().__init__("*{:#x}".format(loc), bp_type, internal=False)
-        self.loc = loc
+        super().__init__(AddressUtil.breakpoint_spec(loc), bp_type, internal=False)
         self.taken = taken
         return
 
     def stop(self):
         Cache.reset_gef_caches()
         insn = get_insn()
+        pc = runtime.current_arch.pc
+
+        if is_arm32() or is_arm32_cortex_m():
+            pc &= ~1
+            if insn.mnemonic.startswith("it") and self.location.startswith("*"):
+                requested = int(self.location[1:], 16) & ~1
+                for x in Disasm.gef_disassemble(insn.address, 5):
+                    if (x.address & ~1) == requested:
+                        insn, pc = x, requested
+                        break
 
         if not runtime.current_arch.is_conditional_branch(insn):
-            return False # continue
+            warn("Breakpoint at {:#x} is not a conditional branch".format(pc))
+            return True
 
-        taken, _ = runtime.current_arch.is_branch_taken(insn)
+        taken, reason = runtime.current_arch.is_branch_taken(insn)
+        if taken is None:
+            warn("Could not determine branch condition: {:s}".format(reason))
+            return True
         if self.taken:
             return taken
         else:
@@ -475,15 +676,18 @@ class BreakIfTakenCommand(GenericCommand):
     _category_ = "01-b. Debugging Support - Breakpoint"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="the address to set breakpoint.")
+    parser.add_argument("location", metavar="LOCATION",
+                        help="the address to set a breakpoint.")
     parser.add_argument("--hw", action="store_true", help="use hardware breakpoint.")
     _syntax_ = parser.format_help()
 
     @parse_args
     @require_arch_set
     def do_invoke(self, args):
-        TakenOrNotBreakpoint(args.location, True, args.hw)
+        try:
+            TakenOrNotBreakpoint(args.location, True, args.hw)
+        except gdb.error as e:
+            err(str(e))
         return
 
 @register_command
@@ -494,15 +698,18 @@ class BreakIfNotTakenCommand(GenericCommand):
     _category_ = "01-b. Debugging Support - Breakpoint"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("location", metavar="LOCATION", type=AddressUtil.parse_address,
-                        help="the address to set breakpoint.")
+    parser.add_argument("location", metavar="LOCATION",
+                        help="the address to set a breakpoint.")
     parser.add_argument("--hw", action="store_true", help="use hardware breakpoint.")
     _syntax_ = parser.format_help()
 
     @parse_args
     @require_arch_set
     def do_invoke(self, args):
-        TakenOrNotBreakpoint(args.location, False, args.hw)
+        try:
+            TakenOrNotBreakpoint(args.location, False, args.hw)
+        except gdb.error as e:
+            err(str(e))
         return
 
 
@@ -520,4 +727,4 @@ class RelativeVirtualAddressFunction(gdb.Function):
             codebase = 0
         if codebase is None:
             raise gdb.GdbError("Could not find the codebase")
-        return codebase + int(offset)
+        return (codebase + int(offset)) & AddressUtil.get_vmem_end_mask()

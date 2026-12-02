@@ -203,20 +203,23 @@ class Architecture:
     def get_ra(self, insn, frame):
         pass
 
-    @abc.abstractmethod
     def get_tls(self):
-        pass
+        return None
 
     def get_canary_offset(self):
         return None
 
-    @abc.abstractmethod
     def decode_cookie(self, value, cookie):
-        pass
+        if self.ptr_mangle_rotation is not None:
+            from gef.core.utils import ror
+            return ror(value, self.ptr_mangle_rotation, self.ptrsize * 8) ^ cookie
+        return self.decode_cookie_legacy(value, cookie)
 
-    @abc.abstractmethod
     def encode_cookie(self, value, cookie):
-        pass
+        if self.ptr_mangle_rotation is not None:
+            from gef.core.utils import rol
+            return rol(value ^ cookie, self.ptr_mangle_rotation, self.ptrsize * 8)
+        return self.encode_cookie_legacy(value, cookie)
 
     @property
     def pc(self):
@@ -230,7 +233,7 @@ class Architecture:
     def ptrsize(self):
         return AddressUtil.get_memory_alignment()
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
@@ -239,7 +242,8 @@ class Architecture:
         else:
             from gef.core.memory import read_int_from_memory
             i -= len(self.function_parameters)
-            sp = runtime.current_arch.sp
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
             loc = sp + (i * sz)
             val = read_int_from_memory(loc)
@@ -300,7 +304,7 @@ class Architecture:
         # glibc 2.44 check
         libc_version = get_libc_version(silent=True)
         if libc_version is not None and libc_version >= (2, 44):
-            return runtime.current_arch.ptrsize * 2 + 1
+            return self.ptrsize * 2 + 1
         return None
 
     def decode_cookie_legacy(self, value, cookie):

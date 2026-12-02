@@ -24,6 +24,7 @@ import itertools
 import math
 import os
 import re
+import signal
 import shlex
 import struct
 import subprocess
@@ -39,12 +40,15 @@ from gef.core.cache import Cache
 from gef.core.color import Color, err, info, warn
 from gef.core.color import gef_print  # noqa: F401  (re-export for GefUtil.show_last_exception users)
 from gef.core.config import Config
+from gef.core.display import ProgressBar
 from gef.core.errors import show_last_exception  # noqa: F401  (re-export)
+from gef.core.events import EventHandler
+from gef.core.http import http_get
 from gef.core.memory import (is_double_link_list, is_single_link_list, is_valid_addr, p16, p32, p64, p8,
                               read_int32_from_memory, read_int_from_memory, read_memory, u128, u16, u32, u64,
                               u8)
-from gef.core.process import (Path, ProcessMap, get_pagesize, is_alive, is_container_attach, is_emulated32,
-                              is_pin, is_qemu_system, is_qemu_user, is_remote_debug, is_vmware, is_wine,
+from gef.core.process import (Path, ProcessMap, get_pagesize, is_alive, is_container_attach, is_core_file, is_emulated32,
+                              is_kgdb, is_pin, is_qemu_system, is_qemu_user, is_remote_debug, is_vmware, is_wine,
                               is_x86_32, is_x86_64)
 from gef.core.qemu import QemuMonitor
 from gef.core.registers import get_register, to_unsigned_long
@@ -97,7 +101,7 @@ def cperf(f): # noqa
 
 
 @Cache.cache_this_session(until_new_objfile=True)
-def get_libc_version(verbose=False, silent=False):
+def get_libc_version(verbose=False, silent=False, use_system=True):
     """Detect and return the glibc version as a tuple, using cache, configuration,
     process maps, or system fallback."""
 
@@ -143,7 +147,7 @@ def get_libc_version(verbose=False, silent=False):
         return None
 
     # use manual settings
-    libc_assume_version = eval(Config.get_gef_setting("libc.assume_version"))
+    libc_assume_version = eval(Config.get("libc.assume_version"))
     if libc_assume_version != ():
         if verbose:
             info("Use libc.assume_version")
@@ -157,7 +161,7 @@ def get_libc_version(verbose=False, silent=False):
         return libc_version
 
     # resolve from system libc
-    if not is_remote_debug() and not is_container_attach():
+    if use_system and not is_remote_debug() and not is_container_attach():
         libc_version = get_system_libc_version()
         if libc_version is not None:
             if verbose:
@@ -166,10 +170,6 @@ def get_libc_version(verbose=False, silent=False):
 
     if silent:
         return None
-
-    err("The libc version could not be determined.")
-    err("Please specify it with the following command: `gef config libc.assume_version (2,39)`")
-    raise RuntimeError("The libc version could not be determined")
 
 
 def slicer(data, n):
@@ -181,12 +181,12 @@ def slice_unpack(data, n):
     """Helper function for slice then unpack."""
     if n in [1, 2, 4, 8]:
         length = len(data) // n
-        fmt = "{:s}{:d}{:s}".format(Endian.endian_str(), length, {1: "B", 2: "H", 4: "I", 8: "Q"}[n])
+        fmt = "{:s}{:d}{:s}".format(Endian.arrow_str(), length, {1: "B", 2: "H", 4: "I", 8: "Q"}[n])
         return struct.unpack(fmt, data)
     elif n == 16:
         return [u128(data[i:i + 16]) for i in range(0, len(data), 16)]
     else:
-        raise
+        raise ValueError("slice_unpack: unsupported size: {!r}".format(n))
 
 
 def align(value, align):
@@ -232,12 +232,12 @@ def xor(a, b=None):
             return bytes([c1 ^ c2 for (c1, c2) in zip(a, itertools.cycle(b))])
         elif isinstance(a, bytearray) and isinstance(b, bytearray):
             return bytearray([c1 ^ c2 for (c1, c2) in zip(a, itertools.cycle(b))])
-        raise
+        raise TypeError("xor: unsupported operand types: {!s}, {!s}".format(type(a), type(b)))
 
     if b is None:
         if hasattr(a, "__iter__"):
             return functools.reduce(_xor, a)
-        raise
+        raise TypeError("xor: unsupported operand type: {!s}".format(type(a)))
     return _xor(a, b)
 
 
@@ -362,6 +362,65 @@ class GefUtil:
     namedtuple_classes = {}
 
     @staticmethod
+    def get_libc():
+        """Return the inferior's libc ("glibc" or "musl"), or None if it is unknown."""
+        from gef.core.symbols import Symbol
+
+        for objfile in gdb.objfiles():
+            name = os.path.basename(objfile.filename or "")
+            # libc.so.6.1 is for Alpha
+            if re.fullmatch(r"libc\.so\.6(\.1)?|libc-2\.\d+\.so", name):
+                return "glibc"
+            if re.fullmatch(r"(?:ld-musl|libc\.musl)-\w+\.so\.1", name):
+                return "musl"
+        if is_alive():
+            if Symbol.resolve_address("__init_libc") and Symbol.resolve_address("__libc"):
+                return "musl"
+            if is_x86_64():
+                try:
+                    tls = runtime.current_arch.get_tls()
+                    if tls is not None and read_int_from_memory(tls + 0x30) == gdb.selected_thread().ptid[1]:
+                        return "musl"
+                except (gdb.error, gdb.MemoryError, AttributeError):
+                    pass
+        return None
+
+    @staticmethod
+    def iter_readable_chunks(start, end, chunk_size, reader, merge_adjacent=False, show_progress=False):
+        """Yield address and data, or None for an unreadable page, within a range."""
+        joined = bytearray()
+        joined_addr = start
+        page_size = get_pagesize()
+        for chunk_addr in ProgressBar(range(start, end, chunk_size), disable=not show_progress):
+            size = min(chunk_size, end - chunk_addr)
+            mem = reader(chunk_addr, size)
+            if mem is None and size > page_size - chunk_addr % page_size:
+                chunk_end = chunk_addr + size
+                next_page = chunk_addr + page_size - chunk_addr % page_size
+                parts = itertools.chain(
+                    ((chunk_addr, reader(chunk_addr, next_page - chunk_addr)),),
+                    ((addr, reader(addr, min(page_size, chunk_end - addr))) for addr in range(next_page, chunk_end, page_size)),
+                )
+            else:
+                parts = ((chunk_addr, mem),)
+
+            for addr, data in parts:
+                if merge_adjacent and data is not None:
+                    if joined and addr != joined_addr + len(joined):
+                        yield joined_addr, bytes(joined)
+                        joined.clear()
+                    if not joined:
+                        joined_addr = addr
+                    joined.extend(data)
+                    continue
+                if joined:
+                    yield joined_addr, bytes(joined)
+                    joined.clear()
+                yield addr, data
+        if joined:
+            yield joined_addr, bytes(joined)
+
+    @staticmethod
     def quote_gdb_argument(value):
         """Quote an argv-style GDB argument, preserving backslashes on older GDB too."""
         return '"{:s}"'.format(value.replace("\\", "\\\\").replace('"', '\\"'))
@@ -392,7 +451,13 @@ class GefUtil:
     @staticmethod
     def bytes_to_ascii(data, separator="."):
         """Return printable ASCII, replacing nonprintable bytes with the separator."""
-        return "".join(chr(b) if 0x20 <= b < 0x7f else separator for b in data)
+        chars = []
+        for byte in data:
+            if 0x20 <= byte < 0x7f:
+                chars.append(chr(byte))
+            else:
+                chars.append(separator)
+        return "".join(chars)
 
     @staticmethod
     def hexdump_diff(data1, data2, label1, label2=None, full=False):
@@ -522,13 +587,13 @@ class GefUtil:
     @staticmethod
     def get_user_base(name):
         inferior = gdb.selected_inferior()
-        context = (inferior, inferior.pid, inferior.connection_num, inferior.progspace)
+        context = (inferior, inferior.pid, getattr(inferior, "connection_num", None), inferior.progspace) # GDB 11+
         return GefUtil.user_bases.get(context, {}).get(name)
 
     @staticmethod
     def set_user_base(name, address):
         inferior = gdb.selected_inferior()
-        context = (inferior, inferior.pid, inferior.connection_num, inferior.progspace)
+        context = (inferior, inferior.pid, getattr(inferior, "connection_num", None), inferior.progspace) # GDB 11+
         bases = GefUtil.user_bases.setdefault(context, {})
         if address is None:
             bases.pop(name, None)
@@ -552,19 +617,32 @@ class GefUtil:
     def get_owned_breakpoints(owner):
         if owner is None:
             return []
-        return [bp for bp in gdb.breakpoints() or ()
-                if any(getattr(bp, name, None) is owner for name in ("owner", "option", "watcher"))]
+        breakpoints = gdb.breakpoints() or ()
+        attributes = ("owner", "option", "watcher")
+        return [bp for bp in breakpoints if any(getattr(bp, name, None) is owner for name in attributes)]
 
     @staticmethod
     def is_nested_call(owner, names, task_addr):
-        from gef.core.kernel import Kernel
+        """Return True if the hooked function of a pending return breakpoint of `names` makes this call, i.e., the
+        return address is in that function, or is the pending one with the same stack pointer (a tail call).
+        So an interrupt or a softirq during the call is not nested."""
         if not task_addr:
             return False
-        interrupt_context = Kernel.get_interrupt_context()
-        if interrupt_context[-1] is None:
-            return False
-        return any(bp.__class__.__name__ in names and bp.enabled and bp.task_addr == task_addr
-                   and bp.interrupt_context == interrupt_context for bp in GefUtil.get_owned_breakpoints(owner))
+        from gef.core.kernel import Kernel, Ksym
+        return_address = Kernel.get_return_address()
+        call_context = Kernel.get_call_context(task_addr)
+        for bp in GefUtil.get_owned_breakpoints(owner):
+            if bp.__class__.__name__ not in names or not bp.enabled or bp.task_addr != task_addr:
+                continue
+            if bp.call_context == call_context and return_address in GefUtil.get_breakpoint_addresses(bp):
+                return True
+            func_addr = Ksym.get_addr(bp.sym)
+            func_size = Ksym.get_func_size(bp.sym)
+            if func_addr is None or func_size is None:
+                continue
+            if func_addr <= return_address < func_addr + func_size:
+                return True
+        return False
 
     @staticmethod
     def delete_breakpoints(owner, report_pending=False):
@@ -591,6 +669,17 @@ class GefUtil:
                     addresses.append(int(bp.location[1:], 16))
                 except ValueError:
                     pass
+            elif bp.location:
+                # e.g., `b main` and `b file.c:10`. gdb.decode_line returns the address before the prologue, so do not use it
+                try:
+                    res = gdb.execute("info breakpoints {:d}".format(bp.number), to_string=True)
+                except gdb.error:
+                    res = ""
+                for line in res.splitlines():
+                    # e.g., `1       breakpoint     keep y   0x0000555555555139 in main at t.c:3` and `1.2  y  0x...`
+                    m = re.match(r"{:d}(?:\.\d+)?\s.*?\s[yn]\s+(0x[0-9a-f]+)\s".format(bp.number), line)
+                    if m:
+                        addresses.append(int(m.group(1), 16))
         return addresses
 
     @staticmethod
@@ -615,6 +704,19 @@ class GefUtil:
                 res = gdb.execute("info program", to_string=True)
         except gdb.error:
             return None
+        if is_core_file():
+            try:
+                signame = signal.Signals(int(gdb.parse_and_eval("$_siginfo.si_signo"))).name
+            except (gdb.error, ValueError):
+                return {
+                    "reason": "STOPPED", "selected_thread": False, "stepped": False,
+                    "breakpoints": [], "signal": None,
+                }
+            else:
+                return {
+                    "reason": signame, "selected_thread": True, "stepped": False,
+                    "breakpoints": [], "signal": signame,
+                }
         thread = re.search(r"^(?:Last stopped for|Selected) thread (?:(\d+)\.)?(\d+) ", res, re.M)
         if thread: # gdb 14.1~
             selected = gdb.selected_thread()
@@ -622,15 +724,17 @@ class GefUtil:
         else:
             pc = re.search(r"^Program stopped at (0x[0-9a-f]+)\.", res, re.M)
             is_selected = bool(pc) and int(pc.group(1), 16) == get_register("$pc")
+            if is_selected and not gdb.parameter("non-stop") and getattr(EventHandler, "last_stop_thread", None) is not None:
+                is_selected = gdb.selected_thread() == EventHandler.last_stop_thread
         breakpoints = re.findall(r"^It stopped at (?:breakpoint (\d+)|a breakpoint that has since been deleted)\.", res, re.M)
-        signal = re.search(r"^It stopped with signal (\w+),", res, re.M)
+        signal_match = re.search(r"^It stopped with signal (\w+),", res, re.M)
         stepped = "It stopped after being stepped." in res
         if "The program being debugged is not being run." in res:
             reason = "NOT RUNNING"
         elif not is_selected:
             reason = "STOPPED"
-        elif signal:
-            reason = signal.group(1)
+        elif signal_match:
+            reason = signal_match.group(1)
         elif breakpoints:
             if breakpoints[0]:
                 reason = "BREAKPOINT"
@@ -640,12 +744,22 @@ class GefUtil:
             reason = "SINGLE STEP"
         else:
             reason = "STOPPED"
+        parsed_breakpoints = []
+        for number in breakpoints:
+            if number:
+                parsed_breakpoints.append(int(number))
+            else:
+                parsed_breakpoints.append(None)
+        if signal_match:
+            signal_name = signal_match.group(1)
+        else:
+            signal_name = None
         return {
             "reason": reason,
             "selected_thread": is_selected,
             "stepped": stepped,
-            "breakpoints": [int(num) if num else None for num in breakpoints],
-            "signal": signal.group(1) if signal else None,
+            "breakpoints": parsed_breakpoints,
+            "signal": signal_name,
         }
 
     @staticmethod
@@ -691,7 +805,9 @@ class GefUtil:
     def get_x86_descriptor_table_register(name):
         """Return (base, limit) of `gdtr` or `idtr`, or (None, None)."""
         if is_qemu_system():
-            res = gdb.execute("monitor info registers", to_string=True)
+            # GDT is per CPU
+            from gef.core.pagewalk import PageTable
+            res = PageTable.execute_monitor("info registers")
             return QemuMonitor.parse_x86_descriptor_table_register(res, name[:-1].upper())
         if is_vmware():
             res = gdb.execute("monitor r {:s}".format(name), to_string=True)
@@ -703,7 +819,8 @@ class GefUtil:
     @staticmethod
     def read_x86_descriptor_table(base, size):
         """Read a CPU table whose linear address may exceed the current code's address size."""
-        if GefUtil.get_x86_descriptor_mode() == "long" and base + size > AddressUtil.get_vmem_end():
+        # e.g., 32bit code in long mode, or VM86 code in protected mode, where gdb may use i8086
+        if GefUtil.get_x86_descriptor_mode() in ("protected", "long") and base + size > AddressUtil.get_vmem_end():
             return gdb.selected_inferior().read_memory(base, size).tobytes()
         return read_memory(base, size)
 
@@ -919,6 +1036,17 @@ class GefUtil:
     @Cache.cache_until_next
     def get_kernel_cache_node_count(resolver, offset, step):
         # SLUB truncates kmem_cache's trailing node array to nr_node_ids, even with a larger DWARF array.
+        if is_kgdb():
+            from gef.core.symbols import Symbol
+            address = Symbol.resolve_address("kmem_cache")
+            if address is not None:
+                cache = read_int_from_memory(address, safe=True)
+                if cache and resolver.get_name(cache) == "kmem_cache":
+                    size = read_int32_from_memory(cache + resolver.kmem_cache_offset_object_size, safe=True)
+                    if size is not None:
+                        count, remainder = divmod(size - offset, step)
+                        if count > 0 and remainder == 0:
+                            return count
         for entry in resolver.parse_kmem_caches_for_initialize():
             cache = entry - resolver.kmem_cache_offset_list
             if resolver.get_name(cache) != "kmem_cache":
@@ -934,7 +1062,11 @@ class GefUtil:
         if count is None:
             count = GefUtil.get_kernel_node_count(array)
         step = step or runtime.current_arch.ptrsize
-        for index in range(count if count is not None else 4096):
+        if count is not None:
+            iteration_count = count
+        else:
+            iteration_count = 4096
+        for index in range(iteration_count):
             slot = addr + step * index
             node = read_int_from_memory(slot, safe=True)
             if node is None:
@@ -1028,6 +1160,32 @@ class GefUtil:
             return gdb.selected_inferior().architecture()
         return gdb.selected_frame().architecture()
 
+    @staticmethod
+    def get_frame_level(frame):
+        """Return its level in the backtrace, or None for a frame from `frame view`."""
+        newest = gdb.newest_frame()
+        level = 0
+        while frame:
+            if frame == newest:
+                return level
+            frame = frame.newer()
+            level += 1
+        return None
+
+    @staticmethod
+    def select_frame(frame):
+        level = GefUtil.get_frame_level(frame)
+        if level is not None:
+            try:
+                # Notify MI and TUI of the change, without printing the frame.
+                gdb.execute("select-frame {:#x}".format(level))
+                return
+            except gdb.error:
+                # The frame can be beyond GDB's backtrace limit.
+                pass
+        frame.select()
+        return
+
     __gef_convenience_vars_index__ = 0 # $_gef1, $_gef2, ...
 
     @staticmethod
@@ -1044,15 +1202,14 @@ class GefUtil:
     @staticmethod
     def get_terminal_size(redirect=""):
         """Return the current terminal size."""
-        if redirect and os.getenv("TMUX"):
-            res = subprocess.check_output([
-                GefUtil.which("tmux"), "list-panes", "-F#{pane_tty}:#{pane_height}:#{pane_width}",
-            ]).decode("utf-8").strip()
-
-            for line in res.splitlines():
-                tty, height, width = line.split(":")
-                if tty == redirect:
-                    return int(height) or 600, int(width) or 100
+        if redirect:
+            # ask the redirect target itself, which may be outside tmux or in another window of it
+            try:
+                with open(redirect, "w") as f:
+                    tty_columns, tty_rows = os.get_terminal_size(f.fileno())
+                return tty_rows or 600, tty_columns or 100
+            except OSError: # e.g., not a terminal
+                pass
 
         try:
             tty_columns, tty_rows = os.get_terminal_size()
@@ -1064,12 +1221,28 @@ class GefUtil:
     def get_source(function):
         """Return the source of function."""
         import inspect
+
+        function = inspect.unwrap(function)
+        code = getattr(function, "__code__", None)
+        if code is not None and code.co_filename == http_get.__code__.co_filename and code.co_filename != GEF_FILEPATH:
+            # GDB can load gef.py by a relative path and change directories later.
+            function = code.replace(co_filename=GEF_FILEPATH)
         s = inspect.getsource(function)
         return s.rstrip()
 
     @staticmethod
+    def extract_bitfield(value, unit_bits, bitpos, bitsize):
+        """Return the bitfield at `bitpos` of the little-endian layout from the `unit_bits`-bit storage unit `value`.
+        GCC allocates the bitfields from the MSB on big-endian."""
+        if Endian.is_big_endian():
+            bitpos = unit_bits - bitpos - bitsize
+        return (value >> bitpos) & ((1 << bitsize) - 1)
+
+    @staticmethod
     def fromhex_ignore_invalid(value, to_str=False):
         """Convert a hex string to bytes or string, ignoring invalid characters."""
+        # the 0x of each token (e.g., "0x41 0x42") is not a part of the value
+        value = re.sub(r"(?<![0-9a-fA-F])0[xX]", "", value)
         sanitized_value = ""
         for c in value.lower():
             if c in "0123456789abcdef":
@@ -1114,6 +1287,27 @@ class GefUtil:
                     return exe_file
 
         raise FileNotFoundError("Missing file `{:s}`".format(program))
+
+    @staticmethod
+    def which_python():
+        """Locate the Python whose packages Gef.fix_venv loads (the dedicated environment of the installers first)."""
+        install_dir = os.path.dirname(GEF_FILEPATH)
+        for dirname in (".venv-gef", "venv-gef"):
+            pythonbin = os.path.join(install_dir, dirname, "bin", "python")
+            if os.path.isfile(pythonbin):
+                return pythonbin
+        return GefUtil.which("python3")
+
+    @staticmethod
+    def show_commands(arg=""):
+        """Return command history output, escaping undecodable bytes."""
+        command = "show commands"
+        if arg:
+            command += " " + arg
+        try:
+            return gdb.execute(command, to_string=True)
+        except UnicodeDecodeError as e:
+            return e.object.decode(e.encoding, errors="backslashreplace")
 
     @staticmethod
     def show_last_exception():
@@ -1181,9 +1375,9 @@ class GefUtil:
         return String.bytes2str(res)
 
     @staticmethod
-    def walk(directory):
+    def walk(directory, onerror=None):
         """Return all file path excluding directories and symbolic links."""
-        for root, _dirs, files in os.walk(directory):
+        for root, _dirs, files in os.walk(directory, onerror=onerror):
             for f in sorted(files):
                 path = os.path.join(root, f)
                 if os.path.islink(path):
@@ -1210,6 +1404,9 @@ class GefUtil:
             outer_maps = ProcessMap.get_process_maps(outer=True)
             paths = [m.path for m in outer_maps if m.path == section.path]
             paths += [m.path for m in outer_maps if GefUtil.is_same_filename(m.path, section.path)]
+            # the explored maps have the path in the guest (from link_map), which is under the sysroot of `qemu -L`
+            if section.path.startswith("/"):
+                paths += [m.path for m in outer_maps if m.path.endswith(section.path)]
             if not paths:
                 return None, None
             path = paths[0]
@@ -1407,14 +1604,18 @@ class GefUtil:
             os.unlink(blank_elf)
             return None
         index = elf.shdrs.index(text)
-        offset = elf.e_shoff + index * elf.e_shentsize + (0x20 if elf.get_bits() == 64 else 0x14)
+        ptrsize = elf.get_bits() // 8
+        if ptrsize == 8:
+            offset = elf.e_shoff + index * elf.e_shentsize + 0x20
+        else:
+            offset = elf.e_shoff + index * elf.e_shentsize + 0x14
         if elf.e_endianness == Elf.LITTLE_ENDIAN:
             endian = "<"
         else:
             endian = ">"
         with open(blank_elf, "r+b") as output:
             output.seek(offset)
-            output.write(struct.pack(endian + ("Q" if elf.get_bits() == 64 else "I"), new_size))
+            output.write(struct.pack(endian + AddressUtil.pack_str(ptrsize), new_size))
         return blank_elf
 
     @staticmethod

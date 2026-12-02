@@ -152,17 +152,39 @@ class Cache:
         elif new_objfile:
             for fcache in Cache.__objfile_caches__:
                 fcache.clear()
-        # Upstream also resets its static kallsyms cache (Ksym.reset()) here; our
-        # kallsyms state lives on the ksymaddr-remote command instance instead,
-        # so there is nothing to reset.
+        if all or new_objfile:
+            try:
+                from gef.core.kernel import Ksym
+            except Exception:
+                Ksym = None
+            if Ksym is not None:
+                Ksym.reset()
 
         # gdb cache
         if not new_objfile:
             try:
-                import gdb
-                gdb.execute("maintenance flush dcache", to_string=True)
+                Cache.flush_gdb_dcache()
             except Exception:
                 pass
+        return
+
+    @staticmethod
+    def flush_gdb_dcache():
+        """Clear the memory cache of gdb."""
+        import gdb
+        import re
+        gdb_version = tuple(map(int, re.search(r"(\d+)[^\d]+(\d+)", gdb.VERSION).groups()))
+        if gdb_version < (11, 0):
+            # `maintenance flush dcache` is added in gdb 11, and older gdb silently takes it as
+            # `maintenance flush-symbol-cache`. Changing code-cache also clears it, so change it twice.
+            if gdb.parameter("code-cache"):
+                values = ("off", "on")
+            else:
+                values = ("on", "off")
+            for value in values:
+                gdb.execute("set code-cache {:s}".format(value), to_string=True)
+            return
+        gdb.execute("maintenance flush dcache", to_string=True)
         return
 
     @staticmethod

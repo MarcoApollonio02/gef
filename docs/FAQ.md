@@ -64,6 +64,8 @@ The key difference is that Python packages are installed into the virtual enviro
 
 By default, it installs into `/root/.gef/.venv-gef`.
 External tools such as `rp++`(`rp-lin`), `seccomp-tools`, etc. are also installed under this directory (`/root/.gef/.venv-gef/bin`).
+The installer creates a CPython environment matching GDB's Python major and minor version.
+An existing environment must match too; otherwise installation stops and asks you to recreate it.
 
 Like the other installers, it downloads and extracts the repository archive, and installs the `gef/` package to `/root/.gef/gef/` together with the entry file `/root/.gef/gef-bootstrap.py` (removing any legacy `/root/.gef/gef.py`).
 
@@ -73,21 +75,19 @@ Usage:
 wget -q https://raw.githubusercontent.com/MarcoApollonio02/gef/dev/install-uv.sh -O- | sudo sh
 ```
 
+All installers accept absolute `GEF_INSTALL_DIR` and `GEF_GDBINIT_PATH` overrides. Their defaults remain `/root/.gef` and `/root/.gdbinit`.
+
 ## What is `install-no-uv.sh`?
 This is the old installer that was used before the `uv`-based installation became available.
 
 This installer is not currently recommended, but it still works.
+It uses `/usr/bin/python3` and verifies that its major and minor version match GDB's Python. If they differ, use `install-uv.sh` to create a matching environment.
+On systems protected by PEP 668, it automatically passes `--break-system-packages` to pip.
 
 Usage:
 ```
 # Run the following commands as `root` or `sudo`
 
-# On Ubuntu 23.04 or later, global Python package installation via pip3 is restricted.
-# Use the --break-system-packages option.
-wget -q https://raw.githubusercontent.com/MarcoApollonio02/gef/dev/install-no-uv.sh -O- \
-| sed -e 's/pip3 install/pip3 install --break-system-packages/g' | sudo sh
-
-# For Ubuntu 22.10 or earlier
 wget -q https://raw.githubusercontent.com/MarcoApollonio02/gef/dev/install-no-uv.sh -O- | sudo sh
 ```
 
@@ -106,21 +106,18 @@ Notes:
 - The process is straightforward: download and extract the repository archive, install the `gef/` package to `/root/.gef/gef/` with the entry file `/root/.gef/gef-bootstrap.py`, and add a line to `.gdbinit` to load it. You can also do the same thing manually.
 - Any legacy single-file `/root/.gef/gef.py` is removed.
 - Because it does not install any Python packages, it does not create a `venv`.
+- A standalone `python3` command is optional as long as GDB has Python support.
+- Unlike the full installers, it can run without root when the selected install and GDB-init paths are writable.
 
 ## What is `gef.venv.conf`?
-This is the path information file required by GEF that is automatically generated when you install GEF using `install-uv.sh`.
-It is not generated if you use `install-no-uv.sh` or `install-minimal.sh`.
-Place this file in the GEF directory, i.e. the same directory as `gef-bootstrap.py` (`/root/.gef`).
+Older installers generated this file to save Python and tool search paths. GEF no longer reads it, and the installers no longer generate it. You can delete an existing copy and restart GDB.
 
-It contains three pieces of path information:
-- `GEF_VENV_GEM_HOME`
-    - Sets `GEM_HOME` so Ruby `gem`-installed tools can be discovered and used by GEF.
-- `GEF_VENV_SYS_PATH`
-    - By default, GEF searches globally installed Python packages.
-    - Prepend this path to `sys.path` so that packages inside the `venv` take precedence.
-- `GEF_VENV_BIN_PATH`
-    - By default, GEF searches for executables using the `$PATH` environment variable (the actual process is a bit more complicated).
-    - GEF will prepend the specified path to the search directories before searching.
+GEF first uses `.venv-gef/bin/python` beside `gef-bootstrap.py`, retaining `venv-gef/bin/python` compatibility for installations made with upstream-style layouts. If neither exists it uses `python3` from `PATH`. It queries that Python at startup and adds its package directories only when the Python major and minor version match GDB's Python. There is no need to activate the dedicated environment or regenerate a path file after updating packages.
+
+To add a package to the default dedicated environment:
+```
+uv pip install --python /root/.gef/.venv-gef gmpy2
+```
 
 
 # About the Installation

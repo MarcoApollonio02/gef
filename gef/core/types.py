@@ -12,11 +12,13 @@ imported lazily inside the referencing method.
 """
 import abc
 import gdb
+import re
 
 from gef.core import runtime
 from gef.core.address import AddressUtil
+from gef.core.auxv import Auxv
 from gef.core.cache import Cache
-from gef.core.color import Color, err
+from gef.core.color import Color, err, warn
 from gef.core.config import Config
 from gef.core.memory import (
     is_valid_addr,
@@ -26,7 +28,8 @@ from gef.core.memory import (
     read_memory,
 )
 from gef.core.process import (ProcessMap, get_pagesize, get_pagesize_mask_high, is_64bit, is_arm32,
-                              is_arm64, is_m68k, is_ppc32, is_qiling, is_riscv32, is_x86, is_x86_32)
+                              is_arm64, is_m68k, is_mipsn32, is_ppc32, is_qiling, is_riscv32,
+                              is_x86, is_x86_32)
 from gef.core.registers import to_unsigned_long
 from gef.core.symbols import Symbol
 from gef.core.utils import GefUtil, align, align_to_ptrsize, get_libc_version
@@ -67,15 +70,17 @@ class GenericType:
         size_t_pointer = self.size_t.pointer()
         return AddressUtil.dereference(addr).cast(size_t_pointer)
 
+    # gdb.Type.array(n) takes the inclusive upper bound, so it has n + 1 elements.
+    # array(-1) is a zero-length array, which gdb prints as an address like a zero-length member.
     def get_size_t_array(self, addr, length):
-        size_t_array = self.size_t.array(length)
+        size_t_array = self.size_t.array(length - 1)
         return AddressUtil.dereference(addr).cast(size_t_array)
 
     def get_int_t(self, addr):
         return AddressUtil.dereference(addr).cast(self.int_t)
 
     def get_int_t_array(self, addr, length):
-        int_t_array = self.int_t.array(length)
+        int_t_array = self.int_t.array(length - 1)
         return AddressUtil.dereference(addr).cast(int_t_array)
 
     def get_char_t_pointer(self, addr):
@@ -83,7 +88,7 @@ class GenericType:
         return AddressUtil.dereference(addr).cast(char_t_pointer)
 
     def get_char_t_array(self, addr, length):
-        char_t_array = self.char_t.array(length)
+        char_t_array = self.char_t.array(length - 1)
         return AddressUtil.dereference(addr).cast(char_t_array)
 
     def get_long_t(self, addr):
@@ -93,6 +98,20 @@ class GenericType:
 class GlibcHeap:
     """Manage glibc heap-specific settings."""
 
+    @staticmethod
+    def valid_debug_type(name, layout, members):
+        try:
+            debug_type = GefUtil.cached_lookup_type(name)
+            fields = {}
+            for field in debug_type.fields():
+                if field.name is not None and field.bitpos is not None:
+                    fields[field.name] = field.bitpos // 8
+            if all(fields.get(member) == getattr(layout, "addrof_" + member) for member in members):
+                return debug_type
+        except (AttributeError, gdb.error, RuntimeError, TypeError):
+            pass
+        return None
+
     class HeapInfo(GenericType):
         """GEF representation of heap_info."""
 
@@ -100,7 +119,12 @@ class GlibcHeap:
         def MALLOC_ALIGNMENT():
             if is_64bit():
                 return 0x10
-            elif (is_x86_32() or is_riscv32() or is_ppc32()) and get_libc_version() >= (2, 26):
+            elif (is_ppc32() or is_mipsn32() or is_riscv32()) and get_libc_version() >= (2, 24):
+                # 2.24+ uses max(2 * SIZE_SZ, __alignof__(long double)) unconditionally (BZ #6527),
+                # and the long double of these arches is aligned to 16 bytes.
+                return 0x10
+            elif is_x86_32() and get_libc_version() >= (2, 26):
+                # sysdeps/i386/malloc-alignment.h
                 return 0x10
             else:
                 return 0x8
@@ -351,6 +375,13 @@ class GlibcHeap:
             return self.get_size_t(self.addrof_arena_max)
 
         @property
+        def thp_mode(self):
+            if get_libc_version() >= (2, 43):
+                return self.get_int_t(self.addrof_thp_mode) # enum malloc_thp_mode_t
+            else:
+                return None
+
+        @property
         def thp_pagesize(self):
             if get_libc_version() >= (2, 35):
                 return self.get_size_t(self.addrof_thp_pagesize)
@@ -427,7 +458,7 @@ class GlibcHeap:
             else:
                 return None
 
-        @property # noqa: V106
+        @property
         def tcache_count(self):
             if get_libc_version() >= (2, 26):
                 return self.get_size_t(self.addrof_tcache_count)
@@ -445,6 +476,7 @@ class GlibcHeap:
     @Cache.cache_until_next
     def search_for_mp_():
         from gef.commands.process.base_address import HeapBaseCommand
+
         """search for mp_ from main_arena, then return addr."""
         main_arena = GlibcHeap.search_for_main_arena_from_tls()
         if main_arena is None:
@@ -474,9 +506,9 @@ class GlibcHeap:
 
             if get_libc_version() >= (2, 43):
                 self.num_fastbins = 0
-            elif (is_x86_32() or is_riscv32() or is_ppc32()) and get_libc_version() >= (2, 26):
-                # MALLOC_ALIGNMENT is changed from libc 2.26.
-                # for x86_32, MALLOC_ALIGNMENT = 16, so NFASTBINS = 11.
+            elif runtime.current_arch.ptrsize == 4 and GlibcHeap.HeapInfo.MALLOC_ALIGNMENT() == 0x10:
+                # NFASTBINS depends on MALLOC_ALIGNMENT (e.g., it is changed from libc 2.26 for x86_32).
+                # for 32-bit with MALLOC_ALIGNMENT = 16, NFASTBINS = 11.
                 self.num_fastbins = 11
             else:
                 self.num_fastbins = 10
@@ -646,6 +678,7 @@ class GlibcHeap:
     def search_for_thread_arena_from_tls():
         from gef.commands.base import ContextManager
         from gef.commands.process.base_address import TlsCommand
+
         """search for thread_arena from TLS, then return (tls, &thread_arena, [thread_arena, *next_arenas])."""
 
         """
@@ -830,9 +863,26 @@ class GlibcHeap:
 
         raise OSError("Cannot find main_arena for {}".format(runtime.current_arch.arch))
 
+    @staticmethod
+    def get_tcache_perthread_struct_sizes():
+        TCACHE_MAX_BINS = GlibcHeap.GlibcArena.TCACHE_MAX_BINS()
+        if get_libc_version() < (2, 30):
+            tcache_perthread_struct_size_real = TCACHE_MAX_BINS * (1 + runtime.current_arch.ptrsize)
+        else:
+            tcache_perthread_struct_size_real = TCACHE_MAX_BINS * (2 + runtime.current_arch.ptrsize)
+
+        for v in GlibcHeap.get_binsize_table()["tcache"].values():
+            if v.get("size", 0) > tcache_perthread_struct_size_real:
+                if get_libc_version() >= (2, 43):
+                    # When _int_malloc initializes tcache, tcache_init(av) passes request2size(bytes) to
+                    # _int_malloc, which rounds it again (e.g., 0x310 on x86_64). tcache_free_init rounds it once.
+                    return (v["size"], v["size"] + GlibcHeap.HeapInfo.MALLOC_ALIGNMENT())
+                return (v["size"],)
+        return ()
+
     # It must be a static method because it is also used to calculate the Heapbase.
     @staticmethod
-    def search_for_tcache_from_tls(arena_addr):
+    def search_for_tcache_from_tls(arena_addr, thread_tls=None):
         if get_libc_version() < (2, 26):
             return None
         if not runtime.current_arch.tls_supported:
@@ -872,6 +922,9 @@ class GlibcHeap:
 
         def get_all_tls():
             from gef.commands.base import ContextManager
+
+            if thread_tls is not None:
+                return [thread_tls]
             threads = gdb.selected_inferior().threads()
             threads = sorted(threads, key=lambda th: th.num)
             tls_list = []
@@ -884,36 +937,31 @@ class GlibcHeap:
                         tls_list.append(tls)
             return tls_list
 
-        def get_suitable_tls_addr(arena_addr):
+        def get_suitable_tls_addrs(arena_addr):
             tls_list = get_all_tls()
             if not tls_list:
-                return None
-            for i in range(1, 500):
-                for direction in [1, -1]:
-                    for tls in tls_list:
+                return []
+            matches = []
+            for tls in tls_list:
+                found = None
+                for i in range(1, 500):
+                    for direction in [1, -1]:
                         tls_addr_i = tls + (runtime.current_arch.ptrsize * i) * direction
                         if not is_valid_addr(tls_addr_i):
                             continue
                         x = read_int_from_memory(tls_addr_i)
                         if is_valid_addr(x) and x == arena_addr:
-                            return tls_addr_i
-            return None
-
-        def get_tcache_perthread_struct_size():
-            TCACHE_MAX_BINS = GlibcHeap.GlibcArena.TCACHE_MAX_BINS()
-            if get_libc_version() < (2, 30):
-                tcache_perthread_struct_size_real = TCACHE_MAX_BINS * (1 + runtime.current_arch.ptrsize)
-            else:
-                tcache_perthread_struct_size_real = TCACHE_MAX_BINS * (2 + runtime.current_arch.ptrsize)
-
-            for _k, v in GlibcHeap.get_binsize_table()["tcache"].items():
-                if v.get("size", 0) > tcache_perthread_struct_size_real:
-                    return v["size"]
-            return None
+                            found = tls_addr_i
+                            break
+                    if found is not None:
+                        break
+                if found is not None:
+                    matches.append(found)
+            return matches
 
         def search_tcache_perthread_struct(arena, tls):
-            tcache_perthread_struct_size = get_tcache_perthread_struct_size()
-            if tcache_perthread_struct_size is None:
+            tcache_perthread_struct_sizes = GlibcHeap.get_tcache_perthread_struct_sizes()
+            if not tcache_perthread_struct_sizes:
                 return None
             for i in range(1, 20): # "20" has no special meaning
                 for direction in [1, -1]:
@@ -925,16 +973,81 @@ class GlibcHeap:
                         continue
                     chunk = GlibcHeap.GlibcChunk(arena, x)
                     try:
-                        if chunk.size == tcache_perthread_struct_size:
+                        if chunk.size in tcache_perthread_struct_sizes:
                             return x
                     except gdb.MemoryError:
                         continue
             return None
 
-        tls = get_suitable_tls_addr(arena_addr)
+        for tls in get_suitable_tls_addrs(arena_addr):
+            tcache = search_tcache_perthread_struct(arena_addr, tls)
+            if tcache is not None:
+                return tcache
+        return None
+
+    @staticmethod
+    def is_tcache_dummy(tcache):
+        """2.43+ points the tcache of a thread to `__tcache_dummy` before tcache_init and when it is disabled."""
+        if get_libc_version() < (2, 43):
+            return False
+        dummy = Symbol.resolve_address("__tcache_dummy")
+        if dummy is None:
+            return False
+        # `inactive` is at +0, and `disabled` is after `char pad` (at +alignof(tcache_perthread_struct)).
+        return dummy <= tcache <= dummy + runtime.current_arch.ptrsize
+
+    @staticmethod
+    def get_selected_thread_tcaches(arenas):
+        """Return [(arena, &tcache_perthread_struct), ...] of the candidates for the tcache of the selected thread."""
+        if get_libc_version() < (2, 26):
+            return []
+
+        tls = runtime.current_arch.get_tls()
         if tls is None:
-            return None
-        return search_tcache_perthread_struct(arena_addr, tls)
+            return []
+
+        # strict way (from symbol)
+        candidates = []
+        if not is_qiling(): # no TLS register, and gdb 16+ aborts on ARM64 when it evaluates a TLS variable
+            try:
+                tcache = AddressUtil.parse_address("(void*) tcache")
+                thread_arena = AddressUtil.parse_address("(void*) thread_arena")
+                for arena in arenas:
+                    if arena.addr == thread_arena:
+                        candidates.append((arena, tcache))
+            except gdb.error:
+                pass
+
+        # heuristic way
+        if not candidates:
+            for arena in arenas:
+                candidates.append((arena, GlibcHeap.search_for_tcache_from_tls(arena.addr, tls)))
+
+        tcaches = []
+        for arena, tcache in candidates:
+            if not tcache or not is_valid_addr(tcache) or GlibcHeap.is_tcache_dummy(tcache):
+                continue # not initialized (NULL before 2.43)
+            tcaches.append((arena, tcache))
+        return tcaches
+
+    @staticmethod
+    def get_thread_tcaches(arenas):
+        from gef.commands.base import ContextManager
+
+        """Return [(thread number, arena, &tcache_perthread_struct), ...] of the threads that have a tcache."""
+        tcaches = []
+        seen = set()
+        with ContextManager.threads() as threads:
+            for thread in threads:
+                # A running thread cannot be read nor execute ExecAsm (e.g., all threads in the stop() of a breakpoint)
+                if not thread.is_stopped():
+                    continue
+                for arena, tcache in GlibcHeap.get_selected_thread_tcaches(arenas):
+                    if tcache in seen:
+                        continue
+                    seen.add(tcache)
+                    tcaches.append((thread.num, arena, tcache))
+        return tcaches
 
     class GlibcArena:
         """Glibc arena class."""
@@ -991,14 +1104,21 @@ class GlibcHeap:
                 self.__is_main_arena = bool(arena_addr == GlibcHeap.search_for_main_arena())
 
             # get type
-            try:
-                arena = gdb.parse_and_eval("*{:#x}".format(self.__addr))
-                malloc_state_t = GefUtil.cached_lookup_type("struct malloc_state")
-                self.__arena = arena.cast(malloc_state_t)
-                self.__size = malloc_state_t.sizeof
-            except RuntimeError:
+            malloc_state_t = GlibcHeap.valid_debug_type(
+                "struct malloc_state", GlibcHeap.MallocStateStruct(0),
+                ("mutex", "flags", "top", "bins", "next", "system_mem"),
+            )
+            if malloc_state_t is None:
                 self.__arena = GlibcHeap.MallocStateStruct(self.__addr)
                 self.__size = self.__arena.sizeof
+            else:
+                try:
+                    arena = gdb.parse_and_eval("*{:#x}".format(self.__addr))
+                    self.__arena = arena.cast(malloc_state_t)
+                    self.__size = malloc_state_t.sizeof
+                except RuntimeError:
+                    self.__arena = GlibcHeap.MallocStateStruct(self.__addr)
+                    self.__size = self.__arena.sizeof
 
             # This structure (GlibcArena) is created every time you run a heap-related command.
             # Therefore, it is safe to cache the current value.
@@ -1039,15 +1159,17 @@ class GlibcHeap:
         @property
         def sizeof(self):
             # arena aligned_size
-            if runtime.current_arch.ptrsize == 4:
-                aligned_size = (self.__size + 7) & ~0b111
-            else:
-                aligned_size = (self.__size + 15) & ~0b1111
+            # _int_new_arena aligns the user data of the first chunk after the arena to MALLOC_ALIGNMENT.
+            # e.g., i386 2.26 has 24 bytes heap_info and 1112 bytes malloc_state, so the first chunk is at +1144 (not +1136).
+            SIZE_SZ = runtime.current_arch.ptrsize
+            MALLOC_ALIGNMENT = GlibcHeap.HeapInfo.MALLOC_ALIGNMENT()
+            aligned_size = align(self.__addr + self.__size + SIZE_SZ * 2, MALLOC_ALIGNMENT) - SIZE_SZ * 2 - self.__addr
             return aligned_size
 
         @property
         def heap_base(self):
             from gef.commands.process.base_address import HeapBaseCommand
+
             if self.is_main_arena:
                 return HeapBaseCommand.heap_base()
             else:
@@ -1059,15 +1181,18 @@ class GlibcHeap:
 
         @property
         def tcache_perthread_struct(self):
+            if hasattr(self, "tcache_override"):
+                return self.tcache_override
             return self.addrof_tcachebins_base()
 
         @Cache.cache_until_next
         def addrof_tcachebins_base(self, force_heuristic=False):
+            from gef.commands.base import ContextManager
+
             if self.heap_base is None:
                 return None
 
             def tcache_from_symbol():
-                from gef.commands.base import ContextManager
                 if force_heuristic:
                     return None
                 if is_qiling(): # no TLS register, and gdb 16+ aborts on ARM64 when it evaluates a TLS variable
@@ -1082,6 +1207,8 @@ class GlibcHeap:
                         try:
                             tcache_candidate = AddressUtil.parse_address("(void*) tcache")
                             if tcache_candidate <= self.heap_base:
+                                continue
+                            if GlibcHeap.is_tcache_dummy(tcache_candidate):
                                 continue
                             if tcache is None or tcache > tcache_candidate:
                                 tcache = tcache_candidate
@@ -1276,9 +1403,10 @@ class GlibcHeap:
                 count = self.TCACHE_FILL_COUNT() - count
             return count
 
-        def addrof_tcachebins_i(self, i):
+        def addrof_tcachebins_i(self, i, tcache_perthread_struct=None):
             """return &tcache_perthread_struct.entries[i]"""
-            tcache_perthread_struct = self.tcache_perthread_struct
+            if tcache_perthread_struct is None:
+                tcache_perthread_struct = self.tcache_perthread_struct
             if tcache_perthread_struct is None:
                 return None
 
@@ -1338,9 +1466,9 @@ class GlibcHeap:
                 system_mem_addr = self.__addr + GefUtil.member_offset(self.__arena.type, "system_mem")
             return system_mem_addr
 
-        def get_tcachebins_i(self, i):
+        def get_tcachebins_i(self, i, tcache_perthread_struct=None):
             """Return head chunk in tcache[i]."""
-            tcache_i_head = self.addrof_tcachebins_i(i)
+            tcache_i_head = self.addrof_tcachebins_i(i, tcache_perthread_struct)
             if not tcache_i_head:
                 return None
             addr = AddressUtil.dereference(tcache_i_head)
@@ -1364,16 +1492,24 @@ class GlibcHeap:
 
         def get_next(self):
             """Return the next arena object if available; otherwise returns None."""
+            addr_next = None
             try:
                 addr_next = int(self.next)
                 if addr_next == 0:
                     return None
                 if addr_next == GlibcHeap.get_main_arena().addr:
                     return None
+                if not is_valid_addr(addr_next):
+                    warn("Cannot read next arena at {:#x}".format(addr_next))
+                    return None
                 next_arena = GlibcHeap.GlibcArena(addr_next)
                 str(next_arena) # check memory error
                 return next_arena
-            except gdb.error:
+            except (gdb.error, AttributeError, RuntimeError):
+                if addr_next is None:
+                    warn("Cannot read next arena pointer")
+                else:
+                    warn("Cannot read next arena at {:#x}".format(addr_next))
                 return None
 
         def __str__(self):
@@ -1405,7 +1541,45 @@ class GlibcHeap:
                 args = (arena, arena_addr, heap_base, top, last_remainder, next, system_mem)
             return fmt.format(*args)
 
-        def get_tcache_list(self):
+        def get_heaps(self, dump_start=None):
+            """Return [(start, end, top), ...] to walk the chunks of each heap, or only the heap including dump_start.
+            A thread arena makes a new heap when the heap reaches HEAP_MAX_SIZE, and the old heap ends with fenceposts
+            (the last one is size 0) instead of top. So `top` is None and `end` is the end of the heap for it."""
+            regions = None
+            if not self.is_main_arena:
+                try:
+                    from gef.commands.heap.glibc import GlibcHeapTimelineCommand
+
+                    regions = GlibcHeapTimelineCommand.heap_regions(self, self.top)
+                except (ImportError, OSError, gdb.MemoryError):
+                    # The mapping is unknown, or heap_info or top is broken.
+                    # Then it is walked to top as one heap, and the walk shows the corruption.
+                    pass
+
+            if regions is None:
+                if dump_start is None:
+                    dump_start = self.heap_base
+                    # specific pattern
+                    if self.is_main_arena:
+                        if runtime.current_arch.ptrsize == 4 and GlibcHeap.HeapInfo.MALLOC_ALIGNMENT() == 0x10:
+                            dump_start += 8
+                elif not self.heap_base <= dump_start <= self.top:
+                    return []
+                return [(dump_start, self.top, self.top)]
+
+            heaps = []
+            for region in regions:
+                if region["top"] is None:
+                    end = region["end"]
+                else:
+                    end = region["top"]
+                if dump_start is None:
+                    heaps.append((region["start"], end, region["top"]))
+                elif region["start"] <= dump_start < region["end"] and dump_start <= end:
+                    heaps.append((dump_start, end, region["top"]))
+            return heaps
+
+        def get_tcache_list(self, tcache_perthread_struct=None):
             """Return a dictionary mapping tcache bin indices to lists of chunk addresses,
             handling loops and corruption."""
             if get_libc_version() < (2, 26):
@@ -1418,7 +1592,7 @@ class GlibcHeap:
             for i in range(self.TCACHE_MAX_BINS()):
                 # head check
                 try:
-                    chunk = self.get_tcachebins_i(i)
+                    chunk = self.get_tcachebins_i(i, tcache_perthread_struct)
                 except gdb.MemoryError:
                     chunks_all[i] = ["Corrupted"]
                     continue
@@ -1505,10 +1679,16 @@ class GlibcHeap:
                 return ["Corrupted"]
 
             head = self.addrof_bins_i(index) - runtime.current_arch.ptrsize * 2
-            if fw == head:
+            if fw == head and bk == head:
                 return [] # no entry
 
-            corrupted = False
+            # glibc takes a chunk from bk (e.g., `last (bin)`), so a bin is corrupted if only one of fd and bk is the head.
+            broken_link = None
+            if fw == head:
+                broken_link = "fd"
+            elif bk == head:
+                broken_link = "bk"
+            corrupted = broken_link is not None
             chunks_bk = []
             chunks_bk_addresses = set()
 
@@ -1554,6 +1734,10 @@ class GlibcHeap:
 
                 chunks = chunks_fw + chunks
 
+            if broken_link == "fd":
+                chunks.insert(0, "Corrupted")
+            elif broken_link == "bk":
+                chunks.append("Corrupted")
             return chunks
 
         def get_unsortedbin_list(self):
@@ -1579,7 +1763,12 @@ class GlibcHeap:
         @Cache.cache_until_next
         def get_freelist_cache(self):
             # bin_idx -> [chunk, chunk, ...]
-            tcache_lists = self.get_tcache_list()
+            # tcache is per-thread, and free() puts a chunk of any arena into the tcache of the calling thread.
+            # So the tcaches of all threads are used (e.g., a chunk of a thread arena freed by the main thread).
+            tcache_lists_all = [self.get_tcache_list()]
+            for _, _, tcache in GlibcHeap.get_thread_tcaches(GlibcHeap.get_all_arenas()):
+                if tcache != self.tcache_perthread_struct:
+                    tcache_lists_all.append(self.get_tcache_list(tcache))
             fastbins_lists = self.get_fastbins_list()
             unsortedbin_lists = self.get_unsortedbin_list()
             smallbins_lists = self.get_smallbins_list()
@@ -1588,9 +1777,17 @@ class GlibcHeap:
             def int_filter(a):
                 return {x for x in a if isinstance(x, int)}
 
+            # The position and the length do not count the marks ("Corrupted", etc.) and unreadable addresses.
+            def valid_filter(a):
+                return [x for x in a if is_valid_addr(x)]
+
+            tcache_addrs = set()
+            for tcache_lists in tcache_lists_all:
+                tcache_addrs.update(*tcache_lists.values())
+
             # bin type -> {chunk, chunk, ...}
             addr_lists = {
-                "tcache": int_filter(set().union(*tcache_lists.values())),
+                "tcache": int_filter(tcache_addrs),
                 "fastbins": int_filter(set().union(*fastbins_lists.values())),
                 "unsortedbin": int_filter(unsortedbin_lists[0]),
                 "smallbins": int_filter(set().union(*smallbins_lists.values())),
@@ -1599,75 +1796,67 @@ class GlibcHeap:
 
             # dict[address] = ["bins info1", "bins info2", ...]
             bins_dict_for_address = {}
-            for tcache_idx, tcache_list in tcache_lists.items():
-                position_table = GefUtil.make_position_table(tcache_list)
-                for address in set(tcache_list):
-                    if not isinstance(address, int):
-                        continue
-                    pos = position_table[address]
-                    if "size" in  GlibcHeap.get_binsize_table()["tcache"][tcache_idx]:
-                        sz = GlibcHeap.get_binsize_table()["tcache"][tcache_idx]["size"]
-                        m = "tcache[idx={:d},sz={:#x}][{:s}/{:d}]".format(tcache_idx, sz, pos, len(tcache_list))
-                    else:
-                        sz_min = GlibcHeap.get_binsize_table()["tcache"][tcache_idx]["size_min"]
-                        sz_max = GlibcHeap.get_binsize_table()["tcache"][tcache_idx]["size_max"]
-                        m = "tcache[idx={:d},sz={:#x}-{:#x}][{:s}/{:d}]".format(
-                            tcache_idx, sz_min, sz_max, pos, len(tcache_list),
-                        )
-                    new_list = bins_dict_for_address.get(address, []) + [m]
-                    bins_dict_for_address[address] = new_list
+            for tcache_lists in tcache_lists_all:
+                for tcache_idx, tcache_list in tcache_lists.items():
+                    tcache_list = valid_filter(tcache_list)
+                    position_table = GefUtil.make_position_table(tcache_list)
+                    for address in set(tcache_list):
+                        pos = position_table[address]
+                        if "size" in  GlibcHeap.get_binsize_table()["tcache"][tcache_idx]:
+                            sz = GlibcHeap.get_binsize_table()["tcache"][tcache_idx]["size"]
+                            m = "tcache[idx={:d},sz={:#x}][{:s}/{:d}]".format(tcache_idx, sz, pos, len(tcache_list))
+                        else:
+                            sz_min = GlibcHeap.get_binsize_table()["tcache"][tcache_idx]["size_min"]
+                            sz_max = GlibcHeap.get_binsize_table()["tcache"][tcache_idx]["size_max"]
+                            m = "tcache[idx={:d},sz={:#x}-{:#x}][{:s}/{:d}]".format(
+                                tcache_idx, sz_min, sz_max, pos, len(tcache_list),
+                            )
+                        bins_dict_for_address.setdefault(address, []).append(m)
 
             fastbins_table = GlibcHeap.get_binsize_table()["fastbins"]
             for fastbin_idx, fastbin_list in fastbins_lists.items():
+                fastbin_list = valid_filter(fastbin_list)
                 position_table = GefUtil.make_position_table(fastbin_list)
                 for address in set(fastbin_list):
-                    if not isinstance(address, int):
-                        continue
                     pos = position_table[address]
                     if fastbin_idx in fastbins_table:
                         sz = fastbins_table[fastbin_idx]["size"]
                         m = "fastbins[idx={:d},sz={:#x}][{:s}/{:d}]".format(fastbin_idx, sz, pos, len(fastbin_list))
                     else:
                         m = "fastbins[idx={:d}][{:s}/{:d}]".format(fastbin_idx, pos, len(fastbin_list))
-                    new_list = bins_dict_for_address.get(address, []) + [m]
-                    bins_dict_for_address[address] = new_list
+                    bins_dict_for_address.setdefault(address, []).append(m)
 
             # dict[base_address] = ["bins info1", "bins info2", ...]
             bins_dict_for_base_address = {}
-            for _, unsortedbin_list in unsortedbin_lists.items():
+            for unsortedbin_list in unsortedbin_lists.values():
+                unsortedbin_list = valid_filter(unsortedbin_list)
                 position_table = GefUtil.make_position_table(unsortedbin_list)
                 for base_address in set(unsortedbin_list):
-                    if not isinstance(base_address, int):
-                        continue
                     pos = position_table[base_address]
                     m = "unsortedbins[{:s}/{:d}]".format(pos, len(unsortedbin_list))
-                    new_list = bins_dict_for_base_address.get(base_address, []) + [m]
-                    bins_dict_for_base_address[base_address] = new_list
+                    bins_dict_for_base_address.setdefault(base_address, []).append(m)
 
             for smallbin_idx, smallbin_list in smallbins_lists.items():
+                smallbin_list = valid_filter(smallbin_list)
                 position_table = GefUtil.make_position_table(smallbin_list)
                 for base_address in set(smallbin_list):
-                    if not isinstance(base_address, int):
-                        continue
                     pos = position_table[base_address]
                     sz = GlibcHeap.get_binsize_table()["small_bins"][smallbin_idx]["size"]
                     m = "smallbins[idx={:d},sz={:#x}][{:s}/{:d}]".format(smallbin_idx, sz, pos, len(smallbin_list))
-                    new_list = bins_dict_for_base_address.get(base_address, []) + [m]
-                    bins_dict_for_base_address[base_address] = new_list
+                    bins_dict_for_base_address.setdefault(base_address, []).append(m)
 
             for largebin_idx, largebin_list in largebins_lists.items():
+                largebin_list = valid_filter(largebin_list)
                 position_table = GefUtil.make_position_table(largebin_list)
                 for base_address in set(largebin_list):
-                    if not isinstance(base_address, int):
-                        continue
                     pos = position_table[base_address]
-                    sz_min = GlibcHeap.get_binsize_table()["large_bins"][largebin_idx]["size_min"]
-                    sz_max = GlibcHeap.get_binsize_table()["large_bins"][largebin_idx]["size_max"]
-                    m = "largebins[idx={:d},sz={:#x}-{:#x}][{:s}/{:d}]".format(
-                        largebin_idx, sz_min, sz_max, pos, len(largebin_list),
-                    )
-                    new_list = bins_dict_for_base_address.get(base_address, []) + [m]
-                    bins_dict_for_base_address[base_address] = new_list
+                    bin_size = GlibcHeap.get_binsize_table()["large_bins"][largebin_idx]
+                    if "size_max" in bin_size:
+                        sz = "{:#x}-{:#x}".format(bin_size["size_min"], bin_size["size_max"])
+                    else:
+                        sz = "{:#x}-".format(bin_size["size_min"])
+                    m = "largebins[idx={:d},sz={:s}][{:s}/{:d}]".format(largebin_idx, sz, pos, len(largebin_list))
+                    bins_dict_for_base_address.setdefault(base_address, []).append(m)
             return addr_lists, bins_dict_for_address, bins_dict_for_base_address
 
         def reset_cache(self): # noqa: V105
@@ -1732,7 +1921,9 @@ class GlibcHeap:
     @staticmethod
     def get_arena(address=None):
         """Return the arena object for the given address or arena index, or None if not found."""
-        if address is None or is_valid_addr(address):
+        # qemu-hppa maps the gateway page at 0, so a small number like 1 is also a valid address.
+        # No arena is in the first page, so such a value is interpreted as the number.
+        if address is None or (address >= get_pagesize() and is_valid_addr(address)):
             try:
                 get_libc_version() # every later step depends on it, so fail here if it is unknown
                 arena = GlibcHeap.GlibcArena(address)
@@ -1769,6 +1960,37 @@ class GlibcHeap:
             arenas.append(arena)
             arena = arena.get_next()
         return arenas
+
+    @staticmethod
+    def resolve_function(name):
+        """Resolve a function of the allocator (e.g., malloc), except the minimal one of ld.so."""
+        func_address = Symbol.resolve_address(name)
+
+        # The ld.so of glibc 2.31 and earlier also exports the minimal malloc/free/calloc/realloc as weak symbols,
+        # and gdb resolves the name to them first. They do almost nothing (e.g., free just returns), so use another one.
+        auxv = Auxv.get_auxiliary_values()
+        if func_address is None or not auxv or not auxv.get("AT_BASE"):
+            return func_address
+        x = ProcessMap.lookup(auxv["AT_BASE"]) # gdb.solib_name() returns None for the ELF header
+        if not x or not x.section:
+            return func_address
+        loader = x.section.path
+        x = ProcessMap.lookup(func_address)
+        if not x or not x.section or x.section.path != loader:
+            return func_address
+        # the loader of musl is libc itself
+        if GefUtil.get_libc() == "musl":
+            return func_address
+        res = gdb.execute("info functions ^{:s}$".format(name), to_string=True)
+        for line in res.splitlines():
+            m = re.fullmatch(r"(0x[0-9a-f]+)\s+{:s}".format(re.escape(name)), line.strip())
+            if not m:
+                continue
+            address = int(m.group(1), 16)
+            x = ProcessMap.lookup(address)
+            if x and x.section and x.section.path != loader:
+                return address
+        return None
 
     class GlibcChunk:
         """Glibc chunk class."""
@@ -1919,7 +2141,7 @@ class GlibcHeap:
             return not self.arena.is_chunk_in_freelists(self)
 
         def is_top(self):
-            return self.arena.top == self.chunk_base_address
+            return self.arena is not None and self.arena.top == self.chunk_base_address
 
         def str_chunk_size_flag(self):
             msg = []
@@ -2008,14 +2230,20 @@ class GlibcHeap:
             def get_sym(addr):
                 a = ProcessMap.lookup(addr)
                 b = Symbol.format(addr)
-                return a, " " + b if b else ""
+                if b:
+                    return a, " " + b
+                else:
+                    return a, ""
 
             def get_sym_chunk(addr):
                 a = ProcessMap.lookup(addr)
                 b1 = Color.colorify_hex(addr, Config.get("theme.heap_chunk_address_freed"))
                 b2 = Color.colorify_hex(addr, Config.get("theme.heap_chunk_address_used"))
                 c = Symbol.format(addr)
-                return a, (b1, b2), " " + c if c else ""
+                if c:
+                    return a, (b1, b2), " " + c
+                else:
+                    return a, (b1, b2), ""
 
             def get_err(addrs, sll=False):
                 for a in addrs:
@@ -2034,8 +2262,14 @@ class GlibcHeap:
             addr, (addr_c_f, addr_c_u), addr_sym = get_sym_chunk(self.address)
             flags = self.flags_as_string()
 
+            # mmap chunks do not belong to an arena.
+            if self.has_m_bit():
+                msg = "{:s}(base={:s}{:s}, addr={:s}{:s}, size={:s}, flags={:s})".format(
+                    chunk_c, base_c_u, base_sym, addr_c_u, addr_sym, size_c, flags,
+                )
+
             # large bins
-            if self.arena.is_chunk_in_largebins(self):
+            elif self.arena.is_chunk_in_largebins(self):
                 fd, fd_sym = get_sym(self.fd)
                 bk, bk_sym = get_sym(self.bk)
                 err = get_err([fd, bk])
@@ -2044,7 +2278,7 @@ class GlibcHeap:
                     fdn, fdn_sym = get_sym(self.fd_nextsize)
                     bkn, bkn_sym = get_sym(self.bk_nextsize)
                     fmt = "{:s}(base={:s}{:s}, addr={:s}{:s}, size={:s}, flags={:s}, fd={!s}{:s}, bk={!s}{:s}, "
-                    fmt += "fd_nextsize={!s}{:s}, bk_nextsize={!s}{:s})"
+                    fmt += "fd_nextsize={!s}{:s}, bk_nextsize={!s}{:s}{:s})"
                     msg = fmt.format(
                         chunk_c, base_c_f, base_sym, addr_c_f, addr_sym, size_c, flags,
                         fd, fd_sym, bk, bk_sym, fdn, fdn_sym, bkn, bkn_sym, err,
@@ -2068,7 +2302,7 @@ class GlibcHeap:
                 if get_libc_version() < (2, 32):
                     fd, fd_sym = get_sym(self.get_fwd_ptr(sll=False))
                     err = get_err([fd], sll=True)
-                    msg = "{:s}(base={:s}{:s}. addr={:s}{:s}, size={:s}, flags={:s}, fd={!s}{:s}{:s})".format(
+                    msg = "{:s}(base={:s}{:s}, addr={:s}{:s}, size={:s}, flags={:s}, fd={!s}{:s}{:s})".format(
                         chunk_c, base_c_f, base_sym, addr_c_f, addr_sym, size_c, flags, fd, fd_sym, err,
                     )
                 else:
@@ -2142,7 +2376,7 @@ class GlibcHeap:
                 table["tcache"][73] = {"size_min": 0x80000, "size_max": 0x100000}
                 table["tcache"][74] = {"size_min": 0x100000, "size_max": 0x200000}
                 table["tcache"][75] = {"size_min": 0x200000, "size_max": 0x400000}
-            elif is_x86_32() or is_riscv32() or is_ppc32():
+            elif MALLOC_ALIGNMENT == 0x10: # x86_32, ppc32, mipsn32, riscv32
                 table["tcache"][64] = {"size_min": 0x410, "size_max": 0x800}
                 table["tcache"][65] = {"size_min": 0x800, "size_max": 0x1000}
                 table["tcache"][66] = {"size_min": 0x1000, "size_max": 0x2000}
@@ -2174,8 +2408,8 @@ class GlibcHeap:
             for i in range(10):
                 size = MIN_SIZE + i * 0x10
                 table["fastbins"][i] = {"size": size}
-        elif (is_x86_32() or is_riscv32() or is_ppc32()) and get_libc_version() >= (2, 26):
-            # MALLOC_ALIGNMENT is changed from libc 2.26.
+        elif MALLOC_ALIGNMENT == 0x10:
+            # MALLOC_ALIGNMENT is changed from libc 2.26 for x86_32 (2.24 for ppc32, mipsn32 and riscv32).
             # for x86_32, fastbin exists every 8 bytes, but only used every 16 bytes.
             table["fastbins"][0] = {"size": 0x10}
             table["fastbins"][2] = {"size": 0x20}
@@ -2193,7 +2427,7 @@ class GlibcHeap:
 
         # smallbins
         for i in range(1, 63):
-            if is_64bit() or ((is_x86_32() or is_riscv32() or is_ppc32()) and get_libc_version() >= (2, 26)):
+            if MALLOC_ALIGNMENT == 0x10:
                 size = MIN_SIZE + (i - 1) * 0x10
             else:
                 size = MIN_SIZE + (i - 1) * 0x8
@@ -2235,7 +2469,7 @@ class GlibcHeap:
             table["large_bins"][94] = {"size_min": 0xbc0, "size_max": 0xc00}
             table["large_bins"][95] = {"size_min": 0xc00, "size_max": 0xc40}
             table["large_bins"][96] = {"size_min": 0xc40, "size_max": 0xe00}
-        elif (is_x86_32() or is_riscv32() or is_ppc32()) and get_libc_version() >= (2, 26):
+        elif MALLOC_ALIGNMENT == 0x10:
             table["large_bins"][63] = {"size_min": 0x3f0, "size_max": 0x400}
             table["large_bins"][64] = {"size_min": 0x400, "size_max": 0x440}
             table["large_bins"][65] = {"size_min": 0x440, "size_max": 0x480}
@@ -2334,7 +2568,7 @@ class GlibcHeap:
         table["large_bins"][122] = {"size_min": 0x20000, "size_max": 0x28000}
         table["large_bins"][123] = {"size_min": 0x28000, "size_max": 0x40000}
         table["large_bins"][124] = {"size_min": 0x40000, "size_max": 0x80000}
-        table["large_bins"][125] = {"size_min": 0x80000, "size_max": 0x0}
+        table["large_bins"][125] = {"size_min": 0x80000} # no upper limit
         table["large_bins"][126] = {"size_min": 0x0, "size_max": 0x0} # maybe unused
         return table
 
@@ -2344,6 +2578,4 @@ class GlibcHeap:
     A = GlibcArena
     C = GlibcChunk
 
-
-# for convenience
 GH = GlibcHeap # noqa: V107

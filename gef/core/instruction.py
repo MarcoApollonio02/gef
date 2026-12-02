@@ -222,8 +222,9 @@ class Instruction:
         opcodes_hex = "{:{:d}}".format(opcodes_hex, opcodes_len * 2)
         return opcodes_hex
 
-    def colored_text(self, opcodes_len=0, highlight=False, disable_color=False):
-        """Color the entire instruction, format it as a string and return it."""
+    def colored_text(self, opcodes_len=0, highlight=False, disable_color=False, use_regs=True):
+        """Color the entire instruction, format it as a string and return it.
+        Set use_regs=False not to resolve a branch target by the current registers (e.g., not at pc)."""
         if opcodes_len == 0:
             return str(self)
 
@@ -273,9 +274,9 @@ class Instruction:
                 if self.operands and self.operands[-1]:
                     from gef.commands.debugging.context import ContextCodeCommand
                     from gef.core.symbols import Symbol
-                    addr = ContextCodeCommand.get_branch_addr(self)
+                    addr = ContextCodeCommand.get_branch_addr(self, use_regs=use_regs)
                     # Not using += is intentional; useless comments are discarded
-                    comment = Symbol.get_symbol_string(addr).lstrip()
+                    comment = Symbol.format(addr)
 
         # add strings
         if not self.is_branch:
@@ -325,17 +326,17 @@ class Instruction:
         if text is None:
             return text
 
-        if len(text) == 0:
+        if not text:
             return text
 
         text = re.sub(r"\bstd::__1::", "", text)
 
-        old_text = text[::]
+        old_text = text
         while True:
             text = re.sub(r"\([^(]+?\)", "__MARKER_GEF__", text)
             if text == old_text:
                 break
-            old_text = text[::]
+            old_text = text
         text = re.sub("__MARKER_GEF__", "(...)", text)
 
         m = re.match(r"^(\s*\<)(.*)(\>\s*)$", text)
@@ -348,7 +349,7 @@ class Instruction:
             text = re.sub(r"\<[^<]+?\>", "__MARKER_GEF__", text)
             if text == old_text:
                 break
-            old_text = text[::]
+            old_text = text
         text = re.sub("__MARKER_GEF__", "<...>", text)
         if text_0:
             text = text_0 + text
@@ -457,14 +458,15 @@ class Disasm:
         return None
 
     @staticmethod
-    def gdb_get_nth_previous_instruction_address(addr, n):
+    def gdb_get_nth_previous_instruction_address(addr, n, **kwargs):
         """Return the address (Integer) of the `n`-th instruction before `addr`."""
         if addr is None:
             return None
 
         # fixed-length ABI
-        if runtime.current_arch.instruction_length:
-            return max(0, addr - n * runtime.current_arch.instruction_length)
+        instruction_length = kwargs.get("instruction_length", runtime.current_arch.instruction_length)
+        if instruction_length:
+            return max(0, addr - n * instruction_length)
 
         # variable-length ABI
         cur_insn_addr = get_insn(addr).address
@@ -475,8 +477,8 @@ class Disasm:
             try:
                 insns = list(Disasm.gdb_disassemble(addr - i, end_pc=cur_insn_addr))
             except gdb.MemoryError:
-                # this is because we can hit an unmapped page trying to read backward
-                break
+                # this is because we can hit an unmapped page trying to read backward (a smaller i may be mapped)
+                continue
 
             # 1. check that the disassembled instructions list size can satisfy
             if len(insns) < n + 1: # we expect the current instruction plus the n before it
@@ -497,27 +499,27 @@ class Disasm:
 
     @staticmethod
     @ModuleLoader.load_capstone
-    def capstone_get_nth_previous_instruction_address(addr, n, cs=None):
+    def capstone_get_nth_previous_instruction_address(addr, n, cs=None, instruction_length=None):
         """Return the address (Integer) of the `n`-th instruction before `addr`."""
         if addr is None:
             return None
 
         if cs is None:
-            from gef.core.utils import UnicornKeystoneCapstone
+            from gef.core.unicorn import UnicornKeystoneCapstone
             cs = sys.modules["capstone"].Cs(*UnicornKeystoneCapstone.get_capstone_arch())
+            instruction_length = runtime.current_arch.instruction_length
 
         # fixed-length ABI
-        if runtime.current_arch.instruction_length:
-            return max(0, addr - n * runtime.current_arch.instruction_length)
+        if instruction_length:
+            return max(0, addr - n * instruction_length)
 
         # variable-length ABI
 
         # we try to find a good set of previous instructions by "guessing" disassembling backwards
         # the 15 comes from the longest instruction valid size
         for i in range(15 * n, 0, -1):
-            try:
-                code = read_memory(addr - i, i)
-            except gdb.MemoryError:
+            code = read_memory(addr - i, i, safe=True)
+            if code is None:
                 continue
 
             insns = list(cs.disasm(code, addr - i))
@@ -543,29 +545,47 @@ class Disasm:
         It is also called directly from some commands such as Disasm.capstone_disassemble."""
 
         def cs_insn_to_gef_insn(cs_insn):
-            return Instruction(cs_insn.address, cs_insn.mnemonic, cs_insn.op_str, cs_insn.bytes)
+            return Instruction(cs_insn.address, cs_insn.mnemonic, cs_insn.op_str, bytes(cs_insn.bytes))
 
-        from gef.core.process import get_pagesize, get_pagesize_mask_low, is_arm32, is_arm32_cortex_m
-        from gef.core.utils import UnicornKeystoneCapstone
+        from gef.core.address import Endian
+        from gef.core.process import get_pagesize, get_pagesize_mask_low
+        from gef.core.unicorn import UnicornKeystoneCapstone
 
         capstone = sys.modules["capstone"]
         arch, mode = UnicornKeystoneCapstone.get_capstone_arch(
-            arch=kwargs.get("arch", None),
-            mode=kwargs.get("mode", None),
-            endian=kwargs.get("endian", None),
+            arch=kwargs.get("arch", runtime.current_arch.arch),
+            mode=kwargs.get("mode", runtime.current_arch.mode),
+            endian=kwargs.get("endian", Endian.is_big_endian()),
         )
         try:
             cs = capstone.Cs(arch, mode)
-            cs.detail = True # noqa
+            cs.detail = True
         except capstone.CsError:
             err("CsError")
             return
+
+        instruction_length = runtime.current_arch.instruction_length
+        if arch in (capstone.CS_ARCH_X86, getattr(capstone, "CS_ARCH_RISCV", None)):
+            instruction_length = None
+        elif arch == capstone.CS_ARCH_ARM:
+            if mode & capstone.CS_MODE_THUMB:
+                instruction_length = None
+            else:
+                instruction_length = 4
+        elif arch in (
+            getattr(capstone, "CS_ARCH_ARM64", None), getattr(capstone, "CS_ARCH_AARCH64", None),
+            capstone.CS_ARCH_MIPS, capstone.CS_ARCH_PPC, capstone.CS_ARCH_SPARC
+        ):
+            instruction_length = 4
+        elif arch == getattr(capstone, "CS_ARCH_BPF", None):
+            # lddw takes two of the 8-byte instructions (capstone v5.x~)
+            instruction_length = 8
 
         # fix location by nb_prev
         nb_prev = kwargs.get("nb_prev", 0)
         if nb_prev > 0:
             location_tmp = Disasm.capstone_get_nth_previous_instruction_address(
-                location, nb_prev, capstone.Cs(arch, mode),
+                location, nb_prev, capstone.Cs(arch, mode), instruction_length,
             )
             if location_tmp is not None:
                 location = location_tmp
@@ -576,26 +596,40 @@ class Disasm:
         read_size = get_pagesize() - (location & get_pagesize_mask_low())
 
         # fix for arm thumb2 mode
-        if (is_arm32() or is_arm32_cortex_m()) and read_addr & 1:
+        if arch == capstone.CS_ARCH_ARM and mode & capstone.CS_MODE_THUMB and read_addr & 1:
             read_addr -= 1
             read_size += 1
 
         skip = kwargs.get("skip", 0)
-        arch_inst_length = runtime.current_arch.instruction_length or 1
+        if instruction_length:
+            arch_inst_length = instruction_length
+        elif arch in (capstone.CS_ARCH_X86, getattr(capstone, "CS_ARCH_XTENSA", None)):
+            arch_inst_length = 1
+        else:
+            # Thumb, RISC-V (C extension), s390x, m68k, etc. place instructions on 2-byte boundaries
+            arch_inst_length = 2
         used_bytes = 0
-        code_remain = bytes.fromhex(kwargs.get("code", ""))
+        code_remain = kwargs.get("code", b"")
+        if isinstance(code_remain, str):
+            code_remain = bytes.fromhex(code_remain)
+        else:
+            code_remain = bytes(code_remain)
         dont_read = "code" in kwargs
 
         # A loop to read the required memory until the specified length is reached
-        while True:
+        while nb_insn > 0:
             if not dont_read and len(code_remain) < get_pagesize():
                 # not enough code to disassemble, so read the memory to pool
-                try:
-                    read_data = read_memory(read_addr, read_size)
-                except gdb.MemoryError:
+                read_data = read_memory(read_addr, read_size, safe=True)
+                if read_data is None:
                     err("Memory read error at {:#x}-{:#x}".format(read_addr, read_addr + read_size))
-                    return
-                code_remain += read_data
+                    if not code_remain:
+                        return
+                    dont_read = True
+                else:
+                    code_remain += read_data
+                    read_addr += read_size # 1st loop is the offset size. 2nd~ loops are the page size.
+                    read_size = get_pagesize()
 
             # cs.disasm will terminate disassembling if an invalid instruction is detected.
             # This is a loop to display "(bad)" and increment PC and reinterpret code.
@@ -615,11 +649,19 @@ class Disasm:
                 if used_bytes > 0:
                     break
 
-                # failure (maybe the code is invalid)
-                yield Instruction(location, "(bad)", "", code_remain[:arch_inst_length])
-                nb_insn -= 1
-                if nb_insn == 0:
+                if not dont_read and len(code_remain) < get_pagesize():
+                    break
+                if not code_remain:
                     return
+
+                # failure (maybe the code is invalid)
+                if skip:
+                    skip -= 1
+                else:
+                    yield Instruction(location, "(bad)", "", code_remain[:arch_inst_length])
+                    nb_insn -= 1
+                    if nb_insn == 0:
+                        return
                 location += arch_inst_length
                 code_remain = code_remain[arch_inst_length:]
 
@@ -628,8 +670,6 @@ class Disasm:
             location += used_bytes
             used_bytes = 0
 
-            read_addr += read_size # 1st loop is the offset size. 2nd~ loops are the page size.
-            read_size = get_pagesize()
         return
 
     @staticmethod
@@ -656,8 +696,7 @@ class Disasm:
                 break
 
         nb_insn = max(1, nb_insn)
-        for insn in get_insns(addr, nb_insn):
-            yield insn
+        yield from get_insns(addr, nb_insn)
         return None
 
     @staticmethod
@@ -699,10 +738,18 @@ def get_insn_prev(addr=None):
         if not is_alive():
             return None
         addr = runtime.current_arch.pc
+    # the variable-length ABI finds the previous one more accurately by disassembling from the 2nd previous one,
+    # but the fixed-length ABI does not need it, and the 2nd previous one may be unreadable near the start of a region
+    if runtime.current_arch.instruction_length:
+        nb_prev = 1
+    else:
+        nb_prev = 2
     try:
-        gen = Disasm.gef_disassemble(addr, 0, nb_prev=2)
-        gen.__next__()
-        return gen.__next__()
-    except (gdb.error, StopIteration):
+        insns = list(Disasm.gef_disassemble(addr, 0, nb_prev=nb_prev))
+    except gdb.error:
         return None
+    # the 2nd previous one is not found near the start of a region, so use the one just before the current one
+    if len(insns) < 2:
+        return None
+    return insns[-2]
 

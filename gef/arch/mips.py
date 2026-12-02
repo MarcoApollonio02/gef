@@ -9,15 +9,15 @@ import gdb
 
 from gef.core import runtime
 from gef.core.arch_base import Architecture
-from gef.core.address import AddressUtil
+from gef.core.address import AddressUtil, Endian
 from gef.core.color import Color
 from gef.core.exec import ExecAsm
 from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_memory, write_memory, is_valid_addr,
-                             u8, u16, u32, u64)
+                             u8, u16, u32, u64, read_int32_from_memory)
 from gef.core.process import is_alive
 from gef.core.registers import get_register
-from gef.core.utils import GefUtil
+from gef.core.utils import GefUtil, u2i
 
 
 class MIPS(Architecture):
@@ -66,7 +66,7 @@ class MIPS(Architecture):
     endianness = "little / big"
     instruction_length = 4
     has_delay_slot = True
-    has_syscall_delay_slot = True
+    has_syscall_delay_slot = False
     has_ret_delay_slot = True
     stack_grow_down = True
     tls_supported = True
@@ -78,7 +78,7 @@ class MIPS(Architecture):
     nop_insn = b"\x00\x00\x00\x00" # nop
     infloop_insn = b"\xff\xff\x00\x10" # b self
     trap_insn = b"\x0d\x00\x00\x00" # break
-    ret_insn = b"\x08\x00\xe0\x03" # jr $ra
+    ret_insn = b"\x09\x00\xe0\x03" # jalr $zero, $ra
     syscall_insn = b"\x0c\x00\x00\x00" # syscall
 
     def is_syscall(self, insn):
@@ -88,6 +88,7 @@ class MIPS(Architecture):
         branch_mnemos = [
             "bal", "balc", "jal", "jalr", "jalrc", "jalrc.hb",
             "bgezal", "bgezall", "bltzal", "bltzall",
+            "beqzalc", "bnezalc", "blezalc", "bgezalc", "bgtzalc", "bltzalc",
         ]
         return insn.mnemonic in branch_mnemos
 
@@ -105,7 +106,8 @@ class MIPS(Architecture):
             return True
         if insn.mnemonic in ["deret", "eret", "eretnc"]:
             return True
-        if insn.mnemonic in ["restore", "restore.jrc"]:
+        # `restore` of MIPS16e only restores the registers before `jr ra`, and `jraddiusp` is of microMIPS
+        if insn.mnemonic in ["restore.jrc", "jraddiusp", "jrcaddiusp"]:
             return True
         return False
 
@@ -120,19 +122,16 @@ class MIPS(Architecture):
             "bgec", "bgeic", "bgeiuc", "bgeuc",
             "bltc", "bltic", "bltiuc", "bltuc",
             "bbeqzc", "bbnezc",
+            # R6
+            "bgezc", "bltzc", "blezc", "bgtzc", "bovc", "bnvc",
+            "beqzalc", "bnezalc", "blezalc", "bgezalc", "bgtzalc", "bltzalc",
+            "bc1eqz", "bc1nez", "bc2eqz", "bc2nez",
         ]
         return insn.mnemonic in branch_mnemos
 
     def is_branch_taken(self, insn):
         mnemo, ops = insn.mnemonic, insn.operands
         taken, reason = False, ""
-
-        def u2i(x):
-            if self.bit_length_reg == 64:
-                trans = lambda a: struct.unpack("<q", struct.pack("<Q", a & 0xffff_ffff_ffff_ffff))[0]
-            else:
-                trans = lambda a: struct.unpack("<i", struct.pack("<I", a & 0xffff_ffff))[0]
-            return trans(x)
 
         if mnemo in ["beq", "beql", "beqc"]:
             taken, reason = get_register(ops[0]) == get_register(ops[1]), "{0[0]} == {0[1]}".format(ops)
@@ -142,48 +141,101 @@ class MIPS(Architecture):
             taken, reason = get_register(ops[0]) != get_register(ops[1]), "{0[0]} != {0[1]}".format(ops)
         elif mnemo in ["bneic"]:
             taken, reason = get_register(ops[0]) != int(ops[1], 0), "{0[0]} != {0[1]}".format(ops)
-        elif mnemo in ["beqz", "beqzc"]:
+        elif mnemo in ["beqz", "beqzc", "beqzalc"]:
             taken, reason = get_register(ops[0]) == 0, "{0[0]} == 0".format(ops)
-        elif mnemo in ["bnez", "bnezc"]:
+        elif mnemo in ["bnez", "bnezc", "bnezalc"]:
             taken, reason = get_register(ops[0]) != 0, "{0[0]} != 0".format(ops)
-        elif mnemo in ["bgtz", "bgtzl"]:
-            taken, reason = u2i(get_register(ops[0])) > 0, "{0[0]} > 0".format(ops)
-        elif mnemo in ["bgez", "bgezl"]:
-            taken, reason = u2i(get_register(ops[0])) >= 0, "{0[0]} >= 0".format(ops)
-        elif mnemo in ["bltz", "bltzl"]:
-            taken, reason = u2i(get_register(ops[0])) < 0, "{0[0]} < 0".format(ops)
-        elif mnemo in ["blez", "blezl"]:
-            taken, reason = u2i(get_register(ops[0])) <= 0, "{0[0]} <= 0".format(ops)
+        elif mnemo in ["bgtz", "bgtzl", "bgtzc", "bgtzalc"]:
+            taken, reason = u2i(get_register(ops[0]), self.bit_length_reg) > 0, "{0[0]} > 0".format(ops)
+        elif mnemo in ["bgez", "bgezl", "bgezal", "bgezall", "bgezc", "bgezalc"]:
+            taken, reason = u2i(get_register(ops[0]), self.bit_length_reg) >= 0, "{0[0]} >= 0".format(ops)
+        elif mnemo in ["bltz", "bltzl", "bltzal", "bltzall", "bltzc", "bltzalc"]:
+            taken, reason = u2i(get_register(ops[0]), self.bit_length_reg) < 0, "{0[0]} < 0".format(ops)
+        elif mnemo in ["blez", "blezl", "blezc", "blezalc"]:
+            taken, reason = u2i(get_register(ops[0]), self.bit_length_reg) <= 0, "{0[0]} <= 0".format(ops)
+        elif mnemo in ["bovc", "bnvc"]:
+            # the signed 32-bit addition overflows (a 64-bit value that is not a sign-extended word also counts)
+            v0 = u2i(get_register(ops[0]), self.bit_length_reg)
+            v1 = u2i(get_register(ops[1]), self.bit_length_reg)
+            overflow = False
+            for x in [v0, v1, v0 + v1]:
+                if x < -0x8000_0000 or x > 0x7fff_ffff:
+                    overflow = True
+            if mnemo == "bovc":
+                taken, reason = overflow, "{0[0]} + {0[1]} overflows".format(ops)
+            else:
+                taken, reason = not overflow, "{0[0]} + {0[1]} does not overflow".format(ops)
         elif mnemo in ["bbeqzc"]:
             taken, reason = (get_register(ops[0]) >> int(ops[1], 0) & 1) == 0, "(({0[0]} >> {0[1]}) & 1) == 0".format(ops)
         elif mnemo in ["bbnezc"]:
             taken, reason = (get_register(ops[0]) >> int(ops[1], 0) & 1) != 0, "(({0[0]} >> {0[1]}) & 1) != 0".format(ops)
         elif mnemo in ["bgec"]:
-            taken, reason = u2i(get_register(ops[0])) >= u2i(get_register(ops[1])), "{0[0]} >= {0[1]}".format(ops)
+            taken, reason = (
+                u2i(get_register(ops[0]), self.bit_length_reg) >= u2i(get_register(ops[1]), self.bit_length_reg),
+                "{0[0]} >= {0[1]}".format(ops),
+            )
         elif mnemo in ["bgeic"]:
-            taken, reason = u2i(get_register(ops[0])) >= u2i(int(ops[1], 0)), "{0[0]} >= {0[1]}".format(ops)
+            taken, reason = (
+                u2i(get_register(ops[0]), self.bit_length_reg) >= u2i(int(ops[1], 0), self.bit_length_reg),
+                "{0[0]} >= {0[1]}".format(ops),
+            )
         elif mnemo in ["bgeuc"]:
             taken, reason = get_register(ops[0]) >= get_register(ops[1]), "{0[0]} >= {0[1]}".format(ops)
         elif mnemo in ["bgeiuc"]:
             taken, reason = get_register(ops[0]) >= int(ops[1], 0), "{0[0]} >= {0[1]}".format(ops)
         elif mnemo in ["bltc"]:
-            taken, reason = u2i(get_register(ops[0])) < u2i(get_register(ops[1])), "{0[0]} < {0[1]}".format(ops)
+            taken, reason = (
+                u2i(get_register(ops[0]), self.bit_length_reg) < u2i(get_register(ops[1]), self.bit_length_reg),
+                "{0[0]} < {0[1]}".format(ops),
+            )
         elif mnemo in ["bltic"]:
-            taken, reason = u2i(get_register(ops[0])) < u2i(int(ops[1], 0)), "{0[0]} < {0[1]}".format(ops)
+            taken, reason = (
+                u2i(get_register(ops[0]), self.bit_length_reg) < u2i(int(ops[1], 0), self.bit_length_reg),
+                "{0[0]} < {0[1]}".format(ops),
+            )
         elif mnemo in ["bltuc"]:
             taken, reason = get_register(ops[0]) < get_register(ops[1]), "{0[0]} < {0[1]}".format(ops)
         elif mnemo in ["bltiuc"]:
             taken, reason = get_register(ops[0]) < int(ops[1], 0), "{0[0]} < {0[1]}".format(ops)
+        elif mnemo in ["bc1t", "bc1tl", "bc1f", "bc1fl"]:
+            fsr = get_register("$fsr")
+            if fsr is None:
+                return None, "FCSR unavailable"
+            if ops[0].startswith("$fcc"):
+                cc = int(ops[0][4:])
+            else:
+                cc = 0
+            if cc == 0:
+                cond = (fsr >> 23) & 1
+            else:
+                cond = (fsr >> (24 + cc)) & 1
+            if mnemo.startswith("bc1t"):
+                taken, reason = cond == 1, "fcc{:d} == 1".format(cc)
+            else:
+                taken, reason = cond == 0, "fcc{:d} == 0".format(cc)
+        elif mnemo in ["bc1eqz", "bc1nez"]:
+            # R6 tests bit 0 of the FPR, so read the raw bits instead of the float value
+            try:
+                fpr = int(gdb.parse_and_eval(ops[0]).format_string(format="x"), 16)
+            except (gdb.error, ValueError):
+                return None, "{:s} unavailable".format(ops[0])
+            if mnemo == "bc1eqz":
+                taken, reason = (fpr & 1) == 0, "({:s}&1) == 0".format(ops[0])
+            else:
+                taken, reason = (fpr & 1) != 0, "({:s}&1) != 0".format(ops[0])
+        elif mnemo in ["bc2t", "bc2tl", "bc2f", "bc2fl", "bc2eqz", "bc2nez"]:
+            taken, reason = None, "COP2 condition unavailable"
         return taken, reason
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
             key = reg
             return key, val
         else:
-            sp = runtime.current_arch.sp
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
             loc = sp + (i * sz)
             val = read_int_from_memory(loc)
@@ -193,6 +245,9 @@ class MIPS(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
+            if insn.mnemonic in ["deret", "eret", "eretnc"]:
+                # the return address is in DEPC, EPC or ErrorEPC of CP0, which gdb does not show
+                return None
             if self.is_ret(insn):
                 ra = get_register("$ra")
             elif frame.older():
@@ -213,12 +268,6 @@ class MIPS(Architecture):
         ret = ExecAsm(codes).exec_code()
         tls = ret["reg"]["$v1"]
         return adjust_offset(tls)
-
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
 
     def decode_cookie_legacy(self, value, cookie):
         return value
@@ -268,7 +317,7 @@ class MIPS64(MIPS):
 
     unicorn_support = False
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
@@ -276,7 +325,8 @@ class MIPS64(MIPS):
             return key, val
         else:
             i -= len(self.function_parameters)
-            sp = runtime.current_arch.sp
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
             loc = sp + (i * sz)
             val = read_int_from_memory(loc)
@@ -296,5 +346,15 @@ class MIPSN32(MIPS64):
 
     bit_length = 32
     bit_length_reg = 64
+
+    def get_ith_parameter(self, i, in_func=True, sp=None):
+        if i < len(self.function_parameters):
+            return super().get_ith_parameter(i, in_func=in_func, sp=sp)
+        if sp is None:
+            sp = runtime.current_arch.sp
+        offset = (i - len(self.function_parameters)) * 8
+        if Endian.is_big_endian():
+            offset += 4
+        return "[sp + {:#x}]".format(offset), read_int32_from_memory(sp + offset)
 
 

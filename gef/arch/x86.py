@@ -17,8 +17,8 @@ from gef.core.exec import ExecAsm
 from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_memory, write_memory, is_valid_addr,
                              p32, p64, u8, u16, u32, u64)
-from gef.core.process import (is_alive, is_in_kernel, is_kvm_enabled, is_qemu_system, is_qiling,
-                              is_remote_debug, is_rr)
+from gef.core.process import (is_alive, is_in_kernel, is_kvm_enabled, is_pin, is_qemu_system,
+                              is_qiling, is_remote_debug, is_rr)
 from gef.core.qemu import QemuMonitor
 from gef.core.registers import get_register, to_unsigned_long
 from gef.core.utils import GefUtil, rol, ror
@@ -90,7 +90,9 @@ class X86(Architecture):
     ret_insn = b"\xc3" # ret
     syscall_insn = b"\xcd\x80" # int 0x80
 
-    RE_PREFIX = re.compile(r"(?:lock|rep(?:e|ne|z|nz)?|bnd|notrack|addr(?:16|32|64)|data(?:16|32)|rex(?:\.[WRXB]+)?)$")
+    RE_PREFIX = re.compile(
+        r"(?:lock|rep(?:e|ne|z|nz)?|bnd|notrack|xacquire|xrelease|addr(?:16|32|64)|data(?:16|32)|rex(?:\.[WRXB]+)?|[cdefgs]s)$"
+    )
 
     @staticmethod
     def get_mnemonic_operands(insn, operands=None):
@@ -99,7 +101,24 @@ class X86(Architecture):
         parts = (insn.mnemonic + " " + ",".join(operands)).split(None, 1)
         while len(parts) == 2 and X86.RE_PREFIX.fullmatch(parts[0]):
             parts = parts[1].split(None, 1)
-        return parts[0], parts[1] if len(parts) == 2 else ""
+        if len(parts) == 2:
+            return parts[0], parts[1]
+        else:
+            return parts[0], ""
+
+    @staticmethod
+    def get_branch_mnemonic(insn):
+        """Return the mnemonic of the branch without the operand size (e.g., `iretq`, `sysretd`, `retw`, `callq` of AT&T),
+        and the far form of AT&T and capstone in Intel (e.g., `lret` -> `retf`, `lcall` -> `call`, `ljmp` -> `jmp`)."""
+        mnemo = X86.get_mnemonic_operands(insn)[0]
+        names = ["call", "jmp", "ret", "retf", "iret", "sysret", "sysexit", "lcall", "ljmp", "lret"]
+        if mnemo[-1:] in ["w", "d", "l", "q"] and mnemo[:-1] in names:
+            mnemo = mnemo[:-1]
+        if mnemo == "lret":
+            return "retf"
+        if mnemo in ["lcall", "ljmp"]:
+            return mnemo[1:]
+        return mnemo
 
     def flag_register_to_human(self, val=None):
         if val is None:
@@ -109,25 +128,27 @@ class X86(Architecture):
         return Architecture.flags_to_human(val, self.flags_table) + mode
 
     def is_syscall(self, insn):
-        if insn.mnemonic in ["sysenter", "syscall"]:
+        mnemo, operands = X86.get_mnemonic_operands(insn)
+        if mnemo in ["sysenter", "syscall"]:
             return True
         try:
-            return insn.mnemonic == "int" and int(insn.operands[0].lstrip("$"), 0) == 0x80
+            return mnemo == "int" and int(operands.split()[0].lstrip("$"), 0) == 0x80
         except Exception:
             return False
 
     def is_call(self, insn):
-        return insn.mnemonic == "call"
+        return X86.get_branch_mnemonic(insn) == "call"
 
     def is_jump(self, insn):
-        return insn.mnemonic == "jmp" or self.is_conditional_branch(insn)
+        return X86.get_branch_mnemonic(insn) == "jmp" or self.is_conditional_branch(insn)
 
     def is_ret(self, insn):
-        if insn.mnemonic in ["ret", "retf"]:
+        mnemo = X86.get_branch_mnemonic(insn)
+        if mnemo in ["ret", "retf"]:
             return True
-        if insn.mnemonic in ["sysret"]:
+        if mnemo in ["sysret", "sysexit"]:
             return True
-        if insn.mnemonic in ["iret", "iretd", "iretw"]:
+        if mnemo in ["iret"]:
             return True
         return False
 
@@ -138,10 +159,10 @@ class X86(Architecture):
             "jl", "jnge", "jle", "jng", "jne", "jnz", "jno", "jnp", "jpo", "jns",
             "jo", "jp", "jpe", "js",
         ]
-        return insn.mnemonic in branch_mnemos
+        return X86.get_mnemonic_operands(insn)[0] in branch_mnemos or X86.is_loop(insn)
 
     def is_branch_taken(self, insn):
-        mnemo = insn.mnemonic
+        mnemo = X86.get_mnemonic_operands(insn)[0]
         # all kudos to fG! (https://github.com/gdbinit/Gdbinit/blob/master/gdbinit#L1654)
         flags = {self.flags_table[k]: k for k in self.flags_table}
         val = get_register(self.flag_register)
@@ -153,7 +174,23 @@ class X86(Architecture):
         carry = bool(val & (1 << flags["carry"]))
         parity = bool(val & (1 << flags["parity"]))
 
-        if mnemo in ["ja", "jnbe"]:
+        if X86.is_loop(insn):
+            bits = self.bit_length
+            if 0x67 in insn.opcodes[:-2]:
+                if bits == 32:
+                    bits = 16
+                else:
+                    bits = 32
+            reg = {16: "$cx", 32: "$ecx", 64: "$rcx"}[bits]
+            count = (int(gdb.parse_and_eval(reg)) - 1) & ((1 << bits) - 1)
+            if len(insn.opcodes) >= 2:
+                mnemo = {0xe0: "loopne", 0xe1: "loope", 0xe2: "loop"}.get(insn.opcodes[-2], mnemo)
+            taken, reason = count != 0, "({:s}-1)!=0".format(reg)
+            if mnemo in ["loope", "loopz"]:
+                taken, reason = taken and zero, reason + " && Z"
+            elif mnemo in ["loopne", "loopnz"]:
+                taken, reason = taken and not zero, reason + " && !Z"
+        elif mnemo in ["ja", "jnbe"]:
             taken, reason = not carry and not zero, "!C && !Z"
         elif mnemo in ["jae", "jnb", "jnc"]:
             taken, reason = not carry, "!C"
@@ -199,19 +236,23 @@ class X86(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
+            mnemo = X86.get_branch_mnemonic(insn)
             if self.is_ret(insn):
-                if insn.mnemonic == "ret":
+                if mnemo == "ret":
                     ra = to_unsigned_long(AddressUtil.dereference(runtime.current_arch.sp))
-                elif insn.mnemonic == "retf": # eip, cs
+                elif mnemo == "retf": # eip, cs
                     ra = to_unsigned_long(AddressUtil.dereference(runtime.current_arch.sp))
-                elif insn.mnemonic == "sysret": # ecx
+                elif mnemo == "sysret": # ecx
                     ra = get_register("$ecx")
-                elif insn.mnemonic in ["iret", "iretd", "iretw"]: # eip, cs, eflags, esp, ss
+                elif mnemo == "iret": # eip, cs, eflags, esp, ss
                     reg = to_unsigned_long(AddressUtil.dereference(runtime.current_arch.sp))
                     eflags = AddressUtil.dereference(runtime.current_arch.sp + runtime.current_arch.ptrsize * 2)
                     if eflags & (1 << 17): # eflags.vm
                         seg = AddressUtil.dereference(runtime.current_arch.sp + runtime.current_arch.ptrsize) & 0xffff
-                        return ((seg << 4) + reg) & (0x1f_ffff if X86_16.A20 else 0x0f_ffff)
+                        if X86_16.A20:
+                            return ((seg << 4) + reg) & 0x1f_ffff
+                        else:
+                            return ((seg << 4) + reg) & 0x0f_ffff
                     return reg
             elif frame.older():
                 ra = frame.older().pc()
@@ -222,16 +263,19 @@ class X86(Architecture):
     def get_tls(self):
         if is_in_kernel():
             return None
-        return self.get_gs()
+        tls = self.get_gs()
+        if tls is not None:
+            return tls
+        if is_rr() or is_kvm_enabled() or is_qiling() or is_pin():
+            return None
+        codes = [b"\x65\xa1\x00\x00\x00\x00"]
+        ret = ExecAsm(codes).exec_code(check_complete=True)
+        if ret is not None:
+            return ret["reg"]["$eax"]
+        return None
 
     def get_canary_offset(self):
         return 0x14
-
-    def decode_cookie(self, value, cookie):
-        return ror(value, 9, 32) ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return rol(value ^ cookie, 9, 32)
 
     def get_fs(self):
         # fastest path
@@ -252,11 +296,6 @@ class X86(Architecture):
             ret = libc.ptrace(PTRACE_ARCH_PRCTL, lwpid, value, ARCH_GET_FS)
             if ret == 0: # success
                 return value.contents.value or 0
-        # slow path
-        if not is_kvm_enabled() and not is_qiling():
-            codes = [b"\x64\xa1\x00\x00\x00\x00"] # mov eax, dword ptr fs:[0x0]
-            ret = ExecAsm(codes).exec_code()
-            return ret["reg"]["$eax"]
         return None
 
     def get_gs(self):
@@ -278,40 +317,38 @@ class X86(Architecture):
             ret = libc.ptrace(PTRACE_ARCH_PRCTL, lwpid, value, ARCH_GET_GS)
             if ret == 0: # success
                 return value.contents.value or 0
-        # slow path
-        if not is_kvm_enabled() and not is_qiling():
-            codes = [b"\x65\xa1\x00\x00\x00\x00"] # mov eax, dword ptr gs:[0x0]
-            ret = ExecAsm(codes).exec_code()
-            return ret["reg"]["$eax"]
         return None
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if in_func:
             i += 1 # Account for RA being at the top of the stack
-        sp = runtime.current_arch.sp
+        if sp is None:
+            sp = runtime.current_arch.sp
         sz = runtime.current_arch.ptrsize
         loc = sp + (i * sz)
         val = read_int_from_memory(loc)
         key = "[sp + {:#x}]".format(i * sz)
         return key, val
 
-    def read28(self, addr):
+    def read24(self, addr):
         codes = [
             b"\x8b\x00", # mov eax, dword ptr [eax]
             b"\x8b\x1b", # mov ebx, dword ptr [ebx]
             b"\x8b\x09", # mov ecx, dword ptr [ecx]
             b"\x8b\x12", # mov edx, dword ptr [edx]
-            b"\x8b\x24\x24", # mov esp, dword ptr [esp]
+            # Rewriting ESP changes the frame, so gdb deletes a watchpoint on a local variable.
             # Rewriting EBP triggers an error message, which is noisy, so it is skipped.
             #b"\x8b\x6d\x00", # mov ebp, dword ptr [ebp]
             b"\x8b\x36", # mov esi, dword ptr [esi]
             b"\x8b\x3f", # mov edi, dword ptr [edi]
         ]
         regs = [
-            "$eax", "$ebx", "$ecx", "$edx", "$esp", "$esi", "$edi",
+            "$eax", "$ebx", "$ecx", "$edx", "$esi", "$edi",
         ]
         regs = {reg: addr + i * runtime.current_arch.ptrsize for i, reg in enumerate(regs)}
-        ret = ExecAsm(codes, regs=regs, step=len(codes)).exec_code()
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
         values = [ret["reg"][reg] for reg in regs]
         return b"".join([p32(v) for v in values])
 
@@ -323,10 +360,11 @@ class X86(Architecture):
 
     @staticmethod
     def is_loop(insn):
+        prefixes = [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf2, 0xf3]
         return insn.mnemonic in ["loop", "loope", "loopz", "loopne", "loopnz"] or (
             len(insn.opcodes) >= 2 and insn.opcodes[-2] in [0xe0, 0xe1, 0xe2]
-            and all(byte in [0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf2, 0xf3]
-                    or 0x40 <= byte <= 0x4f for byte in insn.opcodes[:-2]))
+            and all(byte in prefixes or 0x40 <= byte <= 0x4f for byte in insn.opcodes[:-2])
+        )
 
 
 class X86_64(X86):
@@ -361,29 +399,21 @@ class X86_64(X86):
 
     syscall_insn = b"\x0f\x05" # syscall
 
-    def is_syscall(self, insn):
-        return insn.mnemonic in ["sysenter", "syscall"]
-
-    def is_ret(self, insn):
-        if insn.mnemonic in ["ret", "retf"]:
-            return True
-        if insn.mnemonic in ["sysret", "sysretd", "sysretq"]:
-            return True
-        if insn.mnemonic in ["iret", "iretd", "iretq", "iretw"]:
-            return True
-        return False
+    is_syscall = X86.is_syscall
+    is_ret = X86.is_ret
 
     def get_ra(self, insn, frame):
         ra = None
         try:
+            mnemo = X86.get_branch_mnemonic(insn)
             if self.is_ret(insn):
-                if insn.mnemonic == "ret":
+                if mnemo == "ret":
                     ra = to_unsigned_long(AddressUtil.dereference(runtime.current_arch.sp))
-                elif insn.mnemonic == "retf": # rip, cs
+                elif mnemo == "retf": # rip, cs
                     ra = to_unsigned_long(AddressUtil.dereference(runtime.current_arch.sp))
-                elif insn.mnemonic in ["sysret", "sysretd", "sysretq"]: # rcx
+                elif mnemo == "sysret": # rcx
                     ra = get_register("$rcx")
-                elif insn.mnemonic in ["iret", "iretd", "iretq", "iretw"]: # rip, cs, rflags, rsp, ss
+                elif mnemo == "iret": # rip, cs, rflags, rsp, ss
                     ra = to_unsigned_long(AddressUtil.dereference(runtime.current_arch.sp))
             elif frame.older():
                 ra = frame.older().pc()
@@ -394,16 +424,19 @@ class X86_64(X86):
     def get_tls(self):
         if is_in_kernel():
             return None
-        return self.get_fs()
+        tls = self.get_fs()
+        if tls is not None:
+            return tls
+        if is_rr() or is_kvm_enabled() or is_qiling() or is_pin():
+            return None
+        codes = [b"\x64\x48\xa1\x00\x00\x00\x00\x00\x00\x00\x00"]
+        ret = ExecAsm(codes).exec_code(check_complete=True)
+        if ret is not None:
+            return ret["reg"]["$rax"]
+        return None
 
     def get_canary_offset(self):
         return 0x28
-
-    def decode_cookie(self, value, cookie):
-        return ror(value, 17, 64) ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return rol(value ^ cookie, 17, 64)
 
     def get_fs(self):
         # fastest path
@@ -424,11 +457,6 @@ class X86_64(X86):
             ret = libc.ptrace(PTRACE_ARCH_PRCTL, lwpid, value, ARCH_GET_FS)
             if ret == 0: # success
                 return value.contents.value or 0
-        # slow path
-        if not is_kvm_enabled() and not is_qiling():
-            codes = [b"\x64\x48\xa1\x00\x00\x00\x00\x00\x00\x00\x00"] # movabs rax, qword ptr fs:[0x0]
-            ret = ExecAsm(codes).exec_code()
-            return ret["reg"]["$rax"]
         return None
 
     def get_gs(self):
@@ -450,14 +478,9 @@ class X86_64(X86):
             ret = libc.ptrace(PTRACE_ARCH_PRCTL, lwpid, value, ARCH_GET_GS)
             if ret == 0: # success
                 return value.contents.value or 0
-        # slow path
-        if not is_kvm_enabled() and not is_qiling():
-            codes = [b"\x65\x48\xa1\x00\x00\x00\x00\x00\x00\x00\x00"] # movabs rax, qword ptr gs:[0x0]
-            ret = ExecAsm(codes).exec_code()
-            return ret["reg"]["$rax"]
         return None
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
@@ -467,21 +490,21 @@ class X86_64(X86):
             i -= len(self.function_parameters)
             if in_func:
                 i += 1 # Account for RA being at the top of the stack
-            sp = runtime.current_arch.sp
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
             loc = sp + (i * sz)
             val = read_int_from_memory(loc)
             key = "[sp + {:#x}]".format(i * sz)
             return key, val
 
-    def read128(self, addr):
+    def read112(self, addr):
         codes = [
             b"\x48\x8b\x00", # mov rax, qword ptr [rax]
             b"\x48\x8b\x09", # mov rcx, qword ptr [rcx]
             b"\x48\x8b\x12", # mov rdx, qword ptr [rdx]
             b"\x48\x8b\x1b", # mov rbx, qword ptr [rbx]
-            b"\x48\x8b\x24\x24", # mov rsp, qword ptr [rsp]
-            b"\x48\x8b\x6d\x00", # mov rbp, qword ptr [rbp]
+            # Rewriting RSP or RBP changes the frame, so gdb deletes a watchpoint on a local variable.
             b"\x48\x8b\x36", # mov rsi, qword ptr [rsi]
             b"\x48\x8b\x3f", # mov rdi, qword ptr [rdi]
             b"\x4d\x8b\x00", # mov r8, qword ptr [r8]
@@ -494,11 +517,13 @@ class X86_64(X86):
             b"\x4d\x8b\x3f", # mov r15, qword ptr [r15]
         ]
         regs = [
-            "$rax", "$rcx", "$rdx", "$rbx", "$rsp", "$rbp", "$rsi", "$rdi",
+            "$rax", "$rcx", "$rdx", "$rbx", "$rsi", "$rdi",
             "$r8", "$r9", "$r10", "$r11", "$r12", "$r13", "$r14", "$r15",
         ]
         regs = {reg: addr + i * runtime.current_arch.ptrsize for i, reg in enumerate(regs)}
-        ret = ExecAsm(codes, regs=regs, step=len(codes)).exec_code()
+        ret = ExecAsm(codes, regs=regs, step=len(codes), use_bp=True).exec_code(check_complete=True)
+        if ret is None:
+            raise gdb.error("Could not complete the vvar read")
         values = [ret["reg"][reg] for reg in regs]
         return b"".join([p64(v) for v in values])
 
@@ -564,7 +589,11 @@ class X86_16(Architecture):
         gdb.execute("gef config context_code.use_capstone True")
         return
 
-    flag_register_to_human = X86.flag_register_to_human
+    def flag_register_to_human(self, val=None):
+        if val is None:
+            reg = self.flag_register
+            val = get_register(reg) & 0xffff_ffff
+        return Architecture.flags_to_human(val, self.flags_table)
 
     def is_syscall(self, insn):
         mnemo, operands = X86.get_mnemonic_operands(insn)
@@ -576,10 +605,10 @@ class X86_16(Architecture):
     is_call = X86.is_call
 
     def is_jump(self, insn):
-        return X86.get_mnemonic_operands(insn)[0] in ["jmp", "ljmp"] or self.is_conditional_branch(insn)
+        return X86.get_branch_mnemonic(insn) == "jmp" or self.is_conditional_branch(insn)
 
     def is_ret(self, insn):
-        return X86.get_mnemonic_operands(insn)[0] in ["ret", "retf", "iret"]
+        return X86.get_branch_mnemonic(insn) in ["ret", "retf", "iret"]
 
     is_conditional_branch = X86.is_conditional_branch
     is_branch_taken = X86.is_branch_taken
@@ -587,7 +616,7 @@ class X86_16(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
-            mnemo = X86.get_mnemonic_operands(insn)[0]
+            mnemo = X86.get_branch_mnemonic(insn)
             if self.is_ret(insn):
                 if mnemo == "ret":
                     reg = AddressUtil.dereference(runtime.current_arch.sp) & 0xffff
@@ -638,7 +667,10 @@ class X86_16(Architecture):
                 mask = 0xfffff
             return (segment[1] + regval) & mask
         if protected:
-            table = segments.get("LDT" if segval & 4 else "GDT")
+            if segval & 4:
+                table = segments.get("LDT")
+            else:
+                table = segments.get("GDT")
             offset = segval & ~7
             if table is None or offset + 7 > table[1]:
                 raise gdb.error("Cannot resolve segment selector {:#x}".format(segval))

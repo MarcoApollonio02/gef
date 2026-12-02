@@ -7,7 +7,10 @@ monkeypatched and never touch the network.
 
 import hashlib
 import io
+import runpy
+import sys
 import tarfile
+import types
 
 import pytest
 
@@ -18,6 +21,20 @@ from gef.core.update import ARCHIVE_URL, _safe_extract, check_update, upgrade
 def test_archive_url_points_at_the_fork_and_dev_ref():
     assert "MarcoApollonio02/gef" in ARCHIVE_URL
     assert ARCHIVE_URL.endswith("dev.tar.gz")
+
+
+@pytest.mark.parametrize("flag", ["--update", "--upgrade", "-u"])
+def test_bootstrap_preserves_standalone_upgrade_flags(monkeypatch, flag):
+    calls = []
+    fake_update = types.ModuleType("gef.core.update")
+    fake_update.upgrade = lambda: calls.append(flag) or 23
+    monkeypatch.setitem(sys.modules, "gef.core.update", fake_update)
+    monkeypatch.setitem(sys.modules, "gdb", None)
+    monkeypatch.setattr(sys, "argv", ["gef-bootstrap.py", flag])
+
+    with pytest.raises(SystemExit, match="23"):
+        runpy.run_path("gef-bootstrap.py", run_name="__main__")
+    assert calls == [flag]
 
 
 def _make_tar_gz(members):

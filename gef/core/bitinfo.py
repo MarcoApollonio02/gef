@@ -35,7 +35,7 @@ class BitInfo:
                 out = "0" + out
             if i % 4 == 3:
                 out = "_" + out
-        return "0b" + out[1:]
+        return "0b" + out.lstrip("_")
 
     def print_value(self, regval, split=False):
         regname = Color.colorify(self.name, "bold red")

@@ -1,39 +1,19 @@
-"""GEF misc Qemu-system command (category 07-g) extracted from the
-monolithic gef.py.
-
-qemu-system-memory-region-dump: walk QEMU MemoryRegion trees from a
-qemu-system target.
-Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
-"""
+"""GEF qemu-system memory-region inspection command."""
 import argparse
 import re
 import subprocess
 
 import gdb
 
-from gef.commands.base import (
-    BufferingOutput,
-    GenericCommand,
-    exclude_specific_gdb_mode,
-    only_if_gdb_running,
-    parse_args,
-    register_command,
-    require_arch_set,
-)
+from gef.commands.base import (BufferingOutput, GenericCommand, exclude_specific_arch, exclude_specific_gdb_mode, only_if_gdb_running, parse_args, register_command, require_arch_set)
 from gef.core import runtime
 from gef.core.address import AddressUtil, Permission, Section
 from gef.core.cache import Cache
 from gef.core.color import Color
-from gef.core.memory import (
-    is_valid_addr,
-    read_cstring_from_memory,
-    read_int32_from_memory,
-    read_int_from_memory,
-    read_memory,
-)
+from gef.core.memory import is_valid_addr, read_cstring_from_memory, read_int32_from_memory, read_int_from_memory, read_memory
 from gef.core.process import Path, Pid, ProcessMap, is_core_file, is_ppc64, is_remote_debug
 from gef.core.symbols import Symbol
-from gef.core.utils import GefUtil, slice_unpack
+from gef.core.utils import GefUtil, align_to_ptrsize, slice_unpack
 
 
 @register_command
@@ -53,15 +33,32 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     def get_rw_map(self):
-        filepath = Path.get_filepath(append_proc_root_prefix=False)
-        maps = ProcessMap.get_process_maps()
+        filepath = Path.get_binary_map_path()
         RW = Permission.READ | Permission.WRITE
+        if is_core_file():
+            # the maps of a core file are all r-- and have no anonymous regions, so its writable load sections are used instead
+            maps = []
+            for start, end in ProcessMap.get_core_writable_ranges():
+                section = ProcessMap.lookup(start).section
+                if section is None:
+                    path = ""
+                else:
+                    path = section.path
+                maps.append(Section(
+                    page_start=start, page_end=end,
+                    offset=0, permission=Permission(value=RW), inode=None, path=path,
+                ))
+        else:
+            maps = ProcessMap.get_process_maps()
         rw_maps = []
         for m in maps:
             if m.permission.value != RW:
                 continue
             if m.path == filepath:
                 rw_maps.append(m)
+                continue
+            # only the anonymous .bss, since [heap] follows it without ASLR (but a core file does not name [heap])
+            if m.path:
                 continue
             if len(rw_maps) > 0:
                 if m.page_start == rw_maps[-1].page_end:
@@ -91,6 +88,8 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             struct rcu_head rcu; // ptrsize * 2 bytes
             char *name; // -> "memory" or "I/O"
             MemoryRegion *root;
+            int ref_count; // QEMU 2.6 to 2.10
+            bool malloced; // QEMU 2.6 to 2.10
             struct FlatView *current_map;
             ...
         };
@@ -113,7 +112,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             else:
                 root = None
             if root and self.check_root_name(root, root_name):
-                self.meta.append((self.quiet_info_add_out, "Root source: {:s}.root".format(symbol)))
+                self.meta.append((self.quiet_info, "Root source: {:s}.root".format(symbol)))
                 return root
         except gdb.error:
             pass
@@ -146,23 +145,33 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             root = read_int_from_memory(rw_map.page_start + ofs_root, safe=True)
             if not is_valid_addr(root):
                 continue
-            root = ProcessMap.lookup(root)
-            if root.section is None or not root.section.is_writable():
+            if not self.is_writable(root):
                 continue
 
             # current_map check
-            ofs_current_map = ofs_root + runtime.current_arch.ptrsize
-            current_map = read_int_from_memory(rw_map.page_start + ofs_current_map, safe=True)
-            if not is_valid_addr(current_map):
-                continue
-            current_map = ProcessMap.lookup(current_map)
-            if current_map.section is None or not current_map.section.is_writable():
+            for ofs_current_map in (ofs_root + runtime.current_arch.ptrsize, ofs_root + runtime.current_arch.ptrsize + 8):
+                current_map = read_int_from_memory(rw_map.page_start + ofs_current_map, safe=True)
+                if not is_valid_addr(current_map):
+                    continue
+                if not self.is_writable(current_map):
+                    continue
+                break
+            else:
                 continue
 
-            if self.check_root_name(root.value, root_name):
-                self.meta.append((self.quiet_info_add_out, "Root source: AddressSpace name scan ({:s})".format(name_target)))
-                return root.value
+            if self.check_root_name(root, root_name):
+                self.meta.append((self.quiet_info, "Root source: AddressSpace name scan ({:s})".format(name_target)))
+                return root
         return None
+
+    def is_writable(self, addr):
+        # the maps of a core file are all r-- and have no anonymous regions, so its writable load sections are used instead
+        if is_core_file():
+            return ProcessMap.lookup_range(addr) is not None
+        section = ProcessMap.lookup(addr).section
+        if section is None:
+            return False
+        return section.is_writable()
 
     def check_root_name(self, root, name):
         offset = GefUtil.offsetof("MemoryRegion", "name")
@@ -185,7 +194,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             else:
                 root = None
             if root and self.check_root_name(root, "system"):
-                self.meta.append((self.quiet_info_add_out, "Root source: system_memory symbol"))
+                self.meta.append((self.quiet_info, "Root source: system_memory symbol"))
                 return root
         except gdb.error:
             pass
@@ -201,7 +210,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             else:
                 root = None
             if root and self.check_root_name(root, "io"):
-                self.meta.append((self.quiet_info_add_out, "Root source: system_io symbol"))
+                self.meta.append((self.quiet_info, "Root source: system_io symbol"))
                 return root
         except gdb.error:
             pass
@@ -216,18 +225,25 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
         fields = ("name", "ops", "subregions", "subregions_link")
         offsets = {field: GefUtil.offsetof("MemoryRegion", field) for field in fields}
         typed = all(offset is not None for offset in offsets.values())
-        self.meta.append((self.quiet_info_add_out, "MemoryRegion layout: {:s}".format(
-            "debug information" if typed else "inferred; name-relative QTAILQ layout",
-        )))
+        if typed:
+            layout_source = "debug information"
+        else:
+            layout_source = "inferred; name-relative QTAILQ layout"
+        self.meta.append((self.quiet_info, "MemoryRegion layout: {:s}".format(layout_source)))
+        # the maps of a core file, and of rr with GDB 11 and earlier, have no permissions (all r--)
+        self.permission_known = any(m.is_executable() for m in ProcessMap.get_process_maps())
 
         self.system_memory = self.get_system_memory()
-        self.system_io = self.get_system_io()
+        if self.system_memory:
+            self.system_io = self.get_system_io()
+        else:
+            self.system_io = None
         for field in ("system_memory", "system_io"):
             root = getattr(self, field)
             if not root:
                 self.meta.append((self.quiet_err, "Could not find {:s}".format(field)))
                 return None
-            self.meta.append((self.quiet_info_add_out, "{:s}: {:#x}".format(field, root)))
+            self.meta.append((self.quiet_info, "{:s}: {:#x}".format(field, root)))
 
         callbacks = ("read", "write", "read_with_attrs", "write_with_attrs")
         if GefUtil.sizeof("MemoryRegionOps") is not None:
@@ -238,7 +254,8 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             if not all(field in self.callback_offsets for field in callbacks[:2]):
                 self.meta.append((self.quiet_err, "Incomplete MemoryRegionOps debug information"))
                 return None
-            self.meta.append((self.quiet_info_add_out, "MemoryRegionOps layout: debug information"))
+            self.meta.append((self.quiet_info, "MemoryRegionOps layout: debug information"))
+            offset_old_mmio = GefUtil.offsetof("MemoryRegionOps", "old_mmio")
         else:
             if qemu_version is not None:
                 if re.fullmatch(r"\d+\.\d+(?:\.\d+)?", qemu_version) is None:
@@ -251,8 +268,10 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 else:
                     pid = None
                 if pid is None:
-                    self.meta.append((self.quiet_err,
-                                      "Could not determine QEMU version; use --qemu-version or load debug information"))
+                    self.meta.append((
+                        self.quiet_err,
+                        "Could not determine QEMU version; use --qemu-version or load debug information"
+                    ))
                     return None
                 try:
                     binary = "/proc/{:d}/exe".format(pid)
@@ -264,36 +283,51 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             if match is None:
                 self.meta.append((self.quiet_err, "Could not determine QEMU version; load debug information"))
                 return None
-            if tuple(map(int, match.groups())) >= (2, 4):
+            major_minor = tuple(map(int, match.groups()))
+            if major_minor >= (2, 4):
                 count = 4
             else:
                 count = 2
             self.callback_offsets = {field: i * runtime.current_arch.ptrsize for i, field in enumerate(callbacks[:count])}
+            # request_ptr follows the callbacks in QEMU 2.10 to 3.0
+            if (2, 10) <= major_minor <= (3, 0):
+                count += 1
             self.offset_endianness = count * runtime.current_arch.ptrsize
-            self.meta.append((self.quiet_info_add_out, "MemoryRegionOps layout: inferred from {:s}".format(
+            if major_minor <= (3, 0):
+                # old_mmio follows endianness, valid {unsigned, unsigned, bool, accepts} and impl {unsigned, unsigned, bool}
+                offset_old_mmio = self.offset_endianness + runtime.current_arch.ptrsize * 2 + align_to_ptrsize(9) + align_to_ptrsize(12)
+            else:
+                offset_old_mmio = None
+            self.meta.append((self.quiet_info, "MemoryRegionOps layout: inferred from {:s}".format(
                 match.group(0),
             )))
+        # QEMU 3.0 and earlier call old_mmio.read[3]/write[3] if both read and read_with_attrs are NULL
+        if offset_old_mmio is not None:
+            for i in range(3):
+                self.callback_offsets["old_mmio.read[{:d}]".format(i)] = offset_old_mmio + runtime.current_arch.ptrsize * i
+            for i in range(3):
+                self.callback_offsets["old_mmio.write[{:d}]".format(i)] = offset_old_mmio + runtime.current_arch.ptrsize * (3 + i)
         for field, offset in self.callback_offsets.items():
-            self.meta.append((self.quiet_info_add_out, "offsetof(MemoryRegionOps, {:s}): {:#x}".format(field, offset)))
+            self.meta.append((self.quiet_info, "offsetof(MemoryRegionOps, {:s}): {:#x}".format(field, offset)))
 
         if not typed:
             names = []
             for offset in range(0, 0x100, runtime.current_arch.ptrsize):
-                values = [read_int_from_memory(root + offset, safe=True) for root in
-                          (self.system_memory, self.system_io)]
+                values = [read_int_from_memory(root + offset, safe=True) for root in (self.system_memory, self.system_io)]
                 if all(values) and [read_cstring_from_memory(value, safe=True) for value in values] == ["system", "io"]:
                     names.append(offset)
             if len(names) != 1:
-                self.meta.append((self.quiet_err,
-                                  "Could not uniquely resolve MemoryRegion.name; candidates: {!s}".format(names)))
+                self.meta.append((
+                    self.quiet_err,
+                    "Could not uniquely resolve MemoryRegion.name; candidates: {!s}".format(names)
+                ))
                 return None
             offsets["name"] = names[0]
             offsets["subregions"] = names[0] - runtime.current_arch.ptrsize * 6
             offsets["subregions_link"] = names[0] - runtime.current_arch.ptrsize * 4
             candidates = []
             for offset in range(0, min(0x80, offsets["subregions"]), runtime.current_arch.ptrsize):
-                ops = [read_int_from_memory(root + offset, safe=True) for root in
-                       (self.system_memory, self.system_io)]
+                ops = [read_int_from_memory(root + offset, safe=True) for root in (self.system_memory, self.system_io)]
                 if not all(ops):
                     continue
                 sections = [ProcessMap.lookup(value).section for value in ops]
@@ -303,21 +337,27 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 if all(handler is not None for handler in handlers) and any(any(handler.values()) for handler in handlers):
                     candidates.append(offset)
             if len(candidates) != 1:
-                self.meta.append((self.quiet_err,
-                                  "Could not uniquely resolve MemoryRegion.ops; candidates: {!s}".format(candidates)))
+                self.meta.append((
+                    self.quiet_err,
+                    "Could not uniquely resolve MemoryRegion.ops; candidates: {!s}".format(candidates)
+                ))
                 return None
             offsets["ops"] = candidates[0]
-            self.meta.append((self.quiet_info_add_out,
-                              "Inference checks: root names, read-only ops, executable callbacks, endianness, QTAILQ links"))
+            self.meta.append((
+                self.quiet_info,
+                "Inference checks: root names, read-only ops, executable callbacks, endianness, QTAILQ links"
+            ))
 
         for field, offset in offsets.items():
             debug_offset = GefUtil.offsetof("MemoryRegion", field)
             if offset < 0 or (debug_offset is not None and offset != debug_offset):
-                self.meta.append((self.quiet_err,
-                                  "Inferred MemoryRegion.{:s} offset contradicts debug information".format(field)))
+                self.meta.append((
+                    self.quiet_err,
+                    "Inferred MemoryRegion.{:s} offset contradicts debug information".format(field)
+                ))
                 return None
             setattr(self, "offset_" + field, offset)
-            self.meta.append((self.quiet_info_add_out, "offsetof(MemoryRegion, {:s}): {:#x}".format(field, offset)))
+            self.meta.append((self.quiet_info, "offsetof(MemoryRegion, {:s}): {:#x}".format(field, offset)))
         for root, name in ((self.system_memory, "system"), (self.system_io, "io")):
             name_ptr = read_int_from_memory(root + self.offset_name, safe=True)
             ops = read_int_from_memory(root + self.offset_ops, safe=True)
@@ -330,6 +370,34 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             if not self.check_subregions(root):
                 self.meta.append((self.quiet_err, "MemoryRegion layout does not match root {:#x} QTAILQ".format(root)))
                 return None
+
+        # alias, alias_offset (hwaddr) and priority (int32_t) precede subregions, with the padding depending on the ABI
+        self.offset_alias = GefUtil.offsetof("MemoryRegion", "alias")
+        if self.offset_alias is None:
+            children = []
+            for root in (self.system_memory, self.system_io):
+                link = read_int_from_memory(root + self.offset_subregions, safe=True)
+                while link and link not in children:
+                    children.append(link)
+                    link = read_int_from_memory(link + self.offset_subregions_link, safe=True)
+            candidates = []
+            for offset in range(self.offset_subregions - 24, self.offset_subregions - 12, runtime.current_arch.ptrsize):
+                aliases = [read_int_from_memory(mr + offset, safe=True) for mr in children]
+                if not any(aliases):
+                    continue
+                for alias in aliases:
+                    if alias == 0:
+                        continue
+                    if alias is None or self.get_name(alias) is None or not self.check_subregions(alias):
+                        break
+                else:
+                    candidates.append(offset)
+            if len(candidates) == 1:
+                self.offset_alias = candidates[0]
+        if self.offset_alias is None:
+            self.meta.append((self.quiet_warn, "Could not resolve MemoryRegion.alias; aliased regions are not dumped"))
+        else:
+            self.meta.append((self.quiet_info, "offsetof(MemoryRegion, alias): {:#x}".format(self.offset_alias)))
         return True
 
     def get_callbacks(self, ops):
@@ -347,6 +415,10 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                 return None
             if handler:
                 section = ProcessMap.lookup(handler).section
+                # without the permissions, a callback is only checked to be mapped
+                if section is not None and not self.permission_known:
+                    handlers[field] = handler
+                    continue
                 if section is not None and section.is_readable() and not section.is_executable() and is_ppc64():
                     entry = read_int_from_memory(handler, safe=True)
                     if entry:
@@ -366,8 +438,16 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             return False
         if not first:
             return last == head
-        return (read_int_from_memory(first + self.offset_subregions_link + runtime.current_arch.ptrsize, safe=True) == head
-                and read_int_from_memory(last, safe=True) == 0)
+        return (
+            read_int_from_memory(first + self.offset_subregions_link + runtime.current_arch.ptrsize, safe=True) == head
+            and read_int_from_memory(last, safe=True) == 0
+        )
+
+    def get_name(self, mr):
+        name_ptr = read_int_from_memory(mr + self.offset_name, safe=True)
+        if not name_ptr:
+            return None
+        return read_cstring_from_memory(name_ptr, safe=True)
 
     def print_region_smart(self, name, ops, level):
         if not ops or ops in self.seen:
@@ -393,7 +473,14 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
         if handlers is None:
             self.warn_add_out("Invalid or unreadable MemoryRegionOps at {:#x} ({:s})".format(ops, name))
             return
-        for read, write in (("read", "write"), ("read_with_attrs", "write_with_attrs")):
+        pairs = (
+            ("read", "write"),
+            ("read_with_attrs", "write_with_attrs"),
+            ("old_mmio.read[0]", "old_mmio.write[0]"),
+            ("old_mmio.read[1]", "old_mmio.write[1]"),
+            ("old_mmio.read[2]", "old_mmio.write[2]"),
+        )
+        for read, write in pairs:
             if handlers.get(read) or handlers.get(write):
                 self.out.append("{:s}    {:s}:{:s}, {:s}:{:s}".format(
                     indent, read, Symbol.format(handlers.get(read, 0), missing="NO_SYMBOL", show_address=True),
@@ -404,17 +491,21 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
     def dump_region(self, mr, level):
         pending = [(mr, level)]
         visited = set()
-        while pending:
+        aliases = []
+        while pending or aliases:
+            if not pending:
+                # the aliased regions are dumped after the tree, as `info mtree` does
+                alias = aliases.pop(0)
+                if alias in visited:
+                    continue
+                self.quiet_info_add_out("aliased region: {:#x}".format(alias))
+                pending.append((alias, 0))
             mr, level = pending.pop()
             if mr in visited:
                 self.warn_add_out("Repeated MemoryRegion at {:#x}; skipping".format(mr))
                 continue
             visited.add(mr)
-            name_ptr = read_int_from_memory(mr + self.offset_name, safe=True)
-            if name_ptr:
-                name = read_cstring_from_memory(name_ptr, safe=True)
-            else:
-                name = None
+            name = self.get_name(mr)
             ops = read_int_from_memory(mr + self.offset_ops, safe=True)
             if name is None or ops is None:
                 self.warn_add_out("Unreadable MemoryRegion fields at {:#x}".format(mr))
@@ -425,6 +516,17 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
                     self.print_region_smart(name, ops, level)
                 else:
                     self.print_region(name, ops, level)
+
+            if self.offset_alias is not None:
+                alias = read_int_from_memory(mr + self.offset_alias, safe=True)
+                if alias:
+                    aliases.append(alias)
+                    if not self.args.smart:
+                        line = "{:s}  alias:{:#x}".format("  " * level, alias)
+                        alias_name = self.get_name(alias)
+                        if alias_name is not None:
+                            line += " ({:s})".format(alias_name)
+                        self.out.append(line)
 
             head = mr + self.offset_subregions
             link = read_int_from_memory(head, safe=True)
@@ -454,6 +556,7 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @exclude_specific_gdb_mode(mode=("qemu-system", "kgdb", "vmware", "wine"))
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     @require_arch_set
     def do_invoke(self, args):
         self.out = []
@@ -466,11 +569,9 @@ class QemuMemoryRegionDumpCommand(GenericCommand, BufferingOutput):
             for func, line in self.meta:
                 func(line)
         if not ret:
-            self.print_output(check_terminal_size=True)
             return
 
         if args.meta:
-            self.print_output(check_terminal_size=True)
             return
 
         # dump system_memory

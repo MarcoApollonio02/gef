@@ -6,6 +6,7 @@ gef.bootstrap via pkgutil.walk_packages.
 """
 import argparse
 import collections
+import functools
 import itertools
 import re
 import struct
@@ -28,7 +29,16 @@ from gef.core import runtime
 from gef.core.address import AddressUtil
 from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, info, titlify, warn
-from gef.core.kernel import AddrMap, Kernel, KernelPerCpu, KernelSysctl, KernelVersion, Ksym
+from gef.core.kernel import (
+    AddrMap,
+    Kernel,
+    KernelPerCpu,
+    KernelSlub,
+    KernelSysctl,
+    KernelTask,
+    KernelVersion,
+    Ksym,
+)
 from gef.core.memory import (
     hexdump,
     is_valid_addr,
@@ -51,16 +61,29 @@ from gef.core.process import (
     is_in_kernel,
     is_kgdb,
     is_kvm_enabled,
+    is_loongarch64,
+    is_mips,
+    is_mips32,
+    is_mips64,
+    is_ppc,
+    is_ppc32,
+    is_ppc64,
+    is_qemu_system,
+    is_riscv,
     is_riscv32,
     is_riscv64,
+    is_s390x,
+    is_sparc32,
     is_support_secure_world,
+    is_vmware,
     is_x86,
     is_x86_32,
     is_x86_64,
 )
 from gef.core.registers import get_register, to_unsigned_long
 from gef.core.symbols import Symbol
-from gef.core.utils import GefUtil, align
+from gef.core.qemu import Msr
+from gef.core.utils import GefUtil, align, align_to_pagesize
 
 
 @register_command
@@ -80,28 +103,21 @@ class KernelChecksecCommand(GenericCommand):
         if is_kgdb() and Ksym.get_addr("kernel_config_data") is None:
             return
         try:
-            ret = gdb.execute("kconfig --quiet --no-pager", to_string=True)
+            resolver = Kernel.config()
+            kconfig = resolver.get_configs()
         except gdb.error:
             return
-        ret = Color.remove_color(ret)
-        kconfig = {}
-        for line in ret.splitlines():
-            r = re.match(r"^(CONFIG_\w+)=(.*)$", line)
-            if r:
-                kconfig[r.group(1)] = r.group(2)
-                continue
-            r = re.match(r"^# (CONFIG_\w+) is not set$", line)
-            if r:
-                kconfig[r.group(1)] = "n"
         if not kconfig:
             return
-        self.kconfig = kconfig
-        r1 = re.search(r"configs module: (0x[0-9a-f]+)", ret)
-        r2 = re.search(r"IKCFG_ST: (0x[0-9a-f]+)", ret)
-        if r1:
-            self.kconfig_where = "configs module: {:s}".format(r1.group(1))
-        elif r2:
-            self.kconfig_where = "IKCFG_ST: {:s}".format(r2.group(1))
+        self.kconfig = dict(kconfig)
+        for line in resolver.get_config().splitlines():
+            match = re.match(r"^# (CONFIG_\w+) is not set$", line)
+            if match:
+                self.kconfig[match.group(1)] = "n"
+        if resolver.module_addr is not None:
+            self.kconfig_where = "configs module: {:#x}".format(resolver.module_addr)
+        elif resolver.markers is not None:
+            self.kconfig_where = "IKCFG_ST: {:#x}".format(resolver.markers[0])
         return
 
     def get_config(self, *names):
@@ -200,15 +216,11 @@ class KernelChecksecCommand(GenericCommand):
         if kversion is not None and kversion < "5.1":
             supported = False
         else:
-            try:
-                output = gdb.execute("ksyscalls -f io_uring_setup --quiet --no-pager", to_string=True)
-                clean_output = Color.remove_color(output)
-                if re.search(r"\]\s+valid\s+io_uring_setup\s", clean_output):
-                    supported = True
-                elif re.search(r"\]\s+invalid\s+io_uring_setup\s", clean_output):
-                    supported = False
-            except gdb.error:
-                pass
+            validity = Kernel.syscall().get_validity("io_uring_setup")
+            if validity and any(validity):
+                supported = True
+            elif validity:
+                supported = False
 
         disabled_addr = self.get_sysctl_addr("kernel.io_uring_disabled", "sysctl_io_uring_disabled")
         if disabled_addr is not None:
@@ -237,9 +249,10 @@ class KernelChecksecCommand(GenericCommand):
         elif disabled == 1:
             state = Color.colorify("Privileged or group only", "bold yellow")
             group_addr = self.get_sysctl_addr("kernel.io_uring_group", "sysctl_io_uring_group")
-            group = None
             if group_addr is not None:
-                group = read_int32_from_memory(group_addr, safe=True)
+                group = read_int32_from_memory(group_addr, safe=True, signed=True) # -1 by default
+            else:
+                group = None
             additional = "kernel.io_uring_disabled=1"
             if group is not None:
                 additional += ", kernel.io_uring_group={:d}".format(group)
@@ -318,22 +331,31 @@ class KernelChecksecCommand(GenericCommand):
         if cr4 is not None and (cr4 >> 23) & 1:
             MSR_IA32_S_CET = None
             if is_kvm_enabled():
-                additional = "for more precisely, use `msr MSR_IA32_S_CET` without `-enable-kvm`"
+                additional = "for more precise results, use `msr MSR_IA32_S_CET` without `-enable-kvm`"
             else:
                 additional = "MSR_IA32_S_CET: Not available"
-                try:
-                    ret = gdb.execute("msr --quiet MSR_IA32_S_CET", to_string=True)
-                    MSR_IA32_S_CET = int(ret, 16)
-                except (gdb.error, ValueError):
-                    pass
+                # rdmsr is executed only where `msr` can do it
+                if (is_qemu_system() or is_vmware()) and is_in_kernel():
+                    try:
+                        MSR_IA32_S_CET = Msr.read_msr(0x6a2)
+                    except (gdb.error, gdb.GdbError):
+                        pass
             if MSR_IA32_S_CET is None:
-                gef_print("{:<40s}: {:s} ({:s})".format("CET SHSTK (MSR_IA32_S_CET bit 0)", Color.grayify("Unknown"), additional))
-                gef_print("{:<40s}: {:s} ({:s})".format("CET IBT (MSR_IA32_S_CET bit 2)", Color.grayify("Unknown"), additional))
+                gef_print(
+                    "{:<40s}: {:s} ({:s})".format("CET SHSTK (MSR_IA32_S_CET bit 0)", Color.grayify("Unknown"), additional)
+                )
+                gef_print(
+                    "{:<40s}: {:s} ({:s})".format("CET IBT (MSR_IA32_S_CET bit 2)", Color.grayify("Unknown"), additional)
+                )
             else:
                 if MSR_IA32_S_CET & 1:
-                    gef_print("{:<40s}: {:s}".format("CET SHSTK (MSR_IA32_S_CET bit 0)", Color.colorify("Enabled", "bold green")))
+                    gef_print(
+                        "{:<40s}: {:s}".format("CET SHSTK (MSR_IA32_S_CET bit 0)", Color.colorify("Enabled", "bold green"))
+                    )
                 else:
-                    gef_print("{:<40s}: {:s}".format("CET SHSTK (MSR_IA32_S_CET bit 0)", Color.colorify("Disabled", "bold red")))
+                    gef_print(
+                        "{:<40s}: {:s}".format("CET SHSTK (MSR_IA32_S_CET bit 0)", Color.colorify("Disabled", "bold red"))
+                    )
                 if (MSR_IA32_S_CET >> 2) & 1:
                     gef_print("{:<40s}: {:s}".format("CET IBT (MSR_IA32_S_CET bit 2)", Color.colorify("Enabled", "bold green")))
                 else:
@@ -351,14 +373,47 @@ class KernelChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s}".format("PXN (ID_MMFR0 bit 2)", Color.colorify("Enabled", "bold green")))
         elif ID_MMFR0_S is not None and (ID_MMFR0_S >> 2) & 1:
             gef_print("{:<40s}: {:s}".format("PXN (ID_MMFR0 bit 2)", Color.colorify("Enabled", "bold green")))
-        elif is_kgdb() and ID_MMFR0 is None and ID_MMFR0_S is None:
-            additional = "ID_MMFR0: Not available in KGDB mode"
+        elif ID_MMFR0 is None and ID_MMFR0_S is None:
+            if is_kgdb():
+                additional = "ID_MMFR0: Not available in KGDB mode"
+            else:
+                additional = "ID_MMFR0: Not available"
             gef_print("{:<40s}: {:s} ({:s})".format("PXN (ID_MMFR0 bit 2)", Color.grayify("Unknown"), additional))
         else:
             gef_print("{:<40s}: {:s}".format("PXN (ID_MMFR0 bit 2)", Color.colorify("Disabled", "bold red")))
 
         # PAN
-        gef_print("{:<40s}: {:s} (all ARMv7 is unsupported)".format("PAN", Color.colorify("Disabled", "bold red")))
+        # ARMv7 has no PAN, but Linux 4.3~ emulates it with the domain of the user memory (CONFIG_CPU_SW_DOMAIN_PAN),
+        # and 7.x also with TTBCR.EPD0 on LPAE (CONFIG_CPU_TTBR0_PAN under CONFIG_ARM_PAN).
+        cfg = "PAN (software emulation)"
+        if self.print_kconfig_state(cfg, names=["CONFIG_CPU_SW_DOMAIN_PAN", "CONFIG_CPU_TTBR0_PAN"]):
+            return
+        if not is_in_kernel():
+            additional = "the registers are of the user mode"
+            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
+            return
+        # Linux uses the banked registers of the security state it runs in
+        for suffix in ("", "_S"):
+            TTBCR = get_register("$TTBCR" + suffix)
+            DACR = get_register("$DACR" + suffix)
+            if TTBCR is not None and TTBCR >> 31: # LPAE
+                if (TTBCR >> 7) & 1:
+                    state = Color.colorify("Enabled", "bold green")
+                else:
+                    state = Color.colorify("Disabled", "bold red")
+                additional = "TTBCR.EPD0: {:d}".format((TTBCR >> 7) & 1)
+                gef_print("{:<40s}: {:s} ({:s})".format(cfg, state, additional))
+                return
+            if DACR is not None and DACR & 0b11: # DOMAIN_KERNEL (0) is used
+                if (DACR >> 2) & 0b11 == 0: # DOMAIN_USER (1) is DOMAIN_NOACCESS
+                    state = Color.colorify("Enabled", "bold green")
+                else:
+                    state = Color.colorify("Disabled", "bold red")
+                additional = "DACR: {:#x}".format(DACR)
+                gef_print("{:<40s}: {:s} ({:s})".format(cfg, state, additional))
+                return
+        additional = "DACR: Not available"
+        gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
         return
 
     def arm64_specific(self):
@@ -366,11 +421,14 @@ class KernelChecksecCommand(GenericCommand):
             return
 
         # PXN
-        gef_print("{:<40s}: {:s} (all ARMv8~ is supported)".format("PXN", Color.colorify("Enabled", "bold green")))
+        gef_print("{:<40s}: {:s} (always supported on ARMv8+)".format("PXN", Color.colorify("Enabled", "bold green")))
 
         # PAN
         ID_AA64MMFR1_EL1 = get_register("$ID_AA64MMFR1_EL1", use_mbed_exec=True)
-        if ID_AA64MMFR1_EL1 is not None and ((ID_AA64MMFR1_EL1 >> 20) & 0b1111) != 0b0000:
+        if ID_AA64MMFR1_EL1 is None:
+            additional = "ID_AA64MMFR1_EL1: Not available"
+            gef_print("{:<40s}: {:s} ({:s})".format("PAN (ID_AA64MMFR1_EL1 bit 23-20)", Color.grayify("Unknown"), additional))
+        elif ((ID_AA64MMFR1_EL1 >> 20) & 0b1111) != 0b0000:
             gef_print("{:<40s}: {:s}".format("PAN (ID_AA64MMFR1_EL1 bit 23-20)", Color.colorify("Enabled", "bold green")))
         else:
             gef_print("{:<40s}: {:s}".format("PAN (ID_AA64MMFR1_EL1 bit 23-20)", Color.colorify("Disabled", "bold red")))
@@ -410,6 +468,13 @@ class KernelChecksecCommand(GenericCommand):
                 "kaslr_get_random_long", "init_trampoline_kaslr", "kernel_randomize_memory", # x86 4.8~
                 "kaslr_early_init", "__pi_kaslr_early_init", "kaslr_init", # ARM64 4.6~
             ]
+            if is_riscv():
+                # the handler of early_param("nokaslr"). arch/riscv/kernel/pi (e.g., __pi_get_kaslr_seed) is
+                # always built with CONFIG_64BIT.
+                kaslr_only_symbols.append("print_nokaslr")
+            elif is_loongarch64():
+                # the handler of early_param("nokaslr")
+                kaslr_only_symbols.append("nokaslr")
             found = [sym for sym in kaslr_only_symbols if Ksym.get_addr(sym) is not None]
             if found:
                 build = True
@@ -420,8 +485,16 @@ class KernelChecksecCommand(GenericCommand):
                 build_str = "KASLR specific symbols: Not found"
                 if others:
                     build_str += " ({:s}: Found, but not specific)".format(", ".join(others[:3]))
-                # x86 3.14~4.7 has no such symbols in vmlinux, so leave it to the runtime check
-                if is_x86() and "3.14" <= kversion < "4.8":
+                # x86 3.14~4.7 has no such symbols in vmlinux, so leave it to the runtime check.
+                # Neither does x86 4.8~5.1 without CONFIG_RANDOMIZE_MEMORY (always on x86_32), since only arch/x86/mm/kaslr.c
+                # calls kaslr_get_random_long() of lib-$(CONFIG_RANDOMIZE_BASE) until poking_init() of 5.2 does.
+                # So does s390x, whose decompressor randomizes the base, and MIPS, which inlines all of it into
+                # relocate_kernel() of CONFIG_RELOCATABLE.
+                if is_x86() and "3.14" <= kversion < "5.2":
+                    build = None
+                elif is_s390x():
+                    build = None
+                elif is_mips() and Ksym.get_addr("relocate_kernel") is not None:
                     build = None
                 else:
                     build = False
@@ -439,12 +512,32 @@ class KernelChecksecCommand(GenericCommand):
                 if v is not None:
                     randomized, definite = bool(v), True
                     runtime_str = "__kaslr_is_enabled: {:d}".format(v)
+            elif is_s390x() and Ksym.get_addr("__kaslr_offset") is not None:
+                # set by the decompressor only if it randomized the base (6.x). __kaslr_enabled stays 1 even if it could not
+                # (e.g., the CPU of QEMU has no PRNG).
+                v = read_int_from_memory(Ksym.get_addr("__kaslr_offset"), safe=True)
+                if v is not None:
+                    randomized, definite = v != 0, True
+                    runtime_str = "__kaslr_offset: {:#x}".format(v)
+            elif is_s390x() and Ksym.get_addr("__kaslr_enabled") is not None:
+                # 7.x has __kaslr_offset in vm_layout, which is set even if the base is not randomized.
+                # So only 0 is conclusive, since __kaslr_enabled is the request.
+                v = read_int32_from_memory(Ksym.get_addr("__kaslr_enabled"), safe=True)
+                if v is not None:
+                    randomized, definite = bool(v), v == 0
+                    runtime_str = "__kaslr_enabled: {:d}".format(v)
             elif is_x86():
                 text = Ksym.get_addr("_text") or Kernel.layout().text_base
                 if text is not None:
                     link = self.get_x86_link_address()
                     randomized = text != link
-                    runtime_str = "_text {:s} link address {:#x}".format("!=" if randomized else "==", link)
+                    # the base different from the link address is conclusive, but the same one may be by chance
+                    definite = randomized
+                    if randomized:
+                        relation = "!="
+                    else:
+                        relation = "=="
+                    runtime_str = "_text {:s} link address {:#x}".format(relation, link)
                     if self.kconfig is None:
                         runtime_str += " (assuming CONFIG_PHYSICAL_START=0x1000000)"
             if runtime_str is None and kcmdline:
@@ -456,9 +549,15 @@ class KernelChecksecCommand(GenericCommand):
         if build is False:
             state = Color.colorify("Unsupported", "bold red")
         elif randomized is False:
-            state = Color.colorify("Disabled" if definite else "Disabled (maybe)", "bold red")
+            if definite:
+                state = Color.colorify("Disabled", "bold red")
+            else:
+                state = Color.colorify("Disabled (maybe)", "bold red")
         elif randomized is True:
-            state = Color.colorify("Enabled" if build else "Enabled (maybe)", "bold green")
+            if build and definite:
+                state = Color.colorify("Enabled", "bold green")
+            else:
+                state = Color.colorify("Enabled (maybe)", "bold green")
         elif build:
             state = Color.colorify("Enabled", "bold green")
         else:
@@ -547,6 +646,10 @@ class KernelChecksecCommand(GenericCommand):
         return
 
     def check_kpti(self):
+        # s390x has the separate address spaces of the kernel and the user
+        if is_riscv() or is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+            gef_print("{:<40s}: {:s}".format("KPTI", Color.colorify("Unsupported", "bold red")))
+            return
         kversion = Kernel.version()
         if is_arm64():
             cfg = "CONFIG_UNMAP_KERNEL_AT_EL0 (KPTI)"
@@ -595,6 +698,10 @@ class KernelChecksecCommand(GenericCommand):
             elif is_kgdb():
                 # A whole pagewalk reads too much memory over KGDB.
                 runtime_str = "pagewalk is skipped in KGDB mode"
+            elif is_x86_32():
+                # PTI sets NX to the user memory of the kernel page table only under a top-level entry with _PAGE_USER,
+                # but the PDPTE of PAE has neither _PAGE_USER nor NX.
+                runtime_str = "USER memory is executable in kernel context regardless of PTI on x86_32"
             elif is_in_kernel():
                 maps = AddrMap.get_maps(command="pagewalk --quiet --no-pager --simple --disable-color")
                 if not maps:
@@ -617,13 +724,19 @@ class KernelChecksecCommand(GenericCommand):
             if use_ng_mappings is None and not is_kgdb():
                 # KPTI maps the kernel with nG, so it is the runtime state itself
                 try:
-                    ret = gdb.execute("pagewalk --quiet --no-pager --disable-color --trace {:#x}".format(Ksym.get_addr("_stext")), to_string=True)
+                    ret = gdb.execute(
+                        "pagewalk --quiet --no-pager --disable-color --trace {:#x}".format(Ksym.get_addr("_stext")),
+                        to_string=True,
+                    )
                 except gdb.error:
                     ret = ""
                 r = re.findall(r"^0x[0-9a-f]+-0x[0-9a-f]+\s+.*\[(EL0/.*)\]$", ret, re.M)
                 if r:
                     text_flags = r[-1].split()
-            if use_ng_mappings is not None:
+            # kaslr_requires_kpti() sets arm64_use_ng_mappings (and nG) with a KASLR seed even if kpti=0 disables KPTI
+            if kcmdline and "kpti=0" in kcmdline.cmdline:
+                state, runtime_str = "Disabled", "kpti=0 is in cmdline"
+            elif use_ng_mappings is not None:
                 if use_ng_mappings:
                     state = "Enabled"
                 else:
@@ -634,8 +747,6 @@ class KernelChecksecCommand(GenericCommand):
                     state, runtime_str = "Disabled", "kernel text is mapped as GLOBAL"
                 else:
                     state, runtime_str = "Enabled", "kernel text is mapped as non-GLOBAL (nG)"
-            elif kcmdline and "kpti=0" in kcmdline.cmdline:
-                state, runtime_str = "Disabled", "kpti=0 is in cmdline"
             elif kcmdline and "mitigations=off" in kcmdline.cmdline and "nokaslr" in kcmdline.cmdline:
                 state, runtime_str = "Disabled", "mitigations=off and nokaslr are in cmdline"
             elif kcmdline and "mitigations=off" in kcmdline.cmdline and "nokaslr" not in kcmdline.cmdline:
@@ -767,16 +878,29 @@ class KernelChecksecCommand(GenericCommand):
                 gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
             return
 
-        slab_cache_names = " ".join("kmalloc-{:d}".format(n) for n in [8, 16, 32, 64, 96, 128, 192, 256, 512])
-        slub_dump_ret = gdb.execute("slub-dump --quiet --no-pager {:s}".format(slab_cache_names), to_string=True)
-        if slub_dump_ret.count("Corrupted") >= 2: # Destruction of up to one SLUB freelist is allowed.
+        kslub = Kernel.slub()
+        kslub.warmup_page2virt()
+        if not kslub.initialize():
+            # e.g., slab_caches is not found, or the page size of MIPS, PPC and LoongArch is unknown
+            gef_print("{:<40s}: {:s}".format(cfg, Color.grayify("Unknown")))
+            return
+        offset = kslub.kmem_cache_offset_random
+        freelists = []
+        # the freelists that `slub-dump` shows without options
+        names = ["kmalloc-{:d}".format(n) for n in [8, 16, 32, 64, 96, 128, 192, 256, 512]]
+        caches = kslub.walk_caches(
+            names, list(range(kslub.ncpus)), partial=False, node="7.0" <= Kernel.version(), cpu_sheaves=False
+        )
+        for cache in caches[1:]:
+            for page, freelist_fastpath in KernelSlub.get_cache_pages(cache):
+                freelists += [freelist_fastpath, page.get("freelist", [])]
+        # Destruction of up to one SLUB freelist is allowed.
+        if sum(any(isinstance(x, str) for x in freelist) for freelist in freelists) >= 2:
             gef_print("{:<40s}: {:s}".format(cfg, Color.grayify("Unknown")))
             return
 
-        slub_dump_ret = gdb.execute("slub-dump --meta", to_string=True)
-        r = re.search(r"offsetof\(kmem_cache, random\): (0x\S+)", slub_dump_ret)
-        if r:
-            additional = "offsetof(kmem_cache, random): {:s}".format(r.group(1))
+        if offset is not None:
+            additional = "offsetof(kmem_cache, random): {:#x}".format(offset)
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
         else:
             additional = "offsetof(kmem_cache, random): Not found"
@@ -868,7 +992,11 @@ class KernelChecksecCommand(GenericCommand):
             build_str = self.config_str(name, value)
         else:
             build = Ksym.get_addr(stw) is not None
-            build_str = "{:s}: {:s}".format(stw, "Found" if build else "Not found")
+            if build:
+                status = "Found"
+            else:
+                status = "Not found"
+            build_str = "{:s}: {:s}".format(stw, status)
         if not build:
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), build_str))
             return
@@ -918,7 +1046,7 @@ class KernelChecksecCommand(GenericCommand):
                 return
 
             if selinux_enforcing_addr is None:
-                additional = "selinux_init: Found, seliux_enforcing: Not detected"
+                additional = "selinux_init: Found, selinux_enforcing: Not detected"
                 gef_print("{:<40s}: {:s} ({:s})".format(cfg, "Supported", additional))
                 return
 
@@ -979,20 +1107,23 @@ class KernelChecksecCommand(GenericCommand):
         CONFIG_SECURITY_SELINUX_DISABLE = selinux_disable is not None
         enforcing_setup = Ksym.get_addr("enforcing_setup")
         CONFIG_SECURITY_SELINUX_DEVELOP = enforcing_setup is not None
+        # selinux_state.disabled is unconditional in 4.17~5.5, under CONFIG_SECURITY_SELINUX_DISABLE in 5.6~6.3,
+        # and removed in 6.4 along with selinux_disable()
+        has_disabled = kversion < "5.6" or CONFIG_SECURITY_SELINUX_DISABLE
 
         # selinux_state.disabled
-        if CONFIG_SECURITY_SELINUX_DISABLE:
+        if has_disabled:
             selinux_disabled = read_int8_from_memory(selinux_state)
-            additional = "selinux_init: Found, selinux_state.disable: {:d}".format(selinux_disabled)
+            additional = "selinux_init: Found, selinux_state.disabled: {:d}".format(selinux_disabled)
         else:
             selinux_disabled = None
-            additional = "selinux_init: Found, selinux_state.disable: Not found"
+            additional = "selinux_init: Found, selinux_state.disabled: Not found"
 
         # selinux_state.enforcing
-        if CONFIG_SECURITY_SELINUX_DEVELOP and CONFIG_SECURITY_SELINUX_DISABLE:
+        if CONFIG_SECURITY_SELINUX_DEVELOP and has_disabled:
             selinux_enforcing = read_int8_from_memory(selinux_state + 1)
             additional += ", selinux_state.enforcing: {:d}".format(selinux_enforcing)
-        elif CONFIG_SECURITY_SELINUX_DEVELOP and not CONFIG_SECURITY_SELINUX_DISABLE:
+        elif CONFIG_SECURITY_SELINUX_DEVELOP and not has_disabled:
             selinux_enforcing = read_int8_from_memory(selinux_state)
             additional += ", selinux_state.enforcing: {:d}".format(selinux_enforcing)
         else:
@@ -1007,6 +1138,29 @@ class KernelChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enforcing", "bold green"), additional))
         return
 
+    @staticmethod
+    def find_file_system(name):
+        """Return whether a filesystem of the type `name` that `kfilesystems` lists has a super_block (is mounted),
+        or None if it lists nothing. It is False if kfilesystems shows only an error.
+        A type that is only registered is listed without a super_block, so it does not count."""
+        kversion = Kernel.version()
+        if kversion is None or kversion < "3.3":
+            # kfilesystems does not support it, and shows only the error
+            return False
+        found = None
+        try:
+            kfs = Kernel.file_system()
+            if not kfs.initialize():
+                return None
+            for kind, value in kfs.parse_file_systems(skip_mount_path=True):
+                if kind != "entry":
+                    continue
+                found = bool(found) or (value.name == name and value.super_block is not None)
+        except gdb.error:
+            # kfilesystems stops with the error, and shows only the error
+            return False
+        return found
+
     def check_smack(self):
         cfg = "SMACK"
         smack_init = Ksym.get_addr("smack_init")
@@ -1015,13 +1169,13 @@ class KernelChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Unsupported", "bold red"), additional))
             return
 
-        kfilesystems_ret = gdb.execute("kfilesystems --quiet --no-pager --skip-mount-path", to_string=True)
-        if not kfilesystems_ret:
+        smackfs_found = self.find_file_system("smackfs")
+        if smackfs_found is None:
             additional = "smack_init: Found"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, "Supported", additional))
             return
 
-        if "smackfs" in kfilesystems_ret:
+        if smackfs_found:
             additional = "smack_init: Found, smackfs: Mounted"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
         else:
@@ -1153,9 +1307,10 @@ class KernelChecksecCommand(GenericCommand):
     def check_yama(self):
         cfg = "Yama (ptrace_scope)"
         # v4.2 - v5.0 have yama_add_hooks() instead
-        yama_init_name = "yama_init"
         if Ksym.get_addr("yama_add_hooks") is not None:
             yama_init_name = "yama_add_hooks"
+        else:
+            yama_init_name = "yama_init"
         yama_init = Ksym.get_addr(yama_init_name)
         if yama_init is None:
             additional = "yama_init: Not found"
@@ -1188,10 +1343,15 @@ class KernelChecksecCommand(GenericCommand):
         # so use the initializer of each feature instead.
         ima_init = Ksym.get_addr("ima_init")
         init_evm = Ksym.get_addr("init_evm")
-        found = "ima_init: {:s}, init_evm: {:s}".format(
-            "Found" if ima_init is not None else "Not found",
-            "Found" if init_evm is not None else "Not found",
-        )
+        if ima_init is not None:
+            ima_status = "Found"
+        else:
+            ima_status = "Not found"
+        if init_evm is not None:
+            evm_status = "Found"
+        else:
+            evm_status = "Not found"
+        found = "ima_init: {:s}, init_evm: {:s}".format(ima_status, evm_status)
         if ima_init is None and init_evm is None:
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Unsupported", "bold red"), found))
             return
@@ -1289,12 +1449,16 @@ class KernelChecksecCommand(GenericCommand):
             additional = "lockdown_lsm_init: Found, kernel_locked_down: 0 (none)"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
         else:
-            if val == 1:
-                additional = "lockdown_lsm_init: Found, kernel_locked_down: 1 (integrity)"
-            elif val == 2:
-                additional = "lockdown_lsm_init: Found, kernel_locked_down: 2 (confidentiality)"
-            else:
-                additional = "lockdown_lsm_init: Found, kernel_locked_down: {:d}".format(val)
+            # It is LOCKDOWN_INTEGRITY_MAX or LOCKDOWN_CONFIDENTIALITY_MAX, whose values vary even among the stable
+            # versions (e.g., 16/23 in 5.4.58 and 17/25 in 5.4.290). So use the name of the level in lockdown_reasons[].
+            additional = "lockdown_lsm_init: Found, kernel_locked_down: {:d}".format(val)
+            lockdown_reasons = Ksym.get_addr("lockdown_reasons")
+            if lockdown_reasons is not None:
+                reason = read_int_from_memory(lockdown_reasons + runtime.current_arch.ptrsize * val, safe=True)
+                if reason:
+                    level = read_cstring_from_memory(reason, safe=True)
+                    if level in ("integrity", "confidentiality"):
+                        additional += " ({:s})".format(level)
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
         return
 
@@ -1329,7 +1493,7 @@ class KernelChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Unsupported", "bold red"), "CONFIG_MODULES=n"))
             return
         if modules is None:
-            additional = "kmod is failed"
+            additional = "kmod failed"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
             return
 
@@ -1342,13 +1506,14 @@ class KernelChecksecCommand(GenericCommand):
     def check_unprivileged_userfaultfd(self):
         cfg = "vm.unprivileged_userfaultfd"
 
-        stv_uff_ret = gdb.execute("ksyscalls -f userfaultfd --quiet --no-pager", to_string=True)
-        if "userfaultfd" not in stv_uff_ret:
+        # None (the syscall table is not found) tells nothing, so the sysctl is read
+        validity = Kernel.syscall().get_validity("userfaultfd")
+        if validity is not None and not validity:
             additional = "userfaultfd syscall: Unimplemented"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Syscall unsupported", "bold green"), additional))
             return
 
-        if "invalid userfaultfd" in stv_uff_ret:
+        if validity and not all(validity):
             additional = "userfaultfd syscall: Disabled"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Syscall unsupported", "bold green"), additional))
             return
@@ -1376,13 +1541,14 @@ class KernelChecksecCommand(GenericCommand):
     def check_unprivileged_bpf_disabled(self):
         cfg = "kernel.unprivileged_bpf_disabled"
 
-        stv_bpf_ret = gdb.execute("ksyscalls -f bpf --quiet --no-pager", to_string=True)
-        if "bpf" not in stv_bpf_ret:
+        # None (the syscall table is not found) tells nothing, so the sysctl is read
+        validity = Kernel.syscall().get_validity("bpf")
+        if validity is not None and not validity:
             additional = "bpf syscall: Unimplemented"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Syscall unsupported", "bold green"), additional))
             return
 
-        if "invalid bpf" in stv_bpf_ret:
+        if validity and not all(validity):
             additional = "bpf syscall: Disabled"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Syscall unsupported", "bold green"), additional))
             return
@@ -1415,18 +1581,19 @@ class KernelChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Unimplemented", "bold red"), additional))
             return
 
-        r1 = gdb.execute("ksyscalls -f kexec_load --quiet --no-pager", to_string=True)
-        r2 = gdb.execute("ksyscalls -f kexec_file_load --quiet --no-pager", to_string=True)
-        if ("kexec_load" not in r1 or "invalid kexec_load" in r1) and \
-           ("kexec_file_load" not in r2 or "invalid kexec_file_load" in r2):
+        ksyscall = Kernel.syscall()
+        r1 = ksyscall.get_validity("kexec_load")
+        r2 = ksyscall.get_validity("kexec_file_load")
+        # None (the syscall table is not found) tells nothing, so the sysctl is read
+        if r1 is not None and r2 is not None and (not r1 or not all(r1)) and (not r2 or not all(r2)):
             additional = ""
-            if "kexec_load" not in r1:
+            if not r1:
                 additional = "kexec_load syscall: Unimplemented"
-            elif "invalid kexec_load" in r1:
+            elif not all(r1):
                 additional = "kexec_load syscall: Disabled"
-            if "kexec_file_load" not in r2:
+            if not r2:
                 additional += ", " + "kexec_file_load syscall: Unimplemented"
-            elif "invalid kexec_file_load" in r2:
+            elif not all(r2):
                 additional += ", " + "kexec_file_load syscall: Disabled"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Syscall unsupported", "bold green"), additional))
             return
@@ -1471,21 +1638,14 @@ class KernelChecksecCommand(GenericCommand):
                 except (gdb.error, TypeError):
                     pass
         elif supported_cfgs:
-            # A ksysctl tree walk is slow, so resolve all namespace limits in one pass.
-            filters = " ".join("-f {:s}".format(cfg) for cfg in supported_cfgs)
+            # A sysctl tree walk is slow, so resolve all namespace limits in one pass.
+            # ~5.13: int with proc_dointvec_minmax, 5.14~: long with proc_doulongvec_minmax
             try:
-                ret = gdb.execute("ksysctl --quiet --no-pager {:s}".format(filters), to_string=True)
+                ksysctl = Kernel.sysctl()
+                if ksysctl.initialize():
+                    addrs = ksysctl.get_data_addresses(supported_cfgs)
             except gdb.error:
-                ret = ""
-            for line in Color.remove_color(ret).splitlines():
-                fields = line.split()
-                if len(fields) < 3 or fields[0] not in supported_cfgs:
-                    continue
-                try:
-                    # ~5.13: int with proc_dointvec_minmax, 5.14~: long with proc_doulongvec_minmax
-                    addrs[fields[0]] = (int(fields[1], 16), int(fields[2], 16))
-                except ValueError:
-                    pass
+                pass
 
         for kv, cfg in cfgs:
             if kversion < kv:
@@ -1618,7 +1778,6 @@ class KernelChecksecCommand(GenericCommand):
         return
 
     def check_CONFIG_DEBUG_INFO_BTF(self):
-        from gef.commands.kernel.symbol_type import KtypesCommand
         cfg = "CONFIG_DEBUG_INFO_BTF"
         if self.print_kconfig_state(cfg, secure_if_enabled=False):
             return
@@ -1635,7 +1794,7 @@ class KernelChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold green"), additional))
             return
 
-        btf_range = KtypesCommand.get_btf_addr()
+        btf_range = Kernel.get_btf_addr()
         if btf_range is not None:
             additional = "BTF header: Found at {:#x} (__start_BTF hidden)".format(btf_range[0])
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold red"), additional))
@@ -1717,7 +1876,9 @@ class KernelChecksecCommand(GenericCommand):
             operands = re.sub(r"\s+(?://|@|;|# ).*$", "", m.group(2))
             if re.fullmatch(r"call\w*|jmp\w*|ret\w*|bl|blx|blr|br|b|bx", mnemonic):
                 return None
-            if re.match(r"pop|ldm", mnemonic) and re.search(r"\bpc\b", operands) or operands.split(",")[0].strip() == "pc":
+            if re.match(r"pop|ldm", mnemonic) and re.search(r"\bpc\b", operands):
+                return None
+            if operands.split(",")[0].strip() == "pc":
                 return None
             if not re.search(reg_re, operands):
                 continue
@@ -1730,7 +1891,9 @@ class KernelChecksecCommand(GenericCommand):
                     return not (re.fullmatch(reg_re, dst) and not any(re.search(reg_re, x) for x in srcs))
                 return True
             # ARM: the destination is also read by stores, comparisons and partial writes
-            if re.fullmatch(r"(?:str|stur|stp|stl|stx|stm|push|cmp|cmn|tst|teq|cbn?z|tbn?z|movk|movt|bfi|bfxil|ccmp)\w*", mnemonic):
+            if re.fullmatch(
+                r"(?:str|stur|stp|stl|stx|stm|push|cmp|cmn|tst|teq|cbn?z|tbn?z|movk|movt|bfi|bfxil|ccmp)\w*", mnemonic,
+            ):
                 return True
             if is_arm32() and re.search(r"(?:eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le)$", mnemonic):
                 return None
@@ -1810,7 +1973,10 @@ class KernelChecksecCommand(GenericCommand):
             dst = ops[0]
             if is_x86_64() and re.fullmatch(r"e(?:ax|bx|cx|dx|si|di|bp|sp)|r\d+d", dst):
                 # a 32-bit write clears the upper bits, so it is no longer a pointer
-                regs.pop("r" + dst[1:] if dst.startswith("e") else dst[:-1], None)
+                if dst.startswith("e"):
+                    regs.pop("r" + dst[1:], None)
+                else:
+                    regs.pop(dst[:-1], None)
                 continue
             if mnemonic in ("mov", "movabs") and len(ops) == 2:
                 if ops[1] in regs:
@@ -1835,12 +2001,18 @@ class KernelChecksecCommand(GenericCommand):
                     regs.pop(dst, None)
                 else:
                     regs[dst] = ["const", v]
-            elif mnemonic.startswith(("push", "cmp", "test", "tst", "cmn", "teq", "nop", "endbr", "pac", "aut", "b.", "j", "cb", "tb")):
+            elif mnemonic.startswith(
+                ("push", "cmp", "test", "tst", "cmn", "teq", "nop", "endbr", "pac", "aut", "b.", "j", "cb", "tb")
+            ):
                 pass
             elif mnemonic.startswith(("ldp", "pop", "ldm")):
                 if re.search(r"\bpc\b", operands): # a return like `popeq {r4, pc}`, the state is kept if not taken
                     continue
-                for reg in re.findall(r"\b\w+\b", " ".join(ops[:2] if mnemonic.startswith("ldp") else ops)):
+                if mnemonic.startswith("ldp"):
+                    selected_ops = ops[:2]
+                else:
+                    selected_ops = ops
+                for reg in re.findall(r"\b\w+\b", " ".join(selected_ops)):
                     regs.pop(reg, None)
             else:
                 regs.pop(dst, None)
@@ -1848,7 +2020,9 @@ class KernelChecksecCommand(GenericCommand):
         for (base, off), value in stores.items():
             if value == ["arg", 1]:
                 path = stores.get((base, off - runtime.current_arch.ptrsize))
-                if path == ["arg", 0] or path and path[0] == "const":
+                if path == ["arg", 0]:
+                    return path
+                if path and path[0] == "const":
                     return path
         return None
 
@@ -1946,19 +2120,16 @@ class KernelChecksecCommand(GenericCommand):
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
             return
 
-        ktask_ret = gdb.execute("ktask --meta", to_string=True)
-        r = re.search(r"offsetof\(task_struct, stack_canary\): (0x\S+)", ktask_ret)
-        if r:
-            additional = "offsetof(task_struct, stack_canary): {:s}".format(r.group(1))
+        ktask = Kernel.task()
+        if not ktask.initialize():
+            additional = "ktask failed"
+            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
+        elif ktask.offset_kcanary is not None:
+            additional = "offsetof(task_struct, stack_canary): {:#x}".format(ktask.offset_kcanary)
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Enabled", "bold green"), additional))
-            return
-
-        if "stack_canary" in ktask_ret:
+        else:
             additional = "offsetof(task_struct, stack_canary): Not found"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Disabled", "bold red"), additional))
-        else:
-            additional = "ktask was failed"
-            gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
         return
 
     def check_CONFIG_SHADOW_CALL_STACK(self):
@@ -1995,7 +2166,7 @@ class KernelChecksecCommand(GenericCommand):
     def check_CONFIG_FUSE_FS(self):
         cfg = "CONFIG_FUSE_FS"
         name, value = self.get_config(cfg)
-        if value == "y" or value is None and Ksym.get_addr("fuse_do_open"):
+        if value == "y" or (value is None and Ksym.get_addr("fuse_do_open")):
             if value:
                 additional = self.config_str(name, value)
             else:
@@ -2021,7 +2192,10 @@ class KernelChecksecCommand(GenericCommand):
             additional += ", runtime: fuse module: Loaded"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Module", "bold red"), additional))
         elif value == "m":
-            additional += ", runtime: fuse module: {:s}".format("Not loaded" if loaded is False else "Unknown (kmod is failed)")
+            if loaded is False:
+                additional += ", runtime: fuse module: Not loaded"
+            else:
+                additional += ", runtime: fuse module: Unknown (kmod failed)"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.colorify("Module", "bold red"), additional))
         elif not self.is_modules_supported():
             additional += ", CONFIG_MODULES=n"
@@ -2030,7 +2204,7 @@ class KernelChecksecCommand(GenericCommand):
             additional += ", fuse module: Not loaded (CONFIG_FUSE_FS=n, or =m and not loaded)"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
         else:
-            additional += ", kmod is failed"
+            additional += ", kmod failed"
             gef_print("{:<40s}: {:s} ({:s})".format(cfg, Color.grayify("Unknown"), additional))
         return
 
@@ -2131,6 +2305,41 @@ class KernelChecksecCommand(GenericCommand):
                 supported_syscall.append("arm64")
             if KernelAddressHeuristicFinder.get_sys_call_table_arm64_compat():
                 supported_syscall.append("arm32(compat)")
+        elif is_riscv32():
+            if KernelAddressHeuristicFinder.get_sys_call_table_riscv():
+                supported_syscall.append("riscv32(native)")
+        elif is_riscv64():
+            if KernelAddressHeuristicFinder.get_sys_call_table_riscv():
+                supported_syscall.append("riscv64(native)")
+            if KernelAddressHeuristicFinder.get_sys_call_table_riscv(compat=True):
+                supported_syscall.append("riscv32(compat)")
+        elif is_mips32():
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("o32"):
+                supported_syscall.append("o32(native)")
+        elif is_mips64():
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("n64"):
+                supported_syscall.append("n64(native)")
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("n32"):
+                supported_syscall.append("n32")
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("mips64_o32"):
+                supported_syscall.append("o32(compat)")
+        elif is_ppc32():
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("ppc32"):
+                supported_syscall.append("ppc32(native)")
+        elif is_ppc64():
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("ppc64"):
+                supported_syscall.append("ppc64(native)")
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("ppc64_32"):
+                supported_syscall.append("ppc32(compat)")
+        elif is_s390x():
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("s390x"):
+                supported_syscall.append("s390x(native)")
+        elif is_loongarch64():
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("loongarch64"):
+                supported_syscall.append("loongarch64(native)")
+        elif is_sparc32():
+            if KernelAddressHeuristicFinder.get_sys_call_table_other("sparc32"):
+                supported_syscall.append("sparc32(native)")
 
         if supported_syscall:
             gef_print("{:<40s}: {:s}".format(cfg, ", ".join(supported_syscall)))
@@ -2167,7 +2376,7 @@ class KernelChecksecCommand(GenericCommand):
         self.run_checks(self.x86_specific, self.arm32_specific, self.arm64_specific)
 
         if Ksym.get_addr("_stext") is None:
-            err("ksymaddr-remote is failed")
+            err("ksymaddr-remote failed")
             return
 
         gef_print(titlify("Memory settings"))
@@ -2244,7 +2453,10 @@ class KernelChecksecCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         # Over KGDB, scanning memory for kallsyms is too slow, so the symbols of vmlinux are required.
@@ -2277,10 +2489,7 @@ class KernelMagicCommand(GenericCommand):
 
         if isinstance(sym, str):
             sym = [sym]
-        for filt in self.args.filter:
-            if any(filt in name for name in sym):
-                return True
-        return False
+        return any(filt in name for filt in self.args.filter for name in sym)
 
     def resolve_and_print_kernel(self, sym, base, maps, external_func=None, to_string=False, value_only=False):
 
@@ -2293,7 +2502,8 @@ class KernelMagicCommand(GenericCommand):
         if not self.should_be_print(sym):
             return
 
-        width = AddressUtil.get_format_address_width()
+        # kernel addresses are full width even while stopping in the user space (e.g., KPTI is disabled)
+        width = runtime.current_arch.ptrsize * 2 + 2
         if external_func:
             try:
                 addr = external_func()
@@ -2337,7 +2547,13 @@ class KernelMagicCommand(GenericCommand):
                 sym, addr, width, perm, val, width,
             ))
         elif to_string:
-            val = read_cstring_from_memory(addr) or "???"
+            # modprobe_path and poweroff_cmd are 256 bytes, core_pattern is 128 bytes,
+            # and an empty modprobe_path disables loading modules automatically
+            val = read_cstring_from_memory(addr, max_length=0x100, allow_non_ascii=True)
+            if val is None:
+                val = "???"
+            elif val == "":
+                val = '""'
             gef_print("{:42s} {:#0{:d}x} [{:3s}] ({:+#011x}) -> {:s}".format(
                 sym, addr, width, perm, addr - base, val,
             ))
@@ -2352,7 +2568,7 @@ class KernelMagicCommand(GenericCommand):
         if not self.should_be_print(sym):
             return
 
-        width = AddressUtil.get_format_address_width()
+        width = runtime.current_arch.ptrsize * 2 + 2
         if value is None:
             gef_print("{:42s} {:>{:d}s}".format(sym, "Not found", width))
         else:
@@ -2372,12 +2588,13 @@ class KernelMagicCommand(GenericCommand):
         text_base = klayout.text_base
         text_size = klayout.text_size
         if text_base is None or text_size is None:
+            err("Failed to resolve kernel text")
             return
         gef_print("{:42s} {:#x} ({:#x} bytes)".format("kernel_base", text_base, text_size))
 
         gef_print(titlify("Legend"))
         fmt = "{:42s} {:{:d}s} {:5s} (+{:10s}) -> {:{:d}s}"
-        width = AddressUtil.get_format_address_width()
+        width = runtime.current_arch.ptrsize * 2 + 2
         legend = ["Symbol", "Addr", width, "Perm", "Offset", "Value", width]
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
@@ -2430,7 +2647,11 @@ class KernelMagicCommand(GenericCommand):
             self.resolve_and_print_kernel("__arch_copy_to_user", text_base, maps)
             self.resolve_and_print_kernel("__arch_copy_from_user", text_base, maps)
         gef_print(titlify("Memory remapper"))
-        self.resolve_and_print_kernel(["ioremap", "__ioremap", "ioremap_cache"], text_base, maps)
+        # ioremap may be a macro of ioremap_nocache (x86 ~5.5), ioremap_prot (e.g., MIPS, s390x), __ioremap_prot
+        # (arm64 6.19~) or __arm_ioremap (ARM32 ~4.1). ioremap_cache of arm64 maps RAM as normal memory, so it is tried last
+        self.resolve_and_print_kernel([
+            "ioremap", "__ioremap", "ioremap_nocache", "ioremap_prot", "__ioremap_prot", "__arm_ioremap", "ioremap_cache",
+        ], text_base, maps)
         self.resolve_and_print_kernel(["iounmap", "__iounmap"], text_base, maps)
         if is_x86():
             gef_print(titlify("Automatically called function pointer"))
@@ -2546,12 +2767,32 @@ class KernelMagicCommand(GenericCommand):
         self.resolve_and_print_kernel(
             "VMALLOC_END", None, maps, KernelAddressHeuristicFinder.get_VMALLOC_END, value_only=True,
         )
-        if is_x86_64() or is_arm64():
+        # the array of struct page is at VMEMMAP_START only with SPARSEMEM_VMEMMAP,
+        # i.e., neither FLATMEM (e.g., RV32) nor SPARSEMEM without VMEMMAP (e.g., arm64 of SPARSEMEM_VMEMMAP=n)
+        page = Kernel.page()
+        if is_x86_64() or is_riscv64() or is_ppc64() or is_s390x() or is_loongarch64():
+            use_vmemmap = True
+        elif is_arm64():
+            use_vmemmap = page.initialize() is None or page.mode == "VMEMMAP"
+        else:
+            use_vmemmap = False
+        if use_vmemmap:
             self.resolve_and_print_kernel(
                 "VMEMMAP_START (struct page[])", None, maps, KernelAddressHeuristicFinder.get_VMEMMAP_START,
             )
             self.resolve_and_print_kernel(
                 "VMEMMAP_END", None, maps, KernelAddressHeuristicFinder.get_VMEMMAP_END, value_only=True,
+            )
+        elif is_arm64():
+            self.resolve_and_print_kernel(
+                "mem_section (struct page[][])", None, maps, lambda: page.mem_section,
+            )
+        else:
+            self.resolve_and_print_kernel(
+                "mem_map (struct page[])", None, maps, KernelAddressHeuristicFinder.get_mem_map,
+            )
+            self.resolve_and_print_kernel(
+                "mem_section (struct page[][])", None, maps, KernelAddressHeuristicFinder.get_mem_section,
             )
         if is_x86_64() and (
             self.should_be_print("phys_base (load delta)") or self.should_be_print("kbase@phys")
@@ -2568,19 +2809,15 @@ class KernelMagicCommand(GenericCommand):
             else:
                 kbase_phys = AddressUtil.normalize_address(phys_base + text_base - start_kernel_map)
             self.print_kernel_value("kbase@phys", kbase_phys)
-        if is_x86_32() or is_arm32():
-            self.resolve_and_print_kernel(
-                "mem_map (struct page[])", None, maps, KernelAddressHeuristicFinder.get_mem_map,
-            )
-            self.resolve_and_print_kernel(
-                "mem_section (struct page[][])", None, maps, KernelAddressHeuristicFinder.get_mem_section,
-            )
         return
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.magic_kernel()
@@ -2603,30 +2840,39 @@ class KernelbaseCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if args.rescan:
             Cache.reset_gef_caches(all=True)
 
+        # a field that fails to resolve must not keep the value of the previous kernel
+        for name in ("kbase", "kro_base", "kdata_base"):
+            gdb.set_convenience_variable(name, None)
+
         # resolve text_base, ro_base
         self.quiet_info("Wait for memory scan")
-        kinfo = Kernel.get_kernel_layout()
+        klayout = Kernel.layout()
 
         self.out = []
-        if kinfo.text_base:
-            self.out.append("kernel text:   {:#x}-{:#x} ({:#x} bytes)".format(kinfo.text_base, kinfo.text_end, kinfo.text_size))
-            gdb.execute(f"set $kbase = {kinfo.text_base:#x}")
+        if klayout.text_base:
+            self.out.append(
+                "kernel text:   {:#x}-{:#x} ({:#x} bytes)".format(klayout.text_base, klayout.text_end, klayout.text_size)
+            )
+            gdb.set_convenience_variable("kbase", klayout.text_base)
         else:
             err("Failed to resolve kernel text")
-        if kinfo.ro_base:
-            self.out.append("kernel rodata: {:#x}-{:#x} ({:#x} bytes)".format(kinfo.ro_base, kinfo.ro_end, kinfo.ro_size))
-            gdb.execute(f"set $kro_base = {kinfo.ro_base:#x}")
+        if klayout.ro_base:
+            self.out.append("kernel rodata: {:#x}-{:#x} ({:#x} bytes)".format(klayout.ro_base, klayout.ro_end, klayout.ro_size))
+            gdb.set_convenience_variable("kro_base", klayout.ro_base)
         else:
             err("Failed to resolve kernel rodata")
-        if kinfo.rw_base:
-            self.out.append("kernel data:   {:#x}-{:#x} ({:#x} bytes)".format(kinfo.rw_base, kinfo.rw_end, kinfo.rw_size))
-            gdb.execute(f"set $kdata_base = {kinfo.rw_base:#x}")
+        if klayout.rw_base:
+            self.out.append("kernel data:   {:#x}-{:#x} ({:#x} bytes)".format(klayout.rw_base, klayout.rw_end, klayout.rw_size))
+            gdb.set_convenience_variable("kdata_base", klayout.rw_base)
         else:
             err("Failed to resolve kernel data")
         if self.out:
@@ -2650,7 +2896,10 @@ class KernelVersionCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if args.rescan:
@@ -2665,19 +2914,18 @@ class KernelVersionCommand(GenericCommand):
                 self.quiet_err(message.format(args.version))
                 return
 
-            detected = Kernel.version()
-            if detected is not None:
-                address = detected.address
-            else:
-                address = 0
-            if detected is not None:
-                version_string = detected.version_string
-            else:
-                version_string = "Linux version {:s} (user specified)".format(args.version)
-            major, minor, patch = (int(value) if value is not None else 0 for value in match.groups())
+            numbers = []
+            for value in match.groups():
+                if value is not None:
+                    numbers.append(int(value))
+                else:
+                    numbers.append(0)
+            major, minor, patch = numbers
+            # Only the numbers are overridden. linux_banner is detected each time, since it moves after a reboot (KASLR).
+            version_string = "Linux version {:s} (user specified)".format(args.version)
             inferior = gdb.selected_inferior()
-            KernelVersion.overrides[inferior, inferior.connection_num] = KernelVersion(
-                address, version_string, major, minor, patch)
+            KernelVersion.overrides[inferior, getattr(inferior, "connection_num", None)] = KernelVersion( # GDB 11+
+                0, version_string, major, minor, patch)
             Cache.reset_gef_caches(all=True)
 
         self.quiet_info("Wait for memory scan")
@@ -2687,8 +2935,9 @@ class KernelVersionCommand(GenericCommand):
             return
 
         self.out = []
-        if kversion.address:
-            self.out.append("{:#x}: {:s}".format(kversion.address, kversion.version_string))
+        detected = KernelVersion.detect()
+        if detected is not None:
+            self.out.append("{:#x}: {:s}".format(detected.address, detected.version_string))
         if KernelVersion.get_override() is not None:
             self.out.append("User-specified kernel version: {:s}".format(str(kversion)))
         if self.out:
@@ -2711,20 +2960,29 @@ class KernelCmdlineCommand(GenericCommand):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if args.rescan:
             Cache.reset_gef_caches(all=True)
 
         self.quiet_info("Wait for memory scan")
-        kcmdline = Kernel.kernel_cmdline()
+        kcmdline = Kernel.cmdline()
         if kcmdline is None:
             self.quiet_err("Failed to resolve")
             return
 
         self.out = []
-        self.out.append("{:#x}: '{:s}'".format(kcmdline.address, kcmdline.cmdline))
+        if kcmdline.complete:
+            suffix = ""
+        else:
+            suffix = " [incomplete]"
+        self.out.append("{:#x}: '{:s}'{:s}".format(kcmdline.address, kcmdline.cmdline, suffix))
+        if not kcmdline.complete:
+            self.quiet_warn("Incomplete command line: missing terminator within 64 KiB or unreadable memory")
         if self.out:
             gef_print("\n".join(self.out))
         return
@@ -2741,138 +2999,50 @@ class KernelCurrentCommand(GenericCommand):
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
     _syntax_ = parser.format_help()
 
-    def get_cpu_offset(self):
-        # `Kernel.per_cpu()` is cached per stop, so it does not need one more here
-        percpu = Kernel.per_cpu()
-        if percpu.per_cpu_offset is None:
-            return None
-        self.quiet_info("__per_cpu_offset: {:#x}".format(percpu.per_cpu_offset))
-        self.quiet_info("Num of cpu: {:d} (guessed)".format(percpu.nr_cpus))
-        return percpu.offsets
-
-    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
-    def get_offset_comm(self):
-        task = Kernel.task()
-        task.initialize()
-        self.meta = Kernel.export_meta(self, task.meta)
-        return task.offset_comm
-
-    def resolve_offset_comm(self):
-        """Resolve `offsetof(task_struct, comm)` once per CPU context in this invocation.
-        This must not be called while another thread is temporarily selected unless
-        it is intended to retry in that CPU context."""
-
-        if self.offset_comm is None:
-            context = Cache.cpu_context()
-            if context not in self.comm_tried_contexts:
-                self.comm_tried_contexts.add(context)
-                self.offset_comm = self.get_offset_comm()
-        return self.offset_comm
-
     def get_comm_str(self, task_addr):
-        if self.resolve_offset_comm() is None:
+        if not self.comm_tried:
+            # resolved once per invocation, while no other thread is temporarily selected
+            self.comm_tried = True
+            self.offset_comm = KernelTask.resolve_offset_comm_on_any_cpu()
+        if self.offset_comm is None:
             return "???"
 
-        comm = read_cstring_from_memory(task_addr + self.offset_comm)
+        # comm may be UTF-8 (e.g., the name of the executable) or any bytes set by prctl(PR_SET_NAME)
+        comm = read_cstring_from_memory(task_addr + self.offset_comm, allow_non_ascii=True)
         return comm or "???"
-
-    @staticmethod
-    def search_selected_thread(res):
-        """Return the match of the line of the selected thread in the output of `kcurrent`, or None.
-        The groups are the task address and its comm."""
-        thread = gdb.selected_thread()
-        labels = [KernelPerCpu.get_cpu_label(thread)]
-        if not labels[0].startswith("cpu"):
-            # the x86 lines are labeled by the index of `__per_cpu_offset`
-            labels.append("cpu{:d}".format(thread.num - 1))
-        for label in labels:
-            r = re.search(r"current \({:s}\): (0x\S+) (.*)".format(re.escape(label)), res)
-            if r:
-                return r
-        return re.search(r"current: (0x\S+) (.*)", res)
-
-    def get_unavailable_reason(self):
-        if is_arm32():
-            cpsr = get_register(runtime.current_arch.flag_register)
-            if cpsr is not None and (cpsr & 0b11111) == 0b10000:
-                return "CPU is in USR mode; sp holds a user stack pointer"
-        elif is_arm64():
-            cpsr = get_register(runtime.current_arch.flag_register)
-            if cpsr is not None and ((cpsr >> 2) & 0b11) == 0:
-                return "CPU is in EL0; sp_el0 holds a user stack pointer"
-        elif is_riscv32() or is_riscv64():
-            priv = get_register("priv")
-            if priv == 3:
-                return "hart is in M-mode; tp belongs to the SBI firmware"
-        return "failed to resolve current task"
-
-    def dump_current_by_thread(self):
-        # Resolve `offsetof(task_struct, comm)` before switching to another thread.
-        # If this CPU cannot resolve it, it is retried on the other CPUs in the kernel.
-        self.resolve_offset_comm()
-        results = []
-        with ContextManager.threads(KernelPerCpu.get_cpu_threads()) as threads:
-            for thread in threads:
-                label = KernelPerCpu.get_cpu_label(thread)
-                task = KernelAddressHeuristicFinder.get_current_task_for_current_thread()
-                if task is None:
-                    results.append((label, None, self.get_unavailable_reason()))
-                    continue
-                results.append((label, task, None))
-                if is_in_kernel():
-                    self.resolve_offset_comm()
-
-        # A CPU halted in userland may not reach the kernel, so `comm` is read from the selected CPU.
-        for label, task, reason in results:
-            if task is None:
-                gef_print("current ({:s}): unavailable ({:s})".format(label, reason))
-            else:
-                gef_print("current ({:s}): {:#x} {:s}".format(label, task, self.get_comm_str(task)))
-        return
-
-    def dump_current_x86(self):
-        current_task = KernelAddressHeuristicFinder.get_current_task()
-        if not current_task:
-            self.quiet_err("Failed to resolve `current_task`")
-            return
-
-        cpu_bases = self.get_cpu_offset()
-
-        if cpu_bases:
-            # pattern 1. Offset from __per_cpu_offset.
-            self.quiet_info("current_task: {:#x}".format(current_task))
-            task_offset = current_task
-            for i, cpu_base in enumerate(cpu_bases):
-                task = KernelAddressHeuristicFinder.dereference_current_task(task_offset, cpu_base)
-                if task is None:
-                    gef_print("current (cpu{:d}): unavailable".format(i))
-                    continue
-                gef_print("current (cpu{:d}): {:#x} {:s}".format(i, task, self.get_comm_str(task)))
-        else:
-            # pattern 2: current_task is the address that stores a pointer to the current task (not per_cpu).
-            task = KernelAddressHeuristicFinder.dereference_current_task(current_task)
-            if task is not None:
-                self.quiet_info("__per_cpu_offset is unused")
-                gef_print("current: {:#x} {:s}".format(task, self.get_comm_str(task)))
-            else:
-                self.quiet_err("Failed to resolve `__per_cpu_offset`")
-        return
 
     @parse_args
     @only_if_gdb_running
-    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         self.quiet_info("Wait for memory scan")
 
+        tasks = KernelTask.get_current_tasks()
+        if not tasks:
+            self.quiet_err("Failed to resolve `current_task`")
+            return
+
+        # `comm` is read from the selected CPU, since a CPU halted in userland may not reach the kernel.
         self.offset_comm = None
-        self.comm_tried_contexts = set()
-        if is_arm32() or is_arm64() or is_riscv32() or is_riscv64():
-            self.dump_current_by_thread()
-        elif is_x86():
-            self.dump_current_x86()
-        if self.comm_tried_contexts and self.offset_comm is None:
+        self.comm_tried = False
+        for label, task, reason in tasks:
+            # current_task is the address that stores a pointer to the current task (not per_cpu).
+            if label is None and task is None:
+                gef_print("current: unavailable")
+            elif label is None:
+                gef_print("current: {:#x} {:s}".format(task, self.get_comm_str(task)))
+            elif task is None and reason is None:
+                gef_print("current ({:s}): unavailable".format(label))
+            elif task is None:
+                gef_print("current ({:s}): unavailable ({:s})".format(label, reason))
+            else:
+                gef_print("current ({:s}): {:#x} {:s}".format(label, task, self.get_comm_str(task)))
+        if self.comm_tried and self.offset_comm is None:
             self.quiet_err("ktask failed")
         return
 
@@ -2890,7 +3060,8 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
                         help="a per-cpu symbol name to resolve, or an address to reverse-resolve.")
     parser.add_argument("-c", "--cpu", action="append", type=lambda x: int(x, 0), default=[], help="filter by specific cpu.")
     parser.add_argument("--online", action="store_true", help="filter by online cpus.")
-    parser.add_argument("-o", "--offset", type=AddressUtil.parse_address, default=0, help="add this offset to the resolved symbol.")
+    parser.add_argument("-o", "--offset", type=AddressUtil.parse_address, default=0,
+                        help="add this offset to the resolved symbol.")
     parser.add_argument("-l", "--list", action="store_true", help="list all the static per-cpu symbols.")
     parser.add_argument("-x", "--dump", metavar="SIZE", type=AddressUtil.parse_address, default=0,
                         help="hexdump SIZE bytes at each resolved address.")
@@ -2898,17 +3069,16 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                        # show the per-cpu area of each cpu",
         "{0:s} runqueues              # show per_cpu(runqueues, cpu) of each cpu",
         "{0:s} --online runqueues     # show per_cpu(runqueues, cpu) of each online cpu",
         "{0:s} -o 0x120 runqueues     # add an offset to the resolved symbol",
         "{0:s} 0xffff888100600120     # tell which cpu and which variable the address belongs to",
         "{0:s} -l                     # list all the static per-cpu symbols",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "per_cpu(var, cpu) is based on the static per-cpu symbol representation and the",
         "per-cpu offset selected for the detected kernel layout. Older x86-64 kernels use",
         "a zero-based representation; x86-64 v6.15 and later use relative offsets as well.",
@@ -2923,35 +3093,7 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
         "The cpu-id upper bound comes from `nr_cpu_ids` or the possible cpu mask; it is",
         "estimated from `__per_cpu_offset[]` if both are unknown. Each cpu is tagged with the masks,",
         "which are recovered from `init_cpu_*()`/`set_cpu_online()` without the symbols.",
-    ]
-    _note_ = "\n".join(_note_)
-
-    @staticmethod
-    def format_cpus(cpus):
-        """Return a cpu set as a cpulist string, e.g. {0, 1, 2, 5} -> "0-2,5"."""
-        if not cpus:
-            return "none"
-        ranges = []
-        for cpu in sorted(cpus):
-            if ranges and ranges[-1][1] == cpu - 1:
-                ranges[-1][1] = cpu
-            else:
-                ranges.append([cpu, cpu])
-        return ",".join(str(a) if a == b else "{:d}-{:d}".format(a, b) for a, b in ranges)
-
-    def cpu_state(self, cpu):
-        """Return the tag of `cpu` from the cpu masks, e.g. "[possible, present, online]", or ""."""
-        possible, present, online = (self.cpu_masks[x] for x in ("possible", "present", "online"))
-        tags = []
-        if possible is not None:
-            tags.append("possible" if cpu in possible else "not possible")
-        if present is not None and (possible is None or cpu in possible):
-            tags.append("present" if cpu in present else "not present")
-        if online is not None and (possible is None or cpu in possible):
-            tags.append("online" if cpu in online else "offline")
-        if not tags:
-            return ""
-        return "  [{:s}]".format(", ".join(tags))
+    ])
 
     def dump_meta(self, pc):
         if pc.per_cpu_offset is not None:
@@ -2963,7 +3105,10 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
         if pc.state == "unknown":
             self.err_add_out("This kernel is CONFIG_SMP=y, but `__per_cpu_offset[]` could not be resolved")
         if pc.start is None:
-            self.quiet_info_add_out("static per-cpu section: {:s}".format("None" if pc.is_up else "Not found"))
+            if pc.is_up:
+                self.quiet_info_add_out("static per-cpu section: {:s}".format("None"))
+            else:
+                self.quiet_info_add_out("static per-cpu section: {:s}".format("Not found"))
         elif pc.end is None:
             self.quiet_info_add_out("static per-cpu section: {:#x}- (end unknown)".format(pc.start))
         else:
@@ -2980,7 +3125,10 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
             self.quiet_info_add_out("number of cpus: {:d} ({:s}, the upper bound of the cpu ids)".format(pc.nr_cpus, source))
         for kind in ("possible", "present", "online"):
             cpus = self.cpu_masks[kind]
-            self.quiet_info_add_out("{:s} cpus: {:s}".format(kind, "unknown" if cpus is None else self.format_cpus(cpus)))
+            if cpus is None:
+                self.quiet_info_add_out("{:s} cpus: {:s}".format(kind, "unknown"))
+            else:
+                self.quiet_info_add_out("{:s} cpus: {:s}".format(kind, KernelPerCpu.format_cpus(cpus)))
         return
 
     def target_cpus(self, pc):
@@ -3018,12 +3166,19 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
         for cpu in self.target_cpus(pc):
             rng = pc.unit_range(cpu)
             if rng is None:
-                self.out.append("CPU{:<4d} offset: {:s}{:s}".format(
-                    cpu, AddressUtil.format_address(pc.get_offset(cpu)), self.cpu_state(cpu),
-                ))
+                base = pc.get_base(cpu)
+                if base is None:
+                    self.out.append("CPU{:<4d} offset: {:s}{:s}".format(
+                        cpu, AddressUtil.format_address(pc.get_offset(cpu)), pc.cpu_state(cpu),
+                    ))
+                else:
+                    self.out.append("CPU{:<4d} offset: {:s}  unit: {:#x}- (end unknown){:s}".format(
+                        cpu, AddressUtil.format_address(pc.get_offset(cpu)), base, pc.cpu_state(cpu),
+                    ))
+                    self.add_dump_out(base)
                 continue
             self.out.append("CPU{:<4d} offset: {:s}  unit: {:#x}-{:#x}{:s}".format(
-                cpu, AddressUtil.format_address(pc.get_offset(cpu)), rng[0], rng[1], self.cpu_state(cpu),
+                cpu, AddressUtil.format_address(pc.get_offset(cpu)), rng[0], rng[1], pc.cpu_state(cpu),
             ))
             self.add_dump_out(rng[0])
         return
@@ -3103,8 +3258,14 @@ class KernelPerCpuCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
+        self.quiet_info("Wait for memory scan")
+
         if Kernel.version() is None:
             err("Could not find Linux kernel")
             return
@@ -3149,11 +3310,25 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
     parser.add_argument("--failures-only", action="store_true", help="show only failed finders.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
+        "Each finder is run twice, and the results are compared.",
+        "  direct   : the value resolved from the symbol of the target in kallsyms.",
+        "  heuristic: the value that the finder finds without that symbol (USE_DIRECTLY=False).",
         "False means explicitly unsupported; None means not found; '-' means unavailable or not run.",
+        "",
+        "Verdicts:",
+        "  OK      : heuristic equals direct.",
+        "            Candidate lists pass when they include the symbol-backed address; source labels are ignored.",
+        "  MISS    : heuristic is None.",
+        "  MISMATCH: heuristic differs from direct.",
+        "  ERROR   : either run raised an exception. The messages are listed under `errors`.",
+        "  n/a     : not compared, because direct is '-', False or None, or heuristic is False.",
+        "            The syscall table finders give up on KGDB, so their None is n/a there.",
+        "MISS, MISMATCH and ERROR are failures. They are highlighted, and `--failures-only` shows only them.",
         "$ks_selftest_failures is nonzero if the test cannot run, otherwise it is the number of failed results.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
+
+    unsupported_riscv = {"get_n_tty_ops", "get_tty_ldiscs"}
 
     def invoke(self, args, from_tty):
         gdb.set_convenience_variable("ks_selftest_failures", -1)
@@ -3161,6 +3336,46 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def direct_symbol_name(finder_name):
+        if finder_name in ("get_PAGE_OFFSET", "get_VMALLOC_START", "get_VMEMMAP_START"):
+            if is_x86_64():
+                return {
+                    "get_PAGE_OFFSET": "page_offset_base",
+                    "get_VMALLOC_START": "vmalloc_base",
+                    "get_VMEMMAP_START": "vmemmap_base",
+                }[finder_name]
+            return None
+        if finder_name == "get_sys_call_table_riscv_compat":
+            if is_riscv64():
+                return "compat_sys_call_table"
+            return None
+        if finder_name.startswith("get_sys_call_table_other_"):
+            abi = finder_name[len("get_sys_call_table_other_"):]
+            return KernelAddressHeuristicFinder.SYS_CALL_TABLE_OTHER_NAMES.get(abi, "sys_call_table")
+        if finder_name == "find_per_cpu_unit_size":
+            if is_arm32():
+                return "pcpu_unit_size"
+            return None
+        if finder_name == "get_arm64_sparsemem":
+            if is_arm64():
+                return "mem_section"
+            return None
+        if finder_name == "get_node_data0" and Ksym.get_addr("node_data") is not None:
+            return None
+        if finder_name in ("get_loadpin_enabled", "get_loadpin_enforce"):
+            if not Ksym.get_addrs("loadpin_read_file", match="split"):
+                return None
+            kversion = Kernel.version()
+            if kversion is None:
+                return None
+            if finder_name == "get_loadpin_enabled" and kversion >= "4.20":
+                return None
+            if finder_name == "get_loadpin_enforce" and kversion < "4.20":
+                return None
+            symbol_name = finder_name[len("get_loadpin_"):]
+            if len(Ksym.get_addrs(symbol_name)) != 1:
+                return None
+            return symbol_name
+
         if finder_name == "get_sys_call_table_x86":
             if is_x86_64():
                 return "ia32_sys_call_table"
@@ -3180,17 +3395,35 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
             "get_sys_call_table_arm32": "sys_call_table",
             "get_sys_call_table_arm64": "sys_call_table",
             "get_sys_call_table_arm64_compat": "compat_sys_call_table",
+            "get_sys_call_table_riscv": "sys_call_table",
             "get_per_cpu_offset": "__per_cpu_offset",
             "get_PAGE_OFFSET_base": "page_offset_base",
+            "get_node_data0": "contig_page_data",
+            "find_per_cpu_static_range": "__per_cpu_start",
             "get_current_clocksource": "curr_clocksource",
             "get_log_buffer": "log_buf",
+            "get_printk_text_ring_symbols": "log_end",
+            "get_printk_ring_candidates": "prb",
             "get_vmap_nodes_busy_head": "vmap_nodes",
         }
         return exceptions.get(finder_name, finder_name[len("get_"):])
 
     @staticmethod
     def finders():
-        finders = []
+        finders = {
+            "get_saved_command_line": KernelAddressHeuristicFinder.get_saved_command_line,
+            "get_PAGE_OFFSET": KernelAddressHeuristicFinder._get_PAGE_OFFSET,
+            "get_VMALLOC_START": KernelAddressHeuristicFinder._get_VMALLOC_START,
+            "get_VMEMMAP_START": KernelAddressHeuristicFinder._get_VMEMMAP_START,
+            "get_node_data0": KernelAddressHeuristicFinder.get_node_data0,
+            "get_loadpin_enabled": KernelAddressHeuristicFinder.get_loadpin_enabled,
+            "get_loadpin_enforce": KernelAddressHeuristicFinder.get_loadpin_enforce,
+            "get_sys_call_table_riscv_compat": functools.partial(
+                KernelAddressHeuristicFinder.get_sys_call_table_riscv, compat=True,
+            ),
+            "find_per_cpu_static_range": KernelAddressHeuristicFinder.find_per_cpu_static_range,
+            "find_per_cpu_unit_size": KernelAddressHeuristicFinder.find_per_cpu_unit_size,
+        }
         for name in dir(KernelAddressHeuristicFinder):
             if not name.startswith("get_"):
                 continue
@@ -3199,13 +3432,46 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
             while hasattr(implementation, "__wrapped__"):
                 implementation = implementation.__wrapped__
             if "USE_DIRECTLY" in implementation.__code__.co_names:
-                finders.append((name, finder))
-        return finders
+                finders[name] = finder
+
+        # get_sys_call_table_other() needs the ABI of the arch (the same ones as kchecksec)
+        del finders["get_sys_call_table_other"]
+        if is_mips32():
+            abis = ["o32"]
+        elif is_mips64():
+            abis = ["n64", "n32", "mips64_o32"]
+        elif is_ppc32():
+            abis = ["ppc32"]
+        elif is_ppc64():
+            abis = ["ppc64", "ppc64_32"]
+        elif is_s390x():
+            abis = ["s390x", "s390x_emu"]
+        elif is_loongarch64():
+            abis = ["loongarch64"]
+        elif is_sparc32():
+            abis = ["sparc32"]
+        else:
+            abis = []
+        for abi in abis:
+            finder = functools.partial(KernelAddressHeuristicFinder.get_sys_call_table_other, abi)
+            finders["get_sys_call_table_other_" + abi] = finder
+        return sorted(finders.items())
 
     @staticmethod
-    def invoke_finder(finder, args):
+    def invoke_finder(finder, args, name):
         try:
-            return finder(*args), None
+            value = finder(*args)
+            if name == "get_arm64_sparsemem" and value is not None:
+                value = value["mem_section"]
+            elif name == "get_printk_text_ring_symbols":
+                value = value[:3]
+                if value[0] is None or value[1] is None:
+                    value = None
+            elif name == "get_printk_ring_candidates":
+                value = tuple(address for address, _ in value) or None
+            elif name == "find_per_cpu_static_range" and None in value:
+                value = None
+            return value, None
         except Exception as exception:
             return None, "{:s}: {:s}".format(type(exception).__name__, str(exception))
 
@@ -3221,16 +3487,15 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
             return str(value)
         if isinstance(value, int):
             return "{:#x}".format(value)
+        if isinstance(value, tuple):
+            return "({:s})".format(
+                ", ".join(KernelAddressHeuristicSelftestCommand.format_result(item, None) for item in value),
+            )
         return str(value)
 
-    @parse_args
-    @only_if_gdb_running
-    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
-    @only_if_in_kernel_or_kpti_disabled
-    def do_invoke(self, args):
-        self.quiet_info("Wait for kallsyms and heuristic scans")
-
+    def run_finders(self):
+        """Return the direct results, the heuristic results and the error messages of all finders.
+        Return None, None, None if kallsyms is not available."""
         direct_results = {}
         heuristic_results = {}
         errors = []
@@ -3240,39 +3505,11 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
             KernelAddressHeuristicFinder.USE_DIRECTLY = True
             Cache.reset_gef_caches(all=True)
             if Ksym.get_kallsyms() is None:
-                self.quiet_err("Could not read kallsyms")
-                return
+                return None, None, None
 
             for name, finder in self.finders():
-                symbol_name = self.direct_symbol_name(name)
-                if symbol_name is not None:
-                    symbol_address = Ksym.get_addr(symbol_name)
-                else:
-                    symbol_address = None
-                if symbol_address is None:
-                    direct_results[name] = (None, None, False, ())
-                    continue
-
-                finder_args = ()
-                if name in ("get_current_clocksource", "get_log_buffer"):
-                    try:
-                        if name == "get_current_clocksource":
-                            current_clocksource = read_int_from_memory(symbol_address)
-                            finder_args = ((current_clocksource,),)
-                        else:
-                            length_address = Ksym.get_addr("log_buf_len")
-                            if length_address is None:
-                                direct_results[name] = (None, None, False, ())
-                                continue
-                            finder_args = (read_int32_from_memory(length_address),)
-                    except (gdb.MemoryError, MemoryError) as exception:
-                        message = "{:s}: {:s}".format(type(exception).__name__, str(exception))
-                        direct_results[name] = (None, message, True, ())
-                        errors.append("{:s} direct: {:s}".format(name, message))
-                        continue
-
-                value, error = self.invoke_finder(finder, finder_args)
-                direct_results[name] = (value, error, True, finder_args)
+                value, error, available, finder_args = self.get_direct_result(name, finder)
+                direct_results[name] = (value, error, available, finder_args)
                 if error is not None:
                     errors.append("{:s} direct: {:s}".format(name, error))
 
@@ -3284,30 +3521,114 @@ class KernelAddressHeuristicSelftestCommand(GenericCommand, BufferingOutput):
                 if not available or error is not None or direct is None or direct is False:
                     heuristic_results[name] = (None, None)
                     continue
-                value, error = self.invoke_finder(finder, finder_args)
+                value, error = self.invoke_finder(finder, finder_args, name)
                 heuristic_results[name] = (value, error)
                 if error is not None:
                     errors.append("{:s} heuristic: {:s}".format(name, error))
         finally:
             KernelAddressHeuristicFinder.USE_DIRECTLY = original_use_directly
             Cache.reset_gef_caches(all=True)
+        return direct_results, heuristic_results, errors
+
+    def get_direct_result(self, name, finder):
+        """Return (value, error, available, finder_args) of the finder resolved from the symbol in kallsyms."""
+        if is_riscv() and name in self.unsupported_riscv:
+            return None, None, False, ()
+        symbol_name = self.direct_symbol_name(name)
+        if symbol_name is None:
+            return None, None, False, ()
+        symbol_address = Ksym.get_addr(symbol_name)
+        if symbol_address is None:
+            return None, None, False, ()
+
+        finder_args = ()
+        try:
+            if name == "get_current_clocksource":
+                # the same candidates as kclock-source, i.e., all entries of clocksource_list
+                kclocksource = Kernel.clocksource()
+                if not kclocksource.initialize():
+                    return None, None, False, ()
+                entries = [kclocksource.read_clocksource(node) for node in kclocksource.nodes]
+                finder_args = (tuple(entry["address"] for entry in entries if entry is not None),)
+            elif name == "get_log_buffer":
+                length_address = Ksym.get_addr("log_buf_len")
+                if length_address is None:
+                    return None, None, False, ()
+                finder_args = (read_int32_from_memory(length_address),)
+            elif name in ("find_per_cpu_static_range", "find_per_cpu_unit_size"):
+                start = Ksym.get_addr("__per_cpu_start")
+                end = Ksym.get_addr("__per_cpu_end")
+                if start is None or end is None:
+                    return None, None, False, ()
+                offsets = Kernel.per_cpu().offsets
+                if not offsets:
+                    return None, None, False, ()
+                finder_args = (offsets,)
+                if name == "find_per_cpu_unit_size":
+                    finder_args = (offsets, align_to_pagesize(end - start))
+
+            if name in ("get_saved_command_line", "get_node_data0", "get_loadpin_enabled", "get_loadpin_enforce"):
+                value, error = symbol_address, None
+            elif name in ("get_PAGE_OFFSET", "get_VMALLOC_START", "get_VMEMMAP_START", "get_printk_ring_candidates"):
+                value, error = read_int_from_memory(symbol_address), None
+            elif name == "find_per_cpu_static_range":
+                value, error = (start, end), None
+            elif name == "find_per_cpu_unit_size":
+                value, error = read_int32_from_memory(symbol_address), None
+            elif name == "get_printk_text_ring_symbols":
+                length_address = Ksym.get_addr("log_buf_len")
+                buffer_address = Ksym.get_addr("log_buf")
+                if length_address is None or buffer_address is None:
+                    return None, None, False, ()
+                value, error = (symbol_address, length_address, buffer_address), None
+            else:
+                value, error = self.invoke_finder(finder, finder_args, name)
+        except (gdb.MemoryError, MemoryError) as exception:
+            return None, "{:s}: {:s}".format(type(exception).__name__, str(exception)), True, ()
+        return value, error, True, finder_args
+
+    @staticmethod
+    def get_verdict(name, direct, direct_error, available, heuristic, heuristic_error):
+        # nothing to compare with, or the finder does not support this kernel
+        if not available or direct is False or heuristic is False:
+            return "n/a"
+        if direct is None and direct_error is None:
+            return "n/a"
+        if direct_error is not None or heuristic_error is not None:
+            return "ERROR"
+        if direct == heuristic:
+            return "OK"
+        # the heuristic returns the candidates, so it is enough that they include the symbol-backed address
+        if name == "get_printk_ring_candidates" and heuristic is not None and direct in heuristic:
+            return "OK"
+        # the syscall table finders give up on KGDB before reading the image, which is too slow
+        if heuristic is None and is_kgdb() and name.startswith("get_sys_call_table"):
+            return "n/a"
+        if heuristic is None:
+            return "MISS"
+        return "MISMATCH"
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
+    @only_if_in_kernel_or_kpti_disabled
+    def do_invoke(self, args):
+        self.quiet_info("Wait for kallsyms and heuristic scans")
+        direct_results, heuristic_results, errors = self.run_finders()
+        if direct_results is None:
+            self.quiet_err("Could not read kallsyms")
+            return
 
         rows = []
         verdict_counts = collections.Counter()
         for name, _ in self.finders():
             direct, direct_error, available, _ = direct_results[name]
             heuristic, heuristic_error = heuristic_results[name]
-            if (not available or direct is False or heuristic is False or
-                    (direct is None and direct_error is None)):
-                verdict = "n/a"
-            elif direct_error is not None or heuristic_error is not None:
-                verdict = "ERROR"
-            elif direct == heuristic:
-                verdict = "OK"
-            elif heuristic is None:
-                verdict = "MISS"
-            else:
-                verdict = "MISMATCH"
+            verdict = self.get_verdict(name, direct, direct_error, available, heuristic, heuristic_error)
             verdict_counts[verdict] += 1
             rows.append((
                 name,

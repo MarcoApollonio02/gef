@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+import stat
 import sys
 import tempfile
 
@@ -20,6 +21,8 @@ import gdb
 from gef.commands.base import (
     BufferingOutput,
     GenericCommand,
+    ContextManager,
+    exclude_specific_arch,
     only_if_gdb_running,
     only_if_in_kernel_or_kpti_disabled,
     only_if_specific_arch,
@@ -48,6 +51,8 @@ from gef.core.memory import (
 from gef.core.process import (
     Pid,
     get_pagesize,
+    is_arm,
+    is_s390x,
     is_x86,
 )
 from gef.core.qemu import QemuMonitor, SystemManagementMemory, disable_phys, enable_phys, read_physmem
@@ -59,10 +64,10 @@ from gef.core.utils import GEF_TEMP_DIR, GefUtil, align, slice_unpack
 
 @register_command
 class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
-    """Search the code pointer in kernel data area."""
+    """Search for code pointers in the kernel data area."""
 
     _cmdline_ = "ksearch-code-ptr"
-    _category_ = "06-k. Qemu-system/KGDB Cooperation - Other"
+    _category_ = "06-l. Qemu-system/KGDB Cooperation - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-d", "--depth", type=int, default=1, help="depth of reference. (default: %(default)s)")
@@ -100,8 +105,7 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
             return True
 
         valid = False
-        if depth not in self.invalid_addrs:
-            self.invalid_addrs[depth] = set()
+        self.invalid_addrs.setdefault(depth, set())
 
         for offset in range(0, max_range + runtime.current_arch.ptrsize, runtime.current_arch.ptrsize):
             # align to 32bit / 64bit
@@ -131,7 +135,10 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
         if args.max_range and args.max_range % runtime.current_arch.ptrsize:
@@ -145,22 +152,43 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
         self.quiet_info("Wait for memory scan")
 
         self.klayout = Kernel.layout()
-        if not self.klayout.is_complete or self.klayout.rwx:
-            err("Unsupported environment which has RWX data area")
+        if not self.klayout.is_complete:
+            err("The kernel memory layout could not be determined correctly")
             return
+        # The other arches may map the whole image as RWX (e.g., the KSEG0 of MIPS), where .data is resolved apart from .rodata
+        if self.klayout.rwx:
+            if is_x86() or is_arm():
+                err("Unsupported environment which has RWX data area")
+                return
+            if not self.klayout.ro_end <= self.klayout.rw_base < self.klayout.rw_end:
+                err("Unsupported environment which has RWX data area")
+                return
 
         maps = sorted(self.klayout.maps, key=lambda entry: entry.vstart)
-        self.map_starts = [entry.vstart for entry in maps]
-        self.map_ends = [entry.vend for entry in maps]
+        # The maps may overlap (e.g., the IBATs for .text in the DBAT for the whole lowmem on PPC32), so merge them
+        self.map_starts = []
+        self.map_ends = []
+        for entry in maps:
+            vstart = entry.vstart
+            # The lowcore (8KB) of s390x is at 0, so a small integer would be followed as a pointer
+            if is_s390x():
+                vstart = max(vstart, 0x2000)
+            if vstart >= entry.vend:
+                continue
+            if self.map_ends and vstart <= self.map_ends[-1]:
+                self.map_ends[-1] = max(self.map_ends[-1], entry.vend)
+                continue
+            self.map_starts.append(vstart)
+            self.map_ends.append(entry.vend)
         self.invalid_addrs = {}
         self.out = []
 
         # The data area may contain unmapped holes (e.g., freed __init between .data and .bss)
         rw_data = []
         unreadable = []
-        for entry in maps:
-            start = max(entry.vstart, self.klayout.rw_base)
-            end = min(entry.vend, self.klayout.rw_end)
+        for map_start, map_end in zip(self.map_starts, self.map_ends):
+            start = max(map_start, self.klayout.rw_base)
+            end = min(map_end, self.klayout.rw_end)
             if start >= end:
                 continue
             data = read_memory(start, end - start, safe=True)
@@ -178,6 +206,14 @@ class KernelSearchCodePtrCommand(GenericCommand, BufferingOutput):
             else:
                 chunks = [(start, data)]
             for chunk_start, chunk in chunks:
+                # the data range may end at an unaligned symbol (e.g., `_end`)
+                chunk_end = chunk_start + len(chunk)
+                aligned_start = align(chunk_start, runtime.current_arch.ptrsize)
+                aligned_end = chunk_end - chunk_end % runtime.current_arch.ptrsize
+                if aligned_start >= aligned_end:
+                    continue
+                chunk = chunk[aligned_start - chunk_start:aligned_end - chunk_start]
+                chunk_start = aligned_start
                 for i, rw_d in enumerate(slice_unpack(chunk, runtime.current_arch.ptrsize)):
                     rw_data.append((chunk_start + i * runtime.current_arch.ptrsize, rw_d))
         if not rw_data:
@@ -202,25 +238,23 @@ class SmmStatusCommand(GenericCommand, BufferingOutput):
     """Display the current SMM status and an SMRAM preview."""
 
     _cmdline_ = "smm-status"
-    _category_ = "06-l. Qemu-system/KGDB Cooperation - SMM"
+    _category_ = "06-k. Qemu-system/KGDB Cooperation - SMM"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-q", "--quiet", action="store_true", help="print only in_smm, not_in_smm, or unknown.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}",
         "{0:s} --quiet",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "The QEMU monitor SMM flag is preferred.",
         "On older QEMU builds, the physical instruction address is compared with the detected SMRAM range.",
         "The preview uses the physical instruction address in SMRAM, or the detected SMRAM base.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     @staticmethod
     def format_status(status):
@@ -245,16 +279,21 @@ class SmmStatusCommand(GenericCommand, BufferingOutput):
             region_text = "[{:#x}-{:#x}) {} ({:s})".format(base, base + size, label, GefUtil.get_size_str(size))
 
         pc_phys = status["pc_phys"]
-        phys_text = "unavailable" if pc_phys is None else "{:#x}".format(pc_phys)
+        if pc_phys is None:
+            phys_text = "unavailable"
+        else:
+            phys_text = "{:#x}".format(pc_phys)
         lines = ["{:s}: $pc={:s}, physical PC={:s}, SMRAM={:s}".format(verdict, pc_text, phys_text, region_text)]
         if status["monitor_state"] is not None:
             reason = "QEMU monitor reports {:s}".format(status["monitor_token"])
             if status["pc_in_smram"] is not None and status["pc_in_smram"] != status["monitor_state"]:
                 reason += "; PC-range heuristic disagrees (monitor result takes precedence)"
         elif status["source"] == "pc-range":
-            reason = "physical PC is {:s}the detected SMRAM range; QEMU exposes no SMM marker".format(
-                "inside " if status["pc_in_smram"] else "outside ",
-            )
+            if status["pc_in_smram"]:
+                position = "inside "
+            else:
+                position = "outside "
+            reason = "physical PC is {:s}the detected SMRAM range; QEMU exposes no SMM marker".format(position)
         else:
             reason = "neither a QEMU SMM marker nor a usable physical PC/SMRAM pair is available"
         lines.append("  rationale: {:s}".format(reason))
@@ -279,6 +318,8 @@ class SmmStatusCommand(GenericCommand, BufferingOutput):
         )
         if data is not None:
             self.out.append(hexdump(data, base=preview, show_symbol=False))
+            if stats["masked"]:
+                self.warn_add_out("Read through the system address space; chipset masking may have hidden the contents")
         else:
             self.warn_add_out("Could not read all of SMRAM at {:#x} ({:#x}/{:#x} bytes); preview skipped".format(
                 preview, stats["read_bytes"], preview_size,
@@ -309,25 +350,23 @@ class SmmDumpCommand(GenericCommand):
     """Dump the detected SMRAM range to a file."""
 
     _cmdline_ = "smm-dump"
-    _category_ = "06-l. Qemu-system/KGDB Cooperation - SMM"
+    _category_ = "06-k. Qemu-system/KGDB Cooperation - SMM"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-f", "--force", action="store_true", help="try to dump even when the current CPU is not in SMM.")
     parser.add_argument("-c", "--commit", action="store_true", help="actually perform the dump.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}",
         "{0:s} --commit",
         "{0:s} --commit --force",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "An in-SMM dump uses the current CPU's SMM address space.",
         "A forced dump outside SMM is best-effort because chipset access controls may return masked bytes.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def dump_smram(self, smram, in_smm):
         base, size, label = smram
@@ -349,7 +388,12 @@ class SmmDumpCommand(GenericCommand):
 
         if stats["fallback_chunks"]:
             warn("{:d} SMRAM page(s) were not mapped in the current SMM page tables;".format(stats["fallback_chunks"]))
-            warn("their bytes came from QEMU's pc.ram backing or the physical-memory fallback")
+            if stats["masked"]:
+                warn("their bytes came from the system address space, where chipset masking may hide the contents")
+            else:
+                warn("their bytes came from QEMU's pc.ram backing")
+        elif stats["masked"]:
+            warn("SMRAM was read through the system address space; chipset masking may have hidden the contents")
 
         if data and (data.count(0) == len(data) or data.count(0xff) == len(data)):
             if data[0] == 0:
@@ -405,7 +449,7 @@ class SmmInfoCommand(GenericCommand, BufferingOutput):
     """
 
     _cmdline_ = "smm-info"
-    _category_ = "06-l. Qemu-system/KGDB Cooperation - SMM"
+    _category_ = "06-k. Qemu-system/KGDB Cooperation - SMM"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -485,7 +529,7 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
     """Dump device information for qemu-escape."""
 
     _cmdline_ = "qemu-device-info"
-    _category_ = "06-k. Qemu-system/KGDB Cooperation - Other"
+    _category_ = "06-l. Qemu-system/KGDB Cooperation - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     selection_group = parser.add_mutually_exclusive_group()
@@ -499,21 +543,19 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} -l                           # List devices and owner-linked entry counts",
         "{0:s} -d cydf-vga                  # Select exact device name",
         "{0:s} -d net0                      # Select exact device id",
         "{0:s} -d /machine/peripheral/net0  # Select exact QOM path",
         "{0:s} -d net0 -N                   # Skip nm symbols",
         "{0:s} -d net0 -A                   # Show all nm symbols",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "qemu-system must be running on the local host.",
         "Use `qemu-system-memory-region-dump` for more detailed physical memory-region information.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def parse_device_spec(self, argument):
         """Parse a QEMU -device argument into its driver, id, and properties.
@@ -531,7 +573,21 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
             "argument": "driver=NAME,prop=value,id=ID",
         }
         """
-        fields = argument.split(",")
+        # QEMU 6.2 and later also accept JSON, e.g. -device '{"driver":"NAME","id":"ID"}'
+        if argument.startswith("{"):
+            try:
+                properties = json.loads(argument)
+            except ValueError: # QEMU also accepts single-quoted strings
+                properties = {}
+            return {
+                "driver": properties.pop("driver", None),
+                "id": properties.pop("id", None),
+                "properties": properties,
+                "argument": argument,
+            }
+
+        # ",," is a literal ","
+        fields = [field.replace(",,", ",") for field in re.findall(r"(?:[^,]|,,)+", argument)]
         driver = None
         device_id = None
         properties = {}
@@ -566,18 +622,18 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         except OSError as e:
             return None, "Failed to read {:s}: {}".format(qemu_cmdline_path, e)
 
+        # Pid.get_pid() has already found QEMU by its exe, which may be qemu-kvm
         cmdline = String.bytes2str(content).split("\0")
-        if "qemu-system" not in " ".join(cmdline):
-            return None, "Could not find `qemu-system` in {:s}".format(qemu_cmdline_path)
-
         devices = [
             self.parse_device_spec(cmdline[index + 1]) for index, option in enumerate(cmdline[:-1])
-            if option == "-device"
+            if option in ("-device", "--device")
         ]
         return devices, None
 
     def get_device(self, pid):
         devices, error = self.get_device_specs(pid)
+        if error is not None:
+            self.warn_add_out(error)
         if self.args.device:
             matches = []
             if devices:
@@ -598,7 +654,7 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
                     "argument": None,
                 }
         else:
-            if error is not None or not devices or len(devices) != 1:
+            if not devices or len(devices) != 1:
                 return None
             device = devices[0]
 
@@ -698,8 +754,20 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
             objects = QemuMonitor.parse_qom_tree(qom_tree)
         else:
             objects = []
-        instances = []
+
+        # qtree has only the devices on the buses, so take the QOM objects of the device models too
+        try:
+            qdm = gdb.execute("monitor info qdm", to_string=True)
+        except gdb.error:
+            qdm = ""
         device_types = {device["driver"] for device in devices}
+        aliases = {}
+        for name, alias in re.findall(r'^\s*name\s+"([^"]+)"(?:, bus [^,\n]+)?(?:, alias "([^"]+)")?', qdm, re.MULTILINE):
+            device_types.add(name)
+            if alias:
+                aliases[alias] = name
+
+        instances = []
         for obj in objects:
             if obj["type"] not in device_types:
                 continue
@@ -707,16 +775,23 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
                 device for device in devices
                 if device["driver"] == obj["type"] and device["id"] == obj["name"]
             ]
+            if len(qtree_matches) == 1:
+                instance_id = qtree_matches[0]["id"]
+            elif obj["path"] == "/machine/peripheral/" + obj["name"]:
+                # qdev puts the device that has an id at /machine/peripheral/ID
+                instance_id = obj["name"]
+            else:
+                instance_id = None
             instance = {
                 "driver": obj["type"],
-                "id": qtree_matches[0]["id"] if len(qtree_matches) == 1 else None,
+                "id": instance_id,
                 "qom_path": obj["path"],
                 "memory_regions": [],
                 "bars": [],
             }
             self.attach_qom_info(instance, obj, objects)
 
-            if instance["id"] is not None:
+            if len(qtree_matches) == 1:
                 instance["bars"] = qtree_matches[0]["bars"]
             else:
                 no_id_devices = [
@@ -748,21 +823,25 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         return {
             "devices": instances,
             "qom_available": bool(objects),
+            "aliases": aliases,
         }, None
 
-    def resolve_device_instance(self, device, instances):
+    def resolve_device_instance(self, device, instances, aliases):
         query = self.args.device
         if query:
+            # QEMU resolves an alias like virtio-net with qdev_alias_table
+            driver = aliases.get(query, query)
             matches = [
                 instance for instance in instances
-                if query == instance["driver"]
+                if driver == instance["driver"]
                 or query == instance["id"]
                 or query == instance["qom_path"]
             ]
         else:
+            driver = aliases.get(device["driver"], device["driver"])
             matches = [
                 instance for instance in instances
-                if instance["driver"] == device["driver"]
+                if instance["driver"] == driver
                 and (device["id"] is None or instance["id"] == device["id"])
             ]
 
@@ -811,7 +890,11 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
     def dump_qdm(self, device_name):
         """Filter and display the target device from the list of devices recognized by qemu."""
-        res = gdb.execute("monitor info qdm", to_string=True)
+        try:
+            res = gdb.execute("monitor info qdm", to_string=True)
+        except gdb.error as e:
+            self.err_add_out("Could not read QEMU device model catalog: {}".format(e))
+            return
         model = re.compile(r'^\s*name\s+"{:s}"(?:,|\s*$)'.format(re.escape(device_name)))
         matches = [line for line in res.splitlines() if model.match(line)]
         if matches:
@@ -823,33 +906,43 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
     def get_memmap_output(self, owner_linked=False):
         if owner_linked:
-            option = " -o"
+            # the flat views have only the effective ranges, under the names of their address spaces
+            option = " -f -o"
         else:
             option = ""
         try:
             res = gdb.execute("monitor info mtree{:s}".format(option), to_string=True)
         except gdb.error as e:
             return None, str(e)
-        if owner_linked and re.search(r"(?:unknown|invalid) (?:option|parameter)", res, re.IGNORECASE):
-            return None, res.strip()
+        # QEMU 2.11 says "mtree: unsupported option -o", and QEMU 2.5 says "mtree: extraneous characters at the end of line"
+        if owner_linked and "FlatView" not in res:
+            return None, res.strip().split("\n")[0]
         return res, None
 
     def get_owner_linked_memmap_entries(self, device, output):
         maps = []
+        address_spaces = []
         for line in output.splitlines():
+            if line.startswith("FlatView"):
+                address_spaces = []
+                continue
+            match = re.match(r'^ (AS ".*"), root: ', line)
+            if match is not None:
+                address_spaces.append(match.group(1))
+                continue
             if not line.strip().startswith("0"):
                 continue
             for match in re.finditer(r"(?:owner|parent):\{dev ([^}]+)\}", line):
                 relation = match.group(1)
                 if relation.startswith("id=") and device["id"] == relation[3:]:
-                    maps.append((line.strip(), match.group(0)))
+                    maps.append((", ".join(address_spaces), line.strip(), match.group(0)))
                     break
                 if relation.startswith("path=") and device["qom_path"] is not None:
                     owner_path = relation[5:]
                     if owner_path == device["qom_path"] or owner_path.startswith(device["qom_path"] + "/"):
-                        maps.append((line.strip(), match.group(0)))
+                        maps.append((", ".join(address_spaces), line.strip(), match.group(0)))
                         break
-        return sorted(set(maps))
+        return maps
 
     def dump_memmap(self, device):
         """Display information related to the target device from the memory managed by qemu."""
@@ -860,15 +953,17 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
         maps = self.get_owner_linked_memmap_entries(device, res)
 
-        self.info_add_out("Owner-linked mtree ranges (info mtree -o):")
+        self.info_add_out("Owner-linked mtree ranges (info mtree -f -o):")
         if maps:
             grouped_maps = {}
-            for line, relation in maps:
+            for address_spaces, line, relation in maps:
                 map_entry = re.sub(r"\s+(?:owner|parent):\{dev [^}]+\}", "", line).strip()
-                grouped_maps.setdefault(relation, set()).add(map_entry)
+                grouped_maps.setdefault(relation, {}).setdefault(address_spaces, set()).add(map_entry)
             for relation in sorted(grouped_maps):
                 self.out.append("    {:s}".format(relation))
-                self.out.extend("      {:s}".format(line) for line in sorted(grouped_maps[relation]))
+                for address_spaces, lines in grouped_maps[relation].items():
+                    self.out.append("      {:s}".format(address_spaces))
+                    self.out.extend("        {:s}".format(line) for line in sorted(lines))
         elif device["memory_regions"]:
             self.info_add_out("QOM memory regions exist, but no mapped range is owned by this instance")
         else:
@@ -876,28 +971,36 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         return
 
     def dump_memmap_by_name(self, device, reason):
-        self.warn_add_out("`info mtree -o` is unavailable: {}; using region-name search".format(reason))
+        self.warn_add_out("`info mtree -f -o` is unavailable: {}; using region-name search".format(reason))
         res, error = self.get_memmap_output()
         if res is None:
             self.err_add_out("Could not read QEMU memory tree: {}".format(error))
             return
 
-        names = [device["driver"]]
+        names = [re.escape(device["driver"])]
         if device["id"] is not None:
-            names.append(device["id"])
-        maps = [
-            line.strip() for line in res.splitlines()
-            if any(name in line for name in names) and line.strip().startswith("0")
-        ]
+            names.append(re.escape(device["id"]))
+        # e1000 does not match e1000e-mmio
+        name_pattern = re.compile(r"(?<!\w)(?:{:s})(?!\w)".format("|".join(names)))
+        maps = {}
+        header = ""
+        for line in res.splitlines():
+            if line.startswith(("address-space:", "memory-region:")):
+                header = line.strip()
+            elif name_pattern.search(line) and line.strip().startswith("0"):
+                maps.setdefault(header, set()).add(line.strip())
         self.info_add_out("Related memory regions (name fallback):")
         if maps:
-            self.out.extend("    {:s}".format(line) for line in sorted(set(maps)))
+            for header, lines in maps.items():
+                self.out.append("    {:s}".format(header))
+                self.out.extend("      {:s}".format(line) for line in sorted(lines))
         else:
             self.info_add_out("No region labels matched the device name or id")
         return
 
     def get_qemu_binary_path(self, pid, qemu_binary):
         if qemu_binary:
+            self.info_add_out("qemu path: {:s}".format(qemu_binary))
             return qemu_binary
         if pid is None:
             self.warn_add_out("QEMU binary symbol information is unavailable without a local QEMU PID")
@@ -905,12 +1008,14 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
 
         qemu_exe_path = "/proc/{:d}/exe".format(pid)
         try:
-            return os.readlink(qemu_exe_path)
+            self.info_add_out("qemu path: {:s}".format(os.readlink(qemu_exe_path)))
         except OSError as e:
             self.warn_add_out("QEMU binary symbol information is unavailable: {:s}: {}".format(
                 qemu_exe_path, e,
             ))
             return None
+        # the link may be in another mount namespace or deleted, but /proc/PID/exe itself can be read
+        return qemu_exe_path
 
     def dump_symbol_related_device(self, device_name, qemu_path, all_nm):
         """Show QEMU symbols from the binary using nm."""
@@ -934,9 +1039,12 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         if all_nm:
             matches = result
         else:
+            # the handlers of ICH9-LPC are ich9_lpc_*, and those of e1000 are not e1000e_*
+            symbol_name = re.escape(device_name.replace("-", "_").lower())
+            symbol_pattern = re.compile(r"(?<![0-9a-z]){:s}(?![0-9a-z])".format(symbol_name))
             matches = [
                 line for line in result
-                if device_name in line and line.endswith(("read", "write"))
+                if symbol_pattern.search(line.lower()) and line.endswith(("read", "write"))
             ]
         if not matches:
             if all_nm:
@@ -967,8 +1075,6 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
         self.out = []
         qemu_pid = Pid.get_pid()
         qemu_path = self.get_qemu_binary_path(qemu_pid, args.qemu_binary)
-        if qemu_path is not None:
-            self.info_add_out("qemu path: {:s}".format(qemu_path))
 
         if args.list:
             inventory, error = self.get_device_instances()
@@ -981,7 +1087,7 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
                 entry_counts = None
                 if output is not None:
                     entry_counts = [
-                        len({line for line, relation in self.get_owner_linked_memmap_entries(device, output)})
+                        len({line for _, line, _ in self.get_owner_linked_memmap_entries(device, output)})
                         for device in inventory["devices"]
                     ]
                 self.dump_device_candidates(inventory, entry_counts, count_error)
@@ -1002,7 +1108,7 @@ class QemuDeviceInfoCommand(GenericCommand, BufferingOutput):
             device["qom_path"] = None
             device["memory_regions"] = []
         else:
-            device = self.resolve_device_instance(device, inventory["devices"])
+            device = self.resolve_device_instance(device, inventory["devices"], inventory["aliases"])
             if device is None:
                 return
             if not inventory["qom_available"]:
@@ -1029,7 +1135,7 @@ class UefiOvmfInfoCommand(GenericCommand):
     # https://github.com/tianocore/edk2/blob/master/MdeModulePkg/Universal/BdsDxe/BdsEntry.c
     # https://uefi.org/sites/default/files/resources/UEFI_Spec_2_8_final.pdf
     _cmdline_ = "uefi-ovmf-info"
-    _category_ = "06-k. Qemu-system/KGDB Cooperation - Other"
+    _category_ = "06-l. Qemu-system/KGDB Cooperation - Other"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("--start", type=AddressUtil.parse_address, help="physical search range start (inclusive).")
@@ -1072,9 +1178,14 @@ class UefiOvmfInfoCommand(GenericCommand):
         ranges = [(start, end) for start, end, attr, _ in QemuMonitor.get_mtree_regions("memory") if attr.endswith(", ram")]
         if self.args.start is not None and self.args.end is not None:
             return [(self.args.start, self.args.end)]
-        return sorted({(max(start, self.args.start or 0), min(end, self.args.end or end))
-                       for start, end in ranges if end > (self.args.start or 0)
-                       and (self.args.end is None or start < self.args.end)})
+        selected = set()
+        for start, end in ranges:
+            if end <= (self.args.start or 0):
+                continue
+            if self.args.end is not None and start >= self.args.end:
+                continue
+            selected.add((max(start, self.args.start or 0), min(end, self.args.end or end)))
+        return sorted(selected)
 
     def search_mem_backward_iter(self, keyword):
         if self.table_candidates is None:
@@ -1447,8 +1558,10 @@ class UefiOvmfInfoCommand(GenericCommand):
                 while current != addr and current not in seen and len(seen) < 0x10000:
                     seen.add(current)
                     entry = self.read_Entry(current)
-                    if (entry["Signature"] != u32(b"mmap") or entry["Link.BackLink"] != previous
-                            or entry["End"] < entry["Start"]):
+                    if (
+                        entry["Signature"] != u32(b"mmap") or entry["Link.BackLink"] != previous
+                        or entry["End"] < entry["Start"]
+                    ):
                         break
                     if any(start <= entry["End"] and entry["Start"] <= end for start, end in ranges):
                         break
@@ -1603,9 +1716,11 @@ class UefiOvmfInfoCommand(GenericCommand):
     def do_invoke(self, args):
         self.args = args
         self.table_candidates = None
-        if (args.start is not None and not 0 <= args.start < 1 << 64
-                or args.end is not None and not 0 < args.end <= 1 << 64
-                or args.start is not None and args.end is not None and args.start >= args.end):
+        if (
+            args.start is not None and not 0 <= args.start < 1 << 64
+            or args.end is not None and not 0 < args.end <= 1 << 64
+            or args.start is not None and args.end is not None and args.start >= args.end
+        ):
             err("Invalid physical search range")
             return
         gef_print(titlify("SEC (Security) phase variables"))
@@ -1632,10 +1747,10 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     """Compare kernel information at two points in time."""
 
     _cmdline_ = "kdiff"
-    _category_ = "06-k. Qemu-system/KGDB Cooperation - Other"
+    _category_ = "06-l. Qemu-system/KGDB Cooperation - Other"
 
     target_commands = {
-        "task": "ktask --quiet --no-pager --print-all-id --print-thread",
+        "task": "ktask --quiet --no-pager --print-all-id --print-thread --no-current",
         "module": "kmod --quiet --no-pager",
         "sysctl": "ksysctl --quiet --no-pager --verbose",
         "irq": "kirq --quiet --no-pager",
@@ -1647,14 +1762,14 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", dest="action", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
-        subparsers = parser.add_subparsers(title="command", dest="action")
+        subparsers = parser.add_subparsers(title="command", dest="command")
 
     save_parser = subparsers.add_parser("save", help="append a snapshot.")
     save_parser.add_argument("-t", "--target", action="append", choices=target_commands, default=[],
-                             help="target to snapshot; may be specified multiple times. (default: all)")
-    save_parser.add_argument("-c", "--command", action="append", default=[], metavar="COMMAND",
+                             help="target to snapshot; may be specified multiple times. (default: all, or none with -c)")
+    save_parser.add_argument("-c", "--command", action="append", dest="commands", default=[], metavar="COMMAND",
                              help="additional GDB command to snapshot; may be specified multiple times.")
 
     list_parser = subparsers.add_parser("list", help="list saved snapshots.")
@@ -1664,7 +1779,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     diff_parser.add_argument("index", metavar="N", nargs="*", type=int, help="snapshot index.")
     diff_parser.add_argument("-t", "--target", action="append", choices=target_commands, default=[],
                              help="target to compare; may be specified multiple times. (default: saved targets)")
-    diff_parser.add_argument("-c", "--command", action="append", default=[], metavar="COMMAND",
+    diff_parser.add_argument("-c", "--command", action="append", dest="commands", default=[], metavar="COMMAND",
                              help="additional GDB command to compare; may be specified multiple times.")
     diff_parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
 
@@ -1672,7 +1787,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     clear_parser.add_argument("index", metavar="N|all", nargs="+", help="snapshot index or all.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} save                         # append a snapshot",
         "{0:s} list                         # list saved snapshots",
         "{0:s} diff 0 2                     # compare two saved snapshots",
@@ -1682,21 +1797,26 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         "{0:s} clear all                    # delete all snapshots",
         "{0:s} save -t task -t syscall      # select targets",
         "{0:s} save -c 'kops file_operations 0xffffffff81000000'",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
-        "Snapshots are kept in /tmp/gef/kdiff-UID until `kdiff clear` removes them.",
+    _note_ = "\n".join([
+        "Snapshots are usually kept in /tmp/gef/kdiff-UID until `kdiff clear` or `gef reset-cache --hard` removes them.",
         "Compare snapshots taken from the same kernel instance.",
-        "Without -t, task/module/sysctl/irq/syscall and, on x86, IDT/GDT are compared.",
+        "Without -t and -c, `save` takes task/module/sysctl/irq/syscall and, on x86, IDT/GDT.",
+        "Without -t and -c, `diff` compares the commands in the snapshot.",
         "Use -c to include address-specific tables such as `kops file_operations ADDRESS`.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def get_commands(self, args, saved_snapshot=None):
         if args.target:
             targets = args.target
-        elif args.command:
+            # idtinfo and gdtinfo only print that the arch is unsupported
+            if is_x86():
+                pass
+            elif "idt" in targets or "gdt" in targets:
+                err("The idt and gdt targets are only for x86")
+                return None
+        elif args.commands:
             targets = []
         elif saved_snapshot is not None:
             return list(saved_snapshot)
@@ -1706,7 +1826,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 targets += ["idt", "gdt"]
 
         commands = [self.target_commands[target] for target in targets]
-        commands += args.command
+        commands += args.commands
         return list(dict.fromkeys(commands))
 
     @staticmethod
@@ -1721,14 +1841,26 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
     @staticmethod
     def get_snapshot_directory():
-        return os.path.join(GEF_TEMP_DIR, "kdiff-{:d}".format(os.geteuid()))
+        directory = os.path.join(GEF_TEMP_DIR, "kdiff-{:d}".format(os.geteuid()))
+        if not os.path.lexists(directory):
+            os.mkdir(directory, 0o700)
+        # GEF_TEMP_DIR has no sticky bit, so a directory or a link put by another user must not be used.
+        st = os.lstat(directory)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+            err("{:s} is not your directory. Please delete it first.".format(directory))
+            return None
+        return directory
 
     @staticmethod
     def get_saved_files():
         directory = KernelDiffCommand.get_snapshot_directory()
-        if not os.path.exists(directory):
+        if directory is None:
             return []
-        paths = [path for path in GefUtil.walk(directory) if path.endswith(".json")]
+        paths = []
+        for name in os.listdir(directory):
+            path = os.path.join(directory, name)
+            if name.endswith(".json") and stat.S_ISREG(os.lstat(path).st_mode):
+                paths.append(path)
         return sorted(paths, key=os.path.getmtime)
 
     @staticmethod
@@ -1746,9 +1878,11 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 not isinstance(version, list) or len(version) != 3 or not all(isinstance(v, int) for v in version)
             ):
                 raise ValueError("Invalid kernel version")
-            if not all(isinstance(command, str) and command.strip() and isinstance(lines, list)
-                       and all(isinstance(line, str) for line in lines) for command, lines in commands.items()):
-                raise ValueError("Invalid snapshot commands")
+            for command, lines in commands.items():
+                if not (isinstance(command, str) and command.strip() and isinstance(lines, list)):
+                    raise ValueError("Invalid snapshot commands")
+                if not all(isinstance(line, str) for line in lines):
+                    raise ValueError("Invalid snapshot commands")
             return snapshot
         except (OSError, ValueError) as e:
             err("Failed to load {!r}: {!s}".format(path, e))
@@ -1768,8 +1902,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     @staticmethod
     def save_snapshot(kernel_id, snapshot):
         directory = KernelDiffCommand.get_snapshot_directory()
-        if not os.path.exists(directory):
-            os.mkdir(directory)
+        if directory is None:
+            return None
         fd, path = GefUtil.mkstemp(dir=directory, prefix="snapshot", suffix=".json")
         with os.fdopen(fd, "w") as f:
             json.dump({"kernel": kernel_id, "commands": snapshot}, f)
@@ -1791,13 +1925,6 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
     def take_snapshot(self, commands):
         Cache.reset_gef_caches()
 
-        # ksyscalls keeps parsed entries beyond a stop event; force a fresh memory read.
-        syscall_command = runtime.CommandRegistry.instances.get("ksyscalls")
-        if syscall_command is not None:
-            Cache.clear_cache_for(syscall_command.parse_syscall_table)
-            Cache.clear_cache_for(syscall_command.analyze_syscall_function)
-            Cache.clear_cache_for(syscall_command.scan_syscall_function_addrs)
-
         snapshot = {}
         original_terminal_size = GefUtil.__dict__["get_terminal_size"]
         GefUtil.get_terminal_size = staticmethod(lambda redirect="": (600, 200))
@@ -1811,20 +1938,32 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                     err("Recursive kdiff command is not allowed")
                     return None
                 try:
-                    output = gdb.execute(command, to_string=True)
+                    # the pager of a command without --no-pager would take the output
+                    with ContextManager.config("gef.always_no_pager", True):
+                        output = gdb.execute(command, to_string=True)
                 except (gdb.error, gdb.MemoryError) as e:
                     err("Failed to execute `{!s}`: {!s}".format(command, e))
                     return None
-                snapshot[command] = self.normalize_output(output)
+                lines = self.normalize_output(output)
+                for i, line in enumerate(lines):
+                    # The targets are quiet, but the errors and the traceback of GenericCommand.invoke are printed
+                    if line.startswith("[!] ") or line == "--- Exception raised ---":
+                        gef_print("\n".join(lines[i:]))
+                        err("Failed to execute `{!s}`".format(command))
+                        return None
+                # e.g., kmod without any module, or a failure that quiet hides
+                if not lines:
+                    warn("`{!s}` printed nothing".format(command))
+                snapshot[command] = lines
         finally:
             GefUtil.get_terminal_size = original_terminal_size
         return snapshot
 
     @staticmethod
     def color_diff_line(line):
-        if line.startswith("+") and not line.startswith("+++"):
+        if line.startswith("+"):
             return Color.greenify(line)
-        if line.startswith("-") and not line.startswith("---"):
+        if line.startswith("-"):
             return Color.redify(line)
         return line
 
@@ -1834,6 +1973,9 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         changed_commands = 0
         commands = list(dict.fromkeys(list(previous) + list(current)))
         for command in commands:
+            if command not in previous or command not in current:
+                warn("Skip `{:s}`, which is not saved in both snapshots".format(command))
+                continue
             diff = list(difflib.unified_diff(
                 previous.get(command, []), current.get(command, []),
                 fromfile=previous_name, tofile=current_name, lineterm="", n=1,
@@ -1842,15 +1984,15 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
                 continue
             changed_commands += 1
             self.out.append(titlify(command))
-            self.out.extend(self.color_diff_line(line) for line in diff)
+            # the file headers; a removed or added line may also start with `---` or `+++` (e.g., titlify)
+            self.out.extend(diff[:2])
+            self.out.extend(self.color_diff_line(line) for line in diff[2:])
 
         if not self.out:
             ok("No kernel changes detected")
             return
 
-        info("Changes detected in {:d} command{}".format(
-            changed_commands, "s" if changed_commands != 1 else "",
-        ))
+        info("Changes detected in {:d} commands".format(changed_commands))
         self.print_output()
         return
 
@@ -1895,33 +2037,37 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
 
         for path in paths:
             os.unlink(path)
-        info("Removed {:d} snapshot{}".format(len(paths), "s" if len(paths) != 1 else ""))
+        info("Removed {:d} snapshots".format(len(paths)))
         return
 
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
     @only_if_in_kernel_or_kpti_disabled
     def save_current_snapshot(self, args):
         commands = self.get_commands(args)
+        if commands is None:
+            return
         if not commands:
             err("No snapshot target specified")
             return
 
         kernel_id = self.get_kernel_id()
-        info("Taking kernel snapshot ({:d} command{})".format(len(commands), "s" if len(commands) != 1 else ""))
+        info("Taking kernel snapshot ({:d} commands)".format(len(commands)))
         snapshot = self.take_snapshot(commands)
         if snapshot is None:
             return
 
         path = self.save_snapshot(kernel_id, snapshot)
+        if path is None:
+            return
         index = self.get_saved_files().index(path)
         ok("Kernel snapshot saved as [{:d}]: {:s}".format(index, path))
         return
 
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64"))
+    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64"))
     @only_if_in_kernel_or_kpti_disabled
     def compare_with_current(self, args, index):
         ret = self.get_snapshot_by_index(index)
@@ -1930,6 +2076,8 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         _, saved = ret
         saved_commands = saved.get("commands", {})
         commands = self.get_commands(args, saved_commands)
+        if commands is None:
+            return
         if not commands:
             err("No snapshot target specified")
             return
@@ -1939,11 +2087,18 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             err("The snapshot belongs to a different kernel")
             return
 
-        info("Taking kernel snapshot ({:d} command{})".format(len(commands), "s" if len(commands) != 1 else ""))
+        for command in commands:
+            if command not in saved_commands:
+                warn("Skip `{:s}`, which is not saved in snapshot[{:d}]".format(command, index))
+        commands = [command for command in commands if command in saved_commands]
+        if not commands:
+            return
+
+        info("Taking kernel snapshot ({:d} commands)".format(len(commands)))
         current = self.take_snapshot(commands)
         if current is None:
             return
-        previous = {command: saved_commands.get(command, []) for command in commands}
+        previous = {command: saved_commands[command] for command in commands}
         self.compare_snapshots(previous, current, "snapshot[{:d}]".format(index), "current")
         return
 
@@ -1964,14 +2119,19 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
         return
 
     @parse_args
+    @exclude_specific_arch(arch=("x86_16", "ARM32M"))
     def do_invoke(self, args):
-        if args.action == "save":
+        # Python 3.6 does not require the subcommand
+        if args.command is None:
+            self.usage()
+            return
+        if args.command == "save":
             self.save_current_snapshot(args)
             return
-        if args.action == "list":
+        if args.command == "list":
             self.list_snapshots(args)
             return
-        if args.action == "clear":
+        if args.command == "clear":
             if "all" in args.index:
                 if args.index != ["all"]:
                     err("Do not combine all with snapshot indexes")
@@ -1991,7 +2151,7 @@ class KernelDiffCommand(GenericCommand, BufferingOutput):
             err("Specify at most two snapshot indexes")
             return
         if len(indexes) == 2:
-            if args.target or args.command:
+            if args.target or args.commands:
                 err("Target options cannot be used when comparing saved snapshots")
                 return
             self.compare_saved_snapshots(*indexes)

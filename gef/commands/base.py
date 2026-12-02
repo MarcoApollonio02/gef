@@ -14,7 +14,6 @@ import gdb
 from gef.core import runtime
 from gef.core.exec import ExecAsm
 from gef.core.process import get_arch_context, set_arch
-from gef.core.cache import Cache
 from gef.core.color import Color, gef_print, ok, err, warn, info
 from gef.core.config import Config
 from gef.core.memory import is_valid_addr, read_memory, write_memory
@@ -57,7 +56,6 @@ from gef.core.process import (
     is_m68k,
     is_alpha,
     is_hppa32,
-    is_hppa64,
     is_or1k,
     is_nios2,
     is_microblaze,
@@ -69,7 +67,7 @@ from gef.core.process import (
     is_csky,
 )
 from gef.core.runtime import CommandRegistry
-from gef.core.utils import GefUtil
+from gef.core.utils import GefUtil, cperf, perf
 from gef.core.events import EventHooking, EventHandler
 from gef.core.registers import get_register
 
@@ -92,6 +90,8 @@ def parse_args(f):
         except GefUtil.ArgparseExitProxyException as e:
             if not e.args[0]: # when --help or -h
                 self.usage(after_syntax_only=True)
+            return
+        except SystemExit: # error or help of a subparser, which has its own exit
             return
         except Exception as e:
             err("Invalid argument: {}".format(e))
@@ -147,26 +147,23 @@ def only_if_in_kernel(f):
     return wrapper
 
 
+def in_kernel_or_kpti_disabled():
+    if is_in_kernel():
+        return True
+    try:
+        addr = KernelAddressHeuristicFinder.get_saved_command_line()
+    except gdb.MemoryError:
+        return False
+    return bool(addr and is_valid_addr(addr))
+
+
 def only_if_in_kernel_or_kpti_disabled(f):
     """Decorator wrapper to check if context is in kernel or kpti disabled."""
 
     @functools.wraps(f)
     def wrapper(*args, **kwargs):
 
-        def is_kpti_enabled():
-            try:
-                s = KernelAddressHeuristicFinder.get_saved_command_line()
-            except gdb.MemoryError:
-                return True
-            if s and is_valid_addr(s):
-                # You can access the kernel's .data area while in userland.
-                # This means KPTI is disabled.
-                return False
-            return True
-
-        if is_in_kernel():
-            return f(*args, **kwargs)
-        elif not is_kpti_enabled():
+        if in_kernel_or_kpti_disabled():
             return f(*args, **kwargs)
         else:
             warn("Run in kernel context, or disable KPTI")
@@ -305,7 +302,6 @@ def only_if_specific_arch(arch=()):
                 "M68K": is_m68k,
                 "ALPHA": is_alpha,
                 "HPPA32": is_hppa32,
-                "HPPA64": is_hppa64,
                 "OR1K": is_or1k,
                 "NIOS2": is_nios2,
                 "MICROBLAZE": is_microblaze,
@@ -356,7 +352,6 @@ def exclude_specific_arch(arch=()):
                 "M68K": is_m68k,
                 "ALPHA": is_alpha,
                 "HPPA32": is_hppa32,
-                "HPPA64": is_hppa64,
                 "OR1K": is_or1k,
                 "NIOS2": is_nios2,
                 "MICROBLAZE": is_microblaze,
@@ -376,6 +371,29 @@ def exclude_specific_arch(arch=()):
         return inner_f
 
     return wrapper
+
+
+class Decorator:
+    """Namespace matching upstream's command decorator API."""
+
+    parse_args = staticmethod(parse_args)
+    switch_to_intel_syntax = staticmethod(switch_to_intel_syntax)
+    only_if_gdb_running = staticmethod(only_if_gdb_running)
+    only_if_gdb_target_local = staticmethod(only_if_gdb_target_local)
+    only_if_in_kernel = staticmethod(only_if_in_kernel)
+    in_kernel_or_kpti_disabled = staticmethod(in_kernel_or_kpti_disabled)
+    only_if_in_kernel_or_kpti_disabled = staticmethod(only_if_in_kernel_or_kpti_disabled)
+    only_if_kvm_disabled = staticmethod(only_if_kvm_disabled)
+    only_if_smp_disabled = staticmethod(only_if_smp_disabled)
+    require_arch_set = staticmethod(require_arch_set)
+    only_if_specific_gdb_mode = staticmethod(only_if_specific_gdb_mode)
+    exclude_specific_gdb_mode = staticmethod(exclude_specific_gdb_mode)
+    only_if_specific_arch = staticmethod(only_if_specific_arch)
+    exclude_specific_arch = staticmethod(exclude_specific_arch)
+    timeout = staticmethod(timeout)
+    only_if_events_supported = staticmethod(only_if_events_supported)
+    perf = staticmethod(perf)
+    cperf = staticmethod(cperf)
 
 
 def register_command(cls):
@@ -481,6 +499,7 @@ class GenericCommand(gdb.Command):
         return
 
     def invoke(self, args, from_tty): # noqa
+        self.from_tty = from_tty
         try:
             # Another inferior or target may be selected since the architecture was resolved.
             if runtime.current_arch_context is not None and runtime.current_arch_context != get_arch_context():
@@ -526,14 +545,16 @@ class GenericCommand(gdb.Command):
             gef_print("  " + str(self._aliases_))
 
         this_command_key = self._cmdline_.replace("-", "_").replace(" ", "_").split()
-        configs = [k for k in Config.__gef_config__.keys() if k.split(".")[:-1] == this_command_key]
+        configs = [k for k in Config.names() if k.split(".")[:-1] == this_command_key]
         if configs:
             gef_print("")
             gef_print(Color.colorify("Configs:", "bold yellow"))
             max_width = max(len(x) for x in configs)
             for key in configs:
-                value, _types, desc = Config.__gef_config__[key]
-                gef_print("  {:{:d}} : {:s} [{}]".format(key, max_width, desc, value))
+                setting = Config.info(key)
+                gef_print("  {:{:d}} : {:s} [{}]".format(
+                    key, max_width, setting["description"], setting["value"],
+                ))
         return
 
     def add_setting(self, name, value, description=""):
@@ -550,11 +571,7 @@ class GenericCommand(gdb.Command):
 
         # add
         key = "{:s}.{:s}".format(class_name, name)
-        Config.__gef_config__[key] = [value, type(value), description]
-        Config.__gef_config_orig__[key] = [value, type(value), description] # for debugging
-
-        # reset cache
-        Cache.reset_gef_caches()
+        Config.add(key, value, description)
         return
 
     def set_repeat_count(self, argv, from_tty):
@@ -562,7 +579,7 @@ class GenericCommand(gdb.Command):
             self.repeat_count = 0
             return
 
-        command = gdb.execute("show commands", to_string=True).strip().split("\n")[-1]
+        command = GefUtil.show_commands().strip().split("\n")[-1]
         self.repeat_count = self.repeat_count + 1 if self.last_command == command else 0
         self.last_command = command
         return
@@ -649,9 +666,19 @@ class GefAlias(gdb.Command):
         return
 
     def invoke(self, args, from_tty): # noqa
+        if runtime.alias_instances.get(self._alias_) is not self:
+            err("Alias '{:s}' has been removed".format(self._alias_))
+            return
+        if getattr(self, "running", False):
+            err("Not allowed due to circular references")
+            return
         if not self._repeat_:
             self.dont_repeat()
-        gdb.execute("{} {}".format(self._command_, args), from_tty=from_tty)
+        self.running = True
+        try:
+            gdb.execute("{} {}".format(self._command_, args), from_tty=from_tty)
+        finally:
+            self.running = False
         return
 
 
@@ -710,7 +737,10 @@ class ContextManager:
         """Preserve the selected thread and frame, yielding the original thread.
         Allow missing frames and ignore restoration errors if the saved context is no longer valid.
         """
-        thread = gdb.selected_thread()
+        try:
+            thread = gdb.selected_thread()
+        except SystemError:
+            thread = None
         try:
             frame = gdb.selected_frame()
         except (gdb.error, RuntimeError):
@@ -783,6 +813,18 @@ class ContextManager:
 
     @staticmethod
     @contextlib.contextmanager
+    def arm32_aapcs():
+        """Temporarily analyze ARM32 frames as AAPCS."""
+        if is_arm32():
+            with ContextManager.gdb_parameter("arm abi", "APCS"):
+                with ContextManager.gdb_parameter("arm abi", "AAPCS"):
+                    yield
+        else:
+            yield
+        return
+
+    @staticmethod
+    @contextlib.contextmanager
     def temporary_memory(addr, data=None, length=None, safe=False):
         """Preserve memory and optionally write data, yielding the original bytes.
         With safe, yield None without writing if the original memory cannot be read.
@@ -798,7 +840,8 @@ class ContextManager:
                 write_memory(addr, data)
             yield original
         finally:
-            write_memory(addr, original)
+            if is_alive():
+                write_memory(addr, original)
         return
 
     @staticmethod

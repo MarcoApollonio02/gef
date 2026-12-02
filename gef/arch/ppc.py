@@ -10,13 +10,13 @@ import gdb
 
 from gef.core import runtime
 from gef.core.arch_base import Architecture
-from gef.core.address import AddressUtil
+from gef.core.address import AddressUtil, Endian
 from gef.core.color import Color
 from gef.core.elf import Elf
 from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_memory, write_memory, is_valid_addr,
                              u8, u16, u32, u64)
-from gef.core.process import is_alive
+from gef.core.process import ProcessMap, is_alive
 from gef.core.registers import get_register
 from gef.core.utils import GefUtil
 
@@ -120,9 +120,11 @@ class PPC(Architecture):
         return Architecture.flags_to_human(val, self.flags_table)
 
     def is_syscall(self, insn):
-        return insn.mnemonic in ["sc"]
+        return insn.mnemonic in ["sc", "scv"]
 
     def is_call(self, insn):
+        if insn.mnemonic in ["bcl", "bcla", "bclrl", "bcctrl"]:
+            return True
         conditions = [
             "", "lt", "le", "eq", "ge", "gt", "nl",
             "ne", "ng", "so", "ns", "un", "nu",
@@ -148,6 +150,8 @@ class PPC(Architecture):
         return False
 
     def is_jump(self, insn):
+        if insn.mnemonic in ["bc", "bca", "bcctr"]:
+            return True
         conditions = [
             "", "lt", "le", "eq", "ge", "gt", "nl",
             "ne", "ng", "so", "ns", "un", "nu",
@@ -188,8 +192,12 @@ class PPC(Architecture):
         return False
 
     def is_conditional_branch(self, insn):
+        if len(insn.opcodes) == 4:
+            opcode = u32(insn.opcodes)
+            if opcode >> 26 == 16 or (opcode >> 26 == 19 and (opcode >> 1) & 0x3ff in [16, 528]):
+                return (opcode >> 21) & 0b10100 != 0b10100
         branch_mnemos = (
-            "beq", "bne", "ble", "blt", "bgt", "bge", "bso", "bns",
+            "beq", "bne", "ble", "blt", "bgt", "bge", "bso", "bns", "bnl", "bng", "bun", "bnu",
             "bdz", "bdnz", "bdzt", "bdnzt", "bdzf", "bdnzf",
         )
         mnemo = insn.mnemonic.rstrip("+-")
@@ -197,12 +205,43 @@ class PPC(Architecture):
 
     def is_branch_taken(self, insn):
         mnemo = insn.mnemonic.rstrip("+-")
+        if len(insn.opcodes) == 4:
+            opcode = u32(insn.opcodes)
+            if opcode >> 26 == 16 or (opcode >> 26 == 19 and (opcode >> 1) & 0x3ff in [16, 528]):
+                bo, bi = (opcode >> 21) & 31, (opcode >> 16) & 31
+                taken, reason = True, []
+                if not bo & 4:
+                    ctr = get_register("$ctr")
+                    if ctr is None:
+                        return None, "CTR unavailable"
+                    count = (ctr - 1) & ((1 << self.bit_length) - 1)
+                    if bo & 2:
+                        taken = count == 0
+                    else:
+                        taken = count != 0
+                    if bo & 2:
+                        reason.append("(CTR-1)==0")
+                    else:
+                        reason.append("(CTR-1)!=0")
+                if not bo & 16:
+                    cr = get_register(self.flag_register)
+                    if cr is None:
+                        return None, "CR unavailable"
+                    taken = taken and ((cr >> (31 - bi)) & 1) == bool(bo & 8)
+                    reason.append("CR[{:d}]=={:d}".format(bi, bool(bo & 8)))
+                return bool(taken), " && ".join(reason)
         flags = {self.flags_table[k]: k for k in self.flags_table}
         val = get_register(self.flag_register)
         taken, reason = False, ""
 
-        m = re.search(r"\bcr([0-7])\b", insn.operands[0] if insn.operands else "")
-        cr_number = int(m.group(1)) if m else 0
+        if insn.operands:
+            m = re.search(r"\bcr([0-7])\b", insn.operands[0])
+        else:
+            m = re.search(r"\bcr([0-7])\b", "")
+        if m:
+            cr_number = int(m.group(1))
+        else:
+            cr_number = 0
 
         equal = bool(val & (1 << flags["eq{}".format(cr_number)]))
         less = bool(val & (1 << flags["lt{}".format(cr_number)]))
@@ -225,10 +264,9 @@ class PPC(Architecture):
             taken, reason = overflow, "V"
         elif mnemo.startswith("bns"):
             taken, reason = not overflow, "!V"
-        # todo: bdn?z[tf]? are unsupported
         return taken, reason
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
@@ -237,7 +275,8 @@ class PPC(Architecture):
         else:
             i -= len(self.function_parameters)
             i += 2 # for EABI, not SysV
-            sp = runtime.current_arch.sp
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
             loc = sp + (i * sz)
             val = read_int_from_memory(loc)
@@ -268,12 +307,6 @@ class PPC(Architecture):
 
     def get_canary_offset(self):
         return -0x8
-
-    def decode_cookie(self, value, cookie):
-        return value ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return value ^ cookie
 
     def decode_cookie_legacy(self, value, cookie):
         return value ^ cookie
@@ -311,15 +344,32 @@ class PPC64(PPC):
 
     unicorn_support = False
 
-    def get_ith_parameter(self, i, in_func=True):
+    @staticmethod
+    def is_elfv1():
+        """Return True if the debuggee is ELFv1, which uses the function descriptors."""
+        codebase = ProcessMap.get_codebase()
+        if codebase is None:
+            elf = None
+        else:
+            elf = Elf.get_elf(codebase) # from memory, since the file may be only on the remote target
+        if elf and elf.is_valid() and elf.e_flags & 3: # EF_PPC64_ABI
+            return (elf.e_flags & 3) == 1
+        return Endian.is_big_endian() # the default when unspecified
+
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if i < len(self.function_parameters):
             reg = self.function_parameters[i]
             val = get_register(reg)
             key = reg
             return key, val
         else:
-            i += 4 # ???
-            sp = runtime.current_arch.sp
+            # the parameter save area follows the frame header, which is 48 bytes in ELFv1 and 32 bytes in ELFv2
+            if PPC64.is_elfv1():
+                i += 6
+            else:
+                i += 4
+            if sp is None:
+                sp = runtime.current_arch.sp
             sz = runtime.current_arch.ptrsize
             loc = sp + (i * sz)
             val = read_int_from_memory(loc)

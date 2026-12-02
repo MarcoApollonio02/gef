@@ -14,9 +14,9 @@ from gef.core.color import Color
 from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_memory, write_memory, is_valid_addr,
                              u8, u16, u32, u64)
-from gef.core.process import is_alive, is_32bit, is_64bit
+from gef.core.process import is_alive
 from gef.core.registers import get_register
-from gef.core.utils import GefUtil
+from gef.core.utils import GefUtil, u2i
 
 
 class RISCV(Architecture):
@@ -86,6 +86,8 @@ class RISCV(Architecture):
         return False
 
     def is_jump(self, insn):
+        if self.is_ret(insn):
+            return False
         if self.is_conditional_branch(insn):
             return True
         if insn.mnemonic in ["c.j", "c.jr", "j", "jr"]:
@@ -96,38 +98,28 @@ class RISCV(Architecture):
         mnemo = insn.mnemonic
         if mnemo == "ret": # gdb interpret "jalr zero, ra, 0" as "ret"
             return True
-        if mnemo == "c.jalr":
-            return insn.operands[0] == "ra"
+        if mnemo in ["c.jr", "jr"]:
+            return bool(insn.operands) and insn.operands[0] == "ra"
         return False
 
     def is_conditional_branch(self, insn):
         branch_mnemos = [
             "beq", "bne", "blt", "bge", "bltu", "bgeu",
             "c.beqz", "c.bnez",
+            # the aliases that gdb shows, e.g., `blez a0` for `bge zero, a0` and `bgt a0, a1` for `blt a1, a0`
+            "beqz", "bnez", "bltz", "bgez", "blez", "bgtz",
+            "bgt", "ble", "bgtu", "bleu",
         ]
         return insn.mnemonic in branch_mnemos
 
     def is_branch_taken(self, insn):
-
-        def long_to_twos_complement(v):
-            """Convert a python long value to its two's complement."""
-            if is_32bit():
-                if v & 0x8000_0000:
-                    return v - 0x1_0000_0000
-            elif is_64bit():
-                if v & 0x8000_0000_0000_0000:
-                    return v - 0x1_0000_0000_0000_0000
-            else:
-                raise OSError("RISC-V: ELF file is not ELF32 or ELF64. This is not currently supported")
-            return v
-
         mnemo = insn.mnemonic
         if mnemo.startswith("c."):
             mnemo = mnemo[2:]
         condition = mnemo[1:]
 
         if condition.endswith("z"):
-            # r2 is the zero register if we are comparing to 0
+            # r2 is the zero register if we are comparing to 0 (e.g., `blez a0` means a0 <= 0)
             rs1 = get_register(insn.operands[0])
             rs2 = get_register("$zero")
             condition = condition[:-1]
@@ -141,31 +133,24 @@ class RISCV(Architecture):
         # If the conditional operation is not unsigned, convert the python long into
         # its two's complement
         if not condition.endswith("u"):
-            rs2 = long_to_twos_complement(rs2)
-            rs1 = long_to_twos_complement(rs1)
+            rs2 = u2i(rs2, self.bit_length)
+            rs1 = u2i(rs1, self.bit_length)
         else:
             condition = condition[:-1]
 
+        # the reason is the condition itself, since the caller shows `!(reason)` when not taken
         if condition == "eq":
-            if rs1 == rs2:
-                taken, reason = True, "{}={}".format(rs1, rs2)
-            else:
-                taken, reason = False, "{}!={}".format(rs1, rs2)
+            taken, reason = rs1 == rs2, "{}=={}".format(rs1, rs2)
         elif condition == "ne":
-            if rs1 != rs2:
-                taken, reason = True, "{}!={}".format(rs1, rs2)
-            else:
-                taken, reason = False, "{}={}".format(rs1, rs2)
+            taken, reason = rs1 != rs2, "{}!={}".format(rs1, rs2)
         elif condition == "lt":
-            if rs1 < rs2:
-                taken, reason = True, "{}<{}".format(rs1, rs2)
-            else:
-                taken, reason = False, "{}>={}".format(rs1, rs2)
+            taken, reason = rs1 < rs2, "{}<{}".format(rs1, rs2)
         elif condition == "ge":
-            if rs1 >= rs2:
-                taken, reason = True, "{}>={}".format(rs1, rs2)
-            else:
-                taken, reason = False, "{}<{}".format(rs1, rs2)
+            taken, reason = rs1 >= rs2, "{}>={}".format(rs1, rs2)
+        elif condition == "le":
+            taken, reason = rs1 <= rs2, "{}<={}".format(rs1, rs2)
+        elif condition == "gt":
+            taken, reason = rs1 > rs2, "{}>{}".format(rs1, rs2)
         else:
             raise OSError("RISC-V: Conditional instruction `{}` not supported yet".format(insn))
 
@@ -184,12 +169,6 @@ class RISCV(Architecture):
 
     def get_tls(self):
         return get_register("$tp")
-
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
 
     def decode_cookie_legacy(self, value, cookie):
         return value

@@ -9,9 +9,7 @@ optee-bget-dump). Also carries the two family-private gdb.Breakpoint helpers
 Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
 """
 import argparse
-import binascii
 import codecs
-import collections
 import os
 import re
 import sys
@@ -48,16 +46,14 @@ from gef.core.memory import (
     u16,
     u32,
 )
-from gef.core.pagewalk import PageMap
 from gef.core.process import (
-    Pid,
     get_pagesize,
     get_pagesize_mask_low,
     is_64bit,
     is_arm32,
     is_arm64,
 )
-from gef.core.qemu import QemuMonitor, read_physmem, write_physmem
+from gef.core.qemu import write_physmem
 from gef.core.registers import get_register
 from gef.core.utils import GefUtil, align, slice_unpack
 
@@ -79,98 +75,37 @@ class XSecureMemAddrCommand(GenericCommand):
     parser.add_argument("-v", "--verbose", action="store_true", help="verbose output.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} /16xw --phys 0xe11e3d0   # absolute (physical/non-ASLR) address of secure memory",
         "{0:s} /16xw --off 0x11e3d0     # the offset from secure memory area",
         "{0:s} /16xw --virt 0x783ae3d0  # secure memory ASLR is supported",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
-
-    @staticmethod
-    def v2p_secure(vaddr, verbose=False): # vaddr -> addr1 or None
-        maps = PageMap.get_page_maps(FORCE_PREFIX_S=True, verbose=verbose)
-        if maps is None:
-            return None
-        for vstart, vend, pstart, _pend in maps:
-            if vstart <= vaddr < vend:
-                offset = vaddr - vstart
-                paddr = pstart + offset
-                if verbose:
-                    info("v2p: {:#x} -> {:#x}".format(vaddr, paddr))
-                return paddr
-        return None
-
-    @staticmethod
-    def p2v_secure(paddr, verbose=False): # paddr -> [addr1, addr2, ...] or []
-        maps = PageMap.get_page_maps(FORCE_PREFIX_S=True, verbose=verbose)
-        if maps is None:
-            return []
-        result = []
-        for vstart, _vend, pstart, pend in maps:
-            if pstart <= paddr < pend:
-                offset = paddr - pstart
-                vaddr = vstart + offset
-                if verbose:
-                    info("p2v: {:#x} -> {:#x}".format(paddr, vaddr))
-                result.append(vaddr)
-        return result
-
-    @staticmethod
-    def read_secure_memory(sm, offset, dump_size, verbose=False):
-        qemu_system_pid = Pid.get_pid()
-        if qemu_system_pid is None:
-            err("Could not find qemu-system pid")
-            return None
-
-        if dump_size > sm.size:
-            dump_size = sm.size
-
-        if verbose:
-            info("Target offset: {:#x}".format(offset))
-            info("Read address: {:#x}, size:{:#x}".format(sm.page_start + offset, dump_size))
-
-        with open("/proc/{:d}/mem".format(qemu_system_pid), "rb") as fd:
-            try:
-                fd.seek(sm.page_start + offset, 0)
-                data = fd.read(dump_size)
-            except Exception:
-                return None
-        if verbose:
-            info("Read size result: {:#x}".format(len(data)))
-        return data
+    ]).format(_cmdline_)
 
     @staticmethod
     def get_sm_offset(sm, args):
         if args.phys:
-            if sm.sm_base <= args.location < sm.sm_base + sm.sm_size:
+            if SecureMemory.contains(args.location):
                 return args.location - sm.sm_base
-
-            err("Phys {:#x} is not default secure memory ({:#x}-{:#x})".format(
-                args.location, sm.sm_base, sm.sm_base + sm.sm_size,
-            ))
             return None
 
         elif args.off:
-            if 0 <= args.location < sm.size:
+            if 0 <= args.location < sm.sm_size:
                 return args.location
 
-            err("Offset {:#x} is not default secure memory ({:#x}-{:#x})".format(
-                args.location, sm.sm_base, sm.sm_base + sm.sm_size,
-            ))
+            err("Offset {:#x} is outside the secure memory (0x0-{:#x})".format(args.location, sm.sm_size))
             return None
 
         elif args.virt:
-            target_phys = XSecureMemAddrCommand.v2p_secure(args.location, args.verbose)
+            maps = AddrMap.get_maps(force_secure=True, verbose=args.verbose)
+            target_phys = AddrMap.v2p(args.location, maps=maps)
             if target_phys is None:
                 err("Could not find physical address")
                 return None
+            if args.verbose:
+                info("v2p: {:#x} -> {:#x}".format(args.location, target_phys))
 
-            if sm.sm_base <= target_phys < sm.sm_base + sm.sm_size:
+            if SecureMemory.contains(target_phys):
                 return target_phys - sm.sm_base
-
-            err("Virt {:#x} is not default secure memory ({:#x}-{:#x})".format(
-                args.location, sm.sm_base, sm.sm_base + sm.sm_size,
-            ))
             return None
 
         return None
@@ -184,20 +119,12 @@ class XSecureMemAddrCommand(GenericCommand):
             info("Redirect to xp command")
 
         elif self.args.virt:
-            maps = PageMap.get_page_maps_arm64_optee_secure_memory()
-            for m in maps:
-                if m[2] == 0:
-                    continue
-                if m[0] <= self.args.location < m[1]:
-                    phys_base = m[2]
-                    offset = self.args.location - m[0]
-                    phys_addr = phys_base + offset
-                    info("Redirect to xp command (virt:{:#x} -> phys:{:#x})".format(
-                        self.args.location, phys_addr,
-                    ))
-                    break
-            else:
+            phys_addr = AddrMap.v2p(self.args.location, force_secure=True)
+            if phys_addr is None:
                 return
+            info("Redirect to xp command (virt:{:#x} -> phys:{:#x})".format(
+                self.args.location, phys_addr,
+            ))
 
         gdb.execute("xp/{:d}{:s}{:s} {:#x}".format(
             dump_count,
@@ -221,7 +148,7 @@ class XSecureMemAddrCommand(GenericCommand):
         dump_type, dump_unit, dump_count = ret
 
         # get offset
-        sm = QemuMonitor.get_secure_memory_map(args.verbose)
+        sm = SecureMemory.get_area(args.verbose)
         if sm is None:
             err("Could not find secure memory maps")
             return
@@ -236,10 +163,11 @@ class XSecureMemAddrCommand(GenericCommand):
             return
         dump_size, target_offset = ret
 
-        # read
-        data = XSecureMemAddrCommand.read_secure_memory(sm, target_offset, dump_size, args.verbose)
+        # read up to the end of the secure memory, so that a failure is only for the privilege
+        dump_size = min(dump_size, sm.sm_size - target_offset)
+        data = SecureMemory.read(target_offset, dump_size, args.verbose)
         if data is None:
-            err("Memory read error")
+            err("Memory read error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
             return
 
         # print
@@ -288,63 +216,19 @@ class WSecureMemAddrCommand(GenericCommand):
     parser.add_argument("-v", "--verbose", action="store_true", help="verbose output.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} dword 0x41414141 --phys 0xe11e3d0     # absolute (physical/non-ASLR) address of secure memory",
         '{0:s} string "AA\\\\x41\\\\x41" --off 0x11e3d0  # the offset of secure memory',
         '{0:s} hex "4141 4141" --off 0x11e3d0        # hex string is supported (invalid character is ignored)',
         "{0:s} byte 0x41 --virt 0x783ae3d0           # secure memory ASLR is supported",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(complete="use_user_complete")
         return
 
-    def complete(self, text, word): # noqa
-        if text.strip() in self.modes:
-            # already matched
-            return []
-
-        if text == "":
-            # no prefix
-            return [s for s in self.modes if ((word is None) or (s and word in s))]
-
-        # finally, look for possible values for given prefix
-        return [s for s in self.modes if s and s.startswith(text.strip())]
-
-    @staticmethod
-    def write_secure_memory(sm, offset, data, verbose=False):
-        qemu_system_pid = Pid.get_pid()
-        if qemu_system_pid is None:
-            return None
-
-        write_size = len(data)
-        if write_size > sm.size:
-            write_size = sm.size
-            data = data[:write_size]
-
-        if verbose:
-            info("Target offset: {:#x}".format(offset))
-            info("Write address: {:#x}, size:{:#x}".format(sm.page_start + offset, write_size))
-
-        with open("/proc/{:d}/mem".format(qemu_system_pid), "r+b") as fd:
-            try:
-                fd.seek(sm.page_start + offset, 0)
-                ret = fd.write(data)
-            except Exception:
-                return None
-        if verbose:
-            info("Written size result: {:#x}".format(ret))
-
-        # avoid qemu-system caches
-        TemporaryDummyBreakpoint()
-
-        # By default, "context code" uses Disasm.gdb_disassemble.
-        # However, due to gdb's cache, secure memory changes may not appear in disassembly.
-        # Therefore, if capstone is available, change it to disassemble by capstone.
-        if Config.get_gef_setting("context_code.use_capstone") is False:
-            Config.set_gef_setting("context_code.use_capstone", True)
-        return ret
+    def complete(self, text, word):
+        return GefUtil.complete_candidates(self.modes, text, word)
 
     def redirect_to_write_physmem(self, data):
         if self.args.off:
@@ -355,25 +239,19 @@ class WSecureMemAddrCommand(GenericCommand):
             info("Redirect to write_physmem")
 
         elif self.args.virt:
-            maps = PageMap.get_page_maps_arm64_optee_secure_memory()
-            for m in maps:
-                if m[2] == 0:
-                    continue
-                if m[0] <= self.args.location < m[1]:
-                    phys_base = m[2]
-                    offset = self.args.location - m[0]
-                    phys_addr = phys_base + offset
-                    info("Redirect to write_physmem (virt:{:#x} -> phys:{:#x})".format(
-                        self.args.location, phys_addr,
-                    ))
-                    break
-            else:
+            phys_addr = AddrMap.v2p(self.args.location, force_secure=True)
+            if phys_addr is None:
                 return
+            info("Redirect to write_physmem (virt:{:#x} -> phys:{:#x})".format(
+                self.args.location, phys_addr,
+            ))
 
         try:
-            write_physmem(phys_addr, data)
+            ret = write_physmem(phys_addr, data)
         except Exception:
-            err("Failed to write adata")
+            ret = None
+        if ret is None:
+            err("Memory write error")
         return
 
     @parse_args
@@ -381,19 +259,27 @@ class WSecureMemAddrCommand(GenericCommand):
     @only_if_specific_gdb_mode(mode=("qemu-system",))
     @only_if_specific_arch(arch=("ARM32", "ARM64"))
     def do_invoke(self, args):
+        sizes = {"byte": 1, "short": 2, "dword": 4, "qword": 8}
         try:
+            if args.mode in sizes:
+                value = int(args.value, 0)
+                # like patch, a negative value is written as two's complement
+                if not AddressUtil.fits_width(value, sizes[args.mode] * 8):
+                    err("{:s} value out of range: {:s}".format(args.mode.upper(), args.value))
+                    return
+                value &= (1 << sizes[args.mode] * 8) - 1
             if args.mode == "byte":
-                data = p8(int(args.value, 0))
+                data = p8(value)
             elif args.mode == "short":
-                data = p16(int(args.value, 0))
+                data = p16(value)
             elif args.mode == "dword":
-                data = p32(int(args.value, 0))
+                data = p32(value)
             elif args.mode == "qword":
-                data = p64(int(args.value, 0))
+                data = p64(value)
             elif args.mode == "string":
                 try:
                     data = codecs.escape_decode(args.value)[0]
-                except binascii.Error:
+                except ValueError: # e.g., "\x4" and a trailing "\"
                     err('Could not decode "\\xXX" encoded string')
                     return
             elif args.mode == "hex":
@@ -407,7 +293,7 @@ class WSecureMemAddrCommand(GenericCommand):
             return
 
         # initialize
-        sm = QemuMonitor.get_secure_memory_map(args.verbose)
+        sm = SecureMemory.get_area(args.verbose)
         if sm is None:
             err("Could not find secure memory maps")
             return
@@ -417,9 +303,12 @@ class WSecureMemAddrCommand(GenericCommand):
             return
 
         # write
-        ret = WSecureMemAddrCommand.write_secure_memory(sm, target_offset, data, args.verbose)
+        if target_offset + len(data) > sm.sm_size:
+            err("Write range is outside secure memory")
+            return
+        ret = SecureMemory.write(target_offset, data, args.verbose)
         if ret is None:
-            err("Memory write error")
+            err("Memory write error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
         return
 
 
@@ -436,17 +325,15 @@ class BreakSecureMemAddrCommand(GenericCommand):
     parser.add_argument("-v", "--verbose", action="store_true", help="verbose output.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0xe1008d8",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def aarch64_get_maps_el3(self):
         maps = AddrMap.get_maps(command="pagewalk 3 --quiet --no-pager --no-merge --disable-color")
-        if maps == []:
-            warn("Make sure you are in EL1 (=kernel mode)")
-            warn("Make sure qemu 3.x or higher")
-            return None
+        # the page table of EL3 is read from TTBR0_EL3 regardless of the current EL
+        if maps == [] and self.args.verbose:
+            info("No EL3 mapping (EL3 is absent, its MMU is disabled, or switching to EL3 failed)")
         return maps
 
     @parse_args
@@ -457,24 +344,24 @@ class BreakSecureMemAddrCommand(GenericCommand):
         if args.verbose:
             info("Phys address: {:#x}".format(args.location))
 
+        el3_virt_addrs = []
         if is_arm64():
-            maps = self.aarch64_get_maps_el3()
-            if maps:
-                virt_addrs = AddrMap.p2v(args.location, maps=maps)
-                # found any, fast return
-                if virt_addrs:
-                    with ContextManager.exception_level(3, info=info) as switched:
-                        if switched:
-                            for virt_addr in virt_addrs:
-                                gdb.execute("break *{:#x}".format(virt_addr))
-                    return
+            # TF-A also maps the memory of BL32 identically but as XN, so only the executable ones (e.g., BL31) are used
+            maps = [entry for entry in self.aarch64_get_maps_el3() if entry.is_executable()]
+            el3_virt_addrs = AddrMap.p2v(args.location, maps=maps)
+            if el3_virt_addrs:
+                with ContextManager.exception_level(3, info=info) as switched:
+                    if switched:
+                        for virt_addr in el3_virt_addrs:
+                            gdb.execute("break *{:#x}".format(virt_addr))
 
+        # the alias of S-EL1 is always added since OP-TEE runs there (e.g., the random address of CFG_CORE_ASLR)
         maps = AddrMap.get_maps(force_secure=True, verbose=args.verbose)
-        virt_addrs = AddrMap.p2v(args.location, maps=maps)
+        virt_addrs = [x for x in AddrMap.p2v(args.location, maps=maps) if x not in el3_virt_addrs]
         if args.verbose:
             for virt_addr in virt_addrs:
                 info("p2v: {:#x} -> {:#x}".format(args.location, virt_addr))
-        if virt_addrs == []:
+        if virt_addrs == [] and el3_virt_addrs == []:
             warn("Could not find virtual address")
             return
 
@@ -487,54 +374,61 @@ class BreakSecureMemAddrCommand(GenericCommand):
 class OpteeThreadEnterUserModeBreakpoint(gdb.Breakpoint):
     """Create a breakpoint to thread_enter_user_mode."""
 
-    def __init__(self, vaddr, ta_offset, verbose):
+    def __init__(self, vaddr, ta_offset, verbose, ta_base=None, persistent=False):
         super().__init__("*{:#x}".format(vaddr), type=gdb.BP_BREAKPOINT, internal=True)
         self.ta_offset = ta_offset
         self.verbose = verbose
+        self.ta_base = ta_base
+        self.persistent = persistent
+        self.misses = 0
         return
 
     @staticmethod
-    def get_ta_loaded_address(verbose=False):
+    def get_ta_loaded_address(verbose=False, ta_base=None):
         Cache.reset_gef_caches()
         if is_arm32():
-            res = PageMap.get_page_maps_by_pagewalk("pagewalk -S --quiet --no-pager --disable-color")
-            if verbose:
-                gef_print(res)
-            res = sorted(set(res.splitlines()))
-            res = list(filter(lambda line: "PL0/R-X" in line, res))
+            command = "pagewalk -S --quiet --no-pager --disable-color"
         elif is_arm64():
-            res = PageMap.get_page_maps_by_pagewalk("pagewalk 1 --quiet --no-pager --disable-color")
-            if verbose:
-                gef_print(res)
-            res = sorted(set(res.splitlines()))
-            res = list(filter(lambda line: "EL0/R-X" in line, res))
-        maps = []
-        for line in res:
-            vrange, prange, *_ = line.split()
-            vstart, vend = [int(x, 16) for x in vrange.split("-")]
-            pstart, pend = [int(x, 16) for x in prange.split("-")]
-            maps.append((vstart, vend, pstart, pend))
-        if len(maps) == 2:
-            return maps[1]
+            command = "pagewalk 1 --quiet --no-pager --disable-color"
         else:
             return None
 
-    def stop(self):
-        ta_address = self.get_ta_loaded_address(self.verbose)
-        if ta_address is None:
-            info("Could not find TA address, so continue (this is 1st stop?)")
-            return False
+        if verbose:
+            gef_print(AddrMap.run_pagewalk(command))
+        maps = AddrMap.get_maps(command=command)
+        maps = [entry for entry in maps if re.search(r"(?:PL0|EL0)/R[W-]X", entry.flags)]
+        maps = sorted({(entry.vstart, entry.vend): entry for entry in maps}.values(), key=lambda entry: entry.vstart)
+        if ta_base is not None:
+            return next((entry for entry in maps if entry.vstart == ta_base), None)
+        if len(maps) == 2:
+            return maps[1]
+        return None
 
-        ta_vstart, ta_vend, _, _ = ta_address
+    def stop(self):
+        ta_address = self.get_ta_loaded_address(self.verbose, self.ta_base)
+        if ta_address is None:
+            self.misses += 1
+            if self.misses < 2:
+                info("Waiting for TA mappings after ldelf")
+                return False
+            err("Could not select TA; retry with --ta-base (see help optee-break-ta)")
+            self.enabled = False
+            return True
+
+        self.misses = 0
+        ta_vstart, ta_vend = ta_address.vstart, ta_address.vend
         info("TA address: {:#x}".format(ta_vstart))
 
         ta_vsize = ta_vend - ta_vstart
-        if self.ta_offset >= ta_vsize:
+        if not 0 <= self.ta_offset < ta_vsize:
             err("TA offset {:#x} is greater than the size of TA R-X area ({:#x})".format(self.ta_offset, ta_vsize))
             self.enabled = False
-            return False
+            return True
 
         gdb.execute("tbreak *{:#x}".format(ta_vstart + self.ta_offset))
+        if not self.persistent:
+            self.enabled = False
+            gdb.post_event(self.delete)
         return False
 
 
@@ -556,13 +450,12 @@ class OpteeBreakTaAddrCommand(GenericCommand):
     parser.add_argument("-v", "--verbose", action="store_true", help="show memory map if stopped at __thread_enter_user_mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} 0x2784",
         "{0:s} -f /path/to/deadbeef-dead-dead-dead-deaddeadbeef.ta",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "It is not straightforward to set a breakpoint on a Trusted Application (TA) while you are still",
         "in the normal world, because at that moment the TA has not yet been loaded into the secure world.",
         "",
@@ -579,8 +472,7 @@ class OpteeBreakTaAddrCommand(GenericCommand):
         "Use --ta-base when ldelf is absent or shared libraries add mappings. Offsets are relative to this mapping.",
         "After two unsuccessful selections, execution stops and the internal breakpoint is disabled.",
         "The internal breakpoint is deleted after arming the target once; --persistent keeps tracking TA entries.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(complete=gdb.COMPLETE_FILENAME)
@@ -658,11 +550,20 @@ class OpteeBreakTaAddrCommand(GenericCommand):
             __thread_enter_user_mode = virt_start + len(x[0])
 
         else:
-            r = x[0].rfind(b"\xe0\x07\x00\xa9")
-            if r == -1 or r < 4:
+            # `sub sp, sp, #imm` opens the function 9 instructions before the pattern, so it is searched in 16 of them.
+            # A farther one belongs to another routine (e.g., OP-TEE 3.6 has no `stp x0, x1, [sp]` after the sub).
+            __thread_enter_user_mode = None
+            for pos in range(len(x[0]) - 4, max(len(x[0]) - 0x44, -1), -4):
+                if u32(x[0][pos:pos + 4]) & 0xff8003ff != 0xd10003ff: # sub sp, sp, #imm
+                    continue
+                # OP-TEE ~3.6 loads the pointer to the return values before it
+                if pos >= 4 and u32(x[0][pos - 4:pos]) == 0xf94003e8: # ldr x8, [sp]
+                    pos -= 4
+                __thread_enter_user_mode = virt_start + pos
+                break
+            if __thread_enter_user_mode is None:
                 err("Could not find __thread_enter_user_mode")
                 return None
-            __thread_enter_user_mode = virt_start + (r - 4)
 
         return __thread_enter_user_mode
 
@@ -734,6 +635,8 @@ class OpteeSmcServiceDumpCommand(GenericCommand, BufferingOutput):
         """search services from *.secure-ram."""
 
         def is_valid_secure_addr(addr):
+            # This runs for every word of the secure memory, so it compares directly
+            # instead of going through SecureMemory.contains().
             return sm.sm_base <= addr < sm.sm_base + sm.sm_size
 
         def read_cstring_from_secure_memory(addr):
@@ -814,8 +717,7 @@ class OpteeSmcServiceDumpCommand(GenericCommand, BufferingOutput):
             s["name_string"] = name
             s["init"] = init_ptr
             s["handle"] = handle_ptr
-            Service = collections.namedtuple("Service", s.keys())
-            candidate_services.append(Service(*s.values()))
+            candidate_services.append(GefUtil.dict_to_namedtuple("Service", s))
 
         # filter false positive
         valid_services = []
@@ -859,13 +761,17 @@ class OpteeSmcServiceDumpCommand(GenericCommand, BufferingOutput):
     @only_if_specific_gdb_mode(mode=("qemu-system",))
     @only_if_specific_arch(arch=("ARM64",))
     def do_invoke(self, args):
-        sm = QemuMonitor.get_secure_memory_map(args.verbose)
+        sm = SecureMemory.get_area(args.verbose)
         if sm is None:
             err("Could not find secure memory maps")
             return None
 
+        data = SecureMemory.read_all(args.verbose)
+        if data is None:
+            err("Memory read error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
+            return None
+
         self.out = []
-        data = XSecureMemAddrCommand.read_secure_memory(sm, 0x0, sm.size, args.verbose)
         services = self.find_service(sm, data)
         self.dump_service(services)
         self.print_output(check_terminal_size=True)
@@ -881,7 +787,7 @@ class OpteeTaDumpCommand(GenericCommand, BufferingOutput):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     if (sys.version_info.major, sys.version_info.minor) >= (3, 7):
-        subparsers = parser.add_subparsers(title="command", required=True)
+        subparsers = parser.add_subparsers(title="command", dest="command", required=True)
     else:
         subparsers = parser.add_subparsers(title="command")
     subparsers.add_parser("memory")
@@ -901,55 +807,71 @@ class OpteeTaDumpCommand(GenericCommand, BufferingOutput):
         "133af0ca-bdab-11eb-9130-43bf7873bf67": "hello_world-rs",
         "1585d412-bdab-11eb-ba91-3b085fd2601f": "hotp-rs",
         "17556a46-bdab-11eb-b325-d38c9a9af725": "message_passing_interface-rs",
+        "1945e8e7-0278-4bfb-bb99-af1080b2a934": "optee_example_ecdsa",
         "197c710c-bdab-11eb-8f3f-17a5f698d23b": "random-rs",
         "1b5f5b74-e9cf-4e62-8c3e-7e41da6d76f6": "mnist-rs (train)",
         "1cd6d392-bdab-11eb-9082-abc902ac5cd4": "secure_storage-rs",
+        "1dc6a16b-2fba-4aa1-9519-ea8a6c8c16e5": "optee_example_sha",
         "1ed47816-bdab-11eb-9ebd-3ffe0648da93": "serde-rs",
         "21b1a1da-bdab-11eb-b614-275a7098826f": "time-rs",
         "25497083-a58a-4fc5-8a72-1ad7b69b8562": "large",
         "255fc838-de89-42d3-9a8e-d044c50fa57c": "supp_plugin-rs (ta)",
         "2a287631-de1b-4fdd-a55c-b9312e40769a": "optee_example_plugins",
+        "2f6e0d48-c574-426d-824e-40198cde5cac": "gprof.pta",
         "3616069b-504d-4044-9497-feb84a073a14": "bti_test",
         "380231ac-fb99-47ad-a689-9e017eb6e78a": "supp_plugin",
-        "3a2f8978-5dc0-11e8-9c2d-fa7ae01bbebc": "inter_ta-rs (system)",
-        "3b996a7d-2c2b-4a49-a896-e1fb5766d2f4": "socket (?)",
+        "39800861-182a-4720-9b67-2bcd622bc0b5": "attestation.pta",
+        "3a2f8978-5dc0-11e8-9c2d-fa7ae01bbebc": "system.pta",
+        "3b996a7d-2c2b-4a49-a896-e1fb5766d2f4": "socket.pta",
+        "3f3eb880-3639-11ec-9b9d-0f3fc9468f50": "apdu.pta",
         "484d4143-2d53-4841-3120-4a6f636b6542": "optee_example_hotp",
         "4d573443-6a56-4272-ac6f-2425af9ef9bb": "gatekeeper",
+        "50c82425-94da-4072-a3e0-58ef063767c0": "optee_example_ecdh",
         "528938ce-fc59-11e8-8eb2-f2801f1b9fd1": "miss",
+        "54af4a68-19be-40d7-bbe6-8950350a8744": "remoteproc.pta",
         "59db8536-e5e6-11eb-8e9b-a316ce7a6568": "tcp_client-rs",
         "5b9e0e40-2636-11e1-ad9e-0002a5d5c51b": "os_test",
         "5c206987-16a3-59cc-ab0f-64b9cfc9e758": "subkey1",
         "5ce0c432-0ab0-40e5-a056-782ca0e6aba2": "concurrent_large",
+        "5cfa57f6-1a4c-407f-94a7-a56c8c47019d": "rk_secure_boot.pta",
         "5dbac793-f574-4871-8ad3-04331ec17f24": "optee_example_aes",
         "60276949-7ff3-4920-9bce-840c9dcf3098": "tmesg",
         "614789f2-39c0-4ebf-b235-92b32ac107ed": "sha_perf",
         "68373894-5bb3-403c-9eec-3114a1f5d3fc": "teep-agent-ta",
         "69547de6-f47e-11eb-994e-f34e88d5c2b4": "tls_server-rs",
-        "6e256cba-fc4d-4941-ad09-2ca1860342dd": "secstor_ta_mgmt",
+        "6e256cba-fc4d-4941-ad09-2ca1860342dd": "secstor_ta_mgmt.pta",
         "7011a688-ddde-4053-a5a9-7b3c4ddf13b8": "device.pta",
+        "721f4da9-da05-40d4-a1a3-8377c1e08b0a": "widevine.pta",
         "731e279e-aafb-4575-a771-38caa6f0cca6": "storage2",
         "80a4c275-0a47-4905-8285-1486a9771a08": "remoteproc",
+        "83268b7c-85e3-11e8-adc0-fa7ae01bbebc": "imx_manufacturing_protection.pta",
         "873bcd08-c2c3-11e6-a937-d0bf9c45c61c": "socket",
         "87c2d78e-eb7b-11eb-8d25-df4d5338f285": "udp_socket-rs",
         "8aaaf200-2450-11e4-abe2-0002a5d5c51b": "optee_example_hello_world",
         "8d82573a-926d-4754-9353-32dc29997f74": "hello-teep-ta",
+        "94cf71ad-80e6-40b5-a7c6-3dc501eb2803": "stm32mp_bsec.pta",
+        "9abdf255-d8fa-40de-8f60-4d0b27927b7d": "imx_ocotp.pta",
         "a3859d33-b540-4a69-8d29-696dde9115cc": "property-rs",
         "a4c04d50-f180-11e8-8eb2-f2801f1b9fd1": "sims_keepalive",
         "a720ccbb-51da-417d-b82e-e5445d474a7a": "subkey2",
         "a734eed9-d6a1-4244-aa50-7c99719e7b7b": "optee_example_acipher",
-        "a8cfe406-d4f5-4a2e-9f8d-a25dc754c099": "stm32_pwr.pta (?)",
+        "a77955f9-eea1-44fd-add5-4a9d962afcf5": "veraison_attestation.pta",
+        "a8cfe406-d4f5-4a2e-9f8d-a25dc754c099": "scmi.pta",
+        "ab7a617c-b8e7-4d8f-8301-d09b61036b64": "rng.pta",
         "b3091a65-9751-4784-abf7-0298a7cc35ba": "os_test_lib_dl",
         "b689f2a7-8adf-477a-9f99-32e90c0ad0a2": "storage",
         "b6c53aba-9669-4668-a7f2-205629d00f86": "optee_example_random",
         "bc50d971-d4c9-42c4-82cb-343fb7f37896": "optee-ftpm",
         "bcac6292-5b9d-4b20-a2e5-b389d5e8ae2f": "build_with_optee_utee_sys-rs",
+        "be0e5821-e718-4f77-ab3e-8e6c73a9c735": "scp03.pta",
+        "bfdbe409-3302-4abf-99bc-5f623226a739": "imx_digprog.pta",
         "c3f6e2c0-3548-11e1-b86c-0800200c9a66": "create_fail_test",
         "c7e478c2-89b3-46eb-ac19-571e66c3830d": "signature_verification-rs",
         "c9d73f40-ba45-4315-92c4-cf1255958729": "client_pool-rs",
         "cb3e5ba0-adf1-11e0-998b-0002a5d5c51b": "crypt",
         "d17f73a0-36ef-11e1-984a-0002a5d5c51b": "rpc_test",
         "d96a5b40-c3e5-21e3-8794-1002a5d5c61b": "invoke_tests.pta",
-        "d96a5b40-e2c7-b1af-8794-1002a5d5c61b": "stats",
+        "d96a5b40-e2c7-b1af-8794-1002a5d5c61b": "stats.pta",
         "dba51a17-0563-11e7-93b1-6fa7b0071a51": "keymaster",
         "e13010e0-2ae1-11e5-896a-0002a5d5c51b": "concurrent",
         "e55291e1-521c-4dca-aa24-51e34ab32ad9": "secure_db_abstraction-rs",
@@ -959,13 +881,16 @@ class OpteeTaDumpCommand(GenericCommand, BufferingOutput):
         "ec55bfe2-d9c7-11eb-8b0e-f3f8fad927f7": "tls_client-rs",
         "ec59c1fc-b9e0-4c3c-8756-0a3cc48f0088": "error_handling-rs",
         "ee90d523-90ad-46a0-859d-8eea0b150086": "tpm_log_test",
+        "ef477737-0db1-4a9d-8437-f2f535c0bd92": "imx_dek_blob.pta",
         "ef620757-fa2b-4f19-a1c4-6e51cfe4c0f9": "supp_plugin-rs (plugin)",
         "f04a0fe7-1f5d-4b9b-abf7-619b85b4ce8c": "trusted_keys",
+        "f066f150-42af-404f-ae32-c8e6cd117e70": "optee_example_sign_verify",
         "f07bfc66-958c-4a15-99c0-260e4e7375dd": "tee-supplicant plugin",
         "f157cda0-550c-11e5-a6fa-0002a5d5c51b": "storage_benchmark",
+        "f389f8c8-845f-496c-8bbe-d64bd24c92fd": "rtc.pta",
         "f4e750bb-1437-4fbf-8785-8d3580c34994": "optee_example_secure_storage",
-        "fd02c9da-306c-48c7-a49c-bbd827ae86ee": "pkcs11",
         "fa9ea860-ef3b-4d59-8457-5564a60c0379": "inter_ta-rs",
+        "fd02c9da-306c-48c7-a49c-bbd827ae86ee": "pkcs11",
         "ff09aa8a-fbb9-4734-ae8c-d7cd1a3f6744": "mnist-rs (inference)",
         "ffd2bded-ab7d-4988-95ee-e4962fff7154": "os_test_lib",
     }
@@ -994,31 +919,38 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` currently linked to it.",
-        "- A context is added to this list the first time its TA is successfully loaded.",
-        "  (that is: after `ldelf` has relocated the ELF and handed the entry point back to the OP-TEE core)",
-        "- A TA that has never been loaded will therefore not appear here.",
-        "- For normal user TAs the entry is removed automatically when the last session is closed and the context is freed,",
-        "  so terminated TAs usually vanish from the list.",
-        "- `TA_FLAG_SINGLE_INSTANCE`, `TA_FLAG_INSTANCE_KEEP_ALIVE`, early-TAs and pseudo-TAs stay linked once they",
-        "  have been created because the core keeps them resident.",
+        "- A context is added to this list when its TA starts to be loaded, before `ldelf` runs,",
+        "  and it is removed if the load fails. A TA still being loaded by `ldelf` has no flags (`none`) yet.",
+        "- A TA that has never been opened will therefore not appear here.",
+        "- The entry is removed when the last session is closed and the context is freed,",
+        "  so terminated TAs usually vanish from the list. Early TAs follow the same rule.",
+        "- Only a TA with both `TA_FLAG_SINGLE_INSTANCE` and `TA_FLAG_INSTANCE_KEEP_ALIVE` (e.g., most pseudo-TAs)",
+        "  stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.",
         "- ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),",
         "  not a cumulative load count.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def __init__(self):
         super().__init__(prefix=False)
         return
 
-    def find_list_head(self, data, virt_start):
+    def find_list_head(self, data, virt_start, maps=None):
+
+        if maps is None:
+            maps = AddrMap.get_maps(scope="optee")
+
+        def is_valid_ops(addr):
+            return addr % runtime.current_arch.ptrsize == 0 and any(
+                entry.is_readable() and entry.contains_virtual(addr) for entry in maps
+            )
 
         def is_valid_rw_addr(addr):
             return virt_start <= addr < virt_start + len(data)
 
         def read_int_from_memory(addr):
-            if not is_valid_rw_addr(addr):
+            if addr % runtime.current_arch.ptrsize or not virt_start <= addr <= virt_start + len(data) - runtime.current_arch.ptrsize:
                 return None
             index = (addr - virt_start) // runtime.current_arch.ptrsize
             return data_list[index]
@@ -1026,7 +958,11 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
         def is_tailq_head(addr, head_next, head_prev, offset):
             current = head_next
             prev = addr
-            while True:
+            seen = set()
+            while current and current not in seen:
+                seen.add(current)
+                if current < virt_start or current + runtime.current_arch.ptrsize * 5 + 24 > virt_start + len(data):
+                    return False
                 current_next = read_int_from_memory(current + offset)
                 if current_next is None:
                     return False
@@ -1116,6 +1052,12 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
                 continue
 
             j = (next_value - virt_start) // runtime.current_arch.ptrsize
+            if is_64bit():
+                span = 6
+            else:
+                span = 8
+            if j < 0 or j + span >= len(data_list):
+                continue
 
             if not self.args.for_old_version:
                 # check flags
@@ -1136,10 +1078,10 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
 
                 # check ops
                 if is_64bit():
-                    if not is_valid_rw_addr(data_list[j + 5]):
+                    if not is_valid_ops(data_list[j + 5]):
                         continue
                 else:
-                    if not is_valid_rw_addr(data_list[j + 7]):
+                    if not is_valid_ops(data_list[j + 7]):
                         continue
             else:
                 # check uuid
@@ -1156,10 +1098,10 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
 
                 # check ops
                 if is_64bit():
-                    if not is_valid_rw_addr(data_list[j + 2]):
+                    if not is_valid_ops(data_list[j + 2]):
                         continue
                 else:
-                    if not is_valid_rw_addr(data_list[j + 4]):
+                    if not is_valid_ops(data_list[j + 4]):
                         continue
 
                 # check flags
@@ -1171,15 +1113,11 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
                         continue
 
             candidate_head.append(addr)
-
-        if len(candidate_head) == 0:
-            err("Could not find &tee_ctxes")
-        elif len(candidate_head) > 1:
-            warn("Found multiple canddiate for &tee_ctxes")
         return candidate_head
 
     def get_flags_str(self, flags_value):
         flags_dic = {
+            0x0000_2000: "TA_FLAG_INSTANCE_KEEP_CRASHED",
             0x0000_1000: "TA_FLAG_DEVICE_ENUM_TEE_STORAGE_PRIVATE",
             0x0000_0800: "TA_FLAG_DONT_CLOSE_HANDLE_ON_CORRUPT_OBJECT",
             0x0000_0400: "TA_FLAG_DEVICE_ENUM_SUPP",
@@ -1194,12 +1132,11 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
             0x0000_0002: "TA_FLAG_EXEC_DDR",
             0x0000_0001: "TA_FLAG_USER_MODE",
         }
-        flags = []
-        for k, v in flags_dic.items():
-            if flags_value & k:
-                flags.append(v)
+        flags, unknown = GefUtil.flags_to_names(flags_value, flags_dic)
+        if unknown:
+            flags.append("{:#x}".format(unknown))
 
-        flags_str = " | ".join(flags)
+        flags_str = "|".join(flags)
         if flags_str == "":
             flags_str = "none"
         return flags_str.replace("TA_FLAG_", "")
@@ -1221,7 +1158,7 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
             offsetof_link = offsetof_flags + runtime.current_arch.ptrsize
             offsetof_uuid = offsetof_link + runtime.current_arch.ptrsize * 2
             offsetof_ops = offsetof_uuid + 16
-            offsetof_ref_count = offsetof_ops + 4 * 2
+            offsetof_ref_count = offsetof_ops + runtime.current_arch.ptrsize + 4 * 2
         else:
             offsetof_uuid = 0
             offsetof_ops = offsetof_uuid + 16
@@ -1251,12 +1188,11 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
                 # ref_count
                 d["ref_count"] = read_int_from_memory(current + offsetof_ref_count) & 0xffff_ffff
                 # append
-                Ctx = collections.namedtuple("Ctx", d.keys())
-                taa_ctx_list.append(Ctx(*d.values()))
+                taa_ctx_list.append(GefUtil.dict_to_namedtuple("Ctx", d))
                 # goto next
                 current = read_int_from_memory(current + offsetof_link)
 
-            width = max([len(taa.hint) for taa in taa_ctx_list] + [0])
+            width = max([len(taa.hint) for taa in taa_ctx_list] + [len("hint")])
             fmt = "{:10s}  {:36s}  {:{:d}s}  {:10s}  {:10s}  {:s}"
             legend = ["tee_ta_ctx", "uuid", "hint", width, "ops", "ref_count", "flags"]
             self.out.append(GefUtil.make_legend(fmt.format(*legend)))
@@ -1275,36 +1211,32 @@ class OpteeTaDumpMemoryCommand(OpteeTaDumpCommand):
     @only_if_specific_gdb_mode(mode=("qemu-system",))
     @only_if_specific_arch(arch=("ARM32", "ARM64"))
     def do_invoke(self, args):
-        maps = PageMap.get_page_maps_by_pagewalk("pagewalk --optee --quiet --no-pager --disable-color").splitlines()
-        if not maps:
+        entry = next((
+            entry for entry in AddrMap.get_maps(scope="optee")
+            if "TEE-OS .data / stack" in entry.hint
+        ), None)
+        if entry is None:
             err("Could not find memory maps")
             return
 
-        for m in maps:
-            s = m.split(None, 3)
-            if len(s) != 4:
-                continue
-            virt_range, phys_range, size, hint = s
-            if "TEE-OS .data / stack" not in hint:
-                continue
-            virt_start = int(virt_range.split("-")[0], 16)
-            phys_start = int(phys_range.split("-")[0], 16)
-            size = int(size, 16)
-            break
-        else:
-            err("Could not find memory maps")
+        data = SecureMemory.read_phys(entry.pstart, entry.psize)
+        if not data:
+            err("Memory read error ({:s})".format(SecureMemory.PRIVILEGE_HINT))
             return
 
         self.out = []
-        data = read_physmem(phys_start, size)
-        list_heads = self.find_list_head(data, virt_start)
+        list_heads = self.find_list_head(data, entry.vstart)
+        if not list_heads and not args.for_old_version:
+            info("Trying with --for-old-version...")
+            args.for_old_version = True
+            list_heads = self.find_list_head(data, entry.vstart)
         if not list_heads:
-            if not args.for_old_version:
-                info("Trying with --for-old-version...")
-                gdb.execute("optee-ta-dump memory --for-old-version")
+            err("Could not find &tee_ctxes")
             return
+        if len(list_heads) > 1:
+            warn("Found multiple candidates for &tee_ctxes")
 
-        self.dump_service(data, virt_start, list_heads)
+        self.dump_service(data, entry.vstart, list_heads)
         self.print_output(check_terminal_size=True)
         return
 
@@ -1339,17 +1271,21 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
 
         d = {}
         with open(file_path, "rb") as f:
+            file_size = os.fstat(f.fileno()).st_size
             f.seek(first_offset)
 
+            def read(size):
+                if size > file_size - f.tell():
+                    raise ValueError("Truncated TA header")
+                data = f.read(size)
+                if len(data) != size:
+                    raise ValueError("Truncated TA header")
+                return data
+
             # struct shdr
-            magic = u32(f.read(4))
+            magic, img_type, img_size, algo, hash_size, sig_size = struct.unpack("<IIIIHH", read(20))
             if magic != 0x4F545348:
-                return None
-            img_type = u32(f.read(4))
-            img_size = u32(f.read(4))
-            algo = u32(f.read(4))
-            hash_size = u16(f.read(2))
-            sig_size = u16(f.read(2))
+                raise ValueError("Invalid TA magic")
             d.update({
                 "magic": magic,
                 "img_type": (img_type, IMG_TYPE.get(img_type, "Unknown")),
@@ -1358,27 +1294,21 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                 "hash_size": hash_size,
                 "sig_size": sig_size,
             })
-            f.seek(hash_size + sig_size, 1)
+            read(hash_size + sig_size)
 
             # sub header
-            if img_type == 0:
-                pass
-
-            elif img_type == 1:
+            if img_type in (1, 2):
                 # struct shdr_bootstrap_ta
-                raw_uuid = f.read(16)
-                ta_ver = u32(f.read(4))
+                raw_uuid = read(16)
+                ta_ver = struct.unpack("<I", read(4))[0]
                 d["bootstrap_uuid"] = str(uuid.UUID(bytes=raw_uuid))
                 d["bootstrap_version"] = ta_ver
 
-            elif img_type == 2:
+            if img_type == 2:
                 # struct shdr_encrypted_ta
-                enc_algo = u32(f.read(4))
-                flags = u32(f.read(4))
-                iv_sz = u16(f.read(2))
-                tag_sz = u16(f.read(2))
-                iv = f.read(iv_sz)
-                tag = f.read(tag_sz)
+                enc_algo, flags, iv_sz, tag_sz = struct.unpack("<IIHH", read(12))
+                iv = read(iv_sz)
+                tag = read(tag_sz)
                 d.update({
                     "enc_algo": (enc_algo, ALGOS.get(enc_algo, f"unknown-{enc_algo:#x}")),
                     "enc_flags": flags,
@@ -1390,14 +1320,15 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
 
             elif img_type == 3:
                 # struct shdr_subkey
-                raw_uuid = f.read(16)
-                name_sz = u32(f.read(4))
-                subk_version = u32(f.read(4))
-                max_depth = u32(f.read(4))
-                sk_algo = u32(f.read(4))
-                attr_cnt = u32(f.read(4))
+                raw_uuid = read(16)
+                name_sz, subk_version, max_depth, sk_algo, attr_cnt = struct.unpack("<IIIII", read(20))
+                if img_size < 36 + attr_cnt * 12:
+                    raise ValueError("Invalid subkey size")
                 f.seek(img_size - len(raw_uuid) - 4 * 5, 1)
-                name = f.read(name_sz).decode(errors="ignore") if name_sz else ""
+                if name_sz:
+                    name = read(name_sz).decode(errors="ignore")
+                else:
+                    name = ""
                 d.update({
                     "subkey_uuid": str(uuid.UUID(bytes=raw_uuid)),
                     "subkey_name_size": name_sz,
@@ -1408,51 +1339,71 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                     "next_name": name.rstrip("\0"),
                 })
 
-            processed_size = f.tell()
+            elif img_type not in (0, 1):
+                raise ValueError("Unknown TA image type")
 
-        TAInfo = collections.namedtuple("TAInfo", d.keys())
-        return TAInfo(*d.values()), processed_size
+            if img_type != 3:
+                f.seek(img_size, 1)
+            processed_size = f.tell()
+            if processed_size > file_size:
+                raise ValueError("Truncated TA payload")
+
+        return GefUtil.dict_to_namedtuple("TAInfo", d), processed_size
 
     def get_ta_info(self, file_path):
         filesize = os.path.getsize(file_path)
+        if not filesize:
+            raise ValueError("Empty TA file")
         processed_size = 0
         ta_list = []
         while processed_size < filesize:
             ret = self.get_ta_info_single(file_path, processed_size)
-            if ret is None:
-                break
             ta_info, processed_size = ret
             ta_list.append(ta_info)
+            if ta_info.img_type[0] != 3:
+                if processed_size != filesize:
+                    raise ValueError("Unexpected data after TA payload")
+                break
+        if ta_list[-1].img_type[0] == 3:
+            raise ValueError("Missing TA after subkey")
         return ta_list
 
     def dump_directory(self):
-        fmt = "{:39s}  {:11s}  {:8s}  {:s}"
+        fmt = "{:39s}  {:21s}  {:8s}  {:s}"
         legend = ["filename", "TA type", "size", "hint"]
         self.out.append(GefUtil.make_legend(fmt.format(*legend)))
 
-        for filepath in GefUtil.walk(self.args.host_dir):
+        errors = []
+        count = 0
+        for filepath in GefUtil.walk(self.args.host_dir, onerror=errors.append):
             filename = os.path.basename(filepath)
-            r = re.match(
+            r = re.fullmatch(
                 r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.ta",
                 filename,
             )
             if not r:
                 continue
+            count += 1
 
             # uuid -> hint
             uuid = filename[:-3]
             hint = self.uuid_hint.get(uuid, "???")
 
             # other info
-            ta_list = self.get_ta_info(filepath)
-            if not ta_list:
-                self.out.append("{:39s}  {:11s}  {:8s}  {:s}".format(filename, "???", "???", hint))
+            try:
+                ta_list = self.get_ta_info(filepath)
+            except (OSError, ValueError) as error:
+                self.out.append(fmt.format(filename, "Invalid", "???", str(error)))
                 continue
 
             # dump
-            self.out.append("{:39s}  {:11s}  {:8s}  {:s}".format(
-                filename, ta_list[0].img_type[1], ta_list[0].img_size[1], hint,
-            ))
+            # the TA follows the subkeys that sign it
+            ta_type = ta_list[-1].img_type[1]
+            if len(ta_list) == 2:
+                ta_type += "+1 subkey"
+            elif len(ta_list) > 2:
+                ta_type += "+{:d} subkeys".format(len(ta_list) - 1)
+            self.out.append(fmt.format(filename, ta_type, ta_list[-1].img_size[1], hint))
             if self.args.verbose:
                 for ta_info in ta_list:
                     for k, v in ta_info._asdict().items():
@@ -1463,6 +1414,12 @@ class OpteeTaDumpDirectoryCommand(OpteeTaDumpCommand):
                         else:
                             self.out.append("  {:20s}: {:s}".format(k, v))
                     self.out.append("")
+
+        # os.walk skips unreadable directories silently
+        for error in errors:
+            self.warn_add_out("Could not read {!s}: {!s}".format(error.filename, error.strerror))
+        if count == 0:
+            self.warn_add_out("No TA file found")
         return
 
     @parse_args
@@ -1628,15 +1585,6 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
                 if not found:
                     break
 
-                # already parsed
-                if len(seen) == 1: # first element
-                    for _, ents in candidate_head:
-                        if current in [e[0] for e in ents]:
-                            found = False
-                            break
-                    if not found:
-                        break
-
                 # add entry
                 entries.append([current, ops, size, refc, cookie, mm, page_offset, pages])
                 # goto next
@@ -1645,11 +1593,20 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
             if found:
                 candidate_head.append([head_addr, entries])
 
-        if len(candidate_head) == 0:
-            err("Could not find &reg_shm_list")
-        elif len(candidate_head) > 1:
-            warn("Found multiple candidate for &reg_shm_list")
-        return candidate_head
+        # A word pointing into the list (e.g., a stale thread_ctx.rpc_mobj) looks like the head of the rest of it.
+        # Such a candidate may come before the real head, so drop it after collecting all of them.
+        # The candidates of the same list are merged into the lowest one.
+        tails = set()
+        for _, entries in candidate_head:
+            tails.update(e[0] for e in entries[1:])
+        list_heads = []
+        firsts = set()
+        for head_addr, entries in candidate_head:
+            if entries[0][0] in tails or entries[0][0] in firsts:
+                continue
+            firsts.add(entries[0][0])
+            list_heads.append([head_addr, entries])
+        return list_heads
 
     def dump_list(self, list_heads):
         for head, entries in list_heads:
@@ -1700,8 +1657,11 @@ class OpteeShmListCommand(GenericCommand, BufferingOutput):
             phys_size = None
         parsed_list_heads = self.find_reg_shm_list(data, entry.vstart, phys_size)
         if not parsed_list_heads:
-            err("Could not find reg_shm_list")
+            # the head of an empty list is just a NULL word
+            err("Could not find &reg_shm_list (an empty list cannot be detected)")
             return
+        if len(parsed_list_heads) > 1:
+            warn("Found multiple candidates for &reg_shm_list")
 
         self.out = []
         self.dump_list(parsed_list_heads)
@@ -1729,12 +1689,11 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-v", "--verbose", action="store_true", help="verbose output.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
-        "{0:s} 0x2a408",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    _example_ = "\n".join([
+        "{0:s} -m 0x2a408",
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "TA ABI is independent of the TEE core ABI. Use --ta-bits 32 for an AArch32 TA on an AArch64 core.",
         "Without --ta-bits, the ABI is taken from the current user execution state; core stops require it explicitly.",
         "Use --ta-base to select a mapping when ldelf is absent or more than two executable mappings are present.",
@@ -1763,8 +1722,7 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
         "| size_t pool_len              |",
         "| (struct malloc_stats mstats) |",
         "+------------------------------+",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     def read_word(self, addr):
         return GefUtil.get_unpack(self.ptrsize)(read_memory(addr, self.ptrsize))
@@ -1806,9 +1764,13 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
 
             addr = vstart + self.ptrsize * i
 
-            flink_blink = self.read_word(data[i + 2] + self.ptrsize * 3)
-            blink_flink = self.read_word(data[i + 3] + self.ptrsize * 2)
-            if flink_blink != addr or blink_flink != addr:
+            try:
+                flink_blink = self.read_word(data[i + 2] + self.ptrsize * 3)
+                blink_flink = self.read_word(data[i + 3] + self.ptrsize * 2)
+            except gdb.MemoryError:
+                continue
+            # an overflow into the head of a freed chunk breaks one direction, so either is enough
+            if flink_blink != addr and blink_flink != addr:
                 continue
 
             link_list_count = 1
@@ -1827,17 +1789,61 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
                     flink_cur = self.read_word(flink_cur + self.ptrsize * 2)
                     blink_cur = self.read_word(blink_cur + self.ptrsize * 3)
                 except gdb.MemoryError:
-                    link_list_count = -1
-                    break
+                    break # a corrupted list keeps the count until there
                 link_list_count += 1
 
             candidate.append((link_list_count, addr))
+
+        # the ctx for TA_NO_SHARE_DATA_SIZE (3.21~) is allocated from the main heap, and a mempool
+        # (e.g., the MPI pool of libutee) places its ctx at the end of its own pool, so drop them
+        pool_ranges = []
+        for _, addr in candidate:
+            _, _, pool_list = self.get_pool(addr)
+            for pool in pool_list:
+                pool_ranges.append((pool.buf, pool.buf + pool.len))
+        candidate_outside_pool = []
+        for link_list_count, addr in candidate:
+            if any(start <= addr <= end for start, end in pool_ranges):
+                continue
+            candidate_outside_pool.append((link_list_count, addr))
+        if candidate_outside_pool:
+            candidate = candidate_outside_pool
 
         if len(candidate) == 0:
             return None
         return sorted(candidate, reverse=True)[0][1] # maybe the longest flink is malloc_ctx
 
-    def parse_flink(self, head):
+    def get_pool(self, malloc_ctx_addr):
+        """Return (pool, pool_len, pool_list) of malloc_ctx, or (None, None, [])."""
+        # pool follows freelist (4 words), and BufStats adds totalloc, numget, numrel (and uint64_t free2_sum on 4.x)
+        if self.ptrsize == 8:
+            pool_indexes = (4, 7, 8)
+        else:
+            pool_indexes = (4, 7, 10) # free2_sum is aligned to 8 bytes
+        for index in pool_indexes:
+            try:
+                pool = self.read_word(malloc_ctx_addr + self.ptrsize * index)
+                pool_len = self.read_word(malloc_ctx_addr + self.ptrsize * (index + 1))
+            except gdb.MemoryError:
+                return None, None, []
+            if self.ptrsize == 8:
+                pool &= (1 << 56) - 1 # CFG_MEMTAG tags the pointer returned by realloc
+            if pool_len == 0 or not self.is_readable_virt_memory(pool):
+                continue
+            if not self.is_readable_virt_memory(pool + self.ptrsize * (pool_len * 2 - 1)):
+                continue
+            pool_list = []
+            try:
+                for i in range(pool_len):
+                    buf = self.read_word(pool + (i * 2) * self.ptrsize)
+                    size = self.read_word(pool + (i * 2 + 1) * self.ptrsize)
+                    pool_list.append(GefUtil.dict_to_namedtuple("Pool", {"buf": buf, "len": size}))
+            except gdb.MemoryError:
+                continue
+            return pool, pool_len, pool_list
+        return None, None, []
+
+    def parse_flink(self, head, malloc_ctx_addr):
         current = head
         flinks = []
         seen = {current}
@@ -1853,7 +1859,11 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             except gdb.MemoryError:
                 flinks.append("memory corrupted")
                 break
-            if any(value % (2 * self.ptrsize) for value in (flink, blink, bsize, next_prevfree, next_bsize)):
+            values = [bsize, next_prevfree, next_bsize]
+            for link in (flink, blink):
+                if link != malloc_ctx_addr: # the first and last chunks link to malloc_ctx, aligned only to a word
+                    values.append(link)
+            if any(value % (2 * self.ptrsize) for value in values):
                 flinks.append("unaligned corrupted")
                 break
             chunk = {
@@ -1869,7 +1879,7 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             current = flink
         return flinks
 
-    def parse_blink(self, head):
+    def parse_blink(self, head, malloc_ctx_addr):
         current = head
         blinks = []
         seen = {current}
@@ -1885,7 +1895,11 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             except gdb.MemoryError:
                 blinks.append("memory corrupted")
                 break
-            if any(value % (2 * self.ptrsize) for value in (flink, blink, bsize, next_prevfree, next_bsize)):
+            values = [bsize, next_prevfree, next_bsize]
+            for link in (flink, blink):
+                if link != malloc_ctx_addr: # the first and last chunks link to malloc_ctx, aligned only to a word
+                    values.append(link)
+            if any(value % (2 * self.ptrsize) for value in values):
                 blinks.append("unaligned corrupted")
                 break
             chunk = {
@@ -1905,37 +1919,29 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
         malloc_ctx = {}
         malloc_ctx["addr"] = current = malloc_ctx_addr
 
-        malloc_ctx["prevfree"] = self.read_word(current)
-        current += self.ptrsize
-        malloc_ctx["bsize"] = self.read_word(current)
-        current += self.ptrsize
-        malloc_ctx["flink"] = self.read_word(current)
-        malloc_ctx["flink_list"] = self.parse_flink(malloc_ctx["flink"])
-        current += self.ptrsize
-        malloc_ctx["blink"] = self.read_word(current)
-        malloc_ctx["blink_list"] = self.parse_blink(malloc_ctx["blink"])
-        current += self.ptrsize
-
-        # search for pool
-        for _ in range(14):
-            pool_candidate = self.read_word(current)
+        try:
+            malloc_ctx["prevfree"] = self.read_word(current)
             current += self.ptrsize
-            if self.is_readable_virt_memory(pool_candidate):
-                malloc_ctx["pool"] = pool_candidate
-                break
-        else:
-            err("Could not find malloc_ctx->pool")
+            malloc_ctx["bsize"] = self.read_word(current)
+            current += self.ptrsize
+            malloc_ctx["flink"] = self.read_word(current)
+            current += self.ptrsize
+            malloc_ctx["blink"] = self.read_word(current)
+            current += self.ptrsize
+        except gdb.MemoryError:
+            err("Failed to read malloc_ctx at {:#x}".format(malloc_ctx_addr))
             return None
+        malloc_ctx["flink_list"] = self.parse_flink(malloc_ctx["flink"], malloc_ctx_addr)
+        malloc_ctx["blink_list"] = self.parse_blink(malloc_ctx["blink"], malloc_ctx_addr)
 
-        malloc_ctx["pool_len"] = self.read_word(current)
-        current += self.ptrsize
-
-        malloc_ctx["pool_list"] = []
-        for i in range(malloc_ctx["pool_len"]):
-            buf = self.read_word(malloc_ctx["pool"] + (i * 2) * self.ptrsize)
-            size = self.read_word(malloc_ctx["pool"] + (i * 2 + 1) * self.ptrsize)
-            pool = {"buf": buf, "len": size}
-            malloc_ctx["pool_list"].append(GefUtil.dict_to_namedtuple("Pool", pool))
+        malloc_ctx["pool"], malloc_ctx["pool_len"], malloc_ctx["pool_list"] = self.get_pool(malloc_ctx_addr)
+        if malloc_ctx["pool"] is None:
+            if malloc_ctx["flink"] == malloc_ctx_addr and malloc_ctx["blink"] == malloc_ctx_addr:
+                # malloc_add_pool is called by init_instance after the TA entry point
+                err("malloc_ctx has no pool yet (the TA heap is not initialized)")
+            else:
+                err("Could not find malloc_ctx->pool")
+            return None
 
         return GefUtil.dict_to_namedtuple("MallocCtx", malloc_ctx)
 
@@ -2069,7 +2075,10 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             if is_arm32() and cpsr & 0x1f == 0x10:
                 user_bits = 32
             elif is_arm64():
-                if cpsr & 0x1f == 0x10:
+                # QEMU's gdbstub sends PSTATE without nRW and keeps the mode of EL1 while in AArch32,
+                # but the monitor shows the mode of AArch32 (e.g., "PSR=600f0010 -ZC- A S usr32")
+                aarch32_user = re.search(r"(?m)^PSR=[0-9a-f]+ .* usr32\b", PageTable.execute_monitor("info registers"))
+                if cpsr & 0x1f == 0x10 or aarch32_user:
                     user_bits = 32
                 elif cpsr & 0x1f == 0:
                     user_bits = 64
@@ -2104,7 +2113,7 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
             ))
             malloc_ctx_addr = self.get_malloc_ctx(ta_rw_address_map)
             if malloc_ctx_addr is None:
-                err("Could not find malloc_ctx")
+                err("Could not find malloc_ctx; specify the offset with -m")
                 return
         else:
             self.verbose_info("The offset of malloc_ctx: {:#x}".format(args.malloc_ctx))
@@ -2114,7 +2123,6 @@ class OpteeBgetDumpCommand(GenericCommand, BufferingOutput):
 
         malloc_ctx = self.parse_malloc_ctx(malloc_ctx_addr)
         if malloc_ctx is None:
-            err("Failed to parse")
             return
 
         self.dump_malloc_ctx(malloc_ctx)

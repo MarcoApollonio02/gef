@@ -15,9 +15,9 @@ from gef.core.elf import Elf
 from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_memory, write_memory, is_valid_addr,
                              u8, u16, u32, u64)
-from gef.core.process import is_alive
+from gef.core.process import ProcessMap, is_alive
 from gef.core.registers import get_register
-from gef.core.utils import GefUtil
+from gef.core.utils import GefUtil, u2i
 
 
 class CSKY(Architecture):
@@ -56,10 +56,25 @@ class CSKY(Architecture):
     flags_table = {
         0: "carry",
     }
-    return_register = "$r0"
-    function_parameters = ["$r0", "$r1", "$r2", "$r3"]
-    syscall_register = "$r7"
-    syscall_parameters = ["$r0", "$r1", "$r2", "$r3", "$r4", "$r5"]
+    @property
+    def return_register(self):
+        return "$r2" if self.is_abiv1() else "$r0"
+
+    @property
+    def function_parameters(self):
+        if self.is_abiv1():
+            return ["$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]
+        return ["$r0", "$r1", "$r2", "$r3"]
+
+    @property
+    def syscall_register(self):
+        return "$r1" if self.is_abiv1() else "$r7"
+
+    @property
+    def syscall_parameters(self):
+        if self.is_abiv1():
+            return ["$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]
+        return ["$r0", "$r1", "$r2", "$r3", "$r4", "$r5"]
 
     bit_length = 32
     endianness = "little"
@@ -74,11 +89,30 @@ class CSKY(Architecture):
     capstone_support = False
     unicorn_support = False
 
-    nop_insn = b"\x03\x6c" # mov r0, r0
-    infloop_insn = b"\x00\x04" # br self
+    @staticmethod
+    def is_abiv1():
+        """Return whether the debuggee uses C-SKY ABIv1 instruction encodings."""
+        codebase = ProcessMap.get_codebase()
+        elf = None if codebase is None else Elf.get_elf(codebase)
+        if elf and elf.is_valid():
+            return elf.e_flags >> 28 == 1
+        return False
+
+    @property
+    def nop_insn(self):
+        return b"\x00\x12" if self.is_abiv1() else b"\x03\x6c"
+
+    @property
+    def infloop_insn(self):
+        return b"\xff\xf7" if self.is_abiv1() else b"\x00\x04"
     trap_insn = b"\x00\x00" # bkpt
-    ret_insn = b"\x3c\x78" # rts
-    syscall_insn = b"\x00\xc0\x20\x20" # trap 0
+    @property
+    def ret_insn(self):
+        return b"\xcf\x00" if self.is_abiv1() else b"\x3c\x78"
+
+    @property
+    def syscall_insn(self):
+        return b"\x08\x00" if self.is_abiv1() else b"\x00\xc0\x20\x20"
 
     def is_syscall(self, insn):
         try:
@@ -95,7 +129,7 @@ class CSKY(Architecture):
         return insn.mnemonic in ["br", "jmpi", "jmp", "jmpix"]
 
     def is_ret(self, insn):
-        return insn.mnemonic in ["rts"]
+        return insn.mnemonic in ["rts", "pop"]
 
     def is_conditional_branch(self, insn):
         return insn.mnemonic in ["bt", "bf", "bez", "bnez", "bhz", "blsz", "blz", "bhsz"]
@@ -108,10 +142,6 @@ class CSKY(Architecture):
 
         carry = bool(val & (1 << flags["carry"]))
 
-        pI = lambda a: struct.pack("<I", a & 0xffff_ffff)
-        ui = lambda a: struct.unpack("<i", a)[0]
-        u2i = lambda a: ui(pI(a))
-
         if mnemo == "bt":
             taken, reason = carry, "C"
         elif mnemo == "bf":
@@ -123,16 +153,16 @@ class CSKY(Architecture):
             v0 = get_register(ops[0])
             taken, reason = v0 != 0, "{:s}!=0".format(ops[0])
         elif mnemo == "bhz":
-            v0s = u2i(get_register(ops[0]))
+            v0s = u2i(get_register(ops[0]), 32)
             taken, reason = v0s > 0, "{:s}>0".format(ops[0])
         elif mnemo == "blsz":
-            v0s = u2i(get_register(ops[0]))
+            v0s = u2i(get_register(ops[0]), 32)
             taken, reason = v0s <= 0, "{:s}<=0".format(ops[0])
         elif mnemo == "blz":
-            v0s = u2i(get_register(ops[0]))
+            v0s = u2i(get_register(ops[0]), 32)
             taken, reason = v0s < 0, "{:s}<0".format(ops[0])
         elif mnemo == "bhsz":
-            v0s = u2i(get_register(ops[0]))
+            v0s = u2i(get_register(ops[0]), 32)
             taken, reason = v0s >= 0, "{:s}>=0".format(ops[0])
         return taken, reason
 
@@ -145,7 +175,10 @@ class CSKY(Architecture):
     def get_ra(self, insn, frame):
         ra = None
         try:
-            if self.is_ret(insn):
+            if insn.mnemonic == "pop":
+                if frame.older():
+                    ra = frame.older().pc()
+            elif self.is_ret(insn):
                 ra = get_register("$r15")
             elif frame.older():
                 ra = frame.older().pc()
@@ -155,12 +188,6 @@ class CSKY(Architecture):
 
     def get_tls(self):
         return get_register("$r31")
-
-    def decode_cookie(self, value, cookie):
-        return value ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return value ^ cookie
 
     def decode_cookie_legacy(self, value, cookie):
         return value ^ cookie

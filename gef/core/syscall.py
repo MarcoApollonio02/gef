@@ -93,6 +93,7 @@ asmlinkage long sys_faccessat2(int dfd, const char __user* filename, int mode, i
 asmlinkage long sys_chdir(const char __user* filename);
 asmlinkage long sys_fchdir(unsigned int fd);
 asmlinkage long sys_chroot(const char __user* filename);
+asmlinkage long sys_fchroot(int fd, unsigned int flags);
 asmlinkage long sys_fchmod(unsigned int fd, umode_t mode);
 asmlinkage long sys_fchmodat(int dfd, const char __user* filename, umode_t mode);
 asmlinkage long sys_fchmodat2(int dfd, const char __user* filename, umode_t mode, unsigned int flags);
@@ -347,7 +348,7 @@ asmlinkage long sys_renameat2(int olddfd, const char __user* oldname, int newdfd
 asmlinkage long sys_seccomp(unsigned int op, unsigned int flags, void __user* uargs);
 asmlinkage long sys_getrandom(char __user* buf, size_t count, unsigned int flags);
 asmlinkage long sys_memfd_create(const char __user* uname_ptr, unsigned int flags);
-asmlinkage long sys_bpf(int cmd, union bpf_attr __user* attr, unsigned int size);
+asmlinkage long sys_bpf(int cmd, union bpf_attr __user* attr, unsigned int size, struct bpf_common_attr __user* attr_common, unsigned int size_common);
 asmlinkage long sys_execveat(int dfd, const char __user* filename, const char __user* const __user* argv, const char __user* const __user* envp, int flags);
 asmlinkage long sys_userfaultfd(int flags);
 asmlinkage long sys_membarrier(int cmd, unsigned int flags, int cpu_id);
@@ -985,6 +986,7 @@ x64_syscall_tbl = """
 469     common  file_setattr            sys_file_setattr
 470     common  listns                  sys_listns
 471     common  rseq_slice_yield        sys_rseq_slice_yield
+472     common  fchroot                 sys_fchroot
 512     x32     rt_sigaction            compat_sys_rt_sigaction
 513     x32     rt_sigreturn            compat_sys_x32_rt_sigreturn
 514     x32     ioctl                   compat_sys_ioctl
@@ -1488,6 +1490,7 @@ x86_syscall_tbl = """
 469     i386    file_setattr            sys_file_setattr
 470     i386    listns                  sys_listns
 471     i386    rseq_slice_yield        sys_rseq_slice_yield
+472     i386    fchroot                 sys_fchroot
 """
 
 
@@ -1889,6 +1892,7 @@ arm64_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -2319,6 +2323,7 @@ arm_compat_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -2761,6 +2766,7 @@ arm_native_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -3212,6 +3218,7 @@ mips_o32_syscall_tbl = """
 469     o32     file_setattr                    sys_file_setattr
 470     o32     listns                          sys_listns
 471     o32     rseq_slice_yield                sys_rseq_slice_yield
+472     o32     fchroot                         sys_fchroot
 """
 
 
@@ -3617,6 +3624,7 @@ mips_n32_syscall_tbl = """
 469     n32     file_setattr                    sys_file_setattr
 470     n32     listns                          sys_listns
 471     n32     rseq_slice_yield                sys_rseq_slice_yield
+472     n32     fchroot                         sys_fchroot
 """
 
 
@@ -3998,6 +4006,7 @@ mips_n64_syscall_tbl = """
 469     n64     file_setattr                    sys_file_setattr
 470     n64     listns                          sys_listns
 471     n64     rseq_slice_yield                sys_rseq_slice_yield
+472     n64     fchroot                         sys_fchroot
 """
 
 
@@ -4554,6 +4563,7 @@ ppc_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     nospu   rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -5067,6 +5077,7 @@ sparc_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -5471,6 +5482,7 @@ s390x_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -5913,6 +5925,7 @@ sh4_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -6362,6 +6375,7 @@ m68k_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -6867,6 +6881,7 @@ alpha_syscall_tbl = """
 579     common  file_setattr                    sys_file_setattr
 580     common  listns                          sys_listns
 581     common  rseq_slice_yield                sys_rseq_slice_yield
+582     common  fchroot                         sys_fchroot
 """
 
 
@@ -7317,6 +7332,7 @@ hppa_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -7795,6 +7811,7 @@ microblaze_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -8218,6 +8235,7 @@ xtensa_syscall_tbl = """
 469     common  file_setattr                    sys_file_setattr
 470     common  listns                          sys_listns
 471     common  rseq_slice_yield                sys_rseq_slice_yield
+472     common  fchroot                         sys_fchroot
 """
 
 
@@ -8243,26 +8261,26 @@ cris_syscall_tbl = """
 13   cris  time                    sys_time
 14   cris  mknod                   sys_mknod
 15   cris  chmod                   sys_chmod
-16   cris  lchown16                sys_lchown16
-17   cris  ni_syscall              sys_ni_syscall
-18   cris  stat                    sys_stat
+16   cris  lchown                  sys_lchown16
+17   cris  break                   sys_ni_syscall
+18   cris  oldstat                 sys_stat
 19   cris  lseek                   sys_lseek
 20   cris  getpid                  sys_getpid
 21   cris  mount                   sys_mount
-22   cris  oldumount               sys_oldumount
-23   cris  setuid16                sys_setuid16
-24   cris  getuid16                sys_getuid16
+22   cris  umount                  sys_oldumount
+23   cris  setuid                  sys_setuid16
+24   cris  getuid                  sys_getuid16
 25   cris  stime                   sys_stime
 26   cris  ptrace                  sys_ptrace
 27   cris  alarm                   sys_alarm
-28   cris  fstat                   sys_fstat
+28   cris  oldfstat                sys_fstat
 29   cris  pause                   sys_pause
 30   cris  utime                   sys_utime
-31   cris  ni_syscall              sys_ni_syscall
-32   cris  ni_syscall              sys_ni_syscall
+31   cris  stty                    sys_ni_syscall
+32   cris  gtty                    sys_ni_syscall
 33   cris  access                  sys_access
 34   cris  nice                    sys_nice
-35   cris  ni_syscall              sys_ni_syscall
+35   cris  ftime                   sys_ni_syscall
 36   cris  sync                    sys_sync
 37   cris  kill                    sys_kill
 38   cris  rename                  sys_rename
@@ -8271,22 +8289,22 @@ cris_syscall_tbl = """
 41   cris  dup                     sys_dup
 42   cris  pipe                    sys_pipe
 43   cris  times                   sys_times
-44   cris  ni_syscall              sys_ni_syscall
+44   cris  prof                    sys_ni_syscall
 45   cris  brk                     sys_brk
-46   cris  setgid16                sys_setgid16
-47   cris  getgid16                sys_getgid16
+46   cris  setgid                  sys_setgid16
+47   cris  getgid                  sys_getgid16
 48   cris  signal                  sys_signal
-49   cris  geteuid16               sys_geteuid16
-50   cris  getegid16               sys_getegid16
+49   cris  geteuid                 sys_geteuid16
+50   cris  getegid                 sys_getegid16
 51   cris  acct                    sys_acct
-52   cris  umount                  sys_umount
-53   cris  ni_syscall              sys_ni_syscall
+52   cris  umount2                 sys_umount
+53   cris  lock                    sys_ni_syscall
 54   cris  ioctl                   sys_ioctl
 55   cris  fcntl                   sys_fcntl
-56   cris  ni_syscall              sys_ni_syscall
+56   cris  mpx                     sys_ni_syscall
 57   cris  setpgid                 sys_setpgid
-58   cris  ni_syscall              sys_ni_syscall
-59   cris  ni_syscall              sys_ni_syscall
+58   cris  ulimit                  sys_ni_syscall
+59   cris  oldolduname             sys_ni_syscall
 60   cris  umask                   sys_umask
 61   cris  chroot                  sys_chroot
 62   cris  ustat                   sys_ustat
@@ -8297,50 +8315,50 @@ cris_syscall_tbl = """
 67   cris  sigaction               sys_sigaction
 68   cris  sgetmask                sys_sgetmask
 69   cris  ssetmask                sys_ssetmask
-70   cris  setreuid16              sys_setreuid16
-71   cris  setregid16              sys_setregid16
+70   cris  setreuid                sys_setreuid16
+71   cris  setregid                sys_setregid16
 72   cris  sigsuspend              sys_sigsuspend
 73   cris  sigpending              sys_sigpending
 74   cris  sethostname             sys_sethostname
 75   cris  setrlimit               sys_setrlimit
-76   cris  old_getrlimit           sys_old_getrlimit
+76   cris  getrlimit               sys_old_getrlimit
 77   cris  getrusage               sys_getrusage
 78   cris  gettimeofday            sys_gettimeofday
 79   cris  settimeofday            sys_settimeofday
-80   cris  getgroups16             sys_getgroups16
-81   cris  setgroups16             sys_setgroups16
+80   cris  getgroups               sys_getgroups16
+81   cris  setgroups               sys_setgroups16
 82   cris  select                  sys_select
 83   cris  symlink                 sys_symlink
-84   cris  lstat                   sys_lstat
+84   cris  oldlstat                sys_lstat
 85   cris  readlink                sys_readlink
 86   cris  uselib                  sys_uselib
 87   cris  swapon                  sys_swapon
 88   cris  reboot                  sys_reboot
-89   cris  old_readdir             sys_old_readdir
-90   cris  old_mmap                sys_old_mmap
+89   cris  readdir                 sys_old_readdir
+90   cris  mmap                    sys_old_mmap
 91   cris  munmap                  sys_munmap
 92   cris  truncate                sys_truncate
 93   cris  ftruncate               sys_ftruncate
 94   cris  fchmod                  sys_fchmod
-95   cris  fchown16                sys_fchown16
+95   cris  fchown                  sys_fchown16
 96   cris  getpriority             sys_getpriority
 97   cris  setpriority             sys_setpriority
-98   cris  ni_syscall              sys_ni_syscall
+98   cris  profil                  sys_ni_syscall
 99   cris  statfs                  sys_statfs
 100  cris  fstatfs                 sys_fstatfs
-101  cris  ni_syscall              sys_ni_syscall
+101  cris  ioperm                  sys_ni_syscall
 102  cris  socketcall              sys_socketcall
 103  cris  syslog                  sys_syslog
 104  cris  setitimer               sys_setitimer
 105  cris  getitimer               sys_getitimer
-106  cris  newstat                 sys_newstat
-107  cris  newlstat                sys_newlstat
-108  cris  newfstat                sys_newfstat
-109  cris  ni_syscall              sys_ni_syscall
-110  cris  ni_syscall              sys_ni_syscall
+106  cris  stat                    sys_newstat
+107  cris  lstat                   sys_newlstat
+108  cris  fstat                   sys_newfstat
+109  cris  olduname                sys_ni_syscall
+110  cris  iopl                    sys_ni_syscall
 111  cris  vhangup                 sys_vhangup
-112  cris  ni_syscall              sys_ni_syscall
-113  cris  ni_syscall              sys_ni_syscall
+112  cris  idle                    sys_ni_syscall
+113  cris  vm86                    sys_ni_syscall
 114  cris  wait4                   sys_wait4
 115  cris  swapoff                 sys_swapoff
 116  cris  sysinfo                 sys_sysinfo
@@ -8349,34 +8367,34 @@ cris_syscall_tbl = """
 119  cris  sigreturn               sys_sigreturn
 120  cris  clone                   sys_clone
 121  cris  setdomainname           sys_setdomainname
-122  cris  newuname                sys_newuname
-123  cris  ni_syscall              sys_ni_syscall
+122  cris  uname                   sys_newuname
+123  cris  modify_ldt              sys_ni_syscall
 124  cris  adjtimex                sys_adjtimex
 125  cris  mprotect                sys_mprotect
 126  cris  sigprocmask             sys_sigprocmask
-127  cris  ni_syscall              sys_ni_syscall
+127  cris  create_module           sys_ni_syscall
 128  cris  init_module             sys_init_module
 129  cris  delete_module           sys_delete_module
-130  cris  ni_syscall              sys_ni_syscall
+130  cris  get_kernel_syms         sys_ni_syscall
 131  cris  quotactl                sys_quotactl
 132  cris  getpgid                 sys_getpgid
 133  cris  fchdir                  sys_fchdir
 134  cris  bdflush                 sys_bdflush
 135  cris  sysfs                   sys_sysfs
 136  cris  personality             sys_personality
-137  cris  ni_syscall              sys_ni_syscall
-138  cris  setfsuid16              sys_setfsuid16
-139  cris  setfsgid16              sys_setfsgid16
-140  cris  llseek                  sys_llseek
+137  cris  afs_syscall             sys_ni_syscall
+138  cris  setfsuid                sys_setfsuid16
+139  cris  setfsgid                sys_setfsgid16
+140  cris  _llseek                 sys_llseek
 141  cris  getdents                sys_getdents
-142  cris  select                  sys_select
+142  cris  _newselect              sys_select
 143  cris  flock                   sys_flock
 144  cris  msync                   sys_msync
 145  cris  readv                   sys_readv
 146  cris  writev                  sys_writev
 147  cris  getsid                  sys_getsid
 148  cris  fdatasync               sys_fdatasync
-149  cris  sysctl                  sys_sysctl
+149  cris  _sysctl                 sys_sysctl
 150  cris  mlock                   sys_mlock
 151  cris  munlock                 sys_munlock
 152  cris  mlockall                sys_mlockall
@@ -8391,14 +8409,14 @@ cris_syscall_tbl = """
 161  cris  sched_rr_get_interval   sys_sched_rr_get_interval
 162  cris  nanosleep               sys_nanosleep
 163  cris  mremap                  sys_mremap
-164  cris  setresuid16             sys_setresuid16
-165  cris  getresuid16             sys_getresuid16
+164  cris  setresuid               sys_setresuid16
+165  cris  getresuid               sys_getresuid16
 166  cris  ni_syscall              sys_ni_syscall
-167  cris  ni_syscall              sys_ni_syscall
+167  cris  query_module            sys_ni_syscall
 168  cris  poll                    sys_poll
-169  cris  ni_syscall              sys_ni_syscall
-170  cris  setresgid16             sys_setresgid16
-171  cris  getresgid16             sys_getresgid16
+169  cris  nfsservctl              sys_ni_syscall
+170  cris  setresgid               sys_setresgid16
+171  cris  getresgid               sys_getresgid16
 172  cris  prctl                   sys_prctl
 173  cris  rt_sigreturn            sys_rt_sigreturn
 174  cris  rt_sigaction            sys_rt_sigaction
@@ -8409,41 +8427,41 @@ cris_syscall_tbl = """
 179  cris  rt_sigsuspend           sys_rt_sigsuspend
 180  cris  pread64                 sys_pread64
 181  cris  pwrite64                sys_pwrite64
-182  cris  chown16                 sys_chown16
+182  cris  chown                   sys_chown16
 183  cris  getcwd                  sys_getcwd
 184  cris  capget                  sys_capget
 185  cris  capset                  sys_capset
 186  cris  sigaltstack             sys_sigaltstack
 187  cris  sendfile                sys_sendfile
-188  cris  ni_syscall              sys_ni_syscall
-189  cris  ni_syscall              sys_ni_syscall
+188  cris  getpmsg                 sys_ni_syscall
+189  cris  putpmsg                 sys_ni_syscall
 190  cris  vfork                   sys_vfork
-191  cris  getrlimit               sys_getrlimit
+191  cris  ugetrlimit              sys_getrlimit
 192  cris  mmap2                   sys_mmap2
 193  cris  truncate64              sys_truncate64
 194  cris  ftruncate64             sys_ftruncate64
 195  cris  stat64                  sys_stat64
 196  cris  lstat64                 sys_lstat64
 197  cris  fstat64                 sys_fstat64
-198  cris  lchown                  sys_lchown
-199  cris  getuid                  sys_getuid
-200  cris  getgid                  sys_getgid
-201  cris  geteuid                 sys_geteuid
-202  cris  getegid                 sys_getegid
-203  cris  setreuid                sys_setreuid
-204  cris  setregid                sys_setregid
-205  cris  getgroups               sys_getgroups
-206  cris  setgroups               sys_setgroups
-207  cris  fchown                  sys_fchown
-208  cris  setresuid               sys_setresuid
-209  cris  getresuid               sys_getresuid
-210  cris  setresgid               sys_setresgid
-211  cris  getresgid               sys_getresgid
-212  cris  chown                   sys_chown
-213  cris  setuid                  sys_setuid
-214  cris  setgid                  sys_setgid
-215  cris  setfsuid                sys_setfsuid
-216  cris  setfsgid                sys_setfsgid
+198  cris  lchown32                sys_lchown
+199  cris  getuid32                sys_getuid
+200  cris  getgid32                sys_getgid
+201  cris  geteuid32               sys_geteuid
+202  cris  getegid32               sys_getegid
+203  cris  setreuid32              sys_setreuid
+204  cris  setregid32              sys_setregid
+205  cris  getgroups32             sys_getgroups
+206  cris  setgroups32             sys_setgroups
+207  cris  fchown32                sys_fchown
+208  cris  setresuid32             sys_setresuid
+209  cris  getresuid32             sys_getresuid
+210  cris  setresgid32             sys_setresgid
+211  cris  getresgid32             sys_getresgid
+212  cris  chown32                 sys_chown
+213  cris  setuid32                sys_setuid
+214  cris  setgid32                sys_setgid
+215  cris  setfsuid32              sys_setfsuid
+216  cris  setfsgid32              sys_setfsgid
 217  cris  pivot_root              sys_pivot_root
 218  cris  mincore                 sys_mincore
 219  cris  madvise                 sys_madvise
@@ -8470,8 +8488,8 @@ cris_syscall_tbl = """
 240  cris  futex                   sys_futex
 241  cris  sched_setaffinity       sys_sched_setaffinity
 242  cris  sched_getaffinity       sys_sched_getaffinity
-243  cris  ni_syscall              sys_ni_syscall
-244  cris  ni_syscall              sys_ni_syscall
+243  cris  set_thread_area         sys_ni_syscall
+244  cris  get_thread_area         sys_ni_syscall
 245  cris  io_setup                sys_io_setup
 246  cris  io_destroy              sys_io_destroy
 247  cris  io_getevents            sys_io_getevents
@@ -8500,17 +8518,17 @@ cris_syscall_tbl = """
 270  cris  tgkill                  sys_tgkill
 271  cris  utimes                  sys_utimes
 272  cris  fadvise64_64            sys_fadvise64_64
-273  cris  ni_syscall              sys_ni_syscall
-274  cris  ni_syscall              sys_ni_syscall
-275  cris  ni_syscall              sys_ni_syscall
-276  cris  ni_syscall              sys_ni_syscall
+273  cris  vserver                 sys_ni_syscall
+274  cris  mbind                   sys_ni_syscall
+275  cris  get_mempolicy           sys_ni_syscall
+276  cris  set_mempolicy           sys_ni_syscall
 277  cris  mq_open                 sys_mq_open
 278  cris  mq_unlink               sys_mq_unlink
 279  cris  mq_timedsend            sys_mq_timedsend
 280  cris  mq_timedreceive         sys_mq_timedreceive
 281  cris  mq_notify               sys_mq_notify
 282  cris  mq_getsetattr           sys_mq_getsetattr
-283  cris  ni_syscall              sys_ni_syscall
+283  cris  kexec_load              sys_ni_syscall
 284  cris  waitid                  sys_waitid
 285  cris  ni_syscall              sys_ni_syscall
 286  cris  add_key                 sys_add_key
@@ -8598,325 +8616,7 @@ cris_syscall_tbl = """
 # | sed -e 's/SYSCALL(//;s/[,)]//g' > /tmp/a
 # grep -oP "__NR\S+\s+\d+$" include/uapi/asm-generic/unistd.h | grep -v __NR_sync_file_range2 > /tmp/b
 # join -2 2 -o 1.1,1.10,2.1,1.2 -e loongarch /tmp/a /tmp/b | sed -e 's/\(__NR_\|__NR3264_\)//g' | column -t
-loongarch_syscall_tbl = """
-0    loongarch  io_setup                 sys_io_setup
-1    loongarch  io_destroy               sys_io_destroy
-2    loongarch  io_submit                sys_io_submit
-3    loongarch  io_cancel                sys_io_cancel
-4    loongarch  io_getevents             sys_io_getevents
-5    loongarch  setxattr                 sys_setxattr
-6    loongarch  lsetxattr                sys_lsetxattr
-7    loongarch  fsetxattr                sys_fsetxattr
-8    loongarch  getxattr                 sys_getxattr
-9    loongarch  lgetxattr                sys_lgetxattr
-10   loongarch  fgetxattr                sys_fgetxattr
-11   loongarch  listxattr                sys_listxattr
-12   loongarch  llistxattr               sys_llistxattr
-13   loongarch  flistxattr               sys_flistxattr
-14   loongarch  removexattr              sys_removexattr
-15   loongarch  lremovexattr             sys_lremovexattr
-16   loongarch  fremovexattr             sys_fremovexattr
-17   loongarch  getcwd                   sys_getcwd
-18   loongarch  lookup_dcookie           sys_ni_syscall
-19   loongarch  eventfd2                 sys_eventfd2
-20   loongarch  epoll_create1            sys_epoll_create1
-21   loongarch  epoll_ctl                sys_epoll_ctl
-22   loongarch  epoll_pwait              sys_epoll_pwait
-23   loongarch  dup                      sys_dup
-24   loongarch  dup3                     sys_dup3
-25   loongarch  fcntl                    sys_fcntl
-26   loongarch  inotify_init1            sys_inotify_init1
-27   loongarch  inotify_add_watch        sys_inotify_add_watch
-28   loongarch  inotify_rm_watch         sys_inotify_rm_watch
-29   loongarch  ioctl                    sys_ioctl
-30   loongarch  ioprio_set               sys_ioprio_set
-31   loongarch  ioprio_get               sys_ioprio_get
-32   loongarch  flock                    sys_flock
-33   loongarch  mknodat                  sys_mknodat
-34   loongarch  mkdirat                  sys_mkdirat
-35   loongarch  unlinkat                 sys_unlinkat
-36   loongarch  symlinkat                sys_symlinkat
-37   loongarch  linkat                   sys_linkat
-39   loongarch  umount2                  sys_umount
-40   loongarch  mount                    sys_mount
-41   loongarch  pivot_root               sys_pivot_root
-42   loongarch  nfsservctl               sys_ni_syscall
-43   loongarch  statfs                   sys_statfs
-44   loongarch  fstatfs                  sys_fstatfs
-45   loongarch  truncate                 sys_truncate
-46   loongarch  ftruncate                sys_ftruncate
-47   loongarch  fallocate                sys_fallocate
-48   loongarch  faccessat                sys_faccessat
-49   loongarch  chdir                    sys_chdir
-50   loongarch  fchdir                   sys_fchdir
-51   loongarch  chroot                   sys_chroot
-52   loongarch  fchmod                   sys_fchmod
-53   loongarch  fchmodat                 sys_fchmodat
-54   loongarch  fchownat                 sys_fchownat
-55   loongarch  fchown                   sys_fchown
-56   loongarch  openat                   sys_openat
-57   loongarch  close                    sys_close
-58   loongarch  vhangup                  sys_vhangup
-59   loongarch  pipe2                    sys_pipe2
-60   loongarch  quotactl                 sys_quotactl
-61   loongarch  getdents64               sys_getdents64
-62   loongarch  lseek                    sys_lseek
-63   loongarch  read                     sys_read
-64   loongarch  write                    sys_write
-65   loongarch  readv                    sys_readv
-66   loongarch  writev                   sys_writev
-67   loongarch  pread64                  sys_pread64
-68   loongarch  pwrite64                 sys_pwrite64
-69   loongarch  preadv                   sys_preadv
-70   loongarch  pwritev                  sys_pwritev
-71   loongarch  sendfile                 sys_sendfile64
-72   loongarch  pselect6                 sys_pselect6
-73   loongarch  ppoll                    sys_ppoll
-74   loongarch  signalfd4                sys_signalfd4
-75   loongarch  vmsplice                 sys_vmsplice
-76   loongarch  splice                   sys_splice
-77   loongarch  tee                      sys_tee
-78   loongarch  readlinkat               sys_readlinkat
-81   loongarch  sync                     sys_sync
-82   loongarch  fsync                    sys_fsync
-83   loongarch  fdatasync                sys_fdatasync
-84   loongarch  sync_file_range          sys_sync_file_range
-85   loongarch  timerfd_create           sys_timerfd_create
-86   loongarch  timerfd_settime          sys_timerfd_settime
-87   loongarch  timerfd_gettime          sys_timerfd_gettime
-88   loongarch  utimensat                sys_utimensat
-89   loongarch  acct                     sys_acct
-90   loongarch  capget                   sys_capget
-91   loongarch  capset                   sys_capset
-92   loongarch  personality              sys_personality
-93   loongarch  exit                     sys_exit
-94   loongarch  exit_group               sys_exit_group
-95   loongarch  waitid                   sys_waitid
-96   loongarch  set_tid_address          sys_set_tid_address
-97   loongarch  unshare                  sys_unshare
-98   loongarch  futex                    sys_futex
-99   loongarch  set_robust_list          sys_set_robust_list
-100  loongarch  get_robust_list          sys_get_robust_list
-101  loongarch  nanosleep                sys_nanosleep
-102  loongarch  getitimer                sys_getitimer
-103  loongarch  setitimer                sys_setitimer
-104  loongarch  kexec_load               sys_kexec_load
-105  loongarch  init_module              sys_init_module
-106  loongarch  delete_module            sys_delete_module
-107  loongarch  timer_create             sys_timer_create
-108  loongarch  timer_gettime            sys_timer_gettime
-109  loongarch  timer_getoverrun         sys_timer_getoverrun
-110  loongarch  timer_settime            sys_timer_settime
-111  loongarch  timer_delete             sys_timer_delete
-112  loongarch  clock_settime            sys_clock_settime
-113  loongarch  clock_gettime            sys_clock_gettime
-114  loongarch  clock_getres             sys_clock_getres
-115  loongarch  clock_nanosleep          sys_clock_nanosleep
-116  loongarch  syslog                   sys_syslog
-117  loongarch  ptrace                   sys_ptrace
-118  loongarch  sched_setparam           sys_sched_setparam
-119  loongarch  sched_setscheduler       sys_sched_setscheduler
-120  loongarch  sched_getscheduler       sys_sched_getscheduler
-121  loongarch  sched_getparam           sys_sched_getparam
-122  loongarch  sched_setaffinity        sys_sched_setaffinity
-123  loongarch  sched_getaffinity        sys_sched_getaffinity
-124  loongarch  sched_yield              sys_sched_yield
-125  loongarch  sched_get_priority_max   sys_sched_get_priority_max
-126  loongarch  sched_get_priority_min   sys_sched_get_priority_min
-127  loongarch  sched_rr_get_interval    sys_sched_rr_get_interval
-128  loongarch  restart_syscall          sys_restart_syscall
-129  loongarch  kill                     sys_kill
-130  loongarch  tkill                    sys_tkill
-131  loongarch  tgkill                   sys_tgkill
-132  loongarch  sigaltstack              sys_sigaltstack
-133  loongarch  rt_sigsuspend            sys_rt_sigsuspend
-134  loongarch  rt_sigaction             sys_rt_sigaction
-135  loongarch  rt_sigprocmask           sys_rt_sigprocmask
-136  loongarch  rt_sigpending            sys_rt_sigpending
-137  loongarch  rt_sigtimedwait          sys_rt_sigtimedwait
-138  loongarch  rt_sigqueueinfo          sys_rt_sigqueueinfo
-139  loongarch  rt_sigreturn             sys_rt_sigreturn
-140  loongarch  setpriority              sys_setpriority
-141  loongarch  getpriority              sys_getpriority
-142  loongarch  reboot                   sys_reboot
-143  loongarch  setregid                 sys_setregid
-144  loongarch  setgid                   sys_setgid
-145  loongarch  setreuid                 sys_setreuid
-146  loongarch  setuid                   sys_setuid
-147  loongarch  setresuid                sys_setresuid
-148  loongarch  getresuid                sys_getresuid
-149  loongarch  setresgid                sys_setresgid
-150  loongarch  getresgid                sys_getresgid
-151  loongarch  setfsuid                 sys_setfsuid
-152  loongarch  setfsgid                 sys_setfsgid
-153  loongarch  times                    sys_times
-154  loongarch  setpgid                  sys_setpgid
-155  loongarch  getpgid                  sys_getpgid
-156  loongarch  getsid                   sys_getsid
-157  loongarch  setsid                   sys_setsid
-158  loongarch  getgroups                sys_getgroups
-159  loongarch  setgroups                sys_setgroups
-160  loongarch  uname                    sys_newuname
-161  loongarch  sethostname              sys_sethostname
-162  loongarch  setdomainname            sys_setdomainname
-165  loongarch  getrusage                sys_getrusage
-166  loongarch  umask                    sys_umask
-167  loongarch  prctl                    sys_prctl
-168  loongarch  getcpu                   sys_getcpu
-169  loongarch  gettimeofday             sys_gettimeofday
-170  loongarch  settimeofday             sys_settimeofday
-171  loongarch  adjtimex                 sys_adjtimex
-172  loongarch  getpid                   sys_getpid
-173  loongarch  getppid                  sys_getppid
-174  loongarch  getuid                   sys_getuid
-175  loongarch  geteuid                  sys_geteuid
-176  loongarch  getgid                   sys_getgid
-177  loongarch  getegid                  sys_getegid
-178  loongarch  gettid                   sys_gettid
-179  loongarch  sysinfo                  sys_sysinfo
-180  loongarch  mq_open                  sys_mq_open
-181  loongarch  mq_unlink                sys_mq_unlink
-182  loongarch  mq_timedsend             sys_mq_timedsend
-183  loongarch  mq_timedreceive          sys_mq_timedreceive
-184  loongarch  mq_notify                sys_mq_notify
-185  loongarch  mq_getsetattr            sys_mq_getsetattr
-186  loongarch  msgget                   sys_msgget
-187  loongarch  msgctl                   sys_msgctl
-188  loongarch  msgrcv                   sys_msgrcv
-189  loongarch  msgsnd                   sys_msgsnd
-190  loongarch  semget                   sys_semget
-191  loongarch  semctl                   sys_semctl
-192  loongarch  semtimedop               sys_semtimedop
-193  loongarch  semop                    sys_semop
-194  loongarch  shmget                   sys_shmget
-195  loongarch  shmctl                   sys_shmctl
-196  loongarch  shmat                    sys_shmat
-197  loongarch  shmdt                    sys_shmdt
-198  loongarch  socket                   sys_socket
-199  loongarch  socketpair               sys_socketpair
-200  loongarch  bind                     sys_bind
-201  loongarch  listen                   sys_listen
-202  loongarch  accept                   sys_accept
-203  loongarch  connect                  sys_connect
-204  loongarch  getsockname              sys_getsockname
-205  loongarch  getpeername              sys_getpeername
-206  loongarch  sendto                   sys_sendto
-207  loongarch  recvfrom                 sys_recvfrom
-208  loongarch  setsockopt               sys_setsockopt
-209  loongarch  getsockopt               sys_getsockopt
-210  loongarch  shutdown                 sys_shutdown
-211  loongarch  sendmsg                  sys_sendmsg
-212  loongarch  recvmsg                  sys_recvmsg
-213  loongarch  readahead                sys_readahead
-214  loongarch  brk                      sys_brk
-215  loongarch  munmap                   sys_munmap
-216  loongarch  mremap                   sys_mremap
-217  loongarch  add_key                  sys_add_key
-218  loongarch  request_key              sys_request_key
-219  loongarch  keyctl                   sys_keyctl
-220  loongarch  clone                    sys_clone
-221  loongarch  execve                   sys_execve
-222  loongarch  mmap                     sys_mmap
-223  loongarch  fadvise64                sys_fadvise64_64
-224  loongarch  swapon                   sys_swapon
-225  loongarch  swapoff                  sys_swapoff
-226  loongarch  mprotect                 sys_mprotect
-227  loongarch  msync                    sys_msync
-228  loongarch  mlock                    sys_mlock
-229  loongarch  munlock                  sys_munlock
-230  loongarch  mlockall                 sys_mlockall
-231  loongarch  munlockall               sys_munlockall
-232  loongarch  mincore                  sys_mincore
-233  loongarch  madvise                  sys_madvise
-234  loongarch  remap_file_pages         sys_remap_file_pages
-235  loongarch  mbind                    sys_mbind
-236  loongarch  get_mempolicy            sys_get_mempolicy
-237  loongarch  set_mempolicy            sys_set_mempolicy
-238  loongarch  migrate_pages            sys_migrate_pages
-239  loongarch  move_pages               sys_move_pages
-240  loongarch  rt_tgsigqueueinfo        sys_rt_tgsigqueueinfo
-241  loongarch  perf_event_open          sys_perf_event_open
-242  loongarch  accept4                  sys_accept4
-243  loongarch  recvmmsg                 sys_recvmmsg
-260  loongarch  wait4                    sys_wait4
-261  loongarch  prlimit64                sys_prlimit64
-262  loongarch  fanotify_init            sys_fanotify_init
-263  loongarch  fanotify_mark            sys_fanotify_mark
-264  loongarch  name_to_handle_at        sys_name_to_handle_at
-265  loongarch  open_by_handle_at        sys_open_by_handle_at
-266  loongarch  clock_adjtime            sys_clock_adjtime
-267  loongarch  syncfs                   sys_syncfs
-268  loongarch  setns                    sys_setns
-269  loongarch  sendmmsg                 sys_sendmmsg
-270  loongarch  process_vm_readv         sys_process_vm_readv
-271  loongarch  process_vm_writev        sys_process_vm_writev
-272  loongarch  kcmp                     sys_kcmp
-273  loongarch  finit_module             sys_finit_module
-274  loongarch  sched_setattr            sys_sched_setattr
-275  loongarch  sched_getattr            sys_sched_getattr
-276  loongarch  renameat2                sys_renameat2
-277  loongarch  seccomp                  sys_seccomp
-278  loongarch  getrandom                sys_getrandom
-279  loongarch  memfd_create             sys_memfd_create
-280  loongarch  bpf                      sys_bpf
-281  loongarch  execveat                 sys_execveat
-282  loongarch  userfaultfd              sys_userfaultfd
-283  loongarch  membarrier               sys_membarrier
-284  loongarch  mlock2                   sys_mlock2
-285  loongarch  copy_file_range          sys_copy_file_range
-286  loongarch  preadv2                  sys_preadv2
-287  loongarch  pwritev2                 sys_pwritev2
-288  loongarch  pkey_mprotect            sys_pkey_mprotect
-289  loongarch  pkey_alloc               sys_pkey_alloc
-290  loongarch  pkey_free                sys_pkey_free
-291  loongarch  statx                    sys_statx
-292  loongarch  io_pgetevents            sys_io_pgetevents
-293  loongarch  rseq                     sys_rseq
-294  loongarch  kexec_file_load          sys_kexec_file_load
-424  loongarch  pidfd_send_signal        sys_pidfd_send_signal
-425  loongarch  io_uring_setup           sys_io_uring_setup
-426  loongarch  io_uring_enter           sys_io_uring_enter
-427  loongarch  io_uring_register        sys_io_uring_register
-428  loongarch  open_tree                sys_open_tree
-429  loongarch  move_mount               sys_move_mount
-430  loongarch  fsopen                   sys_fsopen
-431  loongarch  fsconfig                 sys_fsconfig
-432  loongarch  fsmount                  sys_fsmount
-433  loongarch  fspick                   sys_fspick
-434  loongarch  pidfd_open               sys_pidfd_open
-435  loongarch  clone3                   sys_clone3
-436  loongarch  close_range              sys_close_range
-437  loongarch  openat2                  sys_openat2
-438  loongarch  pidfd_getfd              sys_pidfd_getfd
-439  loongarch  faccessat2               sys_faccessat2
-440  loongarch  process_madvise          sys_process_madvise
-441  loongarch  epoll_pwait2             sys_epoll_pwait2
-442  loongarch  mount_setattr            sys_mount_setattr
-443  loongarch  quotactl_fd              sys_quotactl_fd
-444  loongarch  landlock_create_ruleset  sys_landlock_create_ruleset
-445  loongarch  landlock_add_rule        sys_landlock_add_rule
-446  loongarch  landlock_restrict_self   sys_landlock_restrict_self
-448  loongarch  process_mrelease         sys_process_mrelease
-449  loongarch  futex_waitv              sys_futex_waitv
-450  loongarch  set_mempolicy_home_node  sys_set_mempolicy_home_node
-451  loongarch  cachestat                sys_cachestat
-452  loongarch  fchmodat2                sys_fchmodat2
-453  loongarch  map_shadow_stack         sys_map_shadow_stack
-454  loongarch  futex_wake               sys_futex_wake
-455  loongarch  futex_wait               sys_futex_wait
-456  loongarch  futex_requeue            sys_futex_requeue
-457  loongarch  statmount                sys_statmount
-458  loongarch  listmount                sys_listmount
-459  loongarch  lsm_get_self_attr        sys_lsm_get_self_attr
-460  loongarch  lsm_set_self_attr        sys_lsm_set_self_attr
-461  loongarch  lsm_list_modules         sys_lsm_list_modules
-462  loongarch  mseal                    sys_mseal
-463  loongarch  setxattrat               sys_setxattrat
-464  loongarch  getxattrat               sys_getxattrat
-465  loongarch  listxattrat              sys_listxattrat
-466  loongarch  removexattrat            sys_removexattrat
-467  loongarch  open_tree_attr           sys_open_tree_attr
-"""
+loongarch_syscall_tbl = arm64_syscall_tbl
 
 
 # arc
@@ -8979,13 +8679,13 @@ arm_OPTEE_syscall_list = [
     [0x2b, "syscall_storage_obj_del", ["unsigned long obj"]],
     [0x2c, "syscall_storage_obj_rename", ["unsigned long obj", "void *object_id", "size_t object_id_len"]],
     [0x2d, "syscall_storage_alloc_enum", ["uint32_t *obj_enum"]],
-    [0x2e, "syscall_storage_free_enum", ["nsigned long obj_enum"]],
+    [0x2e, "syscall_storage_free_enum", ["unsigned long obj_enum"]],
     [0x2f, "syscall_storage_reset_enum", ["unsigned long obj_enum"]],
     [0x30, "syscall_storage_start_enum", ["unsigned long obj_enum", "unsigned long storage_id"]],
     [0x31, "syscall_storage_next_enum", ["unsigned long obj_enum", "TEE_ObjectInfo *info", "void *obj_id", "uint64_t *len"]],
     [0x32, "syscall_storage_obj_read", ["unsigned long obj", "void *data", "size_t len", "uint64_t *count"]],
     [0x33, "syscall_storage_obj_write", ["unsigned long obj", "void *data", "size_t len"]],
-    [0x34, "syscall_storage_obj_trunc", ["unsigned long obj, size_t len"]],
+    [0x34, "syscall_storage_obj_trunc", ["unsigned long obj", "size_t len"]],
     [0x35, "syscall_storage_obj_seek", ["unsigned long obj", "int32_t offset", "unsigned long whence"]],
     [0x36, "syscall_obj_generate_key", ["unsigned long obj", "unsigned long key_size", "const struct utee_attribute *params", "unsigned long param_count"]],
     [0x37, "syscall_not_supported", []],
@@ -9003,7 +8703,7 @@ arm_OPTEE_syscall_list = [
     [0x43, "syscall_not_supported", []],
     [0x44, "syscall_not_supported", []],
     [0x45, "syscall_not_supported", []],
-    [0x46, "syscall_cache_operation", ["void *va, size_t len", "unsigned long op"]],
+    [0x46, "syscall_cache_operation", ["void *va", "size_t len", "unsigned long op"]],
 ]
 
 
@@ -9097,7 +8797,7 @@ x86_16_dos_syscall_list = [
     [0x3c, "CreateFile", ["$ax"], ["pathname", "attribute"], ["$ds:$dx", "$cx"]],
     [0x3d, "OpenFile", ["$ax"], ["mode", "pathname"], ["$al", "$ds:$dx"]],
     [0x3e, "CloseFile", ["$ax"], ["handle"], ["$bx"]],
-    [0x3f, "ReadFileOrDevice", ["$ax"], ["handle", "size"], ["$bx", "$cx", "$ds:$dx"]],
+    [0x3f, "ReadFileOrDevice", ["$ax"], ["handle", "size", "buffer"], ["$bx", "$cx", "$ds:$dx"]],
     [0x40, "WriteFileOrDevice", ["$ax"], ["handle", "size", "buffer"], ["$bx", "$cx", "$ds:$dx"]],
     [0x41, "DeleteFile", ["$ax"], ["pathname"], ["$ds:$dx"]],
     [0x42, "SeekFile", ["$dx", "$ax"], ["origin", "handle", "move_size_high", "move_size_low"], ["$al", "$bx", "$cx", "$dx"]],
@@ -9176,7 +8876,7 @@ class Syscall:
                 args = [x.strip() for x in args.split(",")]
                 if name in dic:
                     err("Duplicate: {:s}".format(name))
-                    raise
+                    raise KeyError("Duplicate: {:s}".format(name))
                 if len(args) == 1 and args[0] == "void":
                     dic[name] = []
                 else:
@@ -9202,13 +8902,13 @@ class Syscall:
     @staticmethod
     @Cache.cache_this_session
     def make_syscall_table(arch, mode):
-        # Late imports: gef.arch.* modules import gdb at top level.
+        # Architecture modules sit above core and import gdb, so bind them lazily.
         from gef.arch.alpha import ALPHA
         from gef.arch.arc import ARC, ARC64, ARCv3
         from gef.arch.arm import AARCH64, ARM
         from gef.arch.cris import CRIS
         from gef.arch.csky import CSKY
-        from gef.arch.hppa import HPPA, HPPA64
+        from gef.arch.hppa import HPPA
         from gef.arch.loongarch64 import LOONGARCH64
         from gef.arch.m68k import M68K
         from gef.arch.microblaze import MICROBLAZE
@@ -9264,12 +8964,13 @@ class Syscall:
 
         elif arch == "ARM64" and mode == "Secure-World":
             return_register = AARCH64.return_register
-            args_register = AARCH64.syscall_parameters + ["$x6"] # OPTEE uses 7 args
+            args_register = AARCH64.syscall_parameters + ["$x6", "$x7"] # OPTEE uses 8 args
             syscall_list = arm_OPTEE_syscall_list.copy()
 
         elif arch == "ARM" and mode == "Secure-World":
             return_register = ARM.return_register
-            args_register = ARM.syscall_parameters
+            # OPTEE passes the 5th and later args on the user stack pointed to by $r5
+            args_register = ARM.function_parameters + ["$r5+0x0", "$r5+0x4", "$r5+0x8", "$r5+0xc"]
             syscall_list = arm_OPTEE_syscall_list.copy()
 
         elif arch == "MIPS" and mode == "32":
@@ -9347,11 +9048,6 @@ class Syscall:
             args_register = HPPA.syscall_parameters
             syscall_list = SyscallHPPA32.make_syscall_list()
 
-        elif arch == "HPPA" and mode == "64":
-            return_register = HPPA64.return_register
-            args_register = HPPA64.syscall_parameters
-            syscall_list = SyscallHPPA64.make_syscall_list()
-
         elif arch == "OR1K" and mode == "OR1K":
             return_register = OR1K.return_register
             args_register = OR1K.syscall_parameters
@@ -9398,19 +9094,21 @@ class Syscall:
             syscall_list = SyscallARC.make_syscall_list("64")
 
         elif arch == "CSKY" and mode == "CSKY":
-            return_register = CSKY.return_register
-            args_register = CSKY.syscall_parameters
+            # the registers depend on the ABI of the debuggee (CSKY.is_abiv1)
+            return_register = CSKY().return_register
+            args_register = CSKY().syscall_parameters
             syscall_list = SyscallCSKY.make_syscall_list()
 
         else:
             return None
 
-        Table = collections.namedtuple("Table", "arch mode nr_table name_table")
-        syscall_table = Table(arch, mode, {}, {})
+        Table = collections.namedtuple("Table", "arch mode args_register nr_table name_table")
+        syscall_table = Table(arch, mode, args_register, {}, {})
 
         # example:
         #   syscall_table.arch: 'X86'
         #   syscall_table.mode: '64'
+        #   syscall_table.args_register: ['$rdi', '$rsi', ...]
         #   syscall_table.nr_table[0].nr: 0
         #   syscall_table.nr_table[0].name: 'read'
         #   syscall_table.nr_table[0].ret_regs: ['$rax']
@@ -9436,20 +9134,28 @@ class Syscall:
             # nr_table
             syscall_table.nr_table[nr] = entry
             # name_table
-            if name not in syscall_table.name_table:
-                syscall_table.name_table[name] = entry
+            syscall_table.name_table.setdefault(name, entry)
         return syscall_table
 
     @classmethod
     def get_syscall_table(cls, arch=None, mode=None, current_insn=False):
 
         if arch is None and mode is None :
-            # Late imports: gef.core.process imports gdb at top level.
-            from gef.core.process import is_arm32, is_arm64, is_emulated32, \
-                is_in_secure, is_x86_32, is_x86_64
+            from gef.core.process import (
+                is_arm32,
+                is_arm32_cortex_m,
+                is_arm64,
+                is_emulated32,
+                is_in_secure,
+                is_x86_32,
+                is_x86_64,
+            )
 
             if is_x86_64():
-                arch, mode = "X86", "Emulated-32" if current_insn and cls.is_x86_int80() else "64"
+                if current_insn and cls.is_x86_int80():
+                    arch, mode = "X86", "Emulated-32"
+                else:
+                    arch, mode = "X86", "64"
             elif is_x86_32():
                 if is_emulated32():
                     arch, mode = "X86", "Emulated-32"
@@ -9467,6 +9173,9 @@ class Syscall:
                     arch, mode = "ARM", "Emulated-32"
                 else:
                     arch, mode = "ARM", "Native-32"
+            elif is_arm32_cortex_m():
+                # no 64-bit kernel runs it, and current_arch.mode is THUMB
+                arch, mode = "ARM", "Native-32"
             elif runtime.current_arch:
                 arch = runtime.current_arch.arch
                 mode = runtime.current_arch.mode
@@ -9484,8 +9193,6 @@ class Syscall:
 
     @staticmethod
     def is_x86_int80():
-        # Late imports: this module stays importable outside gdb, and gef.arch
-        # sits above gef.core in the layering.
         import gdb
 
         from gef.arch.x86 import X86
@@ -9499,6 +9206,13 @@ class Syscall:
         except gdb.error:
             return False
         return insn is not None and X86.get_mnemonic_operands(insn)[0] == "int" and runtime.current_arch.is_syscall(insn)
+
+    @staticmethod
+    def is_64bit_arg(arg_full):
+        """Return True if the argument is a 64-bit integer, which the 32-bit ABIs pass in two registers."""
+        if "*" in arg_full:
+            return False
+        return re.search(r"\b(loff_t|u64|unsigned long long)\b|\barg_u32p\(", arg_full) is not None
 
 
 class SyscallX86_64(Syscall):
@@ -9807,7 +9521,7 @@ class SyscallARM32Emulated(Syscall):
             "unsigned int fd", "u32 __pad", "arg_u32p(length)",
         ], # arch/arm64/kernel/sys32.c
         "compat_sys_aarch32_readahead": [
-            "int fd", "u32 __pad", "arg_u32(offset)", "size_t count",
+            "int fd", "u32 __pad", "arg_u32p(offset)", "size_t count",
         ], # arch/arm64/kernel/sys32.c
         "compat_sys_aarch32_statfs64": [
             "const char *pathname", "compat_size_t sz", "struct compat_statfs64 *buf",
@@ -9867,7 +9581,7 @@ class SyscallARM32Emulated(Syscall):
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
-                raise
+                raise KeyError("Not found: {:s}".format(func))
             syscall_list.append([nr, name, sc_def[func]])
 
         syscall_list += cls.arch_specific_extra
@@ -9977,7 +9691,7 @@ class SyscallMIPS32(Syscall):
             "sigset_t __user *uset",
         ], # arch/mips/kernel/signal.c
         "sys_sigaction": [
-            "int sig2", "const struct sigaction __user *act", "struct sigaction __user *oact",
+            "int sig", "const struct sigaction __user *act", "struct sigaction __user *oact",
         ], # arch/mips/kernel/signal.c
         "sys_fanotify_mark": [
             "int fanotify_fd", "unsigned int flags", "u64 mask", "int fd",
@@ -10004,7 +9718,7 @@ class SyscallMIPS32(Syscall):
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
-                raise
+                raise KeyError("Not found: {:s}".format(func))
             syscall_list.append([nr, name, sc_def[func]])
         return syscall_list
 
@@ -10306,14 +10020,18 @@ class SyscallSPARC32(Syscall):
             "unsigned long pgoff", "unsigned long flags",
         ], # kernel/sys_sparc_32.c
         "sys_sparc_sigaction": [
-            "int, sig", "struct old_sigaction __user *act", "struct old_sigaction __user *oact",
+            "int sig", "struct old_sigaction __user *act", "struct old_sigaction __user *oact",
+        ], # arch/sparc/kernel/sys_sparc_32.c
+        "sys_rt_sigaction": [
+            "int sig", "const struct sigaction __user *act", "struct sigaction __user *oact",
+            "void __user *restorer", "size_t sigsetsize",
         ], # arch/sparc/kernel/sys_sparc_32.c
         "sys_sigreturn": [], # arch/sparc/kernel/syscalls.S
         "sys_rt_sigreturn": [], # arch/sparc/kernel/syscalls.S
         "sys_clone": [
             "unsigned long clone_flags", "unsigned long newsp", "int __user *parent_tidptr",
-            "int __user *child_tidptr", "unsigned long tls",
-        ], # kernel/fork.c
+            "unsigned long tls", "int __user *child_tidptr",
+        ], # arch/sparc/kernel/process.c (sparc_clone reads tls from %i3 and child_tid from %i4)
         "sys_fanotify_mark": [
             "int fanotify_fd", "unsigned int flags", "u64 mask", "int fd",
             "const char __user *pathname",
@@ -10341,7 +10059,7 @@ class SyscallSPARC32(Syscall):
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
-                raise
+                raise KeyError("Not found: {:s}".format(func))
             syscall_list.append([nr, name, sc_def[func]])
         return syscall_list
 
@@ -10382,8 +10100,8 @@ class SyscallSPARC64(Syscall):
         ], # arch/sparc/kernel/sys_sparc_64.c
         "sys_clone": [
             "unsigned long clone_flags", "unsigned long newsp", "int __user *parent_tidptr",
-            "int __user *child_tidptr", "unsigned long tls",
-        ], # kernel/fork.c
+            "unsigned long tls", "int __user *child_tidptr",
+        ], # arch/sparc/kernel/process.c (sparc_clone reads tls from %i3 and child_tid from %i4)
         "sys_sparc_adjtimex": [
             "struct __kernel_timex __user *txc_p",
         ], # arch/sparc/kernel/sys_sparc_64.c
@@ -10399,6 +10117,10 @@ class SyscallSPARC64(Syscall):
             "const clockid_t which_clock", "struct __kernel_timex __user *txc_p",
         ], # arch/sparc/kernel/sys_sparc_64.c
         "sys_kern_features": [], # arch/sparc/kernel/sys_sparc_64.c
+        "sys_rt_sigaction": [
+            "int sig", "const struct sigaction __user *act", "struct sigaction __user *oact",
+            "void __user *restorer", "size_t sigsetsize",
+        ], # arch/sparc/kernel/sys_sparc_64.c
         "sys64_execveat": [
             "int dfd", "const char __user *filename", "const char __user *const __user *argv",
             "const char __user *const __user *envp", "int flags",
@@ -10433,7 +10155,7 @@ class SyscallSPARC64(Syscall):
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
-                raise
+                raise KeyError("Not found: {:s}".format(func))
             syscall_list.append([nr, name, sc_def[func]])
         return syscall_list
 
@@ -10537,20 +10259,20 @@ class SyscallRISCV64(Syscall):
 class SyscallS390X(Syscall):
     arch_specific_dic = {
         "sys_s390_ipc": [
-            "uint, call", "int first", "unsigned long second",
+            "uint call", "int first", "unsigned long second",
             "unsigned long third", "void __user *ptr",
         ], # arch/s390/kernel/syscall.c
         "sys_sigreturn": [], # arch/s390/kernel/signal.c
         "sys_clone": [
-            "unsigned long clone_flags", "unsigned long newsp", "int stack_size",
-            "int __user *parent_tidptr", "int __user *child_tidptr", "unsigned long tls",
+            "unsigned long newsp", "unsigned long clone_flags", "int __user *parent_tidptr",
+            "int __user *child_tidptr", "unsigned long tls",
         ], # kernel/fork.c (CONFIG_CLONE_BACKWARDS2)
         "sys_s390_personality": [
             "unsigned int personality",
         ], # arch/s390/kernel/syscall.c
         "sys_rt_sigreturn": [], # arch/s390/kernel/signal.c
         "sys_s390_runtime_instr": [
-            "int, command", "int signum",
+            "int command", "int signum",
         ], # arch/s390/kernel/runtime_instr.c
         "sys_s390_pci_mmio_write": [
             "unsigned long mmio_addr", "const void __user *user_buffer", "size_t length",
@@ -10589,7 +10311,7 @@ class SyscallS390X(Syscall):
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
-                raise
+                raise KeyError("Not found: {:s}".format(func))
             syscall_list.append([nr, name, sc_def[func]])
         return syscall_list
 
@@ -10746,7 +10468,7 @@ class SyscallALPHA(Syscall):
         ], # arch/alpha/kernel/osf_sys.c
         "sys_getdtablesize": [], # arch/alpha/kernel/osf_sys.c
         "sys_osf_select": [
-            "int, n, fd_set __user *inp", "fd_set __user *outp",
+            "int n", "fd_set __user *inp", "fd_set __user *outp",
             "fd_set __user *exp", "struct timeval32 __user *tvp",
         ], # arch/alpha/kernel/osf_sys.c
         "sys_osf_getpriority": [
@@ -10769,7 +10491,7 @@ class SyscallALPHA(Syscall):
             "const char __user *filename", "struct timeval32 __user *tvs",
         ], # arch/alpha/kernel/osf_sys.c
         "sys_osf_sigaction": [
-            "int, sig", "const struct osf_sigaction __user *act", "struct osf_sigaction __user *oact",
+            "int sig", "const struct osf_sigaction __user *act", "struct osf_sigaction __user *oact",
         ], # arch/alpha/kernel/signal.c
         "sys_osf_getdirentries": [
             "unsigned int fd", "struct osf_dirent __user *dirent",
@@ -10861,7 +10583,7 @@ class SyscallALPHA(Syscall):
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
-                raise
+                raise KeyError("Not found: {:s}".format(func))
             syscall_list.append([nr, name, sc_def[func]])
         return syscall_list
 
@@ -10969,79 +10691,6 @@ class SyscallHPPA32(Syscall):
             syscall_list.append([nr, name, sc_def[func]])
         return syscall_list
 
-
-class SyscallHPPA64(Syscall):
-    arch_specific_dic = {
-        "sys_fork_wrapper": [], # arch/parisc/kernel/entry.S (fork_like macro)
-        "sys_mmap2": [
-            "unsigned long addr", "unsigned long len", "unsigned long prot",
-            "unsigned long flags", "unsigned long fd", "unsigned long pgoff",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "sys_mmap": [
-            "unsigned long addr", "unsigned long len", "unsigned long prot",
-            "unsigned long flags", "unsigned long fd", "unsigned long offset",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "sys_vfork_wrapper": [], # arch/parisc/kernel/entry.S (fork_like macro)
-        "sys_clone_wrapper": [
-            "unsigned long clone_flags", "unsigned long newsp", "int __user *parent_tidptr",
-            "unsigned long tls", "int *child_tidptr",
-        ], # arch/parisc/kernel/entry.S (fork_like macro, CONFIG_CLONE_BACKWARDS)
-        "sys_rt_sigreturn_wrapper": [], # arch/parisc/kernel/entry.S
-        "parisc_timerfd_create": [
-            "int clockid", "int flags",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "parisc_signalfd4": [
-            "int ufd", "sigset_t __user *user_mask", "size_t sizemask", "int flags",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "parisc_eventfd2": [
-            "unsigned int count", "int flags",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "parisc_pipe2": [
-            "int __user *fildes", "int flags",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "parisc_inotify_init1": [
-            "int flags",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "parisc_userfaultfd": [
-            "int flags",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "sys_clone3_wrapper": [
-            "struct clone_args __user *uargs", "size_t size",
-        ], # arch/parisc/kernel/entry.S (fork_like macro)
-        "parisc_madvise": [
-            "unsigned long start", "size_t len_in", "int behavior",
-        ], # arch/parisc/kernel/sys_parisc.c
-        "sys_cacheflush": [
-            "unsigned long addr", "unsigned long bytes", "unsigned int cache",
-        ], # arch/parisc/kernel/cache.c
-        "sys_fanotify_mark": [
-            "int fanotify_fd", "unsigned int flags", "u64 mask", "int fd",
-            "const char __user *pathname",
-        ], # fs/notify/fanotify/fanotify_user.c
-
-    }
-
-    @classmethod
-    def make_syscall_list(cls):
-        sc_def = cls.parse_common_syscall_defs()
-        tbl = cls.parse_syscall_table_defs(hppa_syscall_tbl)
-        syscall_list = []
-        for entry in tbl:
-            nr, abi, name, func = entry[:4] # don't use compat
-            if abi not in ["common", "64"]:
-                continue
-            # special case
-            if func in cls.arch_specific_dic:
-                syscall_list.append([nr, name, cls.arch_specific_dic[func]])
-                continue
-            # common case
-            if func == "sys_ni_syscall":
-                continue
-            if func not in sc_def:
-                err("Not found: {:s}".format(func))
-                raise
-            syscall_list.append([nr, name, sc_def[func]])
-        return syscall_list
 
 
 class SyscallOR1K(Syscall):
@@ -11224,8 +10873,8 @@ class SyscallCRIS(Syscall):
     arch_specific_dic = {
         "sys_sigreturn": [], # arch/cris/arch-v10/kernel/signal.c
         "sys_clone": [
-            "unsigned long clone_flags", "unsigned long newsp", "int stack_size",
-            "int __user *parent_tidptr", "int __user *child_tidptr", "unsigned long tls",
+            "unsigned long newsp", "unsigned long clone_flags", "int __user *parent_tidptr",
+            "int __user *child_tidptr", "unsigned long tls",
         ], # kernel/fork.c (CONFIG_CLONE_BACKWARDS2)
         "sys_bdflush": [
             "int func", "long data",
@@ -11239,7 +10888,7 @@ class SyscallCRIS(Syscall):
             "unsigned long flags", "unsigned long fd", "unsigned long pgoff",
         ], # arch/cris/kernel/sys_cris.c
         "sys_lookup_dcookie": [
-            "u64 cookie64", "char __user *buf", "size_t, len",
+            "u64 cookie64", "char __user *buf", "size_t len",
         ], # fs/dcookies.c
         "sys_fanotify_mark": [
             "int fanotify_fd", "unsigned int flags", "u64 mask", "int fd",
@@ -11265,7 +10914,7 @@ class SyscallCRIS(Syscall):
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
-                raise
+                raise KeyError("Not found: {:s}".format(func))
             syscall_list.append([nr, name, sc_def[func]])
         return syscall_list
 
@@ -11293,8 +10942,9 @@ class SyscallLOONGARCH64(Syscall):
         tbl = cls.parse_syscall_table_defs(loongarch_syscall_tbl)
         syscall_list = []
         for entry in tbl:
-            nr, abi, name, func = entry
-            if abi != "loongarch":
+            nr, abi, name, func = entry[:4]
+            # arch/loongarch/kernel/Makefile.syscalls
+            if abi not in ["common", "64", "memfd_secret"]:
                 continue
             # special case
             if func in cls.arch_specific_dic:
@@ -11305,7 +10955,7 @@ class SyscallLOONGARCH64(Syscall):
                 continue
             if func not in sc_def:
                 err("Not found: {:s}".format(func))
-                raise
+                raise KeyError("Not found: {:s}".format(func))
             syscall_list.append([nr, name, sc_def[func]])
         return syscall_list
 

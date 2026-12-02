@@ -15,9 +15,9 @@ from gef.core.elf import Elf
 from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_memory, write_memory, is_valid_addr,
                              u8, u16, u32, u64)
-from gef.core.process import is_alive
+from gef.core.process import is_alive, is_sparc32plus
 from gef.core.registers import get_register
-from gef.core.utils import GefUtil
+from gef.core.utils import GefUtil, u2i
 
 
 class SPARC(Architecture):
@@ -81,7 +81,8 @@ class SPARC(Architecture):
     def flag_register_to_human(self, val=None):
         # https://courses.grainger.illinois.edu/cs423/sp2011/lectures/sim_public/sparcv8.pdf
         if val is None:
-            val = get_register(self.flag_register)
+            reg = self.flag_register
+            val = get_register(reg)
         return Architecture.flags_to_human(val, self.flags_table)
 
     def is_syscall(self, insn):
@@ -99,7 +100,7 @@ class SPARC(Architecture):
             return mnemo not in ["btst", "bset", "bclr", "btog"]
         if mnemo.startswith("fb"):
             return True
-        if mnemo == "jmpl":
+        if mnemo in ["jmp", "jmpl"]: # gdb shows `jmpl %g1, %g0` as `jmp %g1`
             return True
         return False
 
@@ -126,9 +127,53 @@ class SPARC(Architecture):
 
     def is_branch_taken(self, insn):
         mnemo = insn.mnemonic.split(",")[0]
-        flags = {self.flags_table[k]: k for k in self.flags_table}
-        val = get_register(self.flag_register)
-        taken, reason = False, ""
+        try:
+            if mnemo in ("brz", "brlez", "brlz", "brnz", "brgz", "brgez"):
+                reg = insn.operands[0].strip().replace("%", "$")
+                value = get_register(reg)
+                if value is None:
+                    return None, "register unavailable"
+                value = u2i(value, self.bit_length)
+                taken, op = {
+                    "brz": (value == 0, "=="), "brlez": (value <= 0, "<="), "brlz": (value < 0, "<"),
+                    "brnz": (value != 0, "!="), "brgz": (value > 0, ">"), "brgez": (value >= 0, ">="),
+                }[mnemo]
+                # the reason is the condition itself, since the caller shows `!(reason)` when not taken
+                return taken, "{:s}{:s}0".format(reg, op)
+            if mnemo.startswith("fb"):
+                fsr = get_register("$fsr")
+                if fsr is None:
+                    return None, "FSR unavailable"
+                fcc = next((op.strip().lstrip("%$") for op in insn.operands if "fcc" in op), "fcc0")
+                shift = {"fcc0": 10, "fcc1": 32, "fcc2": 34, "fcc3": 36}.get(fcc)
+                if shift is None:
+                    return None, "unknown FPU condition register"
+                condition = (fsr >> shift) & 3
+                if mnemo.startswith("fbp"):
+                    suffix = mnemo[3:]
+                else:
+                    suffix = mnemo[2:]
+                conditions = {
+                    "u": (3,), "g": (2,), "ug": (2, 3), "l": (1,), "ul": (1, 3), "lg": (1, 2),
+                    "ne": (1, 2, 3), "e": (0,), "ue": (0, 3), "ge": (0, 2), "uge": (0, 2, 3), # codespell:ignore
+                    "le": (0, 1), "ule": (0, 1, 3), "o": (0, 1, 2),
+                }
+                if suffix not in conditions:
+                    return None, "unsupported FPU branch"
+                reason = " || ".join("{:s}=={:d}".format(fcc, x) for x in conditions[suffix])
+                return condition in conditions[suffix], reason
+            flags = {self.flags_table[k]: k for k in self.flags_table}
+            val = get_register(self.flag_register)
+            if val is None:
+                return None, "condition register unavailable"
+            if any("xcc" in op for op in insn.operands):
+                if is_sparc32plus():
+                    # $psr has only icc, and gdb shows no $ccr for SPARC32PLUS
+                    return None, "xcc unavailable"
+                val >>= 4
+        except (gdb.error, ValueError):
+            return None, "condition register unavailable"
+        taken, reason = None, "unsupported condition"
 
         zero = bool(val & (1 << flags["zero"]))
         negative = bool(val & (1 << flags["negative"]))
@@ -167,13 +212,22 @@ class SPARC(Architecture):
             taken, reason = carry, "C"
         elif mnemo in ["bcc", "bpcc"]:
             taken, reason = not carry, "!C"
-        # todo: f* opcode, brn?z/br[lg]e?z are unsupported
         return taken, reason
 
-    def get_ith_parameter(self, i, in_func=True):
+    def is_register_window_saved(self):
+        try:
+            frame = gdb.selected_frame()
+            caller = frame.older()
+            if caller is not None:
+                return int(frame.read_register("fp")) == int(caller.read_register("sp"))
+        except (gdb.error, ValueError):
+            pass
+        return True
+
+    def get_ith_parameter(self, i, in_func=True, sp=None):
+        in_func = in_func and self.is_register_window_saved()
         if i < len(self.function_parameters):
             if in_func:
-                # TODO: Leaf functions use $o0...$o5 despite in_func=True
                 reg = self.function_parameters_infunc[i]
             else:
                 reg = self.function_parameters[i]
@@ -186,7 +240,9 @@ class SPARC(Architecture):
             if in_func:
                 regname, base_addr = "fp", get_register("$fp")
             else:
-                regname, base_addr = "sp", runtime.current_arch.sp
+                regname, base_addr = "sp", sp
+                if sp is None:
+                    base_addr = runtime.current_arch.sp
             offset = BIAS + OUT_ARG_OVERFLOW + ((i - 6) * runtime.current_arch.ptrsize)
             val = read_int_from_memory(base_addr + offset)
             key = "[{:s} + {:#x}]".format(regname, offset)
@@ -211,27 +267,11 @@ class SPARC(Architecture):
     def get_canary_offset(self):
         return 0x14
 
-    def decode_cookie(self, value, cookie):
-        return value ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return value ^ cookie
-
     def decode_cookie_legacy(self, value, cookie):
         return value ^ cookie
 
     def encode_cookie_legacy(self, value, cookie):
         return value ^ cookie
-
-    def is_register_window_saved(self):
-        try:
-            frame = gdb.selected_frame()
-            caller = frame.older()
-            if caller is not None:
-                return int(frame.read_register("fp")) == int(caller.read_register("sp"))
-        except (gdb.error, ValueError):
-            pass
-        return True
 
 
 class SPARC32PLUS(SPARC):
@@ -307,10 +347,10 @@ class SPARC64(SPARC):
         except Exception:
             return False
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
+        in_func = in_func and self.is_register_window_saved()
         if i < len(self.function_parameters):
             if in_func:
-                # TODO: Leaf functions use $o0...$o5 despite in_func=True
                 reg = self.function_parameters_infunc[i]
             else:
                 reg = self.function_parameters[i]
@@ -323,7 +363,9 @@ class SPARC64(SPARC):
             if in_func:
                 regname, base_addr = "fp", get_register("$fp")
             else:
-                regname, base_addr = "sp", runtime.current_arch.sp
+                regname, base_addr = "sp", sp
+                if sp is None:
+                    base_addr = runtime.current_arch.sp
             offset = BIAS + OUT_ARG_OVERFLOW + ((i - 6) * runtime.current_arch.ptrsize)
             val = read_int_from_memory(base_addr + offset)
             key = "[{:s} + {:#x}]".format(regname, offset)

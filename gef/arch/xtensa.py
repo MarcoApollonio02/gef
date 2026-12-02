@@ -3,21 +3,23 @@
 import abc
 import ctypes
 import enum
+import re
 import struct
 
 import gdb
 
 from gef.core import runtime
 from gef.core.arch_base import Architecture
-from gef.core.address import AddressUtil
+from gef.core.address import AddressUtil, Endian
 from gef.core.color import Color
 from gef.core.elf import Elf
+from gef.core.instruction import get_insn
 from gef.core.memory import (read_int_from_memory, read_cstring_from_memory,
                              read_memory, write_memory, is_valid_addr,
                              u8, u16, u32, u64)
 from gef.core.process import is_alive
 from gef.core.registers import get_register
-from gef.core.utils import GefUtil
+from gef.core.utils import GefUtil, u2i
 
 
 class XTENSA(Architecture):
@@ -46,6 +48,7 @@ class XTENSA(Architecture):
     flag_register = None
     return_register = "$a2"
     function_parameters = ["$a10", "$a11", "$a12", "$a13", "$a14", "$a15"]
+    function_parameters_infunc = ["$a2", "$a3", "$a4", "$a5", "$a6", "$a7"]
     syscall_register = "$a2"
     syscall_parameters = ["$a6", "$a3", "$a4", "$a5", "$a8", "$a9"]
 
@@ -62,11 +65,21 @@ class XTENSA(Architecture):
     capstone_support = False
     unicorn_support = False
 
-    nop_insn = b"\x3d\xf0" # nop.n
-    infloop_insn = b"\x06\xff\xff" # j self
+    @property
+    def nop_insn(self):
+        return b"\x0f\xd3" if Endian.is_big_endian() else b"\x3d\xf0"
+
+    @property
+    def infloop_insn(self):
+        return b"\xfc\xff\x63" if Endian.is_big_endian() else b"\x06\xff\xff"
     trap_insn = None
-    ret_insn = b"\x1d\xf0" # retw.n
-    syscall_insn = b"\x00\x50\x00" # syscall
+    @property
+    def ret_insn(self):
+        return b"\x0f\xd1" if Endian.is_big_endian() else b"\x1d\xf0"
+
+    @property
+    def syscall_insn(self):
+        return b"\x00\x05\x00" if Endian.is_big_endian() else b"\x00\x50\x00"
 
     def is_syscall(self, insn):
         return insn.mnemonic in ["syscall"]
@@ -102,15 +115,11 @@ class XTENSA(Architecture):
         mnemo, ops = insn.mnemonic, insn.operands
         taken, reason = False, ""
 
-        pI = lambda a: struct.pack("<I", a & 0xffff_ffff)
-        ui = lambda a: struct.unpack("<i", a)[0]
-        u2i = lambda a: ui(pI(a))
-
         if mnemo == "beq":
             v0 = get_register(ops[0])
             v1 = get_register(ops[1])
             taken, reason = v0 == v1, "{:s}=={:s}".format(ops[0], ops[1])
-        if mnemo == "beqi":
+        elif mnemo == "beqi":
             v0 = get_register(ops[0])
             v1 = int(ops[1])
             taken, reason = v0 == v1, "{:s}=={:s}".format(ops[0], ops[1])
@@ -129,11 +138,11 @@ class XTENSA(Architecture):
             v0 = get_register(ops[0])
             taken, reason = v0 != 0, "{:s}!=0".format(ops[0])
         elif mnemo == "bge":
-            v0 = u2i(get_register(ops[0]))
-            v1 = u2i(get_register(ops[1]))
+            v0 = u2i(get_register(ops[0]), 32)
+            v1 = u2i(get_register(ops[1]), 32)
             taken, reason = v0 >= v1, "{:s}>={:s} (signed)".format(ops[0], ops[1])
         elif mnemo == "bgei":
-            v0 = u2i(get_register(ops[0]))
+            v0 = u2i(get_register(ops[0]), 32)
             v1 = int(ops[1])
             taken, reason = v0 >= v1, "{:s}>={:s} (signed)".format(ops[0], ops[1])
         elif mnemo == "bgeu":
@@ -148,11 +157,11 @@ class XTENSA(Architecture):
             v0 = get_register(ops[0])
             taken, reason = (v0 >> 31) == 0, "({:s}>>31)==0".format(ops[0])
         elif mnemo == "blt":
-            v0 = u2i(get_register(ops[0]))
-            v1 = u2i(get_register(ops[1]))
+            v0 = u2i(get_register(ops[0]), 32)
+            v1 = u2i(get_register(ops[1]), 32)
             taken, reason = v0 < v1, "{:s}<{:s} (signed)".format(ops[0], ops[1])
         elif mnemo == "blti":
-            v0 = u2i(get_register(ops[0]))
+            v0 = u2i(get_register(ops[0]), 32)
             v1 = int(ops[1])
             taken, reason = v0 < v1, "{:s}<{:s} (signed)".format(ops[0], ops[1])
         elif mnemo == "bltu":
@@ -206,13 +215,29 @@ class XTENSA(Architecture):
             taken, reason = ((v0 >> v1) & 1) == 0, "Bit {:s} of {:s} is 0".format(ops[1], ops[0])
         return taken, reason
 
+    def get_ith_parameter(self, i, in_func=True, sp=None):
+        if i < len(self.function_parameters):
+            reg = self.function_parameters[i]
+            if in_func:
+                instruction = get_insn()
+                if instruction is not None and instruction.mnemonic != "entry":
+                    reg = self.function_parameters_infunc[i]
+            else:
+                instruction = get_insn()
+                if instruction is not None and self.is_call(instruction):
+                    regnum = int(re.sub(r"\D", "", instruction.mnemonic)) + 2 + i
+                    if regnum <= 15:
+                        reg = "$a{:d}".format(regnum)
+            return reg, get_register(reg)
+        return super().get_ith_parameter(i, in_func=in_func, sp=sp)
+
     def get_ra(self, insn, frame):
         ra = None
         try:
             if self.is_ret(insn):
                 ra = get_register("$a0")
                 if insn.mnemonic in ["retw", "retw.n"]:
-                    ra &= ~(0b11 << 30)
+                    ra = (ra & 0x3fff_ffff) | (insn.address & 0xc000_0000)
             elif frame.older():
                 ra = frame.older().pc()
         except gdb.error:

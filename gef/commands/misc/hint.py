@@ -1,17 +1,7 @@
-"""GEF misc Show Example commands (category 07-d) extracted from the
-monolithic gef.py.
-
-Exploit-technique worked examples: srop-hint, ret2dl-hint.
-Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
-"""
+"""GEF exploit-technique hint commands."""
 import argparse
 
-from gef.commands.base import (
-    GenericCommand,
-    exclude_specific_gdb_mode,
-    parse_args,
-    register_command,
-)
+from gef.commands.base import GenericCommand, exclude_specific_gdb_mode, only_if_specific_arch, parse_args, register_command
 from gef.core.address import Endian
 from gef.core.color import err, gef_print
 from gef.core.process import is_32bit, is_arm32, is_arm64, is_qemu_user, is_x86_32, is_x86_64
@@ -26,13 +16,15 @@ class SropHintCommand(GenericCommand):
     _category_ = "07-d. Misc - Show Example"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    architectures = [None, "x86", "x64", "arm", "aarch64", "riscv32", "riscv64", "mips", "mipsn32", "mips64",
-                     "ppc64", "s390x", "loongarch64", "sparc64", "sh4", "m68k", "alpha", "hppa"]
+    architectures = [
+        "x86", "x64", "arm", "aarch64", "riscv32", "riscv64", "mips", "mipsn32", "mips64",
+        "ppc64", "s390x", "loongarch64", "sparc64", "sh4", "m68k", "alpha", "hppa"
+    ]
     parser.add_argument("arch", nargs="?", default=None, choices=architectures,
                         metavar="{" + ",".join(a for a in architectures if a) + "}",
                         help="the target architecture.")
     parser.add_argument("--abi", choices=("linux", "linux-compat", "qemu-user"),
-                        help="the signal frame ABI for SPARC64, m68k or PA-RISC32. (default: detect QEMU-user, else Linux)")
+                        help="the signal frame ABI for PPC64, SH4, m68k or PA-RISC32. (default: detect QEMU-user, else Linux)")
     _syntax_ = parser.format_help()
 
     # rt_sigreturn trigger per architecture: (syscall number, register holding it, trap instruction)
@@ -45,6 +37,8 @@ class SropHintCommand(GenericCommand):
         "alpha": (351, "v0", "callsys"), "hppa": (173, "r20", "ble 0x100(%sr2, %r0)"),
     }
     BIG_ENDIAN = ("mips", "mipsn32", "mips64", "ppc64", "s390x", "sparc64", "m68k", "hppa")
+    # architectures whose QEMU-user reads a frame different from Linux
+    ABI_ARCHS = ("ppc64", "sh4", "m68k", "hppa")
 
     def __init__(self):
         super().__init__(complete="use_user_complete")
@@ -53,8 +47,21 @@ class SropHintCommand(GenericCommand):
     def complete(self, text, word):
         return GefUtil.complete_candidates(self.architectures, text, word)
 
+    @staticmethod
+    def get_sparc64_fields():
+        """Return (offset, size, label, kind) of struct rt_signal_frame of SPARC64 (arch/sparc/kernel/signal_64.c)."""
+        fields = [(0, 192, "ss (register window / argument area)", "padding"), (192, 128, "info", "padding")]
+        names = ["g{:d}".format(i) for i in range(8)] + ["o{:d}".format(i) for i in range(8)]
+        fields += [(320 + i * 8, 8, "regs." + name, None) for i, name in enumerate(names)]
+        fields += [(448, 8, "regs.tstate", "raw"), (456, 8, "regs.tpc", None), (464, 8, "regs.tnpc", None)]
+        fields += [(472, 4, "regs.y", "raw"), (476, 4, "regs.magic", "raw"), (480, 8, "fpu_save", None)]
+        fields += [(488, 8, "stack.ss_sp", None), (496, 4, "stack.ss_flags", "ss_flags")]
+        fields += [(504, 8, "stack.ss_size", None), (512, 8, "mask", "sigmask"), (520, 8, "rwin_save", None)]
+        return fields
+
     def build_hint(self, mode, abi=None):
         from gef.commands.memory.view import UcontextCommand
+
         nr, reg, insn = self.TRIGGERS[mode]
         if mode in self.BIG_ENDIAN:
             endian = ">"
@@ -62,35 +69,35 @@ class SropHintCommand(GenericCommand):
             endian = "<"
         detected = next((key for key, checker in UcontextCommand.ARCH_DETECT if checker()), None)
         if mode == detected:
-            if Endian.is_little_endian():
-                endian = "<"
-            else:
-                endian = ">"
-        if abi is None and mode in ("sparc64", "m68k", "hppa"):
+            endian = Endian.arrow_str()
+        if abi is None and mode in self.ABI_ARCHS:
             if mode == detected and is_qemu_user():
                 abi = "qemu-user"
             else:
                 abi = "linux"
         values = {}
+        if abi == "qemu-user":
+            m68k_offset = 144
+            # QEMU-user reads uc at r1 + 144 like PPC32 (do_rt_sigreturn of linux-user/ppc/signal.c)
+            ppc64_offset = 144
+            # QEMU-user reads uc_stack and uc_mcontext 8 bytes after Linux, since tuc_link is a host pointer
+            sh4_offset = 136
+        else:
+            m68k_offset = 152
+            ppc64_offset = 0
+            sh4_offset = 128
         uc_offset = {
             "riscv32": 128, "riscv64": 128, "loongarch64": 128,
             "mips": 152, "mipsn32": 152, "mips64": 152,
-            "sh4": 128, "alpha": 128, "ppc64": 0, "s390x": 296,
-            "m68k": 144 if abi == "qemu-user" else 152, "hppa": 136, "sparc64": None,
+            "sh4": sh4_offset, "alpha": 128, "ppc64": ppc64_offset, "s390x": 296,
+            "m68k": m68k_offset, "hppa": 136, "sparc64": None,
         }[mode]
         if mode == "sparc64":
-            fields = [(0, 192, "ss (register window / argument area)", "padding"), (192, 128, "info", "padding")]
-            names = ["g{:d}".format(i) for i in range(8)] + ["o{:d}".format(i) for i in range(8)]
-            fields += [(320 + i * 8, 8, "regs." + name, None) for i, name in enumerate(names)]
-            fields += [(448, 8, "regs.tstate", None), (456, 8, "regs.tpc", None), (464, 8, "regs.tnpc", None)]
-            fields += [(472, 4, "regs.y", None), (476, 4, "regs.magic", None), (480, 8, "fpu_save", None)]
-            fields += [(488, 8, "stack.ss_sp", None), (496, 4, "stack.ss_flags", None)]
-            fields += [(504, 8, "stack.ss_size", None), (512, 8, "mask", "sigmask"), (520, 8, "rwin_save", None)]
+            fields = self.get_sparc64_fields()
             values = {"regs.o6": 0xdeadf001, "regs.tpc": 0xdeadbeec, "regs.tnpc": 0xdeadbef0, "stack.ss_flags": 2}
         else:
             layout = UcontextCommand.get_layout(mode)
-            fields = [(off + uc_offset, size, label, kind)
-                      for off, size, label, kind in UcontextCommand.frame_fields(layout)]
+            fields = [(off + uc_offset, size, label, kind) for off, size, label, kind in UcontextCommand.frame_fields(layout)]
             if mode == "m68k":
                 prefix = [(i * 4, 4, name, None) for i, name in enumerate(("pretcode", "sig", "pinfo", "puc"))]
                 if abi != "qemu-user":
@@ -101,13 +108,24 @@ class SropHintCommand(GenericCommand):
                 fields.insert(0, (0, uc_offset, "frame prefix (siginfo/padding)", "padding"))
             if mode == "hppa":
                 values = {"uc.uc_mcontext.r0": 0x4000f, "uc.uc_stack.ss_flags": 2}
+            elif mode == "ppc64":
+                # sigreturn takes only MSR_LE from msr (__unsafe_restore_sigcontext of arch/powerpc/kernel/signal_64.c)
+                if endian == "<":
+                    values = {"uc.uc_mcontext.msr": 1}
+            elif mode == "s390x":
+                # sigreturn takes EA and BA from psw.mask, and 0 means the 24-bit addressing (restore_sigregs)
+                values = {"uc.uc_mcontext.psw.mask": 0x180000000}
         end = max(off + size for off, size, label, kind in fields)
         if mode in ("riscv32", "riscv64"):
-            end = uc_offset + layout["mcontext"] + (128 if mode == "riscv32" else 256) + 528
+            if mode == "riscv32":
+                end = uc_offset + layout["mcontext"] + 128 + 528
+            else:
+                end = uc_offset + layout["mcontext"] + 256 + 528
         elif mode == "ppc64":
-            end = 1696
+            end = uc_offset + 1696
         elif mode == "s390x":
-            end = uc_offset + 512
+            # restore_sigregs_ext reads vxrs_low and vxrs_high of uc_mcontext_ext with the vector facility
+            end = uc_offset + 512 + 384
         elif mode == "loongarch64":
             end = (end + 15) & ~15
             end += 16
@@ -115,23 +133,41 @@ class SropHintCommand(GenericCommand):
             end = {"linux": 768, "linux-compat": 832, "qemu-user": 640}[abi]
         fields.append((end, 0, "end", "padding"))
         pack = {1: "B", 2: "H", 4: "I", 8: "Q"}
+        sp_reg = "sp"
         sp = "&exp"
-        if mode == "sparc64":
+        if mode == "alpha":
+            # sys_rt_sigreturn passes a0 to do_rt_sigreturn as the frame (sigreturn_like of arch/alpha/kernel/entry.S)
+            sp_reg = "a0"
+        elif mode == "sparc64":
             sp = "&exp - 0x7ff"
         elif mode == "m68k":
             sp = "&exp + 4"
         elif mode == "hppa":
             sp = "&exp + {:d}".format(end)
             insn += "; nop"
-        s = "# set {:s} = {:d} (rt_sigreturn), sp = {:s}, then `{:s}`\n".format(reg, nr, sp, insn)
+        s = "# set {:s} = {:d} (rt_sigreturn), {:s} = {:s}, then `{:s}`\n".format(reg, nr, sp_reg, sp, insn)
         if uc_offset is None:
             s += "# align &exp to 16 bytes; regs.o6 is the biased SP; regs.tnpc is regs.tpc + 4\n"
             s += "# restored locals/ins come from the register window at regs.o6 + 0x7ff\n"
         else:
-            s += "# ucontext is at &exp + {:d}; align the frame to {:d} bytes\n".format(
-                uc_offset, (128 if abi == "linux" else 64) if mode == "hppa" else 16)
-        if mode in ("m68k", "hppa"):
-            s += "# signal frame ABI: {:s}; use --abi to select Linux, Linux compat or QEMU-user\n".format(abi)
+            if mode == "hppa":
+                if abi == "linux":
+                    alignment = 128
+                else:
+                    alignment = 64
+            else:
+                alignment = 16
+            s += "# ucontext is at &exp + {:d}; align the frame to {:d} bytes\n".format(uc_offset, alignment)
+        if mode in self.ABI_ARCHS:
+            if mode == "hppa":
+                abi_names = "Linux, Linux compat or QEMU-user"
+            else:
+                abi_names = "Linux or QEMU-user"
+            s += "# signal frame ABI: {:s}; use --abi to select {:s}\n".format(abi, abi_names)
+        if mode == "ppc64":
+            s += "# msr is 1 (MSR_LE) for little endian and 0 for big endian\n"
+            if abi == "qemu-user":
+                s += "# QEMU-user reads the VMX registers from v_regs, so point it to readable memory\n"
         if mode == "hppa":
             s += "# set r25 = 1 (syscall path); iaoq0/iaoq1 are PC|3 and (PC+4)|3; r30 is the restored SP\n"
             s += "# linux is a 32-bit kernel; linux-compat is a 32-bit process on a 64-bit kernel\n"
@@ -157,6 +193,7 @@ class SropHintCommand(GenericCommand):
     @exclude_specific_gdb_mode(mode=("wine",))
     def do_invoke(self, args):
         from gef.commands.memory.view import UcontextCommand
+
         if args.arch is None:
             if is_x86_64():
                 mode = "x64"
@@ -174,8 +211,8 @@ class SropHintCommand(GenericCommand):
             mode = args.arch
 
         if args.abi is not None:
-            if mode not in ("sparc64", "m68k", "hppa"):
-                err("--abi is only supported for SPARC64, m68k and PA-RISC")
+            if mode not in self.ABI_ARCHS:
+                err("--abi is only supported for PPC64, SH4, m68k and PA-RISC")
                 return
             if args.abi == "linux-compat" and mode != "hppa":
                 err("--abi linux-compat is only supported for PA-RISC")
@@ -218,16 +255,16 @@ class SropHintCommand(GenericCommand):
             s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.uc.uc_mcontext.trapno\n'
             s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.uc.uc_mcontext.oldmask\n'
             s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.uc.uc_mcontext.cr2\n'
-            s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.uc.uc_mcontext.fpstate # fpu/xmm are not restored if NULL\n'
+            s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.uc.uc_mcontext.fpstate # NULL skips FPU/XMM restore\n'
             s += 'exp += struct.pack("<Q", 0x0)*8      # rt_sigframe.uc.uc_mcontext.reserved[8]\n'
             s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.uc.uc_sigmask\n'
             s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.info\n'
         elif mode == "x86":
             s += 'exp  = struct.pack("<I", syscall)    # eax = 119 (sigreturn)\n'
-            s += 'exp += struct.pack("<I", 0x0)        # sigframe.sc.gs\n'
+            s += 'exp += struct.pack("<I", 0x63)       # sigframe.sc.gs # use the current $gs (TLS)\n'
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.sc.fs\n'
-            s += 'exp += struct.pack("<I", 0x0)        # sigframe.sc.es\n'
-            s += 'exp += struct.pack("<I", 0x0)        # sigframe.sc.ds\n'
+            s += 'exp += struct.pack("<I", 0x2b)       # sigframe.sc.es # use 0x7b if 32bit native machine\n'
+            s += 'exp += struct.pack("<I", 0x2b)       # sigframe.sc.ds # use 0x7b if 32bit native machine\n'
             s += 'exp += struct.pack("<I", 0x7)        # sigframe.sc.edi\n'
             s += 'exp += struct.pack("<I", 0x6)        # sigframe.sc.esi\n'
             s += 'exp += struct.pack("<I", 0x5)        # sigframe.sc.ebp\n'
@@ -248,6 +285,7 @@ class SropHintCommand(GenericCommand):
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.sc.cr2\n'
             s += '\n'
         elif mode == "arm":
+            s += '# sigframe.uc (= sp at svc) must be 8-byte aligned\n'
             s += 'exp += struct.pack("<I", pop_r7_pc)  # pop {r7, pc};\n'
             s += 'exp += struct.pack("<I", 119)        # r7 = 119 (sigreturn)\n'
             s += 'exp += struct.pack("<I", call_svc)   #\n'
@@ -256,7 +294,7 @@ class SropHintCommand(GenericCommand):
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_stack.ss_sp\n'
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_stack.ss_flags\n'
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_stack.ss_size\n'
-            s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_mcontext.trapno\n'
+            s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_mcontext.trap_no\n'
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_mcontext.error_code\n'
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_mcontext.oldmask\n'
             s += 'exp += struct.pack("<I", 0x00)       # sigframe.uc.uc_mcontext.arm_r0\n'
@@ -275,10 +313,16 @@ class SropHintCommand(GenericCommand):
             s += 'exp += struct.pack("<I", 0xdeadface) # sigframe.uc.uc_mcontext.arm_sp\n'
             s += 'exp += struct.pack("<I", 0x0d)       # sigframe.uc.uc_mcontext.arm_lr\n'
             s += 'exp += struct.pack("<I", 0xdeadbeef) # sigframe.uc.uc_mcontext.arm_pc\n'
-            s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_mcontext.arm_cpsr\n'
+            s += 'exp += struct.pack("<I", 0x10)       # sigframe.uc.uc_mcontext.arm_cpsr # USR mode; 0x30 if pc is Thumb\n'
             s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_mcontext.fault_address\n'
-            s += 'exp += struct.pack("<I", 0x0)        # sigframe.uc.uc_sigmask\n'
+            s += 'exp += struct.pack("<Q", 0x0)        # sigframe.uc.uc_sigmask\n'
+            s += 'exp += struct.pack("<B", 0x0)*120    # sigframe.uc.__unused[30]\n'
+            # restore_vfp_context requires the VFP record with CONFIG_VFP
+            s += 'exp += struct.pack("<I", 0x56465001) # sigframe.uc.uc_regspace.vfp.magic\n'
+            s += 'exp += struct.pack("<I", 0x120)      # sigframe.uc.uc_regspace.vfp.size\n'
+            s += 'exp += struct.pack("<B", 0x0)*280    # sigframe.uc.uc_regspace.vfp.ufp, ufp_exc\n'
         elif mode == "aarch64":
+            s += '# rt_sigframe.info (= sp at svc) must be 16-byte aligned\n'
             s += 'exp += struct.pack("<Q", ldp_x8_x9)  # ldp x8, x9, [sp], #16; ret x9;\n'
             s += 'exp += struct.pack("<Q", 139)        # x8 = 139\n'
             s += 'exp += struct.pack("<Q", call_svc)   # \n'
@@ -326,13 +370,24 @@ class SropHintCommand(GenericCommand):
             s += 'exp += struct.pack("<Q", 0xdeadface) # rt_sigframe.uc.uc_mcontext.sp\n'
             s += 'exp += struct.pack("<Q", 0xdeadbeef) # rt_sigframe.uc.uc_mcontext.pc\n'
             s += 'exp += struct.pack("<Q", 0x00)       # rt_sigframe.uc.uc_mcontext.pstate\n'
+            # restore_sigframe requires the FPSIMD record and the terminator
+            s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.uc.uc_mcontext.(padding)\n'
+            s += 'exp += struct.pack("<I", 0x46508001) # rt_sigframe.uc.uc_mcontext.__reserved.fpsimd.head.magic\n'
+            s += 'exp += struct.pack("<I", 0x210)      # rt_sigframe.uc.uc_mcontext.__reserved.fpsimd.head.size\n'
+            s += 'exp += struct.pack("<I", 0x0)        # rt_sigframe.uc.uc_mcontext.__reserved.fpsimd.fpsr\n'
+            s += 'exp += struct.pack("<I", 0x0)        # rt_sigframe.uc.uc_mcontext.__reserved.fpsimd.fpcr\n'
+            s += 'exp += struct.pack("<B", 0x0)*512    # rt_sigframe.uc.uc_mcontext.__reserved.fpsimd.vregs[32]\n'
+            s += 'exp += struct.pack("<Q", 0x0)        # rt_sigframe.uc.uc_mcontext.__reserved.(terminator)\n'
         lines = [line.partition("#") for line in s.rstrip().splitlines()]
         width = max(len(code.rstrip()) for code, sep, comment in lines)
-        gef_print("\n".join("{:<{:d}s}  #{:s}".format(code.rstrip(), width, comment)
-                            if code.strip() and sep else code + sep + comment
-                            for code, sep, comment in lines))
+        formatted_lines = []
+        for code, sep, comment in lines:
+            if code.strip() and sep:
+                formatted_lines.append("{:<{:d}s}  #{:s}".format(code.rstrip(), width, comment))
+            else:
+                formatted_lines.append(code + sep + comment)
+        gef_print("\n".join(formatted_lines))
         return
-
 
 
 @register_command
@@ -346,6 +401,7 @@ class Ret2dlHintCommand(GenericCommand):
     _syntax_ = parser.format_help()
 
     @parse_args
+    @only_if_specific_arch(arch=("x86_32", "x86_64"))
     def do_invoke(self, args):
         s = ""
         s += "  +-.got/.got.plt @ itself---------+\n"
@@ -363,11 +419,11 @@ class Ret2dlHintCommand(GenericCommand):
         s += "\n"
         s += "  +-_DYNAMIC @ itself--------+     +---->+-r_debug----------+\n"
         s += "  | QWORD tag                |     |     | QWORD r_version  |\n"
-        s += "  | QWORD value              |     |     | QWORD link_map   |<-- HERE\n"
+        s += "  | QWORD value              |     |     | QWORD r_map      |<-- HERE\n"
         s += "  +--------------------------+     |     | QWORD r_brk      |\n"
-        s += "  | ...                      |     |     | QWORD r_ldbase   |\n"
-        s += "  +--------------------------+     |     +------------------+\n"
-        s += "  | QWORD tag(0x15:DT_DEBUG) |     |\n"
+        s += "  | ...                      |     |     | QWORD r_state    |\n"
+        s += "  +--------------------------+     |     | QWORD r_ldbase   |\n"
+        s += "  | QWORD tag(0x15:DT_DEBUG) |     |     +------------------+\n"
         s += "  | QWORD value              |-----+\n"
         s += "  +--------------------------+\n"
         s += "\n"
@@ -392,8 +448,12 @@ class Ret2dlHintCommand(GenericCommand):
         s += "       | QWORD value              |---+   | ...                            |\n"
         s += "       +--------------------------+       +--------------------------------+\n"
         s += "\n"
+        s += "l_next of the binary may be linux-vdso.so.1, so find libc by l_name.\n"
+        s += "If libc is BIND_NOW, its GOT[1] and GOT[2] are also zero; then add the offset of\n"
+        s += "_dl_runtime_resolve to l_addr of ld-linux.so.\n"
         s += "\n"
-        s += "  _dl_runtime_resolve@.plt.got(link_map, reloc_arg)\n"
+        s += "\n"
+        s += "  PLT0 -> _dl_runtime_resolve@ld(link_map, reloc_arg)\n"
         s += "    -> _dl_fixup@ld(link_map, reloc_arg)\n"
         s += "                                   |\n"
         s += "                                   |\n"

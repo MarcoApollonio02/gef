@@ -13,6 +13,7 @@ import gdb
 
 from gef.commands.base import (
     BufferingOutput,
+    ContextManager,
     GenericCommand,
     exclude_specific_gdb_mode,
     only_if_gdb_running,
@@ -23,6 +24,7 @@ from gef.commands.base import (
     parse_args,
     register_command,
 )
+from gef.arch.riscv import RISCV
 from gef.core import runtime
 from gef.core.address import AddressUtil
 from gef.core.bitinfo import BitInfo
@@ -30,7 +32,8 @@ from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, info, titlify
 from gef.core.config import Config
 from gef.core.exec import ExecAsm
-from gef.core.instruction import get_insn
+from gef.core.instruction import Disasm, get_insn
+from gef.core.kernel import AddrMap, Ksym, SecureMemory
 from gef.core.memory import is_valid_addr, read_memory
 from gef.core.process import (
     is_alive,
@@ -40,11 +43,15 @@ from gef.core.process import (
     is_in_secure,
     is_kdb,
     is_qemu_system,
+    is_qemu_user,
+    is_riscv,
     is_vmware,
     is_x86,
+    is_x86_32,
     is_x86_64,
 )
-from gef.core.qemu import QemuMonitor, read_physmem
+from gef.core.pagewalk import PageTable
+from gef.core.qemu import Msr, QemuMonitor, read_physmem
 from gef.core.registers import get_register
 from gef.core.symbols import Symbol
 from gef.core.unicorn import UnicornKeystoneCapstone
@@ -64,11 +71,10 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
     group.add_argument("-l", "--list", action="store_true", help="show the supported register names.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} cr0",
         "{0:s} TTBR0_EL1",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
     def __init__(self):
         super().__init__(complete="use_user_complete")
@@ -79,6 +85,8 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
             "cr0": {
                 "sym": [
                     "native_read_cr0",
+                    "save_processor_state",
+                    "x86_acpi_suspend_lowlevel",
                 ],
                 "insn": [
                     ["$rax", b"\x0f\x20\xc0"], # mov rax, cr0
@@ -88,6 +96,8 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
                 "sym": [
                     "native_read_cr2",
                     "pv_native_read_cr2",
+                    "save_processor_state",
+                    "exc_nmi",
                 ],
                 "insn": [
                     ["$rax", b"\x0f\x20\xd0"], # mov rax, cr2
@@ -97,6 +107,9 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
                 "sym": [
                     "native_read_cr3",
                     "__native_read_cr3",
+                    "paranoid_entry",
+                    "error_entry",
+                    "save_processor_state",
                 ],
                 "insn": [
                     ["$rax", b"\x0f\x20\xd8"], # mov rax, cr3
@@ -106,6 +119,7 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
                 "sym": [
                     "native_read_cr4",
                     "cr4_init",
+                    "save_processor_state",
                 ],
                 "insn": [
                     ["$rax", b"\x0f\x20\xe0"], # mov rax, cr4
@@ -170,6 +184,30 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
                 "insn": [[f"$x{i}", bytes([0x00 + i]) + b"\x41\x38\xd5"] for i in range(30)], # mrs x0, SP_EL0
             },
         },
+        # sscratch is always 0 in the kernel, and the trap of KGDB itself overwrites sepc, scause and stval.
+        # The values of the stopped context are $pc, $scause and $stval in the target description.
+        "riscv": {
+            name: {
+                "sym": symbols,
+                # the trap that stops the step uses sp, gp and tp, so they must not be clobbered
+                "insn": [
+                    [RISCV.all_registers[rd], ((csr << 20) | (2 << 12) | (rd << 7) | 0x73).to_bytes(4, "little")]
+                    for rd in range(1, 32) if rd not in (2, 3, 4)
+                ],
+            }
+            for name, csr, symbols in (
+                ("sstatus", 0x100, ["do_idle", "parse_args", "__handle_irq_event_percpu"]),
+                ("satp", 0x180, ["suspend_save_csrs", "cpu_suspend", "do_page_fault"]),
+                ("stvec", 0x105, ["suspend_save_csrs", "cpu_suspend"]),
+                ("sie", 0x104, ["suspend_save_csrs", "cpu_suspend"]), # codespell:ignore
+            )
+        },
+    }
+
+    # x86_32 uses the same symbols and instructions, which load eax
+    REGISTER_DICT["x86"] = {
+        name: {"sym": entry["sym"], "insn": [["$eax", code] for _, code in entry["insn"]]}
+        for name, entry in REGISTER_DICT["x64"].items()
     }
 
     @staticmethod
@@ -179,8 +217,12 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
 
         if is_x86_64():
             dic = ReadSystemRegisterForKgdbCommand.REGISTER_DICT["x64"]
+        elif is_x86_32():
+            dic = ReadSystemRegisterForKgdbCommand.REGISTER_DICT["x86"]
         elif is_arm64():
             dic = ReadSystemRegisterForKgdbCommand.REGISTER_DICT["arm64"]
+        elif is_riscv():
+            dic = ReadSystemRegisterForKgdbCommand.REGISTER_DICT["riscv"]
         else:
             return []
 
@@ -197,27 +239,21 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
         regs = [r.lower() for r in ReadSystemRegisterForKgdbCommand.get_supported_regs()]
         return reg_name.lstrip("$").lower() in regs
 
-    def complete(self, text, word): # noqa
-        regs = ReadSystemRegisterForKgdbCommand.get_supported_regs()
-        if text.strip() in regs:
-            # already matched
-            return []
+    def complete(self, text, word):
+        return GefUtil.complete_candidates(ReadSystemRegisterForKgdbCommand.get_supported_regs(), text, word)
 
-        if text == "":
-            # no prefix
-            return [s for s in regs if ((word is None) or (s and word in s))]
-
-        # finally, look for possible values for given prefix
-        return [s for s in regs if s and s.startswith(text.strip())]
-
-    @Cache.cache_this_session
+    @Cache.cache_this_session(cache_None=False, until_new_objfile=True)
     def get_stub_address(self, reg_name):
         if not is_alive():
             return None
         if is_x86_64():
             dic = ReadSystemRegisterForKgdbCommand.REGISTER_DICT["x64"]
+        elif is_x86_32():
+            dic = ReadSystemRegisterForKgdbCommand.REGISTER_DICT["x86"]
         elif is_arm64():
             dic = ReadSystemRegisterForKgdbCommand.REGISTER_DICT["arm64"]
+        elif is_riscv():
+            dic = ReadSystemRegisterForKgdbCommand.REGISTER_DICT["riscv"]
         else:
             return None
 
@@ -236,18 +272,26 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
         d = dic.get(reg_name.lower(), None) or dic.get(reg_name.upper(), None)
         if not d:
             return None
+        if is_arm64():
+            alignment = 4
+        elif is_riscv():
+            alignment = 2
+        else:
+            alignment = 1
 
         for symbol in d["sym"]:
             # resolve symbol
             if is_kdb():
-                address = Symbol.get_symbol_by_monitor(symbol)
+                address = Symbol.resolve_kdb_address(symbol)
             else:
-                address = Symbol.get_ksymaddr(symbol)
+                address = Ksym.get_addr(symbol)
             if address is None:
                 continue
-            try:
-                data = read_memory(address, 0x100)
-            except gdb.MemoryError:
+            if is_riscv():
+                data = read_memory(address, 0x300, safe=True)
+            else:
+                data = read_memory(address, 0x100, safe=True)
+            if data is None:
                 continue
             if not data:
                 continue
@@ -255,15 +299,16 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
             for return_register, byte_code in d["insn"]:
                 # adjust offset
                 index = data.find(byte_code)
-                if index >= 0:
-                    return address + index, return_register
+                while index >= 0:
+                    if (address + index) % alignment == 0:
+                        return address + index, return_register
+                    index = data.find(byte_code, index + 1)
         return None
 
     def execute_stub(self, stub_address, return_register):
         codes = []
         regs = {
             "$pc": stub_address,
-            return_register: 0xdead_beef,
         }
         use_bp = False
 
@@ -272,19 +317,48 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
             # but succeeds with the use of breakpoints.
             use_bp = True
 
+        # KGDB skips the compiled break only on the first resume after it, and the run of the stub spends it.
+        # So the PC reverted to the compiled break must be moved past it, or the next continue stops there again.
+        pc = runtime.current_arch.pc
+        if is_arm64():
+            compiled_break = read_memory(pc, 4, safe=True) == b"\x20\x80\x20\xd4" # BRK #0x401
+        elif is_riscv():
+            if is_kdb():
+                address = Symbol.resolve_kdb_address("kgdb_compiled_break")
+            else:
+                address = Ksym.get_addr("kgdb_compiled_break")
+            compiled_break = pc == address
+        else:
+            compiled_break = False
+        resumed = False
+
         # It may fail on the first run, possibly due to gdb cache, but succeed on the second run.
-        for _ in range(2):
-            ret = ExecAsm(codes, regs=regs, step=1, use_bp=use_bp).exec_code()
-            if abs(ret["reg"]["$pc"] - stub_address) > 0x10:
-                return None
-            if ret["reg"][return_register] != 0xdead_beef:
-                return ret["reg"][return_register]
-        return None
+        # e.g., the first run from the compiled break starts at the next instruction of the stub.
+        try:
+            for sentinel in (0xdead_beef, 0xbeef_dead):
+                regs[return_register] = sentinel
+                attempts = 0
+                while attempts < 2:
+                    attempts += 1
+                    exec_asm = ExecAsm(codes, regs=regs, step=1, use_bp=use_bp)
+                    ret = exec_asm.exec_code(check_complete=True)
+                    if exec_asm.stops:
+                        resumed = True
+                    if ret is None:
+                        continue
+                    if abs(ret["pc"] - stub_address) > 0x10:
+                        return None
+                    if ret["reg"][return_register] != sentinel:
+                        return ret["reg"][return_register]
+            return None
+        finally:
+            if compiled_break and resumed:
+                gdb.execute("set $pc = {:#x}".format(pc + 4), to_string=True)
 
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("kgdb",))
-    @only_if_specific_arch(arch=("x86_64", "ARM64"))
+    @only_if_specific_arch(arch=("x86_32", "x86_64", "ARM64", "RISCV32", "RISCV64"))
     def do_invoke(self, args):
         if runtime.current_arch is None:
             err("current_arch is not set")
@@ -305,8 +379,11 @@ class ReadSystemRegisterForKgdbCommand(GenericCommand):
             return
 
         ret = self.execute_stub(*ret)
-        if ret is not None:
-            gef_print("{:s} = {:#x}".format(args.reg_name, ret))
+        if ret is None:
+            err("Failed to execute the target stub")
+            return
+
+        gef_print("{:s} = {:#x}".format(args.reg_name, ret))
         return
 
 
@@ -321,16 +398,15 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
     parser.add_argument("reg_name", metavar="REGISTER_NAME", help="register name to read a value.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s} TTBR0",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Attempting to read a non-existing register raises an undefined exception.",
+        "So does a register that the current mode cannot access (e.g., PL1 registers when stopped in USR mode).",
         "Context-dependent EL0 timer aliases CNTHPS_*, CNTHV_* and CNTHVS_* are not accepted.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     # thanks to https://github.com/gdelugre/ida-arm-system-highlight
     # Extracted from the XML specifications for v8.7-A (2021-06).
@@ -960,10 +1036,17 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
 
     def get_coproc_info(self, target_reg_name):
         target_reg_name = target_reg_name.upper()
+        # N/A is not a name, but the placeholder of the unnamed encodings
+        if target_reg_name == "N/A":
+            return None
         # some names are also aliases of other encodings, so the encoding where the name comes first wins
         for primary_only in [True, False]:
             for k, v in self.AARCH32_COPROC_REGISTERS.items():
-                for reg_name, _desc in slicer(v[:2] if primary_only else v, 2):
+                if primary_only:
+                    selected_registers = v[:2]
+                else:
+                    selected_registers = v
+                for reg_name, _desc in slicer(selected_registers, 2):
                     if target_reg_name == reg_name.upper():
                         return k
         return None
@@ -983,6 +1066,24 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
         if cp_info is None:
             err("Unknown register name")
             return None
+        # MRC of the same encoding as DBGDTRTXint reads DBGDTRRXint, and that of the others is undefined
+        write_only_registers = (
+            "DBGDTRTXINT", "ICC_EOIR0", "ICV_EOIR0", "ICC_EOIR1", "ICV_EOIR1", "ICC_DIR", "ICV_DIR",
+            "DBGOSLAR", "RAMINDEX", "PLEFF", "PLEPC", "PLERC", "PLEKC",
+        )
+        if reg_name in write_only_registers:
+            err("{:s} is write-only".format(reg_name))
+            return None
+        if (
+            reg_name in ("NOP", "PMSWINC") or
+            reg_name.startswith(("ICI", "BPI", "DCI", "DCC", "CP15", "ATS")) or "TLBI" in reg_name
+        ):
+            err("{:s} has no readable value".format(reg_name))
+            return None
+        # reading it acknowledges the highest priority pending interrupt, which stays active without EOI
+        if reg_name in ("ICC_IAR0", "ICV_IAR0", "ICC_IAR1", "ICV_IAR1"):
+            err("{:s} is not read, since reading it acknowledges an interrupt".format(reg_name))
+            return None
         wide = False
         if reg_name in ("TTBR0", "TTBR1"):
             ttbcr = self.mrc_execute("TTBCR")
@@ -991,14 +1092,13 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
             wide = bool(ttbcr & (1 << 31))
         codes = [self.get_mrc_code(cp_info, wide=wide)]
 
-        before_pc = runtime.current_arch.pc
-        ret = ExecAsm(codes).exec_code()
-        after_pc = ret["reg"]["$pc"]
+        ret = ExecAsm(codes).exec_code(check_complete=True)
 
-        # It jumps to the undefined exception vector when an access is made to a non-existent register.
-        # Even when execution is single-stepped, the PC register values can differ significantly.
-        if abs(after_pc - before_pc) > 0x10:
-            err("Undefined register, it probably crashes the kernel")
+        # It jumps to the undefined exception vector when an access is made to a non-existent register,
+        # or to the one that the current mode cannot access (e.g., PL1 registers from USR mode).
+        # The vector may be near the PC (e.g., stopped at a vector), so see if it stops just after the MRC.
+        if ret is None:
+            err("Undefined register or not accessible from the current mode")
             return None
         value = ret["reg"][runtime.current_arch.return_register]
         if wide:
@@ -1018,11 +1118,6 @@ class ReadSystemRegisterForQemuArmCommand(GenericCommand):
         if reg_name.startswith("$"):
             reg_name = reg_name[1:]
 
-        # DBGDTRTXint is written by MCR; MRC of the same encoding reads DBGDTRRXint instead
-        if reg_name == "DBGDTRTXINT":
-            err("DBGDTRTXint is write-only")
-            return
-
         ret = self.mrc_execute(reg_name)
         if ret is not None:
             gef_print("{:s} = {:#x}".format(reg_name, ret))
@@ -1038,8 +1133,8 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     _category_ = "06-b. Qemu-system/KGDB Cooperation - Register"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("--only-gdt", action="store_true", help="show only GDT entries (qemu-system only).")
-    parser.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system only).")
+    parser.add_argument("--only-gdt", action="store_true", help="show only GDT entries (qemu-system/VMware only).")
+    parser.add_argument("--only-ldt", action="store_true", help="show only LDT entries (qemu-system/VMware only).")
     parser.add_argument("--ldt-base", type=AddressUtil.parse_address, metavar="ADDRESS",
                         help="supply a known full cached LDT base instead of inferring it from the GDT.")
     parser.add_argument("-q", "--quiet", action="store_true", help="enable quiet mode.")
@@ -1047,16 +1142,15 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
-        "This command is intended to dump the GDTR and LDTR when working with qemu-system.",
+    _note_ = "\n".join([
+        "This command is intended to dump the GDTR and LDTR when working with qemu-system or VMware.",
         "When you're debugging a normal userland app you can't read the GDTR or LDTR,",
         "so this is just to show you an example of what information is stored there.",
         "However, the segment registers show the correct (real) values.",
         "In long-mode compatibility code, QEMU may print only the low 32 bits of the cached LDT base.",
         "The full LDT base is inferred from a matching GDT descriptor; it may differ from the CPU's cached value.",
         "Use --ldt-base with a known full address to override this inference.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     # arch/x86/include/asm/segment.h
     SEGMENT_DESCRIPTION_64 = {
@@ -1106,23 +1200,38 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         25: "APMBIOS",
         26: "ESPFIX_SS",
         27: "PERCPU",
-        28: "STACK_CANARY",
+        28: "STACK_CANARY/CPUNODE", # STACK_CANARY until v5.12, unused v5.13-v6.2, CPUNODE (VDSO getcpu) since v6.3
         29: "UNUSED",
         30: "UNUSED",
         31: "DOUBLEFAULT_TSS",
     }
 
+    @staticmethod
+    def is_selector_loaded():
+        # In real mode and VM86 mode, a segment register holds a segment value, not a selector of GDT/LDT
+        if is_qemu_system():
+            return QemuMonitor.get_x86_segments().get("protected", True)
+        if is_vmware():
+            return GefUtil.get_x86_descriptor_mode() != "real"
+        return True
+
     def print_seg_info(self):
         if not is_alive():
             return
+        selector_loaded = self.is_selector_loaded()
         self.out.append(titlify("Current register values"))
         for k in ["cs", "ds", "es", "fs", "gs", "ss"]:
             v = get_register(k)
+            red_k = Color.colorify("{:4s}".format(k), "bold red")
+            if not selector_loaded:
+                self.out.append("{:s}: {:#4x}".format(red_k, v))
+                continue
             rpl = v & 0b11
             ti = (v >> 2) & 0b1
             index = (v >> 3)
-            red_k = Color.colorify("{:4s}".format(k), "bold red")
             self.out.append("{:s}: {:#4x} (=rpl:{:d}, ti:{:d}, index:{:d})".format(red_k, v, rpl, ti, index))
+        if not selector_loaded:
+            self.out.append(" * In real mode or VM86 mode, these values are not selectors")
         self.out.append(" * rpl: Requested Privilege Level (0:Ring0, 3:Ring3)")
         self.out.append(" * ti: Table Indicator (0:GDT, 1:LDT)")
         self.out.append(" * index: Index of GDT/LDT")
@@ -1229,7 +1338,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 else:
                     # CODE segment
                     entry["e_s"] = Color.boldify("CODE")
-                    entry["rw_s"] = ["RO", "RX"][entry["rw"]]
+                    entry["rw_s"] = ["XO", "RX"][entry["rw"]]
                     entry["dc_s"] = ["NON-CONFORMING", "CONFORMING"][entry["dc"]]
                 entry["ac_s"] = ["NotAccessed", "Accessed"][entry["ac"]]
 
@@ -1285,13 +1394,13 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
 
     def get_segreg_list(self, ldt=False):
         regs = {}
-        if is_alive():
+        if is_alive() and self.is_selector_loaded():
             for k in ["cs", "ds", "es", "fs", "gs", "ss"]:
                 v = get_register(k)
                 ti = (v >> 2) & 0b1
                 index = int(v >> 3)
                 if v & ~0b11 != 0 and ti == ldt:
-                    regs[index] = regs.get(index, []) + [k]
+                    regs.setdefault(index, []).append(k)
         return regs
 
     def print_entries(self, entries, segm_desc=None, skip_null=False, ldt=False):
@@ -1322,7 +1431,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             # parse and make string
             entry = self.entry_unpack(entries[i])
             if concat_prev:
-                # lower half of 64bit SYSTEM entries
+                # upper half of 64bit SYSTEM entries
                 estr = self.entry2str([entries[i - 1], entries[i]])
                 concat_prev = False
 
@@ -1330,7 +1439,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                     segname += "-part2"
 
             elif entry.s == 0 and entry.type_bytes in (2, 9, 11, 12) and long_mode and i + 1 < len(entries):
-                # upper half of 64bit SYSTEM entries
+                # lower half of 64bit SYSTEM entries
                 estr = self.entry2str(entries[i], value_only=True)
                 concat_prev = True
 
@@ -1346,7 +1455,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
             reglist = regs.get(i, [])
             if reglist:
                 regstr = Color.colorify(
-                    " <- {:s}".format(" ,".join(reglist)),
+                    " <- {:s}".format(", ".join(reglist)),
                     Config.get("theme.dereference_register_value"),
                 )
             else:
@@ -1425,6 +1534,11 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
                 0x0000_0000_0000_0000,
                 0xc400_8970_6000_206b,
             ]
+            # QEMU linux-user for i386 puts its __USER_CS (0x23) and __USER_DS (0x2b) at 4 and 5
+            if is_qemu_user():
+                segm_desc = {**segm_desc, 4: "USER_CS", 5: "USER_DS"}
+                entries[4] = 0x00cf_fb00_0000_ffff
+                entries[5] = 0x00cf_f300_0000_ffff
 
         self.print_entries(entries, segm_desc)
         return
@@ -1466,7 +1580,7 @@ class GdtInfoCommand(GenericCommand, BufferingOutput):
         selector = None
         truncated = False
         if is_qemu_system():
-            res = gdb.execute("monitor info registers", to_string=True)
+            res = PageTable.execute_monitor("info registers")
             ldtr = QemuMonitor.parse_x86_system_segment(res, "LDT")
             if not ldtr:
                 self.err_add_out("Could not find LDTR")
@@ -1654,12 +1768,11 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "This command is intended to dump the IDTR when working with qemu-system.",
         "When you're debugging a normal userland app you can't read the IDTR,",
         "so this is just to show you an example of what information is stored there.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     # arch/x86/include/asm/trapnr.h; X86_TRAP_IRET (32) is not an IDT vector.
     INTERRUPT_DESCRIPTION = {
@@ -1667,7 +1780,7 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         1: "#DB: Debug",
         2: "#NMI: Non-maskable Interrupt",
         3: "#BP: Breakpoint",
-        4: "#OF: Overflow" ,
+        4: "#OF: Overflow",
         5: "#BR: BOUND Range Exceeded",
         6: "#UD: Invalid Opcode",
         7: "#NM: Device Not Available",
@@ -1678,7 +1791,7 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         12: "#SS: Stack Segment Fault",
         13: "#GP: General Protection Fault",
         14: "#PF: Page Fault",
-        15: "#SPRIOUS: Sprious Interrupt",
+        15: "#SPURIOUS: Spurious Interrupt",
         16: "#MF: x87 Floating-Point Exception",
         17: "#AC: Alignment Check",
         18: "#MC: Machine-Check",
@@ -1697,10 +1810,10 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
 
         idt["offset"] = val & 0xffff
         idt["segment"] = (val >> 16) & 0xffff
-        if entry_size == 16: # codespell:ignore
-            idt["ist"] = (val >> 32) & 0b111
+        if entry_size == 16:
+            idt["ist"] = (val >> 32) & 0b111 # codespell:ignore
         else:
-            idt["ist"] = 0
+            idt["ist"] = 0 # codespell:ignore
         if entry_size != 4:
             idt["gate_type"] = (val >> 40) & 0b1111
         else:
@@ -1867,16 +1980,21 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
 
         # print entry
         for i, b in enumerate(entries):
-            int_name = self.INTERRUPT_DESCRIPTION.get(i, "User defined Interrupt {:#x}".format(i))
+            # Intel reserves the vectors under 32, and the user defined ones start at 32
+            if i < 32:
+                int_name = self.INTERRUPT_DESCRIPTION.get(i, "Reserved")
+            else:
+                int_name = "User defined Interrupt {:#x}".format(i)
             valstr = self.idtval2str(b, entry_size)
             idt = self.idt_unpack(b, entry_size)
             if entry_size == 4:
                 address = (idt.segment << 4) + idt.offset
             else:
                 address = idt.offset
-            sym = ""
             if entry_size == 4 or (idt.present and idt.gate_type != 5):
                 sym = " " + Symbol.format(address, missing="NO_SYMBOL")
+            else:
+                sym = ""
             self.out.append("{:<3d} {:36s} {:s}{:s}".format(i, int_name, valstr, sym))
         return
 
@@ -1884,16 +2002,18 @@ class IdtInfoCommand(GenericCommand, BufferingOutput):
         entry_size = self.get_entry_size()
         if entry_size == 4:
             self.out.append(titlify("legend (Real-mode interrupt vector)"))
-            self.out.append("| Segment 31:16 | Offset 15:0 | 4byte")
+            self.out.append("| Segment 31:16 | Offset 15:0 | 0byte")
             self.out.append(" * handler address : (segment << 4) + offset")
             return
         self.out.append(titlify("legend (Normal IDT entry)"))
-        self.out.append(" 31                                 15  14    13  12     8       3     0bit")
         if entry_size == 16:
+            self.out.append(" 31                                 15  14    12  11     7       2     0bit")
             self.out.append("------------------------------------------------------------------------")
             self.out.append("|                              RESERVED                                | 12byte")
             self.out.append("------------------------------------------------------------------------")
             self.out.append("|                            OFFSET2 63:32                             | 8byte")
+        else:
+            self.out.append(" 31                                 15  14    12  11     7             0bit")
         self.out.append("------------------------------------------------------------------------")
         if entry_size == 16:
             self.out.append("|         OFFSET1 31:16            | P | DPL | 0 | Type | 00000 | IST  | 4byte") # codespell:ignore
@@ -1953,18 +2073,16 @@ class MsrCommand(GenericCommand):
     parser.add_argument("-q", "--quiet", action="store_true", help="quiet mode.")
     _syntax_ = parser.format_help()
 
-    _example_ = [
+    _example_ = "\n".join([
         "{0:s}                   # show frequently used MSRs",
         "{0:s} 0xc0000080        # read msr",
         "{0:s} MSR_EFER          # another valid format",
         "{0:s} 0xc0000080 0xd01  # write msr",
-    ]
-    _example_ = "\n".join(_example_).format(_cmdline_)
+    ]).format(_cmdline_)
 
-    _note_ = [
+    _note_ = "\n".join([
         "Disable `-enable-kvm` option for qemu-system.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     msr_table = [
         # frequently used x86-64 MSRs
@@ -1995,7 +2113,11 @@ class MsrCommand(GenericCommand):
             if name == target_name:
                 return const
         try:
-            return int(target_name, 0)
+            const = int(target_name, 0)
+            if 0 <= const <= 0xffff_ffff:
+                return const
+            else:
+                return None
         except ValueError:
             return None
 
@@ -2012,7 +2134,7 @@ class MsrCommand(GenericCommand):
         gef_print(GefUtil.make_legend(fmt.format(*legend)))
 
         for name, const, desc in self.msr_table:
-            value = MsrCommand.read_msr(const)
+            value = Msr.read_msr(const)
             if value is None:
                 gef_print("{:30s}  {:#010x}  {:30s}  {!s}".format(
                     name, const, desc, None,
@@ -2021,44 +2143,18 @@ class MsrCommand(GenericCommand):
 
             sym = ""
             if is_valid_addr(value):
-                sym = Symbol.get_symbol_string(value)
+                sym = Symbol.format(value)
+                if sym:
+                    sym = " " + sym
+                else:
+                    sym = ""
 
             gef_print("{:30s}  {:#010x}  {:30s}  {:s}{:s}".format(
-                name, const, desc, AddressUtil.format_address(value), sym,
+                name, const, desc, AddressUtil.format_address(value, memalign_size=8), sym,
             ))
 
         info("See more info: https://elixir.bootlin.com/linux/latest/source/arch/x86/include/asm/msr-index.h")
         return
-
-    @staticmethod
-    def read_msr(const):
-        codes = [b"\x0f\x32"] # rdmsr
-        if is_x86_64():
-            regs = {"$rcx": const}
-        else:
-            regs = {"$ecx": const}
-        ret = ExecAsm(codes, regs=regs).exec_code()
-
-        if ret is None:
-            return None
-
-        if is_x86_64():
-            edx = ret["reg"]["$rdx"] & 0xffff_ffff
-            eax = ret["reg"]["$rax"] & 0xffff_ffff
-        else:
-            edx = ret["reg"]["$edx"]
-            eax = ret["reg"]["$eax"]
-        return ((edx << 32) | eax) & 0xffff_ffff_ffff_ffff
-
-    @staticmethod
-    def write_msr(const, value):
-        codes = [b"\x0f\x30"] # wrmsr
-        if is_x86_64():
-            regs = {"$rcx": const, "$rdx": value >> 32, "$rax": value & 0xffff_ffff}
-        else:
-            regs = {"$ecx": const, "$edx": value >> 32, "$eax": value & 0xffff_ffff}
-        ret = ExecAsm(codes, regs=regs).exec_code()
-        return bool(ret)
 
     @parse_args
     @only_if_gdb_running
@@ -2080,19 +2176,19 @@ class MsrCommand(GenericCommand):
 
         if args.msr_value is None:
             # exec rdmsr
-            value = MsrCommand.read_msr(const)
+            value = Msr.read_msr(const)
             if value is None:
                 err("Failed to read")
                 return
             name = self.lookup_const2name(const)
             if args.quiet:
-                gef_print("{:s}".format(AddressUtil.format_address(value)))
+                gef_print("{:s}".format(AddressUtil.format_address(value, memalign_size=8)))
             else:
-                gef_print("{:s} ({:#x}): {:s}".format(name, const, AddressUtil.format_address(value)))
+                gef_print("{:s} ({:#x}): {:s}".format(name, const, AddressUtil.format_address(value, memalign_size=8)))
 
         else:
             # exec wrmsr
-            ret = MsrCommand.write_msr(const, args.msr_value)
+            ret = Msr.write_msr(const, args.msr_value)
             if ret:
                 info("Success to write")
             else:
@@ -2158,9 +2254,10 @@ class CetCommand(GenericCommand):
         if capabilities["ibt"]:
             tracker = d["TRACKER"]
             d["TRACKER"] = "{:d} ({:s})".format(tracker, self.TRACKER_STATES[tracker])
-            memalign_size = 4
             if capabilities["long_mode"]:
                 memalign_size = 8
+            else:
+                memalign_size = 4
             d["EB_LEG_BITMAP_BASE"] = AddressUtil.format_address(val & ~0xfff, memalign_size=memalign_size)
         else:
             d["EB_LEG_BITMAP_BASE"] = "N/A (unsupported)"
@@ -2198,9 +2295,10 @@ class CetCommand(GenericCommand):
             gef_print("CR4 = N/A")
 
         supported = capabilities["ss"] or capabilities["ibt"]
-        IA32_U_CET = None
         if supported:
-            IA32_U_CET = MsrCommand.read_msr(0x6a0)
+            IA32_U_CET = Msr.read_msr(0x6a0)
+        else:
+            IA32_U_CET = None
         ud = self.decode_cet_bits(IA32_U_CET, capabilities)
         if ud is not None:
             self.print_cet_bits("IA32_U_CET ({:#x})".format(IA32_U_CET), ud)
@@ -2209,9 +2307,10 @@ class CetCommand(GenericCommand):
         else:
             gef_print("IA32_U_CET = N/A")
 
-        IA32_S_CET = None
         if supported:
-            IA32_S_CET = MsrCommand.read_msr(0x6a2)
+            IA32_S_CET = Msr.read_msr(0x6a2)
+        else:
+            IA32_S_CET = None
         sd = self.decode_cet_bits(IA32_S_CET, capabilities)
         if sd is not None:
             self.print_cet_bits("IA32_S_CET ({:#x})".format(IA32_S_CET), sd)
@@ -2229,14 +2328,15 @@ class CetCommand(GenericCommand):
             gef_print("IA32_INTERRUPT_SSP_TABLE_ADDR = N/A (unsupported)")
             return
 
-        IA32_PL0_SSP = MsrCommand.read_msr(0x6a4)
-        IA32_PL1_SSP = MsrCommand.read_msr(0x6a5)
-        IA32_PL2_SSP = MsrCommand.read_msr(0x6a6)
-        IA32_PL3_SSP = MsrCommand.read_msr(0x6a7)
-        IA32_INT_SSP_TAB = MsrCommand.read_msr(0x6a8)
-        memalign_size = 4
+        IA32_PL0_SSP = Msr.read_msr(0x6a4)
+        IA32_PL1_SSP = Msr.read_msr(0x6a5)
+        IA32_PL2_SSP = Msr.read_msr(0x6a6)
+        IA32_PL3_SSP = Msr.read_msr(0x6a7)
+        IA32_INT_SSP_TAB = Msr.read_msr(0x6a8)
         if capabilities["long_mode"]:
             memalign_size = 8
+        else:
+            memalign_size = 4
 
         if IA32_PL0_SSP is None:
             gef_print("PL0_SSP = N/A")
@@ -2314,67 +2414,123 @@ class VBARCommand(GenericCommand, BufferingOutput):
         vbars = []
 
         # VBAR
-        sctlr = get_register("$SCTLR") or get_register("$SCTLR_EL1")
-        if (sctlr >> 13) & 1:
+        sctlr = get_register("$SCTLR")
+        if sctlr is None:
+            sctlr = get_register("$SCTLR_EL1")
+        if sctlr is None:
+            vbars.append(("$VBAR", None))
+        elif (sctlr >> 13) & 1:
             vbars.append(("$VBAR ($SCTLR.V==1)", 0xffff_0000)) # default
         else:
-            vbar = get_register("$VBAR") or get_register("$VBAR_EL1")
-            vbars.append(("$VBAR ($SCTLR.V==0)", vbar))
+            vbar = get_register("$VBAR")
+            if vbar is None:
+                vbar = get_register("$VBAR_EL1")
+            if vbar is None:
+                # QEMU defines VBAR only with the Security Extensions (not ARM926, ARM1136, etc.)
+                # Their low vectors are fixed at 0x00000000.
+                vbars.append(("$VBAR ($SCTLR.V==0, no VBAR)", 0))
+            else:
+                vbars.append(("$VBAR ($SCTLR.V==0)", vbar))
 
         # VBAR_S
-        sctlr_s = get_register("$SCTLR_S") or get_register("$SCTLR_EL1_S")
+        sctlr_s = get_register("$SCTLR_S")
+        if sctlr_s is None:
+            sctlr_s = get_register("$SCTLR_EL1_S")
         if sctlr_s is not None:
             if (sctlr_s >> 13) & 1:
                 vbars.append(("$VBAR_S ($SCTLR_S.V==1)", 0xffff_0000)) # default
             else:
-                vbar = get_register("$VBAR_S") or get_register("$VBAR_EL1_S")
+                vbar = get_register("$VBAR_S")
+                if vbar is None:
+                    vbar = get_register("$VBAR_EL1_S")
                 vbars.append(("$VBAR_S ($SCTLR_S.V==0)", vbar))
         return vbars
 
     def dump_vbar_arm32(self):
-        from gef.commands.kernel.trustzone import XSecureMemAddrCommand
         vbars = self.get_vbar_arm32()
         max_width = max(len(x[2]) for x in self.A32_VECTOR_NAMES)
 
         for regname, vbar in vbars:
             self.out.append(titlify(regname))
 
+            if "$VBAR_S" in regname:
+                sctlr_reg = "$SCTLR_S"
+            else:
+                sctlr_reg = "$SCTLR"
+            sctlr = get_register(sctlr_reg)
+            if sctlr is None:
+                sctlr = get_register(sctlr_reg.replace("$SCTLR", "$SCTLR_EL1"))
+            if sctlr is not None and sctlr & (1 << 30):
+                mode = "THUMB"
+            else:
+                mode = "ARM"
+
             # address check
+            if vbar is None:
+                self.info_add_out("Register is unavailable (not exposed by the target)")
+                continue
+            if vbar & 0x1f:
+                self.err_add_out("Invalid VBAR address: {:#x}".format(vbar))
+                continue
+
+            # gdbstub translates a virtual address with the tables of the current security state
             if "$VBAR_S" in regname and not is_in_secure():
-                vbar_phys = XSecureMemAddrCommand.v2p_secure(vbar)
+                force_secure = True
+            elif regname.startswith("$VBAR ") and is_in_secure():
+                force_secure = False
+            else:
+                force_secure = None
+
+            if force_secure is not None:
+                # The secure page table lives in the secure memory, which is invisible from
+                # the non-secure world. Walking it needs the memory of qemu-system itself,
+                # so it fails without the privilege to read /proc/<qemu-system>/mem.
+                vbar_phys = AddrMap.v2p(vbar, force_secure=force_secure)
                 if vbar_phys is None:
-                    self.err_add_out("Invalid VBAR address: {:#x}".format(vbar))
+                    if force_secure:
+                        self.err_add_out("Could not translate {:#x} ({:s})".format(
+                            vbar, SecureMemory.PRIVILEGE_HINT))
+                    else:
+                        self.err_add_out("Could not translate {:#x}".format(vbar))
                     continue
             else:
                 if not is_valid_addr(vbar):
-                    if vbar is None:
-                        self.err_add_out("Invalid VBAR address: None")
-                    else:
-                        self.err_add_out("Invalid VBAR address: {:#x}".format(vbar))
+                    self.err_add_out("Invalid VBAR address: {:#x}".format(vbar))
                     continue
 
             # read each entry
             for ofs, _sz, s in self.A32_VECTOR_NAMES:
                 s = Color.colorify(s.ljust(max_width), "bold")
-                if "$VBAR_S" in regname and not is_in_secure():
+                if force_secure is not None:
                     try:
-                        code = read_physmem(vbar_phys + ofs, 4)
+                        if force_secure:
+                            code = SecureMemory.read_phys(vbar_phys + ofs, 4)
+                        else:
+                            code = read_physmem(vbar_phys + ofs, 4)
                     except gdb.MemoryError:
+                        code = None
+                    if not code:
                         self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, "Memory access error"))
                         continue
                     try:
-                        insn_str = gdb.execute("pdisas {:#x} code={:s} -l 1".format(vbar + ofs, code.hex()), to_string=True)
-                        insn_str = insn_str.replace("            ", "")
-                    except gdb.error:
+                        insn = next(Disasm.capstone_disassemble(vbar + ofs, 1, mode=mode, code=code), None)
+                    except ImportWarning:
                         self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, "Capstone not found"))
                         continue
                 else:
                     try:
-                        insn = get_insn(vbar + ofs)
+                        if Config.get("context_code.use_capstone"):
+                            insn = next(Disasm.capstone_disassemble(vbar + ofs, 1, mode=mode), None)
+                        else:
+                            # gdb follows CPSR.T for an address without symbols, but the vectors follow SCTLR.TE
+                            with ContextManager.gdb_parameter("arm force-mode", mode.lower()):
+                                insn = get_insn(vbar + ofs)
                     except gdb.MemoryError:
-                        self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, "Memory access error"))
-                        continue
-                    insn_str = insn.colored_text(4)
+                        insn = None
+                if insn is None:
+                    self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, "Memory access error"))
+                    continue
+                insn_str = insn.colored_text(4)
                 self.out.append("[{:+#05x}] {:s}: {:s}".format(ofs, s, insn_str.strip()))
         return
 
@@ -2386,7 +2542,9 @@ class VBARCommand(GenericCommand, BufferingOutput):
         vbars = []
 
         # VBAR
-        vbar = get_register("$VBAR") or get_register("$VBAR_EL1")
+        vbar = get_register("$VBAR")
+        if vbar is None:
+            vbar = get_register("$VBAR_EL1")
         vbars.append(("$VBAR", vbar))
 
         # VBAR_EL2
@@ -2402,57 +2560,54 @@ class VBARCommand(GenericCommand, BufferingOutput):
         vbars = self.get_vbar_arm64()
         max_width = max(len(x[2]) for x in self.A64_VECTOR_NAMES)
 
-        def get_EL():
-            CPSR = get_register("$cpsr") & 0xffff_ffff
-            return (CPSR >> 2) & 0b11
-
-        base_EL = get_EL()
+        base_EL = (get_register("$cpsr") >> 2) & 0b11
 
         for regname, vbar in vbars:
             self.out.append(titlify(regname))
 
-            # switch EL
-            if regname == "$VBAR" and base_EL != 1:
-                gdb.execute("switch-el 1", to_string=True)
-            elif regname == "$VBAR_EL2" and base_EL != 2:
-                gdb.execute("switch-el 2", to_string=True)
-            elif regname == "$VBAR_EL3" and base_EL != 3:
-                gdb.execute("switch-el 3", to_string=True)
-            else:
-                gdb.execute("switch-el {:d}".format(base_EL), to_string=True)
-
-            # address check
-            if not is_valid_addr(vbar):
-                if vbar is None:
-                    self.err_add_out("Invalid VBAR address: None")
-                else:
-                    self.err_add_out("Invalid VBAR address: {:#x}".format(vbar))
+            # Skip unavailable ELs before changing CPSR.
+            if vbar is None:
+                self.info_add_out("Register is unavailable (not exposed by the target)")
                 continue
 
-            # read each entry
-            for ofs, sz, s in self.A64_VECTOR_NAMES:
-                if self.args.verbose:
-                    # full
-                    pos = 0
-                    while pos < sz:
-                        insn = get_insn(vbar + ofs + pos)
-                        insn_str = insn.colored_text(4)
-                        if pos == 0:
+            target_EL = {
+                "$VBAR": 1,
+                "$VBAR_EL2": 2,
+                "$VBAR_EL3": 3,
+            }.get(regname, base_EL)
+
+            with ContextManager.exception_level(target_EL, error=self.err_add_out) as switched:
+                if not switched:
+                    continue
+                try:
+                    # address check
+                    if (vbar & 0x7ff) != 0 or not is_valid_addr(vbar):
+                        self.err_add_out("Invalid VBAR address: {:#x}".format(vbar))
+                        continue
+
+                    # read each entry
+                    for ofs, sz, s in self.A64_VECTOR_NAMES:
+                        if self.args.verbose:
+                            # full
+                            pos = 0
+                            while pos < sz:
+                                insn = get_insn(vbar + ofs + pos)
+                                insn_str = insn.colored_text(4)
+                                if pos == 0:
+                                    s = Color.colorify(s.ljust(max_width), "bold")
+                                    self.out.append("[{:+#06x}] {:s}: {:s}".format(ofs, s, insn_str))
+                                else:
+                                    s = " " * max_width
+                                    self.out.append("{:8s} {:s}: {:s}".format("", s, insn_str))
+                                pos += insn.size
+                        else:
+                            # compact
+                            insn = get_insn(vbar + ofs)
+                            insn_str = insn.colored_text(4)
                             s = Color.colorify(s.ljust(max_width), "bold")
                             self.out.append("[{:+#06x}] {:s}: {:s}".format(ofs, s, insn_str))
-                        else:
-                            s = " " * max_width
-                            self.out.append("{:8s} {:s}: {:s}".format("", s, insn_str))
-                        pos += insn.size
-                else:
-                    # compact
-                    insn = get_insn(vbar + ofs)
-                    insn_str = insn.colored_text(4)
-                    s = Color.colorify(s.ljust(max_width), "bold")
-                    self.out.append("[{:+#06x}] {:s}: {:s}".format(ofs, s, insn_str))
-
-        # revert
-        gdb.execute("switch-el {:d}".format(base_EL), to_string=True)
+                except gdb.MemoryError:
+                    self.err_add_out("Memory read error at VBAR address: {:#x}".format(vbar))
         return
 
     @parse_args
@@ -2481,7 +2636,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
-    def qregisters_x86_x64(self):
+    def qregisters_x86_x64(self, res):
         red = lambda x: Color.colorify(x, "bold red")
         yellow = lambda x: Color.colorify(x, "bold yellow")
 
@@ -2502,7 +2657,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [5, "NE", "Numeric error",
              "If 1, enable internal x87 FPU error reporting, else enable PC style x87 error detection"],
             [4, "ET", "Extension type",
-             "x64: always 1. i386: if 1, x87 DX math coprosessor instructions is supported"],
+             "x64: always 1. i386: if 1, Intel 387 DX math coprocessor instructions are supported"],
             [3, "TS", "Task switched",
              "If 1, allow the saving x87 task context upon a task switch only after x87 instruction used"],
             [2, "EM", "Emulation",
@@ -2527,27 +2682,48 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
 
         # CR3
         self.out.append(titlify("CR3 (Control Register 3)"))
-        desc = "It contains the physical address of the base of the paging-structure hierarchy and two flags"
-        bit_info = [
-            [62, "LAM_U48", "User LAM48 enable",
-             "If 1 and CR3.LAM_U57 is 0, enables LAM48 (masking of linear-address bits 62:48) for user pointers"],
-            [61, "LAM_U57", "User LAM57 enable",
-            "If 1, enables LAM57 (masking of linear-address bits 62:57) for user pointers; overrides CR3.LAM_U48"],
-            [range(12, 32), None, None,
-             "Base of page directory base, typically it points to PML4T if 4-level paging"],
-            [range(0, 12), None, None,
-             "Process context identifier when CR4.PCIDE=1"],
+        cr4 = get_register("cr4", use_monitor=True)
+        efer = get_register("efer", use_monitor=True)
+        long_mode = efer is not None and bool(efer & (1 << 10))
+        if long_mode:
+            base_bits = range(12, 52)
+            if cr4 & (1 << 12):
+                base_desc = "Base of PML5 table"
+            else:
+                base_desc = "Base of PML4 table"
+        elif cr4 & (1 << 5):
+            base_bits = range(5, 32)
+            base_desc = "Base of page-directory-pointer table (32-byte aligned)"
+        else:
+            base_bits = range(12, 32)
+            base_desc = "Base of page directory (4-KByte aligned)"
+        desc = "It contains the physical address of the base of the paging-structure hierarchy and control bits"
+        if long_mode:
+            bit_info = [
+                [62, "LAM_U48", "User LAM48 enable",
+                 "If 1 and CR3.LAM_U57 is 0, enables LAM48 (masking of linear-address bits 62:48) for user pointers"],
+                [61, "LAM_U57", "User LAM57 enable",
+                 "If 1, enables LAM57 (masking of linear-address bits 62:57) for user pointers; overrides CR3.LAM_U48"],
+            ]
+        else:
+            bit_info = []
+        bit_info.append([base_bits, None, None, base_desc])
+        if long_mode:
+            bit_info.append(
+                [range(0, 12), None, None, "Process context identifier when CR4.PCIDE=1"],
+            )
+        bit_info.extend([
             [4, "PCD", "Page-level Cache Disable",
              "If 1, disable Page-Directory itself caching when CR4.PCIDE=0"],
             [3, "PWT", "Page-level Write-Through",
              "If 1, enable write through Page-Directory itself caching when CR4.PCIDE=0"],
-        ]
+        ])
         cr3 = get_register("cr3", use_monitor=True)
         self.out.extend(BitInfo("CR3", bit_info=bit_info, desc=desc).make_out(cr3))
 
         # CR4
         self.out.append(titlify("CR4 (Control Register 4)"))
-        desc = "It contains flags that architectural extensions, indicate OS or executive support"
+        desc = "It contains flags that enable several architectural extensions, and indicate OS or executive support"
         bit_info = [
             [28, "LAM_SUP", "Supervisor LAM enable",
              "If 1, enables LAM for supervisor pointers (kernel addresses)"],
@@ -2604,23 +2780,21 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [0, "VME", "Virtual 8086 Mode Extensions",
              "If 1, enable support for the virtual interrupt flag (VIF) in virtual-8086 mode"],
         ]
-        cr4 = get_register("cr4", use_monitor=True)
         self.out.extend(BitInfo("CR4", bit_info=bit_info, desc=desc).make_out(cr4))
 
         # CR8
-        self.out.append(titlify("CR8 (Control Register 8)"))
-        desc = "Contain task priority level"
+        desc = "Contains task priority level"
         bit_info = [
             [range(0, 4), "TPL", "Task Priority Class"],
         ]
         cr8 = get_register("cr8", use_monitor=True)
-        if cr8 is not None: # only access x86 64-bit mode
+        if cr8 is not None and long_mode: # only access x86 64-bit mode
+            self.out.append(titlify("CR8 (Control Register 8)"))
             self.out.extend(BitInfo("CR8", bit_info=bit_info, desc=desc).make_out(cr8))
 
         # XCR0
         # QEMU's monitor does not currently support displaying XCR0. Therefore, this code will not be executed.
-        self.out.append(titlify("XCR0 (Extended Control Register 0)"))
-        desc = "Contain task priority level"
+        desc = "Contains the processor extended state components that are enabled by the OS via XSAVE/XRSTOR"
         bit_info = [
             [19, "APX", "Intel APX",
              "Enables Intel APX; EGPR (R16-R31) state is managed via XSAVE"],
@@ -2649,19 +2823,20 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
         ]
         xcr0 = get_register("xcr0", use_monitor=True)
         if xcr0 is not None:
+            self.out.append(titlify("XCR0 (Extended Control Register 0)"))
             self.out.extend(BitInfo("XCR0", bit_info=bit_info, desc=desc).make_out(xcr0))
 
         # DR0-DR3
         self.out.append(titlify("DR0-DR3 (Debug Address Register 0-3)"))
-        desc = "Contain linear addresses of up to 4 HW breakpoints. If paging is enabled, they are translated to physical addresses"
-        dr0 = get_register("dr0", use_monitor=True)
-        dr1 = get_register("dr1", use_monitor=True)
-        dr2 = get_register("dr2", use_monitor=True)
-        dr3 = get_register("dr3", use_monitor=True)
-        self.out.extend(BitInfo("DR0").make_out(dr0))
-        self.out.extend(BitInfo("DR1").make_out(dr1))
-        self.out.extend(BitInfo("DR2").make_out(dr2))
-        self.out.extend(BitInfo("DR3", desc=desc).make_out(dr3))
+        desc = "Up to 4 HW breakpoint linear addresses, compared before linear-to-physical address translation"
+        # DR0-DR7 are not in gdbstub, so read them from the same monitor output as TR and GDTR
+        dr = {}
+        for name, value in re.findall(r"\b(DR[0-7])=([0-9a-f]+)", res, re.I):
+            dr[name.upper()] = int(value, 16)
+        self.out.extend(BitInfo("DR0").make_out(dr.get("DR0")))
+        self.out.extend(BitInfo("DR1").make_out(dr.get("DR1")))
+        self.out.extend(BitInfo("DR2").make_out(dr.get("DR2")))
+        self.out.extend(BitInfo("DR3", desc=desc).make_out(dr.get("DR3")))
 
         # DR4-DR5
         self.out.append(titlify("DR4-DR5 (Debug Register 4-5)"))
@@ -2674,7 +2849,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [16, "RTM", "restricted transactional memory",
              "If 0, the debug exception or breakpoint exception occurred inside an RTM region"],
             [15, "BT", "task switch",
-             "If 1, the debug instruction resulted from a task switch where TSS.T of target task was set"],
+             "If 1, the debug exception resulted from a task switch where TSS.T of target task was set"],
             [14, "BS", "single step",
              "If 1, the debug exception was triggered by the single-step execution mode (enabled with EFLAGS.TF)"],
             [13, "BD", "debug register access detected",
@@ -2688,8 +2863,7 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [0, "B0", "breakpoint condition detected",
              "If 1, breakpoint condition was met when a debug exception for DR0"],
         ]
-        dr6 = get_register("dr6", use_monitor=True)
-        self.out.extend(BitInfo("DR6", 32, bit_info, desc).make_out(dr6))
+        self.out.extend(BitInfo("DR6", 32, bit_info, desc).make_out(dr.get("DR6")))
 
         # DR7
         self.out.append(titlify("DR7 (Debug Control Register 7)"))
@@ -2716,12 +2890,9 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [1, "G0", "Global DR0 breakpoint"],
             [0, "L0", "Local DR0 breakpoint"],
         ]
-        dr7 = get_register("dr7", use_monitor=True)
-        self.out.extend(BitInfo("DR7", bit_info=bit_info, desc=desc).make_out(dr7))
+        self.out.extend(BitInfo("DR7", bit_info=bit_info, desc=desc).make_out(dr.get("DR7")))
 
         # EFER
-        self.out.append(titlify("EFER (Extended Feature Enable Register; MSR_EFER:0xc0000080)"))
-        efer = get_register("efer", use_monitor=True)
         bit_info = [
             [21, "AIBRSE", "Automatic IBRS Enable"],
             [20, "UAIE", "Upper Address Ignore Enable"],
@@ -2740,32 +2911,39 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
             [1, "DPE", "Data Prefetch Enable", "only AMD K6"],
             [0, "SCE", "System Call Extensions"],
         ]
-        self.out.extend(BitInfo("EFER", bit_info=bit_info).make_out(efer))
+        if efer is not None:
+            self.out.append(titlify("EFER (Extended Feature Enable Register; MSR_EFER:0xc0000080)"))
+            self.out.extend(BitInfo("EFER", bit_info=bit_info).make_out(efer))
 
         # TR
-        res = gdb.execute("monitor info registers", to_string=True)
         self.out.append(titlify("TR (Task Register)"))
-        tr = re.search(r"TR\s*=\s*(\S+) (\S+) (\S+) (\S+)", res)
-        trseg, base, limit, attr = [int(tr.group(i), 16) for i in range(1, 5)]
+        tr = QemuMonitor.parse_x86_system_segment(res, "TR")
+        if tr is None:
+            self.err_add_out("Could not find TR")
+            return
+        trseg, base, limit, attr = [tr[name] for name in ("selector", "base", "limit", "flags")]
         self.out.append("{:s} = {:s}".format(red("TR"), yellow("{:#x}".format(trseg))))
         self.out.append("seg: {:s}: segment selector for TSS (Task State Segment)".format(
             Color.boldify("{:#x} (rpl:{:d},ti:{:d},index:{:d})".format(
                 trseg, trseg & 0b11, (trseg >> 2) & 1, trseg >> 3),
             ),
         ))
-        self.out.append("  base : {:s}: starting address of TSS".format(
-            Color.colorify_hex(base, "bold"),
-        ))
-        self.out.append("  limit: {:s}: segment limit or fixed value(={:s})".format(
+        if tr["base_truncated"]:
+            base_text = "unknown (low32:{:#x})".format(base)
+        else:
+            base_text = Color.colorify_hex(base, "bold")
+        self.out.append("  base : {:s}: starting address of TSS".format(base_text))
+        self.out.append("  limit: {:s}: segment limit".format(
             Color.colorify_hex(limit, "bold"),
-            "=__KERNEL_TSS_LIMIT x64:0x206f/x86:0x206b",
         ))
         self.out.append("  attr : {:s}: attribute".format(Color.colorify_hex(attr, "bold")))
 
         # GDTR
         self.out.append(titlify("GDTR (Global Descriptor Table Register)"))
-        gdtr = re.search(r"GDT\s*=\s*(\S+) (\S+)", res)
-        base, limit = [int(gdtr.group(i), 16) for i in range(1, 3)]
+        base, limit = QemuMonitor.parse_x86_descriptor_table_register(res, "GDT")
+        if base is None:
+            self.err_add_out("Could not find GDTR")
+            return
         self.out.append("{:s} = {:s}:{:s}".format(
             red("GDTR"), yellow("{:#x}".format(base)), yellow("{:#x}".format(limit)),
         ))
@@ -2781,8 +2959,10 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
 
         # IDTR
         self.out.append(titlify("IDTR (Interrupt Descriptor Table Register)"))
-        idtr = re.search(r"IDT\s*=\s*(\S+) (\S+)", res)
-        base, limit = [int(idtr.group(i), 16) for i in range(1, 3)]
+        base, limit = QemuMonitor.parse_x86_descriptor_table_register(res, "IDT")
+        if base is None:
+            self.err_add_out("Could not find IDTR")
+            return
         self.out.append("{:s} = {:s}:{:s}".format(
             red("IDTR"), yellow("{:#x}".format(base)), yellow("{:#x}".format(limit)),
         ))
@@ -2798,17 +2978,22 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
 
         # LDTR
         self.out.append(titlify("LDTR (Local Descriptor Table Register)"))
-        ldtr = re.search(r"LDT\s*=\s*(\S+) (\S+) (\S+) (\S+)", res)
-        seg, base, limit, attr = [int(ldtr.group(i), 16) for i in range(1, 5)]
+        ldtr = QemuMonitor.parse_x86_system_segment(res, "LDT")
+        if ldtr is None:
+            self.err_add_out("Could not find LDTR")
+            return
+        seg, base, limit, attr = [ldtr[name] for name in ("selector", "base", "limit", "flags")]
         self.out.append("{:s} = {:s}".format(red("LDTR"), yellow("{:#x}".format(seg))))
         self.out.append("seg: {:s}: segment selector for LDT (Local Descriptor Table)".format(
             Color.boldify("{:#x} (rpl:{:d},ti:{:d},index:{:d})".format(
                 seg, seg & 0b11, (seg >> 2) & 1, seg >> 3),
             ),
         ))
-        self.out.append("  base : {:s}: starting address of LDT".format(
-            Color.colorify_hex(base, "bold"),
-        ))
+        if ldtr["base_truncated"]:
+            base_text = "unknown (low32:{:#x})".format(base)
+        else:
+            base_text = Color.colorify_hex(base, "bold")
+        self.out.append("  base : {:s}: starting address of LDT".format(base_text))
         self.out.append("  limit: {:s}: segment limit".format(
             Color.colorify_hex(limit, "bold"),
         ))
@@ -2821,17 +3006,21 @@ class QemuRegistersCommand(GenericCommand, BufferingOutput):
         return
 
     def qregisters(self):
-        res = gdb.execute("monitor info registers", to_string=True).strip()
+        res = PageTable.execute_monitor("info registers").strip()
         self.out.append(titlify("info registers"))
         for line in res.splitlines():
-            self.out.append(line)
+            self.out.append(line.rstrip())
 
         if is_x86():
+            for name in ("LDT", "TR"):
+                segment = QemuMonitor.parse_x86_system_segment(res, name)
+                if segment and segment["base_truncated"]:
+                    self.warn_add_out("QEMU truncated the cached {:s} base to 32 bits".format(name))
             if not self.args.verbose:
-                self.info_add_out("use `-v` for print Additional info")
+                self.info_add_out("for additional info, use `-v`")
             else:
                 self.info_add_out("Additional info")
-                self.qregisters_x86_x64()
+                self.qregisters_x86_x64(res)
         return
 
     @parse_args
@@ -2852,23 +3041,78 @@ class SwitchELCommand(GenericCommand):
     _category_ = "06-b. Qemu-system/KGDB Cooperation - Register"
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
-    parser.add_argument("target_el", metavar="TARGET_EL", nargs="?", type=int,
-                        help="Exception Level to change to.")
+    parser.add_argument("target_el", metavar="TARGET_EL", nargs="?", type=int, help="Exception Level to change to.")
     _syntax_ = parser.format_help()
 
-    def switch_el(self, target_el):
+    @staticmethod
+    def switch_el(target_el, error=err):
+        """Switch the AArch64 exception level by rewriting $cpsr, returning whether the CPU is at target_el.
+        Refuse AArch32 execution state and unimplemented ELs, and check that the target accepted the new $cpsr.
+        """
+        cpsr = get_register("$cpsr") & 0xffff_ffff
+        if cpsr & 0x10:
+            error("Switching EL requires AArch64 execution state")
+            return False
+        if (cpsr >> 2) & 0b11 == target_el:
+            return True
+
+        if target_el >= 2:
+            features = get_register("$ID_AA64PFR0_EL1")
+            if features is not None:
+                implemented = (features >> (target_el * 4)) & 0xf in (1, 2)
+            else:
+                implemented = QemuMonitor.get_cpu_property("has_el{:d}".format(target_el))
+            if implemented is None:
+                error("Could not determine whether EL{:d} is implemented".format(target_el))
+                return False
+            elif not implemented:
+                error("EL{:d} is not implemented on this CPU".format(target_el))
+                return False
+
+        if target_el == 2:
+            # The secure state (SCR_EL3.NS=0) has EL2 only with SCR_EL3.EEL2, but QEMU accepts $cpsr as it is
+            SCR_EL3 = get_register("$SCR_EL3")
+            if SCR_EL3 is not None and (SCR_EL3 & 1) == 0 and ((SCR_EL3 >> 18) & 1) == 0:
+                error("EL2 does not exist in the secure state without SCR_EL3.EEL2")
+                return False
+
+        cpsr = cpsr & ~(0b11 << 2) # clear EL
+        cpsr |= target_el << 2 # set desired EL
+        if target_el == 0:
+            cpsr &= ~1 # EL0 only supports SP_EL0
+        else:
+            cpsr |= 1 # use SP_ELx (ELxh), since EL1t panics Linux at the next exception after `switch-el 0`
+        try:
+            gdb.parse_and_eval("$cpsr = {:#x}".format(cpsr))
+        except gdb.error:
+            error("Maybe unsupported to change to EL{:d}".format(target_el))
+            return False
+        actual_cpsr = int(gdb.parse_and_eval("$cpsr")) & 0xffff_ffff
+        if actual_cpsr & 0x1f != cpsr & 0x1f:
+            error("Could not switch to EL{:d}; $cpsr = {:#x}".format(target_el, actual_cpsr))
+            return False
+        return True
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system",))
+    @only_if_specific_arch(arch=("ARM64",))
+    def do_invoke(self, args):
         # current EL
         CPSR = get_register("$cpsr") & 0xffff_ffff
+        if CPSR & 0x10:
+            err("switch-el requires AArch64 execution state")
+            return
         CurrentEL = (CPSR >> 2) & 0b11
 
         # check argv
-        if target_el is None:
+        if args.target_el is None:
             info("$cpsr = {:#x} (EL{:d})".format(CPSR, CurrentEL))
             return
 
         # check target EL
         try:
-            if target_el < 0 or target_el > 3:
+            if args.target_el < 0 or args.target_el > 3:
                 err("Invalid argument (ELx>=0 && ELx<=3)")
                 return
         except ValueError:
@@ -2876,24 +3120,15 @@ class SwitchELCommand(GenericCommand):
             return
 
         # change CPSR
-        if target_el != CurrentEL:
-            CPSR = CPSR & ~(0b11 << 2) # clear EL
-            CPSR |= target_el << 2 # set desired EL
-            gdb.parse_and_eval("$cpsr = {:#x}".format(CPSR))
-            info("Moving to EL{:d}".format(target_el))
+        if args.target_el != CurrentEL:
+            if not self.switch_el(args.target_el):
+                return
+            info("Moving to EL{:d}".format(args.target_el))
         else:
-            info("Already at EL{:d}".format(target_el))
+            info("Already at EL{:d}".format(args.target_el))
 
         # reprint CPSR
         CPSR = int(gdb.parse_and_eval("$cpsr")) & 0xffff_ffff
         CurrentEL = (CPSR >> 2) & 0b11
         info("$cpsr = {:#x} (EL{:d})".format(CPSR, CurrentEL))
-        return
-
-    @parse_args
-    @only_if_gdb_running
-    @only_if_specific_gdb_mode(mode=("qemu-system",))
-    @only_if_specific_arch(arch=("ARM64",))
-    def do_invoke(self, args):
-        self.switch_el(args.target_el)
         return

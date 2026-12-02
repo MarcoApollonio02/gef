@@ -340,14 +340,26 @@ class Elf:
     e_shstrndx               = None
 
     @staticmethod
-    @Cache.cache_until_next
     def get_elf(filepath=None):
         """Return an Elf object with caching."""
-        try:
-            elf = Elf(filepath)
-        except Exception:
-            elf = None
-        return elf
+
+        # A rebuilt file at the same path must not reuse the old parsed object.
+        @Cache.cache_until_next
+        def get_elf_of(filepath, file_id):
+            try:
+                elf = Elf(filepath)
+            except Exception:
+                elf = None
+            return elf
+
+        file_id = None
+        if isinstance(filepath, str):
+            try:
+                stat = os.stat(filepath)
+                file_id = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                pass
+        return get_elf_of(filepath, file_id)
 
     def __init__(self, elf=None, file_offset=0):
         from gef.core.process import Path
@@ -403,7 +415,7 @@ class Elf:
         if self.e_shoff and (self.e_shnum == 0 or self.e_shstrndx == 0xffff or self.e_phnum == 0xffff):
             try:
                 shdr = Elf.Shdr(self, self.e_shoff, resolve_name=False)
-            except gdb.MemoryError:
+            except (gdb.MemoryError, struct.error):
                 shdr = None
             if shdr is not None:
                 if self.e_shnum == 0:
@@ -416,8 +428,12 @@ class Elf:
         # phdr
         self.phdrs = []
         for i in range(self.e_phnum):
-            phdr = Elf.Phdr(self, self.e_phoff + self.e_phentsize * i)
-            self.phdrs.append(phdr)
+            try:
+                phdr = Elf.Phdr(self, self.e_phoff + self.e_phentsize * i)
+                self.phdrs.append(phdr)
+            except struct.error:
+                self.phdrs = []
+                break
 
         # shdr
         self.shdrs = []
@@ -430,10 +446,30 @@ class Elf:
                 # Even if the ELF is loaded, the section header is not loaded. Therefore, it is ignored.
                 self.shdrs = []
                 break
+            except struct.error:
+                self.shdrs = []
+                break
         else:
             # multiple SHT_NULLs are treated as abnormal
-            if sum([x.sh_type == Elf.Shdr.SHT_NULL for x in self.shdrs]) > 1:
+            if self.addr is not None and sum(x.sh_type == Elf.Shdr.SHT_NULL for x in self.shdrs) > 1:
                 self.shdrs = []
+
+        if self.addr is not None and 0 < self.e_shstrndx < len(self.shdrs):
+            strtab = self.shdrs[self.e_shstrndx]
+            start = self.addr + strtab.sh_offset
+            end = start + strtab.sh_size
+            for phdr in self.phdrs:
+                if phdr.p_type != Elf.Phdr.PT_LOAD:
+                    continue
+                bss_start = phdr.p_vaddr + phdr.p_filesz
+                bss_end = phdr.p_vaddr + phdr.p_memsz
+                if self.is_pie():
+                    bss_start += self.addr
+                    bss_end += self.addr
+                if start < bss_end and bss_start < end:
+                    for shdr in self.shdrs:
+                        shdr.sh_name = "<unknown>"
+                    break
 
         if self.fd is not None:
             self.fd.close()
@@ -594,13 +630,19 @@ class Elf:
             proc = subprocess.Popen(
                 [objdump_command, "-d", self.filename], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
+            decoded = False
             for _ in range(0x10000):
-                if kw in proc.stdout.readline():
+                line = proc.stdout.readline()
+                if kw in line:
                     proc.kill()
                     return True
+                if re.match(rb"\s*[0-9a-f]+:\s+(?:[0-9a-f]{2,8}\s+)+([a-z][a-z0-9]*)\b", line):
+                    decoded = True
             proc.kill()
+            if not decoded:
+                return None
             return False
-        return None # it means unknown
+        return None
 
     def is_pie(self):
         return self.e_type == Elf.ET_DYN
@@ -609,7 +651,11 @@ class Elf:
         phdr = self.get_phdr(Elf.Phdr.PT_GNU_STACK)
         if phdr:
             return not bool(phdr.p_flags & Elf.Phdr.PF_X)
-        return False
+        if self.e_class == Elf.ELF_64_BITS and self.e_machine in (Elf.EM_AARCH64, Elf.EM_PPC64):
+            return True
+        if self.e_class == Elf.ELF_32_BITS and self.e_machine in (Elf.EM_386, Elf.EM_ARM, Elf.EM_PPC):
+            return False
+        return None
 
     def is_relro(self):
         # both partial and full have PT_GNU_RELRO
@@ -684,7 +730,10 @@ class Elf:
         else:
             endian = ">"
         size = self.get_bits() // 8
-        return struct.unpack("{}{}{}".format(endian, len(data) // size, "Q" if size == 8 else "I"), data)
+        count = len(data) // size
+        from gef.core.address import AddressUtil
+        format_char = AddressUtil.pack_str(size)
+        return struct.unpack("{}{}{}".format(endian, count, format_char), data)
 
     def get_dynamic_value(self, tag_type):
         from gef.core.utils import slicer
@@ -712,9 +761,10 @@ class Elf:
         if strtab is None:
             return None
         strsz = self.get_dynamic_value(0xa) # DT_STRSZ
-        size = 0x1000
         if strsz is not None and val < strsz:
             size = strsz - val
+        else:
+            size = 0x1000
         return self.read_cstring_from_vaddr(strtab + val, size)
 
     def get_gnu_properties(self):
@@ -813,6 +863,39 @@ class Elf:
             symbols.add(dynstr[name_offset:end])
         return symbols
 
+    def get_symbol_values(self, names, dynamic=False):
+        """Return values of the first defined symbols matching ``names``."""
+        from gef.core.strings import String
+
+        if dynamic:
+            symtab = self.read_shdr(".dynsym")
+            strtab = self.read_shdr(".dynstr")
+        else:
+            symtab = self.read_shdr(".symtab")
+            strtab = self.read_shdr(".strtab")
+        if not symtab or not strtab:
+            return {}
+
+        name_offsets = {}
+        for name in names:
+            needle = String.str2bytes(name) + b"\0"
+            pos = strtab.find(needle)
+            while pos != -1:
+                name_offsets[pos] = name
+                pos = strtab.find(needle, pos + 1)
+
+        endian = "<" if self.e_endianness == Elf.LITTLE_ENDIAN else ">"
+        if self.e_class == Elf.ELF_64_BITS:
+            fmt, index_shndx, index_value = "IBBHQQ", 3, 4
+        else:
+            fmt, index_shndx, index_value = "IIIBBH", 5, 1
+        ret = {}
+        for sym in struct.iter_unpack(endian + fmt, symtab):
+            name = name_offsets.get(sym[0])
+            if name and sym[index_shndx] and name not in ret:
+                ret[name] = sym[index_value]
+        return ret
+
     def get_wx_load_ranges(self):
         from gef.core.process import get_pagesize
         from gef.core.utils import align
@@ -888,15 +971,21 @@ class Elf:
         proc = subprocess.Popen(
             [objdump_command, "-d", self.filename], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         )
+        decoded = False
         for _ in range(0x10000):
             line = proc.stdout.readline().strip()
             if not line:
                 continue
             insn = re.match(rb"\s*[0-9a-f]+:\s+(?:[0-9a-f]{2,8}\s+)+([a-z][a-z0-9]*)\b", line)
-            if insn and insn.group(1) in pac_ops:
+            if not insn:
+                continue
+            decoded = True
+            if insn.group(1) in pac_ops:
                 proc.kill()
                 return True
         proc.kill()
+        if not decoded:
+            return None
         return False
 
     def checksec(self):
@@ -904,13 +993,16 @@ class Elf:
         Canary, NX, PIE, RELRO, Fortify, Static, Symbol, Debuginfo, CET,
         AArch64 features, RPATH/RUNPATH, Clang CFI/SafeStack, W^X, and text relocations."""
 
-        def exists_sym(dynstr, strtab, keywords, prefix=False):
+        def exists_sym(dynstr, strtab, keywords, prefix=False, regex=False):
             for table in [dynstr, strtab]:
                 if not table:
                     continue
                 for kw in keywords:
                     if prefix:
                         if any(sym.startswith(kw) for sym in table):
+                            return True
+                    elif regex:
+                        if any(re.fullmatch(kw, sym) for sym in table):
                             return True
                     elif kw in table:
                         return True
@@ -935,11 +1027,18 @@ class Elf:
                     if self.is_pie() and self.vaddr_to_offset(strtab_addr) is not None:
                         strtab_addr += self.addr
                     dynstr = read_memory(strtab_addr, strtab_size, safe=True)
-        if dynstr:
+        if dynstr and dynstr.strip(b"\0"):
             dynstr = dynstr.split(b"\0")
+        else:
+            dynstr = None
         strtab = self.read_shdr(".strtab")
         if strtab:
             strtab = strtab.split(b"\0")
+
+        static_glibc = False
+        if self.is_static():
+            rodata = self.read_shdr(".rodata") or b""
+            static_glibc = b"GLIBC_TUNABLES\0" in rodata
 
         sec = {}
 
@@ -963,6 +1062,8 @@ class Elf:
                 b"__intel_security_cookie", # for intel compiler
             ]
             sec["Canary"] = exists_sym(dynstr, strtab, keywords)
+        if static_glibc and sec["Canary"]:
+            sec["Canary"] = None
 
         # NX
         sec["NX"] = self.is_nx()
@@ -1003,11 +1104,30 @@ class Elf:
             b"__obstack_vprintf_chk",
             b"__syslog_chk",
             b"__vsyslog_chk",
+            b"__confstr_chk", b"__explicit_bzero_chk", b"__fdelt_chk", b"__fgets_chk",
+            b"__fgets_unlocked_chk", b"__fgetws_chk", b"__fgetws_unlocked_chk", b"__fread_chk",
+            b"__fread_unlocked_chk", b"__getcwd_chk", b"__getdomainname_chk", b"__getgroups_chk",
+            b"__gethostname_chk", b"__getlogin_r_chk", b"__gets_chk", b"__getwd_chk",
+            b"__inet_ntop_chk", b"__inet_pton_chk", b"__longjmp_chk", b"__mbsnrtowcs_chk",
+            b"__mbsrtowcs_chk", b"__mbstowcs_chk", b"__memset_explicit_chk", b"__mq_open_2",
+            b"__open64_2", b"__open_2", b"__openat64_2", b"__openat_2", b"__poll_chk",
+            b"__ppoll_chk", b"__pread64_chk", b"__pread_chk", b"__ptsname_r_chk", b"__read_chk",
+            b"__readlink_chk", b"__readlinkat_chk", b"__realpath_chk", b"__recv_chk",
+            b"__recvfrom_chk", b"__stpcpy_chk", b"__stpncpy_chk", b"__strcat_chk",
+            b"__strcpy_chk", b"__strlcat_chk", b"__strlcpy_chk", b"__strncat_chk",
+            b"__strncpy_chk", b"__ttyname_r_chk", b"__wcpcpy_chk", b"__wcpncpy_chk",
+            b"__wcrtomb_chk", b"__wcscat_chk", b"__wcscpy_chk", b"__wcslcat_chk",
+            b"__wcslcpy_chk", b"__wcsncat_chk", b"__wcsncpy_chk", b"__wcsnrtombs_chk",
+            b"__wcsrtombs_chk", b"__wcstombs_chk", b"__wctomb_chk", b"__wmemcpy_chk",
+            b"__wmemmove_chk", b"__wmempcpy_chk", b"__wmemset_chk",
         ]
+        fortify_pattern = rb"__\w+_chk|__\w*open\w*_2"
         if self.is_static() and self.is_stripped() and dynstr is None and strtab is None:
             sec["Fortify"] = None # it means unknown
         else:
-            sec["Fortify"] = exists_sym(dynstr, strtab, fortify_keywords)
+            sec["Fortify"] = exists_sym(dynstr, strtab, [fortify_pattern], regex=True)
+        if static_glibc and sec["Fortify"]:
+            sec["Fortify"] = None
 
         # Count only observable dynamic imports; this is not source-level coverage.
         imported_symbols = self.get_imported_symbols()
@@ -1015,9 +1135,9 @@ class Elf:
             sec["Fortified Imports"] = None
             sec["Unfortified Candidates"] = None
         else:
-            fortify_pairs = {keyword: keyword[2:-4] for keyword in fortify_keywords}
-            sec["Fortified Imports"] = len(imported_symbols & set(fortify_pairs))
-            sec["Unfortified Candidates"] = len(imported_symbols & set(fortify_pairs.values()))
+            unfortified = {re.sub(rb"^__|_(?:chk|2)$", b"", keyword) for keyword in fortify_keywords}
+            sec["Fortified Imports"] = len([sym for sym in imported_symbols if re.fullmatch(fortify_pattern, sym)])
+            sec["Unfortified Candidates"] = len(imported_symbols & unfortified)
 
         # CET flags via Ehdr
         if self.e_machine in (Elf.EM_X86_64, Elf.EM_386):
@@ -1039,8 +1159,8 @@ class Elf:
             sec["AArch64 BTI PLT"] = self.get_dynamic_value(0x7000_0001) is not None
             sec["AArch64 PAC PLT"] = self.get_dynamic_value(0x7000_0003) is not None
             sec["AArch64 MTE mode"] = self.get_dynamic_value(0x7000_0009)
-            sec["AArch64 MTE heap"] = self.get_dynamic_value(0x7000_000b) is not None
-            sec["AArch64 MTE stack"] = self.get_dynamic_value(0x7000_000c) is not None
+            sec["AArch64 MTE heap"] = bool(self.get_dynamic_value(0x7000_000b))
+            sec["AArch64 MTE stack"] = bool(self.get_dynamic_value(0x7000_000c))
             sec["AArch64 MTE globals"] = self.get_dynamic_value(0x7000_000d) is not None
 
         # RPATH
@@ -1178,6 +1298,7 @@ class Elf:
                 self.p_vaddr, self.p_paddr = struct.unpack("{}II".format(endian), elf.read(8))
                 self.p_filesz, self.p_memsz, = struct.unpack("{}II".format(endian), elf.read(8))
                 self.p_flags, self.p_align = struct.unpack("{}II".format(endian), elf.read(8))
+            return None
 
         def __repr__(self):
             for e in dir(self):
@@ -1241,6 +1362,7 @@ class Elf:
         SHT_LLVM_OFFLOADING                = 0x6fff_4c0b
         SHT_LLVM_LTO                       = 0x6fff_4c0c
         SHT_ANDROID_RELR                   = 0x6fff_ff00
+        SHT_GNU_SFRAME                     = 0x6fff_fff4
         SHT_GNU_ATTRIBUTES                 = 0x6fff_fff5
         SHT_GNU_HASH                       = 0x6fff_fff6
         SHT_GNU_LIBLIST                    = 0x6fff_fff7
@@ -1412,6 +1534,9 @@ class Elf:
             if self.sh_name == 0 or elf.e_shstrndx == 0:
                 self.sh_name = ""
                 return
+            if elf.e_shstrndx >= elf.e_shnum:
+                self.sh_name = "<no-strings>"
+                return
 
             # name
             stroff = elf.e_shoff + elf.e_shentsize * elf.e_shstrndx
@@ -1425,10 +1550,10 @@ class Elf:
             elf.seek(offset + self.sh_name)
             self.sh_name = ""
             while True:
-                c = ord(elf.read(1))
-                if c == 0:
+                c = elf.read(1)
+                if c in [b"", b"\x00"]:
                     break
-                self.sh_name += chr(c)
+                self.sh_name += chr(ord(c))
             return
 
         def __repr__(self):
@@ -1444,89 +1569,67 @@ class Checksec:
     @staticmethod
     @Cache.cache_until_next
     def get_cet_status_old_interface():
-        from gef.core.memory import write_memory
+        from gef.commands.base import ContextManager
 
         # https://lore.kernel.org/lkml/1531342544.15351.37.camel@intel.com/
         sp = runtime.current_arch.sp
-        mem = {}
-
-        # backup
-        for i in range(3):
-            # *addr = SHSTK/IBT status
-            # *(addr + 1) = SHSTK base address
-            # *(addr + 2) = SHSTK size
-            addr = sp + runtime.current_arch.ptrsize * i
-            mem[addr] = read_memory(addr, runtime.current_arch.ptrsize)
-
-        res = gdb.execute("call-syscall arch_prctl 0x3001 {:#x}".format(sp), to_string=True) # ARCH_CET_STATUS
-        output_line = res.splitlines()[-1]
-        ret = int(output_line.split()[2], 0)
-
-        sp_value = read_int_from_memory(sp)
-
-        # revert
-        for addr, data in mem.items():
-            write_memory(addr, data)
-
-        # check ret
-        if ret != 0:
-            return None
+        with ContextManager.temporary_memory(sp, length=runtime.current_arch.ptrsize * 3):
+            ret = Checksec.call_syscall("arch_prctl", [0x3001, sp])
+            if ret != 0:
+                return None
+            sp_value = read_int_from_memory(sp)
         return sp_value
 
     @staticmethod
     @Cache.cache_until_next
     def get_cet_status_new_interface():
-        from gef.core.memory import write_memory
+        from gef.commands.base import ContextManager
 
         # https://www.kernel.org/doc/html/next/arch/x86/shstk.html
         sp = runtime.current_arch.sp
-        mem = {}
-
-        # backup
-        for i in range(1):
-            # *addr = SHSTK status
-            addr = sp + runtime.current_arch.ptrsize * i
-            mem[addr] = read_memory(addr, runtime.current_arch.ptrsize)
-
-        res = gdb.execute("call-syscall arch_prctl 0x5005 {:#x}".format(sp), to_string=True) # ARCH_SHSTK_STATUS
-        output_line = res.splitlines()[-1]
-        ret = int(output_line.split()[2], 0)
-
-        sp_value = read_int_from_memory(sp)
-
-        # revert
-        for addr, data in mem.items():
-            write_memory(addr, data)
-
-        if ret != 0:
-            return None
+        with ContextManager.temporary_memory(sp, length=runtime.current_arch.ptrsize):
+            ret = Checksec.call_syscall("arch_prctl", [0x5005, sp])
+            if ret != 0:
+                return None
+            sp_value = read_int_from_memory(sp)
         return sp_value
 
     @staticmethod
     @Cache.cache_until_next
     def get_cet_status_via_procfs():
-        from gef.core.process import Path, Pid, is_remote_debug
+        from gef.core.process import Path, Pid, is_core_file, is_remote_debug
 
         # https://www.kernel.org/doc/html/next/arch/x86/shstk.html
+        if is_core_file():
+            return None
         dic = {}
         if is_remote_debug():
-            if Pid.get_pid(remote=True):
-                remote_status = "/proc/{:d}/status".format(Pid.get_pid(remote=True))
-            data = Path.read_remote_file(remote_status, as_byte=True) # qemu-user is failed here, it is ok
+            pid = Pid.get_pid(remote=True)
+        else:
+            pid = Pid.get_pid()
+        if not pid:
+            return None
+        if is_remote_debug():
+            remote_status = "/proc/{:d}/status".format(pid)
+            data = Path.read_remote_file(remote_status, as_byte=True)
             if not data:
                 return None
         else:
-            if Pid.get_pid():
-                local_status = "/proc/{:d}/status".format(Pid.get_pid())
-            data = open(local_status, "rb").read()
+            local_status = "/proc/{:d}/status".format(pid)
+            try:
+                with open(local_status, "rb") as fd:
+                    data = fd.read()
+            except OSError:
+                return None
             if not data:
                 return None
 
         if b"x86_Thread_features:" not in data:
             return False # unsupported
 
-        dic["shstk"] = b"x86_Thread_features: shstk" in data
-        dic["shstk lock"] = b"x86_Thread_features_locked: shstk" in data
+        features = dict(line.split(b":", 1) for line in data.splitlines() if b":" in line)
+        dic["shstk"] = b"shstk" in features.get(b"x86_Thread_features", b"").split()
+        dic["shstk lock"] = b"shstk" in features.get(b"x86_Thread_features_locked", b"").split()
         return dic
 
     @staticmethod
@@ -1537,14 +1640,7 @@ class Checksec:
         HWCAP2_MTE = 1 << 18
         if auxv and "AT_HWCAP2" in auxv and (auxv["AT_HWCAP2"] & HWCAP2_MTE) == 0:
             return None # Unsupported
-        res = gdb.execute("call-syscall prctl 0x38 0 0 0 0", to_string=True) # PR_GET_TAGGED_ADDR_CTRL
-        output_line = res.splitlines()[-1]
-        ret = int(output_line.split()[2], 0)
-
-        pQ = lambda a: struct.pack("<Q", a & 0xffff_ffff_ffff_ffff)
-        uq = lambda a: struct.unpack("<q", a)[0]
-        u2i = lambda a: uq(pQ(a))
-        return u2i(ret)
+        return Checksec.call_syscall("prctl", [0x38, 0, 0, 0, 0])
 
     @staticmethod
     def get_pac_status():
@@ -1555,14 +1651,7 @@ class Checksec:
         HWCAP_PACG = 1 << 31
         if auxv and "AT_HWCAP" in auxv and (auxv["AT_HWCAP"] & (HWCAP_PACA | HWCAP_PACG)) == 0:
             return None # Unsupported
-        res = gdb.execute("call-syscall prctl 0x3d 0 0 0 0", to_string=True) # PR_PAC_GET_ENABLED_KEYS
-        output_line = res.splitlines()[-1]
-        ret = int(output_line.split()[2], 0)
-
-        pQ = lambda a: struct.pack("<Q", a & 0xffff_ffff_ffff_ffff)
-        uq = lambda a: struct.unpack("<q", a)[0]
-        u2i = lambda a: uq(pQ(a))
-        return u2i(ret)
+        return Checksec.call_syscall("prctl", [0x3d, 0, 0, 0, 0])
 
     @staticmethod
     @Cache.cache_until_next
@@ -1571,14 +1660,30 @@ class Checksec:
         """Return the arm64 Guarded Control Stack status flags."""
         sp = runtime.current_arch.sp
         with ContextManager.temporary_memory(sp, length=runtime.current_arch.ptrsize):
-            try:
-                res = gdb.execute("call-syscall prctl 74 {:#x} 0 0 0".format(sp), to_string=True) # PR_GET_SHADOW_STACK_STATUS
-                output_line = res.splitlines()[-1]
-                ret = int(output_line.split()[2], 0)
-                status = read_int_from_memory(sp)
-            except (gdb.error, gdb.MemoryError, IndexError, ValueError):
+            ret = Checksec.call_syscall("prctl", [74, sp, 0, 0, 0])
+            if ret != 0:
                 return None
-
-        if ret != 0:
-            return None
+            status = read_int_from_memory(sp)
         return status
+
+    @staticmethod
+    def call_syscall(name, args):
+        """Return the signed syscall result, or ``None`` if execution failed."""
+        from gef.core.exec import ExecSyscall
+        from gef.core.syscall import Syscall
+        from gef.core.utils import u2i
+
+        syscall_table = Syscall.get_syscall_table()
+        if syscall_table is None or name not in syscall_table.name_table:
+            return None
+        entry = syscall_table.name_table[name]
+        try:
+            ret = ExecSyscall(entry.nr, args).exec_code(check_complete=True)
+        except (gdb.error, gdb.MemoryError):
+            return None
+        if ret is None:
+            return None
+        errno = ExecSyscall.get_errno(ret)
+        if errno is not None:
+            return -errno
+        return u2i(ret["reg"][entry.ret_regs[0]], runtime.current_arch.ptrsize * 8)

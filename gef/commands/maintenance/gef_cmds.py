@@ -5,9 +5,11 @@ Auto-discovered by gef.bootstrap via pkgutil.walk_packages.
 import argparse
 import configparser
 import datetime
+import functools
 import hashlib
 import os
 import re
+import shlex
 import subprocess
 import sys
 
@@ -17,9 +19,11 @@ from gef.commands.base import (
     BufferingOutput,
     GenericCommand,
     GefAlias,
+    in_kernel_or_kpti_disabled,
     only_if_gdb_running,
     only_if_specific_arch,
     parse_args,
+    register_priority_command,
     register_command,
 )
 from gef.core import runtime
@@ -28,7 +32,7 @@ from gef.core.arch_base import Architecture
 from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, info, ok, titlify, warn
 from gef.core.config import Config
-from gef.core.events import EventHandler, EventHooking
+from gef.core.events import EventHandler
 from gef.core.process import (
     ARCH_CHECKERS,
     GDB_MODE_CHECKERS,
@@ -41,6 +45,7 @@ from gef.core.process import (
     is_arm64,
     is_attach,
     is_container_attach,
+    is_core_file,
     is_emulated32,
     is_in_kernel,
     is_in_secure,
@@ -69,7 +74,7 @@ from gef.core.symbols import ModuleLoader
 from gef.core.utils import GEF_FILEPATH, GEF_RC, GEF_TEMP_DIR, GefUtil
 
 
-@register_command
+@register_priority_command
 class GefThemeCommand(GenericCommand, BufferingOutput):
     """Customize GEF appearance."""
 
@@ -79,7 +84,7 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("key", metavar="KEY", nargs="?", help="color theme key.")
     parser.add_argument("value", metavar="VALUE", nargs="*", help="color theme value.")
-    parser.add_argument("-c", "--color-sample", action="store_true", help="print available name of colors.")
+    parser.add_argument("-c", "--color-sample", action="store_true", help="print available color names.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -87,11 +92,12 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
         "{0:s}                         # show all theme settings",
         "{0:s} address_code            # show specified theme setting",
         "{0:s} address_code bold cyan  # set new theme",
+        '{0:s} address_code ""         # clear the color',
     ]
     _example_ = "\n".join(_example_).format(_cmdline_)
 
     _note_ = [
-        'GDB 17 do not allow multiple color specifications (such as "bold red"). This bug had fixed in GDB 18.',
+        "--color-sample explicitly emits ANSI colors even when gef.disable_color or NO_COLOR is set.",
     ]
     _note_ = "\n".join(_note_)
 
@@ -158,18 +164,14 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
     def show_all_config(self):
         self.out.append(titlify("settings"))
 
-        settings = []
-        for x in Config.__gef_config__:
-            if x.startswith("theme."):
-                settings.append(x.split(".", 1)[1])
-
-        for setting in sorted(settings):
-            value = Config.get_gef_setting("theme.{:s}".format(setting))
+        for key in sorted(Config.names("theme.")):
+            setting = key.split(".", 1)[1]
+            value = Config.get(key)
             if value:
                 value = Color.colorify(value, value)
-                self.out.append("{:40s}: {:s}".format(setting, value))
             else:
-                self.out.append("{:40s}: {:s}".format(setting, "None"))
+                value = '""'
+            self.out.append("{:40s}: {:s}".format(setting, value))
         return
 
     def show_color_sample(self):
@@ -177,10 +179,11 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
         def list_all_color_sample(mod):
             i = 0
             line = ""
-            for k, v in Color.colors.items():
+            for k in Color.colors:
                 if k.endswith("_off") or k == "normal":
                     continue
-                line += ("{}{:20s}{}  ".format(mod + v, k, Color.colors["normal"]))
+                attrs = "{:s} {:s}".format(mod, k).lstrip()
+                line += Color.colorify("{:20s}".format(k), attrs, force=True) + "  "
 
                 if k in ["blink", "cyan", "bright_white", "_black"]: # group terminators
                     self.out.append(line)
@@ -197,10 +200,12 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
         list_all_color_sample("")
 
         self.out.append(titlify("defined colors (bold)"))
-        list_all_color_sample(Color.colors["bold"])
+        list_all_color_sample("bold")
 
         self.out.append(titlify("defined colors (highlight)"))
-        list_all_color_sample(Color.colors["highlight"])
+        list_all_color_sample("highlight")
+        reset_styles = [name for name in Color.colors if name.endswith("_off") or name == "normal"]
+        self.out.append("Style resets: {:s}".format(", ".join(reset_styles)))
         return
 
     @parse_args
@@ -213,24 +218,28 @@ class GefThemeCommand(GenericCommand, BufferingOutput):
             if args.color_sample:
                 self.show_color_sample()
             else:
-                self.out.append("* use --color-sample to see available color name")
+                self.out.append("* use --color-sample to see available color names")
             self.print_output(check_terminal_size=True)
             return
 
         # show one
         key = "theme.{:s}".format(args.key)
-        if key not in Config.__gef_config__:
+        value = Config.get(key)
+        if value is None:
             err("Invalid key")
             return
         if args.value == []:
-            value = Config.get_gef_setting(key)
-            value = Color.colorify(value, value)
+            value = Color.colorify(value, value) if value else '""'
             gef_print("{:40s}: {:s}".format(args.key, value))
             return
 
         # set
-        val = [x for x in args.value if x in Color.colors]
-        gdb.execute("gef config theme.{:s} {!r}".format(args.key, " ".join(val)))
+        values = [x for x in args.value if x]
+        invalid = [x for x in values if x not in Color.colors]
+        if invalid:
+            err("Invalid color: {:s} (use `theme --color-sample` for available colors)".format(", ".join(invalid)))
+            return
+        Config.set(key, " ".join(values), reset_all=True)
         return
 
 
@@ -247,19 +256,35 @@ class HistoryCommand(GenericCommand, BufferingOutput):
 
     def get_history(self):
         history = {}
-        line_idx = 0
-        prev_ret = None
+        arg = "0"
+        prev_idx = None
+        prev_lines = []
+        end_idx = 0
         while True:
-            ret = gdb.execute("show commands {:d}".format(line_idx), to_string=True)
-            for line in ret.splitlines():
-                line_idx = int(line.split()[0])
-                if line_idx in history:
-                    continue
-                history[line_idx] = line
-
-            if prev_ret == ret:
+            ret = GefUtil.show_commands(arg)
+            if not ret:
                 break
-            prev_ret = ret
+            line_idx = int(ret.split(maxsplit=1)[0])
+            if line_idx == prev_idx:
+                break
+            prev_idx = line_idx
+            lines = ret[:-1].split("\n")
+            if line_idx < end_idx:
+                next_header = "{:5d}  ".format(end_idx)
+                for i in range(1, len(lines)):
+                    if lines[i].startswith(next_header) and lines[:i] == prev_lines[-i:]:
+                        break
+                lines = lines[i:]
+                line_idx = end_idx
+            prev_lines = lines
+            end_idx = line_idx + 10
+            for line in lines:
+                if line_idx < end_idx and line.startswith("{:5d}  ".format(line_idx)):
+                    history[line_idx] = line
+                    line_idx += 1
+                else:
+                    history[line_idx - 1] += "\n" + line
+            arg = "+"
         return list(history.values())
 
     @parse_args
@@ -326,7 +351,7 @@ class GefCommand(GenericCommand):
 
     @parse_args
     def do_invoke(self, args):
-        gdb.execute("gef help") # for frequent use
+        gef_print(gdb.execute("gef help -n", to_string=True), less=self.from_tty, end="", skip_color=True)
         return
 
 
@@ -481,63 +506,54 @@ class GefConfigCommand(GenericCommand):
             err("Unknown command '{:s}'".format(command_name))
             return
 
-        type_ = Config.__gef_config__.get(config_name, [None, None, None])[1]
+        setting_info = Config.info(config_name)
+        type_ = setting_info["type"] if setting_info else None
         if type_ is None:
             err("Failed to get '{:s}' config setting".format(config_name))
             return
 
         try:
             if type_ is bool:
-                if config_value.upper() in ("TRUE", "T", "1"):
-                    newval = True
-                else:
-                    newval = False
-            else:
-                newval = type_(config_value)
+                value = config_value.upper()
+                if value not in ("TRUE", "T", "1", "FALSE", "F", "0"):
+                    err("Expected a boolean value: true/t/1 or false/f/0")
+                    return
+                config_value = value in ("TRUE", "T", "1")
+            if config_name == "context_stack.nb_lines" and int(config_value) < 0:
+                err("context_stack.nb_lines must be non-negative")
+                return
+            Config.set(config_name, config_value, reset_all=True)
         except Exception:
             err("{} expects type '{}'".format(config_name, type_.__name__))
             return
 
-        Config.__gef_config__[config_name][0] = newval
-        Cache.reset_gef_caches(all=True)
         return
 
     def complete(self, text, word): # noqa
         """Provide tab-completion suggestions for GEF config settings based on user input."""
-        settings = sorted(Config.__gef_config__)
-
-        if text.strip() in settings:
-            # already matched
-            return []
-
-        if text == "":
-            # no prefix: example: `gef config TAB`
-            return [s for s in settings if ((word is None) or (s and word in s))]
-
-        if "." not in text:
-            # if looking for possible prefix
-            return [s for s in settings if s.startswith(text.strip())]
-
-        # finally, look for possible values for given prefix
-        return [s.split(".", 1)[1] for s in settings if s and s.startswith(text.strip())]
+        settings = GefUtil.complete_candidates(sorted(Config.names()), text, word)
+        if "." in text:
+            return [s.split(".", 1)[1] for s in settings]
+        return settings
 
     @parse_args
     def do_invoke(self, args):
         # list all configs
         if (args.setting_name, args.setting_value) == (None, None):
             gef_print(titlify("GEF configuration settings"))
-            for name in sorted(Config.__gef_config__):
+            for name in sorted(Config.names()):
                 self.print_setting(name, show_only_changes=args.show_only_changes)
             return
 
         # show name-matched config(s)
         if args.setting_name and args.setting_value is None:
-            names = [x for x in Config.__gef_config__.keys() if x.startswith(args.setting_name)]
+            names = Config.names(args.setting_name)
             if not names:
                 return
-            if len(names) == 1 or (args.setting_name in Config.__gef_config__): # uniquely identified or exact match
-                gef_print(titlify("GEF configuration setting: {:s}".format(names[0])))
-                self.print_setting(names[0], with_description=True, show_only_changes=args.show_only_changes)
+            if len(names) == 1 or (args.setting_name in names): # uniquely identified or exact match
+                name = args.setting_name if args.setting_name in names else names[0]
+                gef_print(titlify("GEF configuration setting: {:s}".format(name)))
+                self.print_setting(name, with_description=True, show_only_changes=args.show_only_changes)
             else:
                 gef_print(titlify("GEF configuration settings matching '{:s}'".format(args.setting_name)))
                 for name in names:
@@ -562,37 +578,7 @@ class GefSaveCommand(GenericCommand):
 
     @parse_args
     def do_invoke(self, args):
-        cfg = configparser.RawConfigParser()
-        old_sect = None
-
-        # save the configuration
-        for key in sorted(Config.__gef_config__):
-            sect, optname = key.split(".", 1)
-            value = Config.__gef_config__.get(key, None)
-            value = value[0] if value else None
-
-            if old_sect != sect:
-                cfg.add_section(sect)
-                old_sect = sect
-
-            cfg.set(sect, optname, value)
-
-        # save the aliases
-        cfg.add_section("user-defined-aliases")
-        cfg.add_section("user-defined-aliases.repeat")
-        for alias in runtime.alias_instances.values():
-            # check pre-defined alias or not
-            if alias._command_ in runtime.CommandRegistry.instances:
-                instance = runtime.CommandRegistry.instances[alias._command_]
-                if alias._alias_ in instance._aliases_:
-                    continue
-
-            cfg.set("user-defined-aliases", alias._alias_, alias._command_)
-            cfg.set("user-defined-aliases.repeat", alias._alias_, str(alias._repeat_))
-
-        with open(GEF_RC, "w") as fd:
-            cfg.write(fd)
-
+        Config.save(GEF_RC)
         self.quiet_ok("Configuration saved to '{:s}'".format(GEF_RC))
         return
 
@@ -614,47 +600,11 @@ class GefRestoreCommand(GenericCommand):
             self.quiet_info("Could not find {:s}, GEF uses default settings".format(GEF_RC))
             return
 
-        cfg = configparser.ConfigParser()
-        cfg.read(GEF_RC)
-
-        for section in cfg.sections():
-            if section == "user-defined-aliases.repeat":
-                continue
-
-            if section == "user-defined-aliases":
-                # load the aliases
-                for key in cfg.options(section):
-                    repeat = cfg.get("user-defined-aliases.repeat", key)
-                    GefAlias(key, cfg.get("user-defined-aliases", key), force_repeat=repeat)
-                continue
-
-            # load the other options
-            for optname in cfg.options(section):
-                # warn unused setting
-                key = "{:s}.{:s}".format(section, optname)
-                if key not in Config.__gef_config__:
-                    err("Config '{:s}' is no longer in use, skipping...".format(Color.boldify(key)))
-                    continue
-
-                # restore type
-                Type = Config.__gef_config__.get(key)[1]
-                new_value = cfg.get(section, optname)
-                try:
-                    if Type is bool:
-                        if new_value == "True":
-                            new_value = True
-                        elif new_value == "False":
-                            new_value = False
-                        else:
-                            raise ValueError
-                    else:
-                        new_value = Type(new_value)
-                except ValueError:
-                    err("Config '{:s}' has bad value, skipping...".format(Color.boldify(key)))
-                    continue
-
-                # set
-                Config.__gef_config__[key][0] = new_value
+        try:
+            Config.load(GEF_RC)
+        except (configparser.Error, ValueError) as e:
+            err("Invalid configuration in {:s}: {!s}".format(GEF_RC, e))
+            return
 
         # ensure that the temporary directory always exists
         abspath = os.path.expanduser(GEF_TEMP_DIR)
@@ -721,12 +671,7 @@ class GefReloadCommand(GenericCommand):
             err("Reload aborted")
             return
 
-        EventHooking.gef_on_continue_unhook(EventHandler.continue_handler)
-        EventHooking.gef_on_stop_unhook(EventHandler.hook_stop_handler)
-        EventHooking.gef_on_new_unhook(EventHandler.new_objfile_handler)
-        EventHooking.gef_on_exit_unhook(EventHandler.exit_handler)
-        EventHooking.gef_on_memchanged_unhook(EventHandler.memchanged_handler)
-        EventHooking.gef_on_regchanged_unhook(EventHandler.regchanged_handler)
+        EventHandler.disconnect()
         Cache.reset_gef_caches(all=True)
 
         info("Reload {:s}".format(GEF_FILEPATH))
@@ -861,20 +806,28 @@ class GefArchListCommand(GenericCommand, BufferingOutput):
             inst_len = str(arch.instruction_length)
         self.out.append("{:30s}  ->  {!s}".format("instruction length", inst_len))
 
-        if arch.return_register is None:
+        if arch.arch == "CSKY":
+            ret_regs = "ABIv1:$r2 / ABIv2:$r0"
+        elif arch.return_register is None:
             ret_regs = "different for each system call"
         else:
             ret_regs = str(arch.return_register)
         self.out.append("{:30s}  ->  {!s}".format("return register", ret_regs))
 
-        fparams = ", ".join(arch.function_parameters)
-        if len(arch.function_parameters) == 1:
-            fparams += " (passing via stack)"
+        if arch.arch == "CSKY":
+            fparams = "ABIv1:$r2, $r3, $r4, $r5, $r6, $r7 / ABIv2:$r0, $r1, $r2, $r3"
+        else:
+            fparams = ", ".join(arch.function_parameters)
+            if len(arch.function_parameters) == 1:
+                fparams += " (passing via stack)"
         self.out.append("{:30s}  ->  {!s}".format("function parameters", fparams))
 
-        self.out.append("{:30s}  ->  {!s}".format("syscall register", arch.syscall_register))
+        sreg = "ABIv1:$r1 / ABIv2:$r7" if arch.arch == "CSKY" else arch.syscall_register
+        self.out.append("{:30s}  ->  {!s}".format("syscall register", sreg))
 
-        if arch.syscall_parameters is None:
+        if arch.arch == "CSKY":
+            sparams = "ABIv1:$r2, $r3, $r4, $r5, $r6, $r7 / ABIv2:$r0, $r1, $r2, $r3, $r4, $r5"
+        elif arch.syscall_parameters is None:
             sparams = "different for each system call"
         else:
             sparams = ", ".join(arch.syscall_parameters)
@@ -1052,7 +1005,7 @@ class GefPyObjListCommand(GenericCommand, BufferingOutput):
 
 @register_command
 class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
-    """Display a list of commands available for the current architecture and gdb execution mode."""
+    """List command availability, with the reasons and requirements for unavailable commands."""
 
     _cmdline_ = "gef avail-comm-list"
     _category_ = "99. GEF Maintenance Command"
@@ -1061,6 +1014,11 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
     parser.add_argument("-s", "--sort", action="store_true", help="sort by command name.")
     parser.add_argument("-a", "--only-available", action="store_true", help="show only available commands.")
     parser.add_argument("-u", "--only-unavailable", action="store_true", help="show only unavailable commands.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="show full reasons and deferred checks.")
+    parser.add_argument("-A", "--arch-table", action="store_true",
+                        help="show the table of supported architectures. (-a and -v are ignored)")
+    parser.add_argument("-M", "--mode-table", action="store_true",
+                        help="show the table of supported GDB modes. (-a and -v are ignored)")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
     _syntax_ = parser.format_help()
 
@@ -1072,7 +1030,10 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
 
         def get_name(node):
             if isinstance(node, ast.Name):
-                return node.id
+                name = node.id
+                if name.startswith(("only_if_", "exclude_specific_", "require_arch_set")):
+                    return "Decorator." + name
+                return name
             if isinstance(node, ast.Attribute):
                 return get_name(node.value) + "." + node.attr
             return ""
@@ -1100,11 +1061,8 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
     def check_checkers(names, checkers):
         for name in names:
             checker = checkers.get(name)
-            try:
-                if checker is not None and checker():
-                    return True
-            except Exception:
-                pass
+            if checker is not None and checker():
+                return True
         return False
 
     @staticmethod
@@ -1123,58 +1081,101 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
                 del sys.modules["readline"]
         return True
 
-    def get_unavailable_reason(self, decorators):
+    def get_availability(self, decorators, checks):
         packages = {
-            "ModuleLoader.load_capstone": "capstone",
-            "ModuleLoader.load_unicorn": "unicorn",
-            "ModuleLoader.load_keystone": "keystone-engine",
-            "ModuleLoader.load_ropper": "ropper",
-            "ModuleLoader.load_binwalk": "binwalk",
-            "ModuleLoader.load_angr": "angr",
+            "ModuleLoader.load_capstone": ("capstone", "capstone"),
+            "ModuleLoader.load_unicorn": ("unicorn", "unicorn"),
+            "ModuleLoader.load_keystone": ("keystone", "keystone-engine"),
+            "ModuleLoader.load_ropper": ("ropper", "ropper"),
+            "ModuleLoader.load_binwalk": ("binwalk", "binwalk"),
+            "ModuleLoader.load_angr": ("angr", "angr"),
         }
         conditions = {
-            "Decorator.only_if_gdb_running": (is_alive, True, "No debugging session active"),
-            "Decorator.only_if_gdb_target_local": (is_remote_debug, False, "Unsupported remote session"),
-            "Decorator.only_if_in_kernel": (is_in_kernel, True, "Run in kernel context"),
-            "Decorator.only_if_kvm_disabled": (is_kvm_enabled, False, "Disable KVM"),
-            "Decorator.only_if_smp_disabled": (is_smp_enabled, False, "Disable SMP"),
+            "Decorator.only_if_gdb_running": (
+                is_alive, True, "No debugging session active", "start/attach/connect to target",
+            ),
+            "Decorator.only_if_gdb_target_local": (
+                is_remote_debug, False, "Remote target", "use local GDB",
+            ),
+            "Decorator.require_arch_set": (
+                lambda: runtime.current_arch is not None, True, "GEF architecture is unset",
+                "load target or use `gef set-arch ARCH`",
+            ),
+            "Decorator.only_if_in_kernel": (
+                is_in_kernel, True, "Outside kernel context", "stop in kernel",
+            ),
+            "Decorator.only_if_in_kernel_or_kpti_disabled": (
+                in_kernel_or_kpti_disabled, True, "Kernel memory access could not be verified from this context",
+                "stop in kernel or disable KPTI",
+            ),
+            "Decorator.only_if_kvm_disabled": (
+                is_kvm_enabled, False, "KVM enabled", "use QEMU `-accel tcg`",
+            ),
+            "Decorator.only_if_smp_disabled": (
+                is_smp_enabled, False, "SMP enabled", "use QEMU `-smp 1`",
+            ),
         }
+        selectors = {
+            "Decorator.only_if_specific_arch": (ARCH_CHECKERS, True, "architecture"),
+            "Decorator.exclude_specific_arch": (ARCH_CHECKERS, False, "architecture"),
+            "Decorator.only_if_specific_gdb_mode": (GDB_MODE_CHECKERS, True, "GDB mode"),
+            "Decorator.exclude_specific_gdb_mode": (GDB_MODE_CHECKERS, False, "GDB mode"),
+        }
+        reasons = []
+        unchecked = []
         for name, args in decorators:
             if name in conditions:
-                checker, expected, reason = conditions[name]
-                try:
-                    if bool(checker()) != expected:
-                        return reason
-                except Exception:
-                    return "Could not evaluate {:s}".format(name)
-                continue
-            if name == "Decorator.require_arch_set" and runtime.current_arch is None:
-                return "current_arch is None"
-            if name == "Decorator.only_if_specific_arch" and not self.check_checkers(args, ARCH_CHECKERS):
-                return "Unsupported arch"
-            if name == "Decorator.exclude_specific_arch" and self.check_checkers(args, ARCH_CHECKERS):
-                return "Unsupported arch"
-            if name == "Decorator.only_if_specific_gdb_mode" and not self.check_checkers(args, GDB_MODE_CHECKERS):
-                return "Unsupported gdb mode"
-            if name == "Decorator.exclude_specific_gdb_mode" and self.check_checkers(args, GDB_MODE_CHECKERS):
-                return "Unsupported gdb mode"
-            if name == "Decorator.only_if_events_supported":
-                if not args or not hasattr(gdb.events, args[0]):
-                    return "Unsupported GDB event"
-                continue
-            if name.startswith(("Decorator.only_if_", "Decorator.require_", "Decorator.exclude_")):
-                if name not in ("Decorator.require_arch_set", "Decorator.only_if_specific_arch",
-                                "Decorator.exclude_specific_arch", "Decorator.only_if_specific_gdb_mode",
-                                "Decorator.exclude_specific_gdb_mode"):
-                    return "Not evaluated: {:s}".format(name)
-            if name in packages:
-                if packages[name] == "keystone-engine":
-                    import_name = "keystone"
+                checker, expected, reason, requirement = conditions[name]
+                if name == "Decorator.only_if_in_kernel_or_kpti_disabled" and (reasons or unchecked):
+                    # The KPTI probe may scan kernel memory.
+                    unchecked.append("Kernel memory check deferred ({:s})".format(requirement))
+                    continue
+            elif name in selectors and args:
+                checkers, expected, subject = selectors[name]
+                checker = functools.partial(self.check_checkers, args, checkers)
+                reason = "Unsupported {:s}".format(subject)
+                if expected:
+                    requirement = "use {:s}".format("/".join(args))
                 else:
-                    import_name = packages[name]
-                if not self.check_load_package(import_name):
-                    return "{:s} package is unavailable".format(packages[name])
-        return None
+                    requirement = "avoid {:s}".format("/".join(args))
+            elif name == "Decorator.only_if_events_supported" and args:
+                checker = functools.partial(hasattr, gdb.events, args[0])
+                expected = True
+                reason = "GDB event `{:s}` unavailable".format(args[0])
+                requirement = "need `gdb.events.{:s}`".format(args[0])
+            elif name in packages:
+                import_name, package = packages[name]
+                checker = functools.partial(self.check_load_package, import_name)
+                expected = True
+                reason = "Cannot import `{:s}`".format(import_name)
+                requirement = "install `{:s}` for GDB's Python".format(package)
+            elif name.startswith(("Decorator.only_if_", "Decorator.require_", "Decorator.exclude_", "ModuleLoader.load_")):
+                unchecked.append("Could not evaluate {:s}".format(name))
+                continue
+            else:
+                continue
+
+            key = (name, args)
+            if key not in checks:
+                try:
+                    checks[key] = bool(checker()) == expected
+                except Exception:
+                    checks[key] = None
+            if checks[key] is False:
+                if self.args.verbose:
+                    reasons.append("{:s} ({:s})".format(reason, requirement))
+                else:
+                    reasons.append(requirement)
+            elif checks[key] is None:
+                unchecked.append("Could not evaluate {:s} ({:s})".format(name, requirement))
+
+        if reasons:
+            if self.args.verbose:
+                return False, ". ".join(reasons + unchecked)
+            return False, ", ".join(reasons)
+        if unchecked:
+            return None, ". ".join(unchecked)
+        return True, ""
 
     def add_out(self, cmdline, avail, msg=""):
         if self.args.only_available and avail is not True:
@@ -1196,21 +1197,58 @@ class GefAvailableCommandListCommand(GenericCommand, BufferingOutput):
         return
 
     def listup_avail_comms(self):
+        checks = {}
         for cmdline, instance in runtime.CommandRegistry.instances.items():
-            reason = self.get_unavailable_reason(self.get_decorators(instance.do_invoke))
-            available = reason is None
-            if reason and reason.startswith(("Not evaluated:", "Could not evaluate ")):
-                available = None
-            self.add_out(cmdline, available, reason or "")
+            available, reason = self.get_availability(self.get_decorators(instance.do_invoke), checks)
+            self.add_out(cmdline, available, reason)
+        return
+
+    def listup_table(self, title, columns, only_name, exclude_name):
+        """Add the table of commands and columns, judged statically from the decorators only_name and exclude_name."""
+        self.out.append(titlify(title))
+        # The column names are stacked from the center to both sides to halve the height.
+        mid = len(columns) // 2
+        for i, right in enumerate(columns[mid:]):
+            left = ""
+            if i < mid:
+                left = columns[mid - 1 - i]
+            self.out.append("{:>{:d}s}{:s} {:s}".format(left, 33 + (mid - i) * 2, " |" * (i * 2), right))
+
+        instances = runtime.CommandRegistry.instances.items()
+        if self.args.sort:
+            instances = sorted(instances)
+        for cmdline, instance in instances:
+            supported = set(columns)
+            for name, args in self.get_decorators(instance.do_invoke):
+                if name == only_name:
+                    supported &= set(args)
+                elif name == exclude_name:
+                    supported -= set(args)
+            if self.args.only_unavailable and len(supported) == len(columns):
+                continue
+            marks = []
+            for column in columns:
+                if column in supported:
+                    marks.append(Color.colorify("O", "bold green"))
+                else:
+                    marks.append(Color.grayify("."))
+            self.out.append("{:<34s}{:s}".format(cmdline, " ".join(marks)))
         return
 
     @parse_args
-    @only_if_gdb_running
     def do_invoke(self, args):
         self.out = []
-        self.listup_avail_comms()
-        if args.sort:
-            self.out = sorted(self.out)
+        if args.arch_table:
+            archs = list(ARCH_CHECKERS)
+            self.listup_table("Architecture", archs, "Decorator.only_if_specific_arch", "Decorator.exclude_specific_arch")
+        if args.mode_table:
+            # kdb is a sub-mode of kgdb. normal is none of the others (e.g., run, attach and gdbserver).
+            modes = [mode for mode in GDB_MODE_CHECKERS if mode != "kdb"] + ["normal"]
+            self.listup_table("GDB mode", modes, "Decorator.only_if_specific_gdb_mode", "Decorator.exclude_specific_gdb_mode")
+        if not args.arch_table and not args.mode_table:
+            self.listup_avail_comms()
+            if args.sort:
+                self.out = sorted(self.out)
         self.print_output(check_terminal_size=True)
         return
 
@@ -1254,7 +1292,11 @@ class GefDumpCommandsCommand(GenericCommand):
         if not text:
             return ""
 
-        return "`{:s}`".format(text.replace("`", "\\`"))
+        runs = re.findall(r"`+", text)
+        delimiter = "`" * (max((len(run) for run in runs), default=0) + 1)
+        if text.startswith("`") or text.endswith("`"):
+            text = " {:s} ".format(text)
+        return "{0:s}{1:s}{0:s}".format(delimiter, text)
 
     def get_aliases(self, instance):
         """Return aliases as a normalized list."""
@@ -1412,11 +1454,13 @@ class GefSetArchCommand(GenericCommand):
             return
 
         try:
-            set_arch(args.arch)
-            info("set_arch({:s}) is successfully".format(args.arch))
+            if set_arch(args.arch) is None:
+                err("set_arch({:s}) failed".format(args.arch))
+                return
+            info("set_arch({:s}) succeeded".format(args.arch))
             Cache.reset_gef_caches(all=True)
         except OSError:
-            err("set_arch({:s}) is failed".format(args.arch))
+            err("set_arch({:s}) failed".format(args.arch))
         return
 
 
@@ -1436,27 +1480,22 @@ class GefStatusCommand(GenericCommand):
         gef_print(titlify("GDB/ELF settings"))
         show_arch = gdb.execute("show architecture", to_string=True).rstrip()
         gef_print("{:30s}  ->  {:s}".format("show architecture", show_arch))
-        if is_64bit():
-            bit_str = "64-bit"
-        else:
-            bit_str = "32-bit"
-        if Endian.is_big_endian():
-            endian_str = "big"
-        else:
-            endian_str = "little"
+        bits = runtime.current_arch.bit_length if runtime.current_arch else AddressUtil.ptr_width() * 8
+        bit_str = "{:d}-bit".format(bits)
         gef_print("{:30s}  ->  {:s}".format("bit", bit_str))
-        gef_print("{:30s}  ->  {:s}".format("endian", endian_str))
+        gef_print("{:30s}  ->  {:s}".format("endian", Endian.endian_str()))
 
         gef_print(titlify("GDB mode"))
         gef_print("{:30s}  ->  {!s}".format("is_normal_run()", is_normal_run()))
         gef_print("{:30s}  ->  {!s}".format("is_attach()", is_attach()))
         gef_print("{:30s}  ->  {!s}".format("is_remote_debug()", is_remote_debug()))
+        gef_print("{:30s}  ->  {!s}".format("is_core_file()", is_core_file()))
         gef_print("{:30s}  ->  {!s}".format("is_container_attach()", is_container_attach()))
         gef_print("{:30s}  ->  {!s}".format("is_qemu_system()", is_qemu_system()))
         gef_print("{:30s}  ->  {!s}".format("is_qemu_user()", is_qemu_user()))
         gef_print("{:30s}  ->  {!s}".format("is_pin()", is_pin()))
         gef_print("{:30s}  ->  {!s}".format("is_over_serial()", is_over_serial()))
-        kgdb_forced = " (forced)" if Config.get_gef_setting("gef.kgdb_force") is True else ""
+        kgdb_forced = " (forced)" if Config.get("gef.kgdb_force") is True else ""
         gef_print("{:30s}  ->  {!s}{:s}".format("is_kgdb()", is_kgdb(), kgdb_forced))
         gef_print("{:30s}  ->  {!s}".format("is_kdb()", is_kdb()))
         gef_print("{:30s}  ->  {!s}".format("is_qiling()", is_qiling()))
@@ -1595,11 +1634,15 @@ class GefVersionCommand(GenericCommand):
                 return String.bytes2str(pos.group(0))
         return "Not found"
 
-    def qemu_system_version(self):
+    @staticmethod
+    def qemu_system_version():
         return gdb.execute("monitor info version", to_string=True).strip()
 
-    def qemu_user_version(self):
+    @staticmethod
+    def qemu_user_version():
         pid = Pid.get_pid()
+        if pid is None:
+            return "Not recognized"
         try:
             res = GefUtil.gef_execute_external(["/proc/{:d}/exe".format(pid), "--version"], as_list=True)
             return res[0].strip()
@@ -1690,7 +1733,7 @@ class GefVersionCommand(GenericCommand):
 
     def readelf_version(self):
         try:
-            readelf_command = GefUtil.which(Config.get_gef_setting("gef.readelf_command"))
+            readelf_command = GefUtil.which(Config.get("gef.readelf_command"))
         except FileNotFoundError:
             return "Not found"
         res = GefUtil.gef_execute_external([readelf_command, "-v"], as_list=True)
@@ -1698,7 +1741,7 @@ class GefVersionCommand(GenericCommand):
 
     def objdump_version(self):
         try:
-            objdump_command = GefUtil.which(Config.get_gef_setting("gef.objdump_command"))
+            objdump_command = GefUtil.which(Config.get("gef.objdump_command"))
         except FileNotFoundError:
             return "Not found"
         res = GefUtil.gef_execute_external([objdump_command, "-v"], as_list=True)
@@ -1823,7 +1866,7 @@ class GefTmuxSetupCommand(GenericCommand):
     parser.add_argument("-r", "--reset", action="store_true", help="reset all panes.")
     _syntax_ = parser.format_help()
 
-    _note_ = [
+    _note_ = "\n".join([
         "- `screen` is no longer supported.",
         "",
         "- `tmux` settings are predefined and cannot be customized in this command.",
@@ -1833,8 +1876,7 @@ class GefTmuxSetupCommand(GenericCommand):
         "- There is experimental support for `zellij` using a similar script.",
         "- Try starting `zellij-wrapper.py` in your shell (before starting `zellij` and `gdb`).",
         "- It can be found in https://github.com/bata24/gef/blob/dev/dev/zellij/zellij-wrapper.py.",
-    ]
-    _note_ = "\n".join(_note_)
+    ])
 
     @staticmethod
     def get_redirect_configs():
@@ -1857,7 +1899,7 @@ class GefTmuxSetupCommand(GenericCommand):
     @staticmethod
     def get_tty_gef_used():
         """Return a set of TTYs currently used by GEF for tmux redirection."""
-        tty_gef_used = [Config.get_gef_setting(c) for c in GefTmuxSetupCommand.get_redirect_configs()]
+        tty_gef_used = [Config.get(c) for c in GefTmuxSetupCommand.get_redirect_configs()]
         tty_gef_used = [x for x in tty_gef_used if x] # filter ""
         return set(tty_gef_used)
 
@@ -1901,18 +1943,18 @@ class GefTmuxSetupCommand(GenericCommand):
             GefTmuxSetupCommand.reset_panes()
 
         # split
-        ok("tmux session found, splitting window...")
         pane_id, pane_tty = subprocess.check_output([
             tmux, "splitw", "-h", "-F#{pane_id}:#{pane_tty}", "-P",
-        ]).decode("utf-8").strip().split(":")
+        ], stderr=subprocess.PIPE).decode("utf-8").strip().split(":")
+        ok("tmux session found, window split")
 
         # add destructor
         import atexit
         atexit.register(GefTmuxSetupCommand.reset_panes)
 
         # clear the screen and let it wait for input forever
-        gdb.execute(f"!'{tmux}' send-keys -t {pane_id} 'clear ; cat' C-m")
-        gdb.execute(f"!'{tmux}' select-pane -L")
+        gdb.execute(f"!{shlex.quote(tmux)} send-keys -t {shlex.quote(pane_id)} 'clear ; cat' C-m")
+        gdb.execute(f"!{shlex.quote(tmux)} select-pane -L")
 
         ok(f"Setting `context.redirect` to '{pane_tty}'...")
         gdb.execute(f"gef config context.redirect {pane_tty}")
@@ -1928,13 +1970,20 @@ class GefTmuxSetupCommand(GenericCommand):
             err("{}".format(e))
             return
 
+        if not os.getenv("TMUX"):
+            warn("Not in a tmux session")
+            return
+
         if args.reset:
-            GefTmuxSetupCommand.reset_panes()
+            try:
+                GefTmuxSetupCommand.reset_panes()
+            except subprocess.CalledProcessError:
+                warn("Not in a tmux session")
             return
 
-        if os.getenv("TMUX"):
+        try:
             self.tmux_setup()
-            return
-
-        warn("Not in a tmux session")
+        except subprocess.CalledProcessError as exception:
+            detail = (exception.stderr or exception.output or b"").decode("utf-8", errors="replace").strip()
+            err("Failed to set up tmux: {:s}".format(detail or str(exception)))
         return

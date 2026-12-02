@@ -21,6 +21,8 @@ from gef.core.cache import Cache
 from gef.core.color import Color
 from gef.core.config import Config
 
+GDB_VERSION = tuple(map(int, re.search(r"(\d+)[^\d]+(\d+)", getattr(gdb, "VERSION", "0.0")).groups()))
+
 
 class MemoryCache:
     """A read-through block cache for memory readers.
@@ -48,7 +50,7 @@ class MemoryCache:
         """Return (block_size, per_cpu). block_size == 0 means the cache is disabled."""
         from gef.core.process import is_kgdb, is_over_serial, is_qemu_system
 
-        if Config.get_gef_setting("gef.disable_memory_cache") is True:
+        if Config.get("gef.disable_memory_cache") is True:
             return 0, False
         if is_kgdb() or is_over_serial():
             return MemoryCache.BLOCK_SIZE_SLOW, False
@@ -81,13 +83,30 @@ class MemoryCache:
         return
 
     @staticmethod
+    def is_other_cpu_selected():
+        """Return True if gdb.Inferior.read_memory() and write_memory() use a cpu other than the selected thread.
+        GDB 14 and later send `Hgp1.0` before them, and qemu-system takes it as the first cpu."""
+        from gef.core.process import is_qemu_system
+
+        if not is_qemu_system() or GDB_VERSION < (14, 0):
+            return False
+        # a physical address is the same on all cpus
+        if MemoryCache.default_namespace == "physical":
+            return False
+        thread = gdb.selected_thread()
+        if thread is None:
+            return False
+        # the thread N is the cpu N-1 (see PageTable.execute_monitor)
+        return thread.num != 1
+
+    @staticmethod
     def read_raw(addr, length):
         """Return a `length` long byte array at `addr`, without using the cache.
-        `gdb.Inferior.read_memory()` does not tell the stub which thread is selected, so under
-        qemu-system a virtual address is always translated by the first cpu. When that cpu is
+        `gdb.Inferior.read_memory()` may not use the selected thread (see is_other_cpu_selected()), so under
+        qemu-system a virtual address may be translated by the first cpu. When that cpu is
         stopped in userland, it cannot reach the kernel, and the read fails even though the
         selected cpu is stopped in the kernel. `gdb.parse_and_eval()` is evaluated in the
-        selected thread instead, so retry with it."""
+        selected thread instead, so retry with it, or use it from the first if another cpu is selected."""
         from gef.core.qemu import QemuMonitor
 
         if length == 0:
@@ -97,26 +116,40 @@ class MemoryCache:
             raise gdb.MemoryError("Memory read outside address space: {:#x}+{:#x}".format(addr, length))
         if QemuMonitor.check_gic_address(addr, length, physical=MemoryCache.default_namespace == "physical"):
             raise gdb.MemoryError("Refused to read a device that QEMU cannot read: {:#x}+{:#x}".format(addr, length))
-        try:
-            return gdb.selected_inferior().read_memory(addr, length).tobytes()
-        except gdb.MemoryError as e:
-            out = bytearray()
+        error = None
+        if not MemoryCache.is_other_cpu_selected():
             try:
-                while len(out) < length:
-                    # a value bigger than `max-value-size` (64KB by default) is refused,
-                    # and a scan like `ks -rv` asks for the whole kernel image at once
-                    value = gdb.parse_and_eval("*(unsigned char (*)[{:d}]){:#x}".format(
-                        min(0x8000, length - len(out)), addr + len(out),
-                    ))
-                    out += value.bytes # `Value.bytes` needs GDB 14 or later
-            except (gdb.error, AttributeError):
-                raise e from None
-            return bytes(out)
-        except gdb.error as e:
-            # a core file raises it for a region that is not dumped
-            if "unavailable" in str(e):
-                raise gdb.MemoryError(str(e)) from None
-            raise
+                if GDB_VERSION < (15, 0) and length > 0x100_0000:
+                    # before gdb 15.x, gdb allocates the whole buffer first and dies by internal-error
+                    # if it fails (PR python/31631), so read a large range in pieces
+                    out = bytearray()
+                    while len(out) < length:
+                        size = min(0x100_0000, length - len(out))
+                        out += gdb.selected_inferior().read_memory(addr + len(out), size).tobytes()
+                    return bytes(out)
+                return gdb.selected_inferior().read_memory(addr, length).tobytes()
+            except gdb.MemoryError as e:
+                error = e
+            except gdb.error as e:
+                # a core file raises it for a region that is not dumped
+                if "unavailable" in str(e):
+                    raise gdb.MemoryError(str(e)) from None
+                raise
+
+        out = bytearray()
+        try:
+            while len(out) < length:
+                # a value bigger than `max-value-size` (64KB by default) is refused,
+                # and a scan like `ks -rv` asks for the whole kernel image at once
+                value = gdb.parse_and_eval("*(unsigned char (*)[{:d}]){:#x}".format(
+                    min(0x8000, length - len(out)), addr + len(out),
+                ))
+                out += value.bytes # `Value.bytes` needs GDB 14 or later
+        except (gdb.error, AttributeError):
+            if error is None:
+                raise
+            raise error from None
+        return bytes(out)
 
     @staticmethod
     def read(addr, length, reader=None, namespace=None):
@@ -302,6 +335,46 @@ class MemoryCache:
             return bytes(out)
         return
 
+    @staticmethod
+    def is_mips_mapped(addr):
+        """Return whether `addr` is in a mapped kernel segment of MIPS under QEMU, i.e., KSEG2 and KSEG3 (XKSEG, CKSSEG
+        and CKSEG3 on 64-bit), which `read_mips_mapped` can read."""
+        from gef.core.process import is_mips32, is_mips64, is_qemu_system
+
+        if not is_qemu_system() or MemoryCache.default_namespace != "virtual":
+            return False
+        if is_mips32():
+            return addr >= 0xc000_0000
+        if is_mips64():
+            # XKPHYS, CKSEG0 and CKSEG1 are unmapped
+            if 0xc000_0000_0000_0000 <= addr < 0xffff_ffff_8000_0000:
+                return True
+            return addr >= 0xffff_ffff_c000_0000
+        return False
+
+    @staticmethod
+    def read_mips_mapped(vaddr, length):
+        """Read MIPS virtual memory through the kernel page tables.
+        This is the cache reader used only after the ordinary virtual read has failed. The kernel fills the TLB by software,
+        and QEMU's gdbstub translates an address only by the TLB, so a page of a module or vmalloc is unreadable until the
+        kernel accesses it. Each page is translated by pagewalk, which reads the page tables in the physical memory."""
+        from gef.core.kernel import AddrMap
+        from gef.core.qemu import read_physmem
+
+        out = bytearray()
+        while len(out) < length:
+            current = vaddr + len(out)
+            paddr = AddrMap.v2p(current)
+            if paddr is None:
+                raise gdb.MemoryError("The page tables do not map address {:#x}".format(current))
+            # 4KB is in a page of any size
+            size = min(0x1000 - (current & 0xfff), length - len(out))
+            data = read_physmem(paddr, size)
+            if data is None:
+                raise gdb.MemoryError("Cannot access physical memory at address {:#x}".format(paddr))
+            out += data
+        return bytes(out)
+
 
 def hexdump(source, length=0x10, separator=".", color=True, show_symbol=True, base=0x00, unit=1):
     """Return the hexdump of `src` argument."""
@@ -355,7 +428,8 @@ def hexdump(source, length=0x10, separator=".", color=True, show_symbol=True, ba
 
         hexa = [style_byte(b, color=color) for b in chunk]
         if unit > 1:
-            hexa = ["0x" + "".join(x[::-1]) for x in slicer(hexa, unit)]
+            step = -1 if Endian.is_little_endian() else 1
+            hexa = ["0x" + "".join(x[::step]) for x in slicer(hexa, unit)]
         if unit == 1:
             hexa[min(len(hexa), 8) - 1] += " " # double the blank at the 8th byte
         hexa = " ".join(hexa)
@@ -383,29 +457,34 @@ def write_memory(addr, data):
         """Write `data` at address `addr` for qemu-user or Intel Pin."""
 
         def read_memory_via_proc_mem(pid, addr, length):
-            with open("/proc/{:d}/mem".format(pid), "rb") as fd:
-                try:
+            # open fails for a process that is not a child of gdb (e.g., Pin started separately) under ptrace_scope=1
+            try:
+                with open("/proc/{:d}/mem".format(pid), "rb") as fd:
                     fd.seek(addr)
                     return fd.read(length)
-                except OSError:
-                    return None
+            except OSError:
+                return None
 
         def write_memory_via_proc_mem(pid, addr, data, length):
-            with open("/proc/{:d}/mem".format(pid), "wb") as fd:
-                try:
+            try:
+                with open("/proc/{:d}/mem".format(pid), "wb") as fd:
                     fd.seek(addr)
                     ret = fd.write(data[:length])
                     fd.flush()
-                    gdb.execute("maintenance flush dcache", to_string=True)
+                    Cache.flush_gdb_dcache()
                     return ret
-                except (OSError, gdb.error):
-                    return None
-                finally:
-                    MemoryCache.reset() # it may be written partially even on failure
+            except (OSError, gdb.error):
+                return None
+            finally:
+                MemoryCache.reset() # it may be written partially even on failure
 
         def write_with_check(pid, addr, data, length, offset=0):
             before = read_memory_via_proc_mem(pid, addr + offset, length)
             if before is None:
+                return None
+            # a candidate holding other bytes is not the guest memory. Checking only after writing is not enough,
+            # since the guest memory may already hold `data` (e.g., the same bytes or undo after the program restores it).
+            if before != read_memory(addr, length, safe=True):
                 return None
 
             ret = write_memory_via_proc_mem(pid, addr + offset, data, length)
@@ -433,7 +512,10 @@ def write_memory(addr, data):
 
         # 3. heuristic addr search and try use it
         if is_qemu_user(): # not Intel Pin
-            inner_section = ProcessMap.lookup_address(addr).section
+            inner_section = ProcessMap.lookup(addr).section
+            if inner_section is None:
+                # the address is not mapped
+                raise gdb.MemoryError("Memory write error for qemu-user or Intel Pin")
             target_path = inner_section.path
 
             outer_maps = ProcessMap.get_process_maps(outer=True)
@@ -445,16 +527,27 @@ def write_memory(addr, data):
                 if ret:
                     return ret
 
-        raise Exception("Memory write error for qemu-user or Intel Pin")
+        raise gdb.MemoryError("Memory write error for qemu-user or Intel Pin")
 
     # ----
 
     length = len(data)
     if length == 0:
         return 0
+    # the remote target truncates the address to the target width (e.g., a physical address above 4GiB on ARM32 LPAE)
+    end = AddressUtil.get_vmem_end()
+    if not 0 <= addr < end or not length <= end - addr:
+        raise gdb.MemoryError("Memory write outside address space: {:#x}+{:#x}".format(addr, length))
 
     try:
-        gdb.selected_inferior().write_memory(addr, data, length)
+        if MemoryCache.is_other_cpu_selected():
+            # gdb.Value.assign() (GDB 14 or later) writes in the selected thread
+            for offset in range(0, length, 0x8000):
+                chunk = data[offset:offset + 0x8000]
+                value = gdb.parse_and_eval("*(unsigned char (*)[{:d}]){:#x}".format(len(chunk), addr + offset))
+                value.assign(gdb.Value(bytes(chunk), value.type))
+        else:
+            gdb.selected_inferior().write_memory(addr, data, length)
         return length
     except gdb.MemoryError:
         pass
@@ -468,12 +561,12 @@ def write_memory(addr, data):
         if pid:
             return write_memory_qemu_user(pid, addr, data, length)
 
-    raise Exception("Memory write error")
+    raise gdb.MemoryError("Memory write error")
 
 def read_memory(addr, length, safe=False):
     """Return bytes at `addr`, or None on a read error when safe is True."""
     from gef.core.process import Pid, is_arm64, is_pin, is_qemu_system
-    from gef.core.qemu import QemuMonitor
+    from gef.core.kernel import AddrMap, SecureMemory
 
     try:
         if length == 0:
@@ -495,18 +588,13 @@ def read_memory(addr, length, safe=False):
                 pass
 
         if is_arm64() and is_qemu_system():
-            if Config.get_gef_setting("gef.read_memory_work_around_for_aarch64_secure_memory"):
-                from gef.commands.kernel.trustzone import XSecureMemAddrCommand
-
-                sm = QemuMonitor.get_secure_memory_map()
-                if sm:
-                    target_phys = XSecureMemAddrCommand.v2p_secure(addr) # heavy
-                    if target_phys:
-                        if sm.sm_base <= target_phys < sm.sm_base + sm.sm_size:
-                            target_offset = target_phys - sm.sm_base
-                            data = XSecureMemAddrCommand.read_secure_memory(sm, target_offset, length)
-                            if data:
-                                return data
+            if Config.get("gef.read_memory_work_around_for_aarch64_secure_memory"):
+                if SecureMemory.get_area():
+                    target_phys = AddrMap.v2p(addr, force_secure=True) # heavy
+                    if target_phys is not None and SecureMemory.contains(target_phys):
+                        data = SecureMemory.read_phys(target_phys, length)
+                        if data:
+                            return data
 
         try:
             return MemoryCache.read(addr, length)
@@ -517,6 +605,9 @@ def read_memory(addr, length, safe=False):
             # authoritative, so retry through it before reporting an unreadable address.
             if MemoryCache.get_arm32_lpae_root() is not None:
                 return MemoryCache.read(addr, length, reader=MemoryCache.read_arm32_lpae, namespace="arm32-lpae-swapper")
+            # QEMU translates a mapped address of MIPS only by the TLB
+            if MemoryCache.is_mips_mapped(addr):
+                return MemoryCache.read(addr, length, reader=MemoryCache.read_mips_mapped, namespace="mips-page-table")
             raise
     except (gdb.MemoryError, MemoryError, OverflowError, ValueError, TypeError, struct.error):
         if safe:
@@ -584,14 +675,14 @@ def read_int64_from_memory(addr, safe=False, signed=False):
         raise
 
 
-def read_cstring_from_memory(addr, max_length=None, safe=False):
-    """Return a C-string read from memory, or None on error when safe is True."""
+def read_cstring_from_memory(addr, max_length=None, safe=False, allow_non_ascii=False, raw=False):
+    """Return a C-string read from memory (as bytes if raw is True), or None on error when safe is True."""
     from gef.core.process import get_pagesize, is_kgdb
     from gef.core.strings import String
 
     try:
         if max_length is None:
-            max_length = Config.get_gef_setting("context.nb_max_string_length")
+            max_length = Config.get("context.nb_max_string_length")
 
         if is_kgdb():
             # read_memory when kgdb is very slow, this is dirty hack
@@ -617,11 +708,16 @@ def read_cstring_from_memory(addr, max_length=None, safe=False):
                     return None
                 break
 
-        # check if ascii
+        # decode the C string
         res = res.split(b"\x00")[0]
-        ustr = String.bytes2str(res)
+        if raw:
+            return res
+        if allow_non_ascii:
+            ustr = res.decode("utf-8", "backslashreplace")
+        else:
+            ustr = String.bytes2str(res)
 
-        if ustr and any(x not in String.STRING_PRINTABLE for x in ustr):
+        if not allow_non_ascii and ustr and any(x not in String.STRING_PRINTABLE for x in ustr):
             return None
 
         if len(ustr) > max_length:
@@ -636,9 +732,6 @@ def read_cstring_from_memory(addr, max_length=None, safe=False):
 
 @Cache.cache_until_next
 def is_valid_addr(addr):
-    from gef.core.process import is_qemu_system
-    from gef.core.qemu import QemuMonitor
-
     if not hasattr(addr, "__int__"):
         return False
 
@@ -649,14 +742,22 @@ def is_valid_addr(addr):
     if AddressUtil.get_vmem_end() <= addr:
         return False
 
-    if is_qemu_system():
-        if QemuMonitor.check_gic_address(addr):
-            return False
-
     try:
-        gdb.selected_inferior().read_memory(addr, 1)
+        MemoryCache.read_raw(addr, 1)
         return True
     except gdb.MemoryError:
+        if MemoryCache.get_arm32_lpae_root() is not None:
+            try:
+                MemoryCache.read(addr, 1, reader=MemoryCache.read_arm32_lpae, namespace="arm32-lpae-swapper")
+                return True
+            except gdb.MemoryError:
+                pass
+        if MemoryCache.is_mips_mapped(addr):
+            try:
+                MemoryCache.read(addr, 1, reader=MemoryCache.read_mips_mapped, namespace="mips-page-table")
+                return True
+            except gdb.MemoryError:
+                pass
         return False
 
 
@@ -720,79 +821,83 @@ def is_double_link_list(addr, min_len=0):
 def p8(x, s=False):
     """Pack one byte respecting the current architecture endianness."""
     if not s:
-        return struct.pack("{}B".format(Endian.endian_str()), x)
+        return struct.pack("{}B".format(Endian.arrow_str()), x)
     else:
-        return struct.pack("{}b".format(Endian.endian_str()), x)
+        return struct.pack("{}b".format(Endian.arrow_str()), x)
 
 
 @Cache.cache_this_session
 def p16(x, s=False):
     """Pack one word respecting the current architecture endianness."""
     if not s:
-        return struct.pack("{}H".format(Endian.endian_str()), x)
+        return struct.pack("{}H".format(Endian.arrow_str()), x)
     else:
-        return struct.pack("{}h".format(Endian.endian_str()), x)
+        return struct.pack("{}h".format(Endian.arrow_str()), x)
 
 
 @Cache.cache_this_session
 def p32(x, s=False):
     """Pack one dword respecting the current architecture endianness."""
     if not s:
-        return struct.pack("{}I".format(Endian.endian_str()), x)
+        return struct.pack("{}I".format(Endian.arrow_str()), x)
     else:
-        return struct.pack("{}i".format(Endian.endian_str()), x)
+        return struct.pack("{}i".format(Endian.arrow_str()), x)
 
 
 @Cache.cache_this_session
 def p64(x, s=False):
     """Pack one qword respecting the current architecture endianness."""
     if not s:
-        return struct.pack("{}Q".format(Endian.endian_str()), x)
+        return struct.pack("{}Q".format(Endian.arrow_str()), x)
     else:
-        return struct.pack("{}q".format(Endian.endian_str()), x)
+        return struct.pack("{}q".format(Endian.arrow_str()), x)
 
 
 @Cache.cache_this_session
 def u8(x, s=False):
     """Unpack one byte respecting the current architecture endianness."""
     if not s:
-        return struct.unpack("{}B".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}B".format(Endian.arrow_str()), x)[0]
     else:
-        return struct.unpack("{}b".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}b".format(Endian.arrow_str()), x)[0]
 
 
 @Cache.cache_this_session
 def u16(x, s=False):
     """Unpack one word respecting the current architecture endianness."""
     if not s:
-        return struct.unpack("{}H".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}H".format(Endian.arrow_str()), x)[0]
     else:
-        return struct.unpack("{}h".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}h".format(Endian.arrow_str()), x)[0]
 
 
 @Cache.cache_this_session
 def u32(x, s=False):
     """Unpack one dword respecting the current architecture endianness."""
     if not s:
-        return struct.unpack("{}I".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}I".format(Endian.arrow_str()), x)[0]
     else:
-        return struct.unpack("{}i".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}i".format(Endian.arrow_str()), x)[0]
 
 
 @Cache.cache_this_session
 def u64(x, s=False):
     """Unpack one qword respecting the current architecture endianness."""
     if not s:
-        return struct.unpack("{}Q".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}Q".format(Endian.arrow_str()), x)[0]
     else:
-        return struct.unpack("{}q".format(Endian.endian_str()), x)[0]
+        return struct.unpack("{}q".format(Endian.arrow_str()), x)[0]
 
 
 @Cache.cache_this_session
 def u128(x):
     """Unpack one oword respecting the current architecture endianness."""
-    upper = struct.unpack("{}Q".format(Endian.endian_str()), x[8:])[0]
-    lower = struct.unpack("{}Q".format(Endian.endian_str()), x[:8])[0]
+    if Endian.is_big_endian():
+        upper = struct.unpack(">Q", x[:8])[0]
+        lower = struct.unpack(">Q", x[8:])[0]
+    else:
+        upper = struct.unpack("<Q", x[8:])[0]
+        lower = struct.unpack("<Q", x[:8])[0]
     return (upper << 64) | lower
 
 
@@ -803,163 +908,5 @@ def is_ascii_string(addr):
         return x is not None and len(x) > 0
     except gdb.MemoryError:
         return False
-
-
-def read_physmem(paddr, size, already_physmode=False):
-    """Return a `size` long byte array with the copy of the physical memory at `paddr`."""
-    # Function-local: gef.core.qemu and gef.core.process import this module.
-    from gef.core.process import Pid
-    from gef.core.qemu import QemuMonitor
-
-
-    def transparent_read(paddr, size):
-        try:
-            with QemuMonitor.use_mmu_mode("phys") as available:
-                if not available:
-                    return None
-                return MemoryCache.read_raw(paddr, size)
-        except Exception:
-            pass
-        return None
-
-    def qemu_system_proc_mem(paddr, size):
-        qemu_system_pid = Pid.get_pid()
-        if qemu_system_pid is None:
-            return None
-        ranges = QemuMonitor.get_physical_memory_ranges()
-        current = paddr
-        end = paddr + size
-        out = []
-        try:
-            with open("/proc/{:d}/mem".format(qemu_system_pid), "rb") as fd:
-                while current < end:
-                    region_end = next((stop for start, stop in ranges if start <= current < stop), None)
-                    if region_end is None:
-                        return None
-                    read_size = min(end, region_end) - current
-                    res = gdb.execute("monitor gpa2hva {:#x}".format(current), to_string=True)
-                    r = re.search("is (0x[0-9a-f]+)", res)
-                    if not r:
-                        return None
-                    fd.seek(int(r.group(1), 16))
-                    data = fd.read(read_size)
-                    if len(data) != read_size:
-                        return None
-                    out.append(data)
-                    current += read_size
-        except (gdb.error, OSError, ValueError, OverflowError):
-            return None
-        return b"".join(out)
-
-    def qemu_system_use_xp(paddr, size):
-        # for older than qemu 4.1.0
-        try:
-            res = gdb.execute("monitor xp/{:d}xb {:#x}".format(size, paddr), to_string=True)
-            """
-            gef> monitor xp/16xb 0
-            0000000000000000: 0x53 0xff 0x00 0xf0 0x53 0xff 0x00 0xf0
-            0000000000000008: 0xc3 0xe2 0x00 0xf0 0x53 0xff 0x00 0xf0
-            """
-        except gdb.error:
-            return None
-        out = b""
-        for line in res.splitlines():
-            if not line:
-                continue
-            data = line.split()[1:]
-            try:
-                out += bytes([int(x, 16) for x in data])
-            except ValueError:
-                # e.g., "Cannot access memory"
-                return None
-        return out
-
-    def kgdb_use_physmap(paddr, size):
-        from gef.core.kernel import KernelAddressHeuristicFinder  # kernel imports this module
-        from gef.core.process import is_arm64, is_x86_64
-        # Use workaround value if provided. Useful if KGDB does not expose system registers.
-        physmap = Config.get("gef.physmap_base_for_read_physmem_kgdb_work_around")
-        if physmap == 0:
-            if is_arm64():
-                # On arm64, calculate physmap address based on PAGE_OFFSET and memstart_addr.
-                # This requires access to TCR_EL1 register to calculate PAGE_OFFSET.
-                physmap = KernelAddressHeuristicFinder.consts().physmap_base
-            elif is_x86_64():
-                physmap = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
-            else:
-                return None
-            if physmap is None:
-                return None
-
-        vaddr = physmap + paddr
-        return read_memory(vaddr, size, safe=True)
-
-    def kdb_use_mdp(paddr, size):
-        from gef.core.utils import align
-        # for KDB; not supported by KGDB
-        # Note: `mdp` command can only handle aligned addresses.
-        paddr_aligned = paddr & ~0xf
-        read_n_line = align(size + (paddr - paddr_aligned), 16) // 16
-        try:
-            res = gdb.execute("monitor mdp {:#x} {:d}".format(paddr_aligned, read_n_line), to_string=True)
-            """
-            gef> monitor mdp 0 2
-            phys 0x0000000000000000 f000ff53f000ff53 f000ff53f000e2c3   S...S.......S...
-            phys 0x0000000000000010 f000ff54f000ff53 f000ff53f0008488   S...T.......S...
-            """
-        except gdb.error:
-            return None
-        out = b""
-        for line in res.splitlines():
-            if not line:
-                continue
-            if line.endswith("zero suppressed"):
-                start, end = AddressUtil.parse_string_range(line.split(" ")[0])
-                zlen = (end + 1) - start
-                out += b"\x00" * zlen
-                continue
-            out += b"".join([bytes.fromhex(x)[::-1] for x in line.split()[2:4]])
-        return out[paddr & 0xf:][:size]
-
-    # ----
-
-    from gef.core.process import is_kdb, is_kgdb, is_qemu_system, is_supported_physmode, is_vmware
-    if size == 0:
-        return b""
-
-    # every fallback below (e.g., `monitor xp`) also crashes QEMU on these devices
-    if QemuMonitor.check_gic_address(paddr, size, physical=True):
-        return None
-
-    if already_physmode:
-        try:
-            return MemoryCache.read_raw(paddr, size)
-        except gdb.MemoryError:
-            pass
-
-    if is_qemu_system():
-        out = qemu_system_proc_mem(paddr, size)
-        if out is not None and len(out) == size:
-            return out
-        if is_supported_physmode():
-            out = transparent_read(paddr, size)
-            if out is not None and len(out) == size:
-                return out
-        out = qemu_system_use_xp(paddr, size)
-        if out is not None and len(out) == size:
-            return out
-        return None
-
-    if is_vmware():
-        return transparent_read(paddr, size)
-
-    if is_kgdb():
-        out = kgdb_use_physmap(paddr, size) # fast path
-        if out:
-            return out
-        if is_kdb():
-            return kdb_use_mdp(paddr, size) # slow path
-
-    return None
 
 

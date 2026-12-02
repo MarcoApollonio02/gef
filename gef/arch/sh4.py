@@ -131,12 +131,6 @@ class SH4(Architecture):
     def get_tls(self):
         return get_register("$gbr")
 
-    def decode_cookie(self, value, cookie):
-        return value ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return value ^ cookie
-
     def decode_cookie_legacy(self, value, cookie):
         return value ^ cookie
 

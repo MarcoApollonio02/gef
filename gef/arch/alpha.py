@@ -82,11 +82,17 @@ class ALPHA(Architecture):
         return insn.mnemonic in ["callsys"]
 
     def is_call(self, insn):
-        return insn.mnemonic in ["br", "bsr", "jsr"]
+        if insn.mnemonic in ["bsr", "jsr"]:
+            return True
+        if insn.mnemonic == "br":
+            return len(insn.operands) > 1 and insn.operands[0] == "ra"
+        return False
 
     def is_jump(self, insn):
         if self.is_conditional_branch(insn):
             return True
+        if insn.mnemonic == "br":
+            return not self.is_call(insn)
         return insn.mnemonic in ["jmp"]
 
     def is_ret(self, insn):
@@ -153,12 +159,6 @@ class ALPHA(Architecture):
         codes = [b"\x9e\x00\x00\x00"] # rduniq
         ret = ExecAsm(codes).exec_code()
         return ret["reg"]["$v0"]
-
-    def decode_cookie(self, value, cookie):
-        return value ^ cookie
-
-    def encode_cookie(self, value, cookie):
-        return value ^ cookie
 
     def decode_cookie_legacy(self, value, cookie):
         return value ^ cookie

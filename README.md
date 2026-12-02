@@ -46,7 +46,10 @@ Numerous other commands have been added and enhanced. Enjoy!
         - The installer downloads and extracts the repository archive, then installs the `gef/` package to `/root/.gef/gef/` together with the entry file `/root/.gef/gef-bootstrap.py`.
         - Any legacy single-file `/root/.gef/gef.py` is removed; it no longer exists in the repository.
         - The required Python packages are in `/root/.gef/.venv-gef`.
+        - The installer selects CPython matching GDB's Python major and minor version. An existing environment with a different version must be recreated.
+        - GEF discovers the environment at startup; activation and `gef.venv.conf` are not required.
         - GEF's directory (`/root/.gef`) is also registered in `/root/.gdbinit` (this line is unchanged: `python sys.path.insert(0, "/root/.gef"); from gef import *; Gef.main()`).
+        - To opt into other absolute paths, set `GEF_INSTALL_DIR` and/or `GEF_GDBINIT_PATH`; the defaults remain `/root/.gef` and `/root/.gdbinit`.
         - For more installation options (for non-`root` user, etc), see [docs/FAQ.md](docs/FAQ.md).
 
 - Or, quick trial (no installation):
@@ -57,6 +60,7 @@ Numerous other commands have been added and enhanced. Enjoy!
     - Notes
         - `gef-bootstrap.py` adds its directory to `sys.path`, imports the `gef` package, and runs `Gef.main()`.
         - Most features work fine even without external tools or `root` privileges.
+        - Extra Python packages are optional; commands requiring them remain unavailable until installed.
         - For limitations, see [docs/FAQ.md](docs/FAQ.md).
 
 ### Upgrade
@@ -66,6 +70,8 @@ python3 /root/.gef/gef-bootstrap.py --upgrade
 
 - Note
     - If you get errors after upgrading, it may be due to old config. Try renaming `/root/.gef.rc`.
+    - Restart GDB after upgrading. Old `gef.venv.conf` files are no longer used.
+    - If GDB's Python major or minor version changes, recreate `.venv-gef` with a matching Python and reinstall its packages.
 
 ### Uninstall
 ```bash

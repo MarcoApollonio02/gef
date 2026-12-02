@@ -30,33 +30,34 @@ from gef.core.cache import Cache
 from gef.core.color import Color, err, gef_print, titlify
 from gef.core.config import Config
 from gef.core.display import ProgressBar
-from gef.core.kernel import AddrMap, Kernel, Ksym
-from gef.core.memory import MemoryCache, is_valid_addr, read_int_from_memory, read_memory
-from gef.core.pagewalk import (KernelAddressHeuristicFinder, PageMap, PageTableArm32, PageTableArm64,
-                               PageTableRiscv, PageTableX64)
+from gef.core.kernel import (AddrMap, Kernel, KernelSlab, KernelSlob, KernelSlub, KernelSlubTiny, KernelTask, Ksym)
+from gef.core.memory import is_valid_addr, read_int_from_memory, read_memory
+from gef.core.pagewalk import (KernelAddressHeuristicFinder, PageTableArm32, PageTableArm64, PageTableLoongarch,
+                               PageTableMips, PageTablePpc, PageTableRiscv, PageTableS390x, PageTableSparc32,
+                               PageTableX64)
 from gef.core.process import (
-    get_pagesize,
-    get_pagesize_mask_high,
-    get_pagesize_mask_low,
-    is_64bit,
+    is_alive,
+    is_arm,
     is_arm32,
     is_arm64,
     is_in_kernel,
-    is_in_smm,
-    is_kgdb,
+    is_loongarch64,
+    is_mips,
+    is_ppc,
     is_qemu_system,
-    is_riscv32,
-    is_riscv64,
+    is_riscv,
+    is_s390x,
+    is_sparc32,
     is_x86,
     is_x86_16,
     is_x86_32,
     is_x86_64,
 )
-from gef.core.qemu import QemuMonitor, SystemManagementMemory, read_physmem
+from gef.core.qemu import QemuMonitor
 from gef.core.registers import get_register
 from gef.core.strings import String
 from gef.core.symbols import Symbol
-from gef.core.utils import GefUtil, align_to_pagesize, slice_unpack
+from gef.core.utils import GefUtil, align
 
 
 @register_command
@@ -74,387 +75,33 @@ class PagewalkCommand(GenericCommand, BufferingOutput):
     subparsers.add_parser("arm")
     subparsers.add_parser("arm64")
     subparsers.add_parser("riscv")
+    subparsers.add_parser("mips")
+    subparsers.add_parser("ppc")
+    subparsers.add_parser("s390x")
+    subparsers.add_parser("loongarch")
+    subparsers.add_parser("sparc")
     _syntax_ = parser.format_help()
 
-    def __init__(self, *args, **kwargs):
-        prefix = kwargs.get("prefix", True)
-        super().__init__(prefix=prefix)
+    def __init__(self):
+        super().__init__(prefix=type(self) is PagewalkCommand)
         return
-
-    def read_physmem_cache(self, paddr, size):
-        key = "{:#x}_{:d}".format(paddr, size)
-        if key in self.cache:
-            return self.cache[key]
-
-        # In SMM, QEMU can expose SMRAM through the current CPU address space.
-        in_smm = is_x86() and is_in_smm()
-        if in_smm:
-            smram = SystemManagementMemory.get_smram_map()
-        else:
-            smram = None
-        if smram is not None and smram[0] <= paddr and paddr + size <= smram[0] + smram[1]:
-            out = SystemManagementMemory.read_smram(paddr, size, in_smm=True)
-            if out is not None and len(out) == size:
-                self.cache[key] = out
-                return out
-
-        if in_smm:
-            namespace = "pagewalk-smm"
-        else:
-            namespace = "physical"
-        out = MemoryCache.read(paddr, size, reader=self.read_physmem_uncached, namespace=namespace)
-        self.cache[key] = out
-        return out
-
-    def read_physmem_uncached(self, paddr, size):
-        """Fetch physical bytes for `MemoryCache.read`; callers normally use `read_physmem_cache`."""
-        out = read_physmem(paddr, size)
-        if out is None or len(out) != size:
-            raise gdb.MemoryError("Cannot access physical memory at address {:#x}".format(paddr))
-        return out
-
-    # merge pages that points same phys page
-    def merge1(self, mappings):
-        # for example, there are 16 pages,
-        #    virt: 0xffffffff11107000 -> phys: 0xabcd000
-        #    virt: 0xffffffff11117000 -> phys: 0xabcd000
-        #    virt: 0xffffffff11127000 -> phys: 0xabcd000
-        #    ...
-        #    virt: 0xffffffff111d7000 -> phys: 0xabcd000
-        #    virt: 0xffffffff111e7000 -> phys: 0xabcd000
-        #    virt: 0xffffffff111f7000 -> phys: 0xabcd000
-        # they will be merged by "*". type is changed from int to string.
-        #    virt: "0xffffffff111*7000" -> phys: 0xabcd000
-
-        # group entries that refer to the same phys page
-        tmp = {}
-        for entry in mappings: # [virt_addr, phys_addr, page_size, page_count, flags]
-            va, other = entry[0], tuple(entry[1:])
-            if other not in tmp:
-                tmp[other] = []
-            tmp[other].append(va)
-
-        # internal merge function
-        def recursive_merge(d):
-            if d == {}:
-                return [""]
-            out = []
-            if len(d) == 16:
-                tmp = list(d.values())
-                if tmp.count(tmp[0]) == 16:
-                    for vv in recursive_merge(tmp[0]):
-                        out.append("*" + vv)
-                    return out
-            for k, v in d.items():
-                for vv in recursive_merge(v):
-                    out.append(k + vv)
-            return out
-
-        # merge if possible
-        merged_mappings = []
-        for other, va_array in tmp.items():
-            # usually go through this path
-            if len(va_array) < 16:
-                for va in va_array:
-                    merged_mappings.append(["{:016x}".format(va)] + list(other))
-                continue
-
-            # fast path for x64
-            if len(va_array) == 0x10000:
-                va_sorted = sorted([x >> 16 for x in va_array])
-                if va_sorted[0] + 0xffff == va_sorted[-1]:
-                    new_va_str = "{:016x}".format(va_array[0])
-                    new_va_str = new_va_str[:8] + "****" + new_va_str[12:]
-                    merged_mappings.append([new_va_str] + list(other))
-                    continue
-
-            # slow path
-            queue = ["{:016x}".format(x) for x in va_array]
-            # extract
-            dic = {}
-            for q in queue:
-                for i in range(16):
-                    dst = dic
-                    src = dic
-                    for j in range(i + 1):
-                        src = src.get(q[j], {})
-                        if j > 0:
-                            dst = dst.get(q[j - 1], {})
-                    dst[q[i]] = src
-
-            # merge
-            for d in recursive_merge(dic):
-                merged_mappings.append([d] + list(other))
-
-        # done
-        return sorted(merged_mappings)
-
-    # merge consecutive pages
-    def merge2(self, mappings):
-        merged_mappings = []
-        prev = None
-        for now in mappings: # [virt_addr_string, phys_addr, page_size, page_count, flags]
-            # specific case
-            if isinstance(now[0], str) and "*" in now[0]:
-                if prev:
-                    merged_mappings += [prev]
-                merged_mappings += [now]
-                prev = None
-                continue
-
-            # first loop case
-            if prev is None:
-                prev = now
-                continue
-
-            now_va = int(now[0], 16) if isinstance(now[0], str) else now[0]
-            prev_va = int(prev[0], 16) if isinstance(prev[0], str) else prev[0]
-            now_pa = int(now[1], 16) if isinstance(now[1], str) else now[1]
-            prev_pa = int(prev[1], 16) if isinstance(prev[1], str) else prev[1]
-            now_size = now[2]
-            prev_size = prev[2]
-            #now_cnt = now[3] # unused
-            prev_cnt = prev[3]
-            now_flags = now[4]
-            prev_flags = prev[4]
-
-            # check consecutiveness
-            if self.args.simple:
-                if prev_va + prev_size == now_va: # va consecutiveness
-                    if prev_flags == now_flags: # flags equivalence
-                        # ok, they are consecutive (at least virt_addr)
-                        prev[2] += now[2]
-                        # For simple mode, page_size is ignored.
-                        # so we use entry[2] as total_size instead of page_size.
-                        continue
-            else:
-                if prev_va + prev_size * prev_cnt == now_va: # va consecutiveness
-                    if prev_pa + prev_size * prev_cnt == now_pa: # pa consecutiveness
-                        if prev_size == now_size: # page_size equivalence
-                            if prev_flags == now_flags: # flags equivalence
-                                # ok, they are consecutive
-                                prev[3] += 1 # prev_page_cnt update
-                                continue
-
-            merged_mappings += [prev]
-            prev = now
-
-        if prev:
-            merged_mappings += [prev]
-
-        return merged_mappings
-
-    def vrange_filter(self, mappings):
-        filtered_mappings = []
-        for mapping in mappings:
-            va, _, size, cnt = mapping[:4]
-            if isinstance(va, str) and "*" in va:
-                start = int(va.replace("*", "0"), 16)
-                end = int(va.replace("*", "f"), 16)
-                for addr in self.vrange:
-                    if start <= addr < end + size * cnt:
-                        filtered_mappings.append(mapping)
-                        break
-            else:
-                if isinstance(va, str):
-                    va = int(va, 16)
-                for addr in self.vrange:
-                    if va <= addr < va + size * cnt:
-                        filtered_mappings.append(mapping)
-                        break
-        return sorted(filtered_mappings)
-
-    def prange_filter(self, mappings):
-        filtered_mappings = []
-        for mapping in mappings:
-            _, pa, size, cnt = mapping[:4]
-            if isinstance(pa, str):
-                pa = int(pa, 16)
-            for addr in self.args.prange:
-                if pa <= addr < pa + size * cnt:
-                    filtered_mappings.append(mapping)
-                    break
-        return sorted(filtered_mappings)
-
-    def format_entry(self, entry):
-        va, pa, size, cnt, flags = entry
-        if isinstance(va, str) and "*" in va:
-            vend = "{:016x}".format(int(va.replace("*", "0"), 16) + size * cnt)
-            for pos in [x.span() for x in re.finditer(r"\*", va)]:
-                vend = vend[:pos[0]] + "*" + vend[pos[1]:]
-            pend = pa + size * cnt
-            if self.args.simple:
-                text = "0x{:16s}-0x{:16s}  {:37s}  {:<#12x} {:<11s} {:<6s} [{:s}]".format(
-                    va, vend, "-", size, "-", "-", flags,
-                )
-            else:
-                text = "0x{:16s}-0x{:16s}  {:#018x}-{:#018x}  {:<#12x} {:<#11x} {:<6d} [{:s}]".format(
-                    va, vend, pa, pend, size * cnt, size, cnt, flags,
-                )
-        else:
-            if isinstance(va, str):
-                va = int(va, 16)
-            vend = va + size * cnt
-            pend = pa + size * cnt
-            if self.args.simple:
-                text = "{:#018x}-{:#018x}  {:37s}  {:<#12x} {:<11s} {:<6s} [{:s}]".format(
-                    va, vend, "-", size, "-", "-", flags,
-                )
-            else:
-                text = "{:#018x}-{:#018x}  {:#018x}-{:#018x}  {:<#12x} {:<#11x} {:<6d} [{:s}]".format(
-                    va, vend, pa, pend, size * cnt, size, cnt, flags,
-                )
-        return text
-
-    def merging(self):
-        self.mappings = sorted(self.mappings)
-
-        # merging
-        if self.args.no_merge:
-            pass
-        else:
-            if is_x86_64():
-                self.mappings = self.merge1(self.mappings)
-                self.quiet_info_add_out("PT Entry (merged similar pages that refer the same physpage): {:d}".format(
-                    len(self.mappings),
-                ))
-            self.mappings = self.merge2(self.mappings)
-            self.quiet_info_add_out("PT Entry (merged consecutive pages): {:d}".format(
-                len(self.mappings),
-            ))
-        return
-
-    def add_color(self, lines):
-        for i in range(len(lines)):
-            line = lines[i].split(None, 5)
-            if len(line) < 6:
-                continue
-            if is_x86() or is_riscv32() or is_riscv64():
-                if re.search(r"^\[R-- ", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_readonly"))
-                elif re.search(r"^\[..X ", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_code"))
-                elif re.search(r"^\[RW- ", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_writable"))
-                if re.search(r"^\[RWX ", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_rwx"))
-            elif is_arm32():
-                if re.search(r"PL/R--", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_readonly"))
-                elif re.search(r"PL1/..X", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_code"))
-                elif re.search(r"PL1/RW-", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_writable"))
-                if re.search(r"PL1/RWX", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_rwx"))
-            elif is_arm64():
-                if re.search(r"EL[1-3]/R--", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_readonly"))
-                elif re.search(r"EL[1-3]/..X", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_code"))
-                elif re.search(r"EL[1-3]/RW-", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_writable"))
-                if re.search(r"EL[1-3]/RWX", line[5]):
-                    lines[i] = Color.colorify(lines[i], Config.get_gef_setting("theme.address_rwx"))
-        return lines
-
-    def make_out(self, mappings):
-        if mappings is None or len(mappings) == 0:
-            self.warn_add_out("No virtual mappings found")
-            return
-
-        filtered_mappings = mappings.copy()
-
-        # filter by virtual address range
-        if self.vrange != []:
-            filtered_mappings = self.vrange_filter(filtered_mappings)
-            self.quiet_info_add_out("PT Entry (filtered by virtual address range): {:d}".format(
-                len(filtered_mappings),
-            ))
-
-        # filter by physical address range
-        if self.args.prange != []:
-            filtered_mappings = self.prange_filter(filtered_mappings)
-            self.quiet_info_add_out("PT Entry (filtered by physical address range): {:d}".format(
-                len(filtered_mappings),
-            ))
-
-        # create output
-        lines = []
-        for entry_info in filtered_mappings:
-            line = self.format_entry(entry_info)
-            lines.append(line)
-
-        # filter by keyword
-        if self.args.filter != []:
-            filtered_lines = []
-            for line in lines:
-                for re_pattern in self.args.filter:
-                    if re_pattern.search(line):
-                        filtered_lines.append(line)
-                        break
-            lines = filtered_lines
-            self.quiet_info_add_out("PT Entry (filtered by keyword): {:d}".format(len(lines)))
-
-        # sort by phys
-        if self.args.sort_by_phys:
-            lines = sorted(lines, key=lambda x: x.split()[1])
-
-        # check how many result
-        if lines == []:
-            self.warn_add_out("Nothing to display")
-            return
-
-        # add legend
-        self.out.append(titlify("Memory map"))
-        fmt = "{:37s}  {:37s}  {:12s} {:11s} {:6s} {:s}"
-        legend = ["Virtual address start-end", "Physical address start-end", "Total size", "Page size", "Count", "Flags"]
-        self.out.append(GefUtil.make_legend(fmt.format(*legend)))
-
-        # coloring
-        if not self.args.disable_color:
-            lines = self.add_color(lines)
-
-        # add out
-        self.out.extend(lines)
-        return
-
-    def is_not_trace_target(self, va_start, va_end):
-        if self.args.trace == []:
-            return False
-        for tr in self.args.trace:
-            if va_start <= tr and tr < va_end:
-                return False
-        return True
-
-    def is_not_filter_target(self, line):
-        if self.args.filter == []:
-            return False
-        for re_pattern in self.args.filter:
-            if re_pattern.search(line):
-                return False
-        return True
 
     # Need not @parse_args because argparse can't stop interpreting options for pagewalk sub-command.
-    @only_if_gdb_running
-    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "x86_16", "ARM32", "ARM64", "RISCV32", "RISCV64"))
     def do_invoke(self, argv):
-        if is_x86_32() or is_x86_16():
-            gdb.execute("pagewalk x86 {}".format(" ".join(argv)))
-        elif is_x86_64():
-            gdb.execute("pagewalk x64 {}".format(" ".join(argv)))
-        elif is_arm32():
-            gdb.execute("pagewalk arm {}".format(" ".join(argv)))
-        elif is_arm64():
-            gdb.execute("pagewalk arm64 {}".format(" ".join(argv)))
-        elif is_riscv64() or is_riscv32():
-            gdb.execute("pagewalk riscv {}".format(" ".join(argv)))
+        if not is_alive() and ("-h" in argv or "--help" in argv):
+            self.usage()
+            return
+        self.invoke_subcommand(argv)
         return
 
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
-    @only_if_specific_arch(arch=("x86_32", "x86_64", "x86_16", "ARM32", "ARM64", "RISCV32", "RISCV64"))
+    @only_if_specific_arch(
+        arch=(
+            "x86_32", "x86_64", "x86_16", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64", "S390X",
+            "LOONGARCH64", "SPARC32",
+        ),
+    )
     def invoke_subcommand(self, argv):
         arguments = " ".join(shlex.quote(arg) for arg in argv)
         if is_x86_32() or is_x86_16():
@@ -465,8 +112,18 @@ class PagewalkCommand(GenericCommand, BufferingOutput):
             gdb.execute("pagewalk arm {}".format(arguments))
         elif is_arm64():
             gdb.execute("pagewalk arm64 {}".format(arguments))
-        elif is_riscv64() or is_riscv32():
+        elif is_riscv():
             gdb.execute("pagewalk riscv {}".format(arguments))
+        elif is_mips():
+            gdb.execute("pagewalk mips {}".format(arguments))
+        elif is_ppc():
+            gdb.execute("pagewalk ppc {}".format(arguments))
+        elif is_s390x():
+            gdb.execute("pagewalk s390x {}".format(arguments))
+        elif is_loongarch64():
+            gdb.execute("pagewalk loongarch {}".format(arguments))
+        elif is_sparc32():
+            gdb.execute("pagewalk sparc {}".format(arguments))
         return
 
 
@@ -494,6 +151,8 @@ class PagewalkRiscvCommand(PagewalkCommand):
                         help="filter by map included specified physical address.")
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
+    parser.add_argument("--satp", dest="user_specified_satp", type=AddressUtil.parse_address,
+                        help="use specified value as satp.")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -502,7 +161,7 @@ class PagewalkRiscvCommand(PagewalkCommand):
 
     @parse_args
     @only_if_gdb_running
-    @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
+    @only_if_specific_gdb_mode(mode=("qemu-system",))
     @only_if_specific_arch(arch=("RISCV32", "RISCV64"))
     def do_invoke(self, args):
         self.page_table = PageTableRiscv()
@@ -513,6 +172,240 @@ class PagewalkRiscvCommand(PagewalkCommand):
         self.print_output()
         return
 
+
+@register_command
+class PagewalkMipsCommand(PagewalkCommand):
+    """Dump Linux page tables for MIPS 32/64, whose layout is read from the TLB refill handler."""
+
+    _cmdline_ = "pagewalk mips"
+    _category_ = "06-a. Qemu-system/KGDB Cooperation - Memory Map"
+    _aliases_ = ["pagewalk mips32", "pagewalk mips64"]
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-N", "--no-merge", action="store_true",
+                        help="do not merge similar/consecutive address.")
+    parser.add_argument("-P", "--sort-by-phys", action="store_true",
+                        help="sort by physical address.")
+    parser.add_argument("-Q", "--simple", action="store_true",
+                        help="merge with ignoring physical address consecutivness.")
+    parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
+                        help="filter by REGEX pattern.")
+    parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified virtual address.")
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified physical address.")
+    parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="show all level pagetables only associated specified address.")
+    parser.add_argument("--pgd", dest="user_specified_pgd", type=AddressUtil.parse_address,
+                        help="use specified physical address as PGD.")
+    parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
+    parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system",))
+    @only_if_specific_arch(arch=("MIPS32", "MIPS64"))
+    def do_invoke(self, args):
+        self.page_table = PageTableMips()
+        self.page_table.parse_refill_handler()
+
+        with self.page_table:  # context manager for temporary physical-memory mode
+            self.page_table.pagewalk(args)
+        self.out = self.page_table.out
+        self.print_output()
+        return
+
+
+@register_command
+class PagewalkPpcCommand(PagewalkCommand):
+    """Dump page tables for PowerPC 32/64."""
+
+    _cmdline_ = "pagewalk ppc"
+    _category_ = "06-a. Qemu-system/KGDB Cooperation - Memory Map"
+    _aliases_ = ["pagewalk ppc32", "pagewalk ppc64"]
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-N", "--no-merge", action="store_true",
+                        help="do not merge similar/consecutive address.")
+    parser.add_argument("-P", "--sort-by-phys", action="store_true",
+                        help="sort by physical address.")
+    parser.add_argument("-Q", "--simple", action="store_true",
+                        help="merge with ignoring physical address consecutivness.")
+    parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
+                        help="filter by REGEX pattern.")
+    parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified virtual address.")
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified physical address.")
+    parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="show all level pagetables only associated specified address.")
+    parser.add_argument("--pgd", dest="user_specified_pgd", type=AddressUtil.parse_address,
+                        help="use specified physical address as PGD of Linux (the root table of the user).")
+    parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
+    parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system",))
+    @only_if_specific_arch(arch=("PPC32", "PPC64"))
+    def do_invoke(self, args):
+        self.page_table = PageTablePpc()
+        self.page_table.read_book3s32_registers()
+
+        with self.page_table:  # context manager for temporary physical-memory mode
+            self.page_table.pagewalk(args)
+        self.out = self.page_table.out
+        self.print_output()
+        return
+
+
+@register_command
+class PagewalkS390xCommand(PagewalkCommand):
+    """Dump page tables for s390x."""
+
+    _cmdline_ = "pagewalk s390x"
+    _category_ = "06-a. Qemu-system/KGDB Cooperation - Memory Map"
+    _aliases_ = ["pagewalk s390"]
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-N", "--no-merge", action="store_true",
+                        help="do not merge similar/consecutive address.")
+    parser.add_argument("-P", "--sort-by-phys", action="store_true",
+                        help="sort by physical address.")
+    parser.add_argument("-Q", "--simple", action="store_true",
+                        help="merge with ignoring physical address consecutivness.")
+    parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
+                        help="filter by REGEX pattern.")
+    parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified virtual address.")
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified physical address.")
+    parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="show all level pagetables only associated specified address.")
+    parser.add_argument("--asce", dest="user_specified_asce", type=AddressUtil.parse_address,
+                        help="walk only the specified ASCE as the user space.")
+    parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
+    parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system",))
+    @only_if_specific_arch(arch=("S390X",))
+    def do_invoke(self, args):
+        self.page_table = PageTableS390x()
+
+        with self.page_table:  # context manager for temporary physical-memory mode
+            self.page_table.pagewalk(args)
+        self.out = self.page_table.out
+        self.print_output()
+        return
+
+
+@register_command
+class PagewalkLoongarchCommand(PagewalkCommand):
+    """Dump page tables for LoongArch 64."""
+
+    _cmdline_ = "pagewalk loongarch"
+    _category_ = "06-a. Qemu-system/KGDB Cooperation - Memory Map"
+    _aliases_ = ["pagewalk loongarch64"]
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-N", "--no-merge", action="store_true",
+                        help="do not merge similar/consecutive address.")
+    parser.add_argument("-P", "--sort-by-phys", action="store_true",
+                        help="sort by physical address.")
+    parser.add_argument("-Q", "--simple", action="store_true",
+                        help="merge with ignoring physical address consecutivness.")
+    parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
+                        help="filter by REGEX pattern.")
+    parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified virtual address.")
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified physical address.")
+    parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="show all level pagetables only associated specified address.")
+    parser.add_argument("--pgdl", dest="user_specified_pgdl", type=AddressUtil.parse_address,
+                        help="use specified value as PGDL.")
+    parser.add_argument("-i", "--include-aliased-pages", action="store_true",
+                        help="include aliased pages such as KASAN shadow (heavy memory use).")
+    parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
+    parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system",))
+    @only_if_specific_arch(arch=("LOONGARCH64",))
+    def do_invoke(self, args):
+        self.page_table = PageTableLoongarch()
+
+        with self.page_table:  # context manager for temporary physical-memory mode
+            self.page_table.pagewalk(args)
+        self.out = self.page_table.out
+        self.print_output()
+        return
+
+
+@register_command
+class PagewalkSparc32Command(PagewalkCommand):
+    """Dump page tables for SPARC 32 (SPARC Reference MMU)."""
+
+    _cmdline_ = "pagewalk sparc"
+    _category_ = "06-a. Qemu-system/KGDB Cooperation - Memory Map"
+    _aliases_ = ["pagewalk sparc32"]
+
+    parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
+    parser.add_argument("-N", "--no-merge", action="store_true",
+                        help="do not merge similar/consecutive address.")
+    parser.add_argument("-P", "--sort-by-phys", action="store_true",
+                        help="sort by physical address.")
+    parser.add_argument("-Q", "--simple", action="store_true",
+                        help="merge with ignoring physical address consecutivness.")
+    parser.add_argument("-f", "--filter", metavar="REGEX", action="append", type=re.compile, default=[],
+                        help="filter by REGEX pattern.")
+    parser.add_argument("-v", "--vrange", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified virtual address.")
+    parser.add_argument("-p", "--prange", metavar="PADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="filter by map included specified physical address.")
+    parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
+                        help="show all level pagetables only associated specified address.")
+    parser.add_argument("--pgd", dest="user_specified_pgd", type=AddressUtil.parse_address,
+                        help="use specified physical address as PGD (the level 3 table) instead of the current context.")
+    parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
+    parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
+    parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="show result only.")
+    _syntax_ = parser.format_help()
+
+    @parse_args
+    @only_if_gdb_running
+    @only_if_specific_gdb_mode(mode=("qemu-system",))
+    @only_if_specific_arch(arch=("SPARC32",))
+    def do_invoke(self, args):
+        self.page_table = PageTableSparc32()
+        self.page_table.read_mmu_registers()
+
+        with self.page_table:  # context manager for temporary physical-memory mode
+            self.page_table.pagewalk(args)
+        self.out = self.page_table.out
+        self.print_output()
+        return
 
 
 @register_command
@@ -561,13 +454,21 @@ class PagewalkX64Command(PagewalkCommand):
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware", "kgdb"))
     @only_if_specific_arch(arch=("x86_32", "x86_64", "x86_16"))
     def do_invoke(self, args):
+        # x86_32 reads the physical memory through the given physmap (or `mdp` of KDB)
+        if is_kgdb() and is_x86_32():
+            if not is_kdb() and not Config.get("gef.physmap_base_for_read_physmem_kgdb_work_around"):
+                err("Set gef.physmap_base_for_read_physmem_kgdb_work_around to read the physical memory")
+                return
+
         self.page_table = PageTableX64()
         if args.include_aliased_pages and not is_x86_64():
             err("Unsupported --include-aliased-pages option in this arch")
             return
 
-        if not is_x86_64() or not is_in_kernel():
-            args.user_pt = False
+        # the KPTI user page table next to the current cr3 is used only in the kernel, but --cr3 is not the current one
+        if args.user_specified_cr3 is None:
+            if not is_x86_64() or not is_in_kernel():
+                args.user_pt = False
         if args.ept and args.user_specified_cr3 is None:
             err("Unsupported --ept option without --cr3 option")
             return
@@ -579,16 +480,17 @@ class PagewalkX64Command(PagewalkCommand):
         return
 
 
-
 @register_command
 class PagewalkArmCommand(PagewalkCommand):
-    """Dump page tables for ARM32 Cortex-A. PL2 pagewalk is unsupported."""
+    """Dump page tables for ARM32 Cortex-A PL1 or PL2."""
 
     _cmdline_ = "pagewalk arm"
     _category_ = "06-a. Qemu-system/KGDB Cooperation - Memory Map"
     _aliases_ = ["pagewalk arm32"]
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
+    parser.add_argument("target_pl", metavar="TARGET_PL", nargs="?", type=int, choices=(1, 2),
+                        help="target privilege level (default: current PL)")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("-S", dest="force_prefix_s", action="store_const", const=True,
                        help="use TTBRn_ELm_S to parse start.")
@@ -607,6 +509,10 @@ class PagewalkArmCommand(PagewalkCommand):
     parser.add_argument("-t", "--trace", metavar="VADDR", action="append", type=AddressUtil.parse_address, default=[],
                         help="show all level pagetables only associated specified address.")
     parser.add_argument("--optee", action="store_true", help="show the secure world memory maps if used OP-TEE.")
+    parser.add_argument("--ttbr0", dest="user_specified_ttbr0", type=AddressUtil.parse_address,
+                        help="use specified value as TTBR0.")
+    parser.add_argument("--ttbcr", dest="user_specified_ttbcr", type=AddressUtil.parse_address,
+                        help="use specified value as TTBCR.")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -619,7 +525,13 @@ class PagewalkArmCommand(PagewalkCommand):
     @only_if_specific_arch(arch=("ARM32",))
     def do_invoke(self, args):
         self.page_table = PageTableArm32()
+        if args.target_pl == 2 and args.force_prefix_s is not None:
+            err("Unsupported -S and -s options for PL2")
+            return
         if args.optee and is_qemu_system():
+            if args.target_pl == 2:
+                err("Unsupported --optee option for PL2")
+                return
             self.page_table.arm32_optee_exact_pagewalk(args)
             return
 
@@ -628,7 +540,6 @@ class PagewalkArmCommand(PagewalkCommand):
         self.out = self.page_table.out
         self.print_output()
         return
-
 
 
 @register_command
@@ -641,7 +552,7 @@ class PagewalkArm64Command(PagewalkCommand):
 
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("target_el", metavar="TARGET_EL", nargs="?", type=int, choices=range(4),
-                        help="target Exception Level. (default: current EL)")
+                        help="target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)")
     parser.add_argument("-L", "--print-each-level", action="store_true", help="show all level pagetables.")
     parser.add_argument("-N", "--no-merge", action="store_true", help="do not merge similar/consecutive address.")
     parser.add_argument("-P", "--sort-by-phys", action="store_true", help="sort by physical address.")
@@ -657,6 +568,8 @@ class PagewalkArm64Command(PagewalkCommand):
     parser.add_argument("--optee", action="store_true", help="show the secure world memory maps if used OP-TEE.")
     parser.add_argument("-0", "--only-TTBR0_EL1", action="store_true", help="Display only TTBR0_EL1 (if target==EL1)")
     parser.add_argument("-1", "--only-TTBR1_EL1", action="store_true", help="display only TTBR1_EL1 (if target==EL1)")
+    parser.add_argument("--ttbr0", dest="user_specified_ttbr0", type=AddressUtil.parse_address,
+                        help="use specified value as TTBR0_EL1.")
     parser.add_argument("-D", "--disable-color", action="store_true", help="disable RWX colored output")
     parser.add_argument("-c", "--use-cache", action="store_true", help="use previous result.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -669,7 +582,18 @@ class PagewalkArm64Command(PagewalkCommand):
     @only_if_specific_arch(arch=("ARM64",))
     def do_invoke(self, args):
         self.page_table = PageTableArm64()
-        if args.optee and is_qemu_system():
+        if args.optee:
+            if is_kgdb():
+                err("Unsupported --optee option in KGDB mode")
+                return
+            options = [
+                args.target_el is not None, args.print_each_level, args.sort_by_phys, args.simple, args.filter,
+                args.vrange, args.prange, args.trace, args.only_TTBR0_EL1, args.only_TTBR1_EL1,
+                args.user_specified_ttbr0 is not None, args.use_cache, args.no_merge,
+            ]
+            if any(options):
+                err("--optee can be used only with -n, -q and -D")
+                return
             self.page_table.aarch64_optee_pseudo_pagewalk(args)
             return
         if args.only_TTBR0_EL1 and args.only_TTBR1_EL1:
@@ -683,7 +607,6 @@ class PagewalkArm64Command(PagewalkCommand):
         return
 
 
-
 @register_command
 class KernelVMMapCommand(GenericCommand, BufferingOutput):
     """Print kernel memory map."""
@@ -695,9 +618,9 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
     parser = argparse.ArgumentParser(prog=_cmdline_)
     parser.add_argument("-U", "--exclude-user", action="store_true", help="exclude userland memory.")
     parser.add_argument("-i", "--include-aliased-pages", action="store_true",
-                        help="include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).")
+                        help="include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/LoongArch only).")
     parser.add_argument("-v", "--verbose", action="count", default=0,
-                        help="increase output verbosity. (-v, -vv, -vvv)")
+                        help="-v: also resolve buddy, slab, vdso and zero pages. -vv: also full slabs and device physmem.")
     parser.add_argument("address_filter", metavar="ADDRESS", nargs="*", type=AddressUtil.parse_address,
                         help="filtering by specified address.")
     parser.add_argument("-n", "--no-pager", action="store_true", help="do not use the pager.")
@@ -705,8 +628,10 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
     _syntax_ = parser.format_help()
 
     class Region:
-        def __init__(self, addr_start, addr_end, perm, description="", merge=True,
-                     addr_start_str=None, addr_end_str=None, size_str=None):
+        def __init__(
+            self, addr_start, addr_end, perm, description="", merge=True,
+            addr_start_str=None, addr_end_str=None, size_str=None
+        ):
             self.addr_start = addr_start
             self.addr_end = addr_end
             self.perm = perm
@@ -717,6 +642,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             self.addr_start_str = addr_start_str
             self.addr_end_str = addr_end_str
             self.size_str = size_str
+            self.alias_starts = [] # the start of each alias of an aliased region
             return
 
         def add_description(self, description):
@@ -733,10 +659,20 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return self.addr_end - self.addr_start
 
         def __str__(self):
+            if self.addr_start_str:
+                start_text = self.addr_start_str
+            else:
+                start_text = "{:#018x}".format(self.addr_start)
+            if self.addr_end_str:
+                end_text = self.addr_end_str
+            else:
+                end_text = "{:#018x}".format(self.addr_end)
+            if self.size_str:
+                size_text = self.size_str
+            else:
+                size_text = "{:#018x}".format(self.size)
             line = "{:18s}-{:18s} {:18s} [{:s}] {:s}".format(
-                self.addr_start_str if self.addr_start_str else "{:#018x}".format(self.addr_start),
-                self.addr_end_str if self.addr_end_str else "{:#018x}".format(self.addr_end),
-                self.size_str if self.size_str else "{:#018x}".format(self.size),
+                start_text, end_text, size_text,
                 self.perm, self.description,
             ).rstrip()
 
@@ -754,13 +690,10 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return Color.colorify(line, line_color)
 
     def page_start_align(self, x):
-        return x & get_pagesize_mask_high()
+        return x & -KernelAddressHeuristicFinder.consts().PAGE_SIZE
 
     def page_end_align(self, x):
-        if x & get_pagesize_mask_low():
-            return (x & get_pagesize_mask_high()) + get_pagesize()
-        else:
-            return x
+        return align(x, KernelAddressHeuristicFinder.consts().PAGE_SIZE)
 
     def insert_region(self, to_insert_address, to_insert_size, description, merge=True):
         target_address_start = to_insert_address
@@ -768,7 +701,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
 
         updated = False
         for _key, r in sorted(self.regions.items()):
-            # no overwrap
+            # no overlap
             if r.addr_end <= target_address_start:
                 continue
             if target_address_end <= r.addr_start:
@@ -816,10 +749,13 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             size_3rd = max(r.addr_end - target_address_end, 0)
 
             # then insert (old one is overwritten)
+            # the 1st and 3rd are the rest of the original one, so they keep its merge flag
             if size_1st > 0:
                 addr_start_1st = r.addr_start
                 addr_end_1st = addr_start_1st + size_1st
-                self.regions[addr_start_1st] = self.Region(addr_start_1st, addr_end_1st, r.perm, r.description, merge)
+                self.regions[addr_start_1st] = self.Region(
+                    addr_start_1st, addr_end_1st, r.perm, r.description, r.merge, addr_start_str=r.addr_start_str,
+                )
                 updated = True
             if size_2nd > 0:
                 addr_start_2nd = max(target_address_start, r.addr_start)
@@ -836,7 +772,9 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             if size_3rd > 0:
                 addr_start_3rd = target_address_end
                 addr_end_3rd = addr_start_3rd + size_3rd
-                self.regions[addr_start_3rd] = self.Region(addr_start_3rd, addr_end_3rd, r.perm, r.description, merge)
+                self.regions[addr_start_3rd] = self.Region(
+                    addr_start_3rd, addr_end_3rd, r.perm, r.description, r.merge, addr_end_str=r.addr_end_str,
+                )
                 updated = True
 
             if r.addr_end < target_address_end:
@@ -898,23 +836,28 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
 
         # filtering
-        new_regions = {}
+        regions = {}
         for key, r in self.regions.items():
-            if any(r.addr_start <= a < r.addr_end for a in self.args.address_filter):
-                new_regions[key] = r
-
-        # replace
-        self.regions = new_regions
+            # an aliased region also matches with the addresses of the other aliases
+            starts = r.alias_starts or [r.addr_start]
+            if any(start <= a < start + r.size for start in starts for a in self.args.address_filter):
+                regions[key] = r
+        self.regions = regions
         return
 
     def get_regions(self):
-        option = ""
         if self.args.include_aliased_pages:
             option = " --include-aliased-pages"
+        else:
+            option = ""
         maps = AddrMap.get_maps(command="pagewalk --quiet --no-pager --disable-color" + option)
 
         regions = {} # {addr_start: Region(), ...}
-        for entry in maps:
+        # s390x walks the kernel (CR13) and the user (CR1 or lowcore user_asce) address spaces, which share addresses
+        user_regions = {}
+        overlaps = []
+        prev_end = None
+        for entry in sorted(maps, key=lambda e: (e.vstart, -e.vsize)):
             # userland filter
             if self.args.exclude_user and entry.is_userland():
                 continue
@@ -922,23 +865,49 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             # add region
             if entry.has_wildcard:
                 vstart = int(entry.vstart_text.replace("*", "0"), 16)
-                if vstart in regions:
-                    continue
-                regions[vstart] = self.Region(
-                    vstart, vstart + entry.vsize, str(entry.permission), merge=False,
-                    description="aliased pages (={:#x}*N)".format(entry.vsize),
-                    addr_start_str=entry.vstart_text, addr_end_str=entry.vend_text,
-                    size_str="{:#018x}".format(entry.vsize),
+                if vstart not in regions:
+                    regions[vstart] = self.Region(
+                        vstart, vstart + entry.vsize, str(entry.permission), merge=False,
+                        description="aliased pages (={:#x}*N)".format(entry.vsize),
+                        addr_start_str=entry.vstart_text, addr_end_str=entry.vend_text,
+                        size_str="{:#018x}".format(entry.vsize),
+                    )
+                # parse_pagewalk_output gives an entry for each alias
+                regions[vstart].alias_starts.append(entry.vstart)
+            elif entry.is_userland() and is_s390x():
+                user_regions[entry.vstart] = self.Region(
+                    entry.vstart, entry.vend, str(entry.permission), description="userland",
                 )
+            elif prev_end is not None and entry.vstart < prev_end:
+                # Book3S 32 maps a range by both IBAT and DBAT (e.g., the kernel .text by IBAT in the RAM of DBAT)
+                overlaps.append(entry)
             elif entry.is_userland():
                 regions[entry.vstart] = self.Region(
                     entry.vstart, entry.vend, str(entry.permission), description="userland",
                 )
+                prev_end = entry.vend
             else:
                 regions[entry.vstart] = self.Region(
                     entry.vstart, entry.vend, str(entry.permission),
                 )
-        return regions
+                prev_end = entry.vend
+
+        # split the regions at the boundaries of an overlapping mapping, and join its permission to them
+        self.regions = regions
+        for entry in overlaps:
+            self.insert_region(entry.vstart, entry.vsize, "")
+            perm = str(entry.permission)
+            for r in self.regions.values():
+                if r.addr_start < entry.vstart or entry.vend < r.addr_end:
+                    continue
+                joined = ""
+                for x, y in zip(r.perm, perm):
+                    if x == "-":
+                        joined += y
+                    else:
+                        joined += x
+                r.perm = joined
+        return self.regions, user_regions
 
     def resolve_kbase(self):
         self.quiet_info("Resolving kbase")
@@ -977,7 +946,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             edata = self.page_end_align(edata)
             self.insert_region(sdata, edata - sdata, "kernel .data")
         else:
-            # In a 32-bit environment, the range of rodata may not be measured correctly, so it is not used.
+            # In a 32-bit environment, the range of data may not be measured correctly, so it is not used.
             if is_64bit():
                 if klayout.rw_base in self.regions:
                     self.regions[klayout.rw_base].add_description("maybe kernel .data")
@@ -1002,7 +971,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         return
 
     def resolve_vmemmap(self):
-        if is_x86_64() or is_arm64():
+        if is_x86_64() or is_arm64() or is_riscv():
             self.quiet_info("Resolving vmemmap")
             VMEMMAP_START = KernelAddressHeuristicFinder.get_VMEMMAP_START()
             VMEMMAP_END = KernelAddressHeuristicFinder.get_VMEMMAP_END()
@@ -1013,7 +982,11 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             if KernelAddressHeuristicFinder.consts().CONFIG_FLATMEM:
                 self.quiet_info("Resolving mem_map")
                 mem_map = KernelAddressHeuristicFinder.consts().mem_map
-                mem_map &= get_pagesize_mask_high()
+                mem_map = self.page_start_align(mem_map)
+                size = self.get_mem_map_size(mem_map)
+                if size is not None:
+                    self.insert_region(mem_map, size, "mem_map(=page[])")
+                    return
                 # already there
                 if mem_map in self.regions:
                     self.regions[mem_map].add_description("mem_map(=page[])")
@@ -1048,14 +1021,55 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                     if not is_valid_addr(page_array):
                         continue
                     self.insert_region(page_array, section_map_size, "section_mem_map(=page[])")
+
+        elif is_mips() or is_ppc() or is_s390x() or is_loongarch64() or is_sparc32():
+            VMEMMAP_START = KernelAddressHeuristicFinder.get_VMEMMAP_START()
+            VMEMMAP_END = KernelAddressHeuristicFinder.get_VMEMMAP_END()
+            if VMEMMAP_START and VMEMMAP_END:
+                self.quiet_info("Resolving vmemmap")
+                self.insert_region_range(VMEMMAP_START, VMEMMAP_END, "vmemmap(=page[])")
+                return
+
+            # FLATMEM places mem_map in the direct map, and its first page describes PAGE_OFFSET
+            self.quiet_info("Resolving mem_map")
+            PAGE_OFFSET = KernelAddressHeuristicFinder.get_PAGE_OFFSET()
+            if PAGE_OFFSET is None:
+                return
+            mem_map = Kernel.virt2page(PAGE_OFFSET)
+            if mem_map is None:
+                return
+            mem_map = self.page_start_align(mem_map)
+            size = self.get_mem_map_size(mem_map)
+            if size is not None:
+                self.insert_region(mem_map, size, "mem_map(=page[])")
+                return
+            # already there
+            if mem_map in self.regions:
+                self.regions[mem_map].add_description("mem_map(=page[])")
+                return
+            # require division
+            for _key, r in sorted(self.regions.items()):
+                if r.addr_start <= mem_map < r.addr_end:
+                    size = r.addr_end - mem_map
+                    self.insert_region(mem_map, size, "mem_map(=page[])")
+                    return
         return
+
+    def get_mem_map_size(self, mem_map):
+        """Return the size of mem_map from the number of pfns (see KernelPage.initialize for the range), or None.
+        The region that has mem_map (e.g., the lowmem) continues after it."""
+        resolver = Kernel.page()
+        if not resolver.initialize() or resolver.max_pfn is None:
+            return None
+        mem_map_end = mem_map + (resolver.max_pfn - resolver.min_pfn) * resolver.sizeof_struct_page
+        return self.page_end_align(mem_map_end) - mem_map
 
     def resolve_ldt(self):
         if not is_x86():
             return
 
         self.quiet_info("Resolving ldt")
-        if is_x86_64() or is_x86_32():
+        if is_x86():
             LDT_BASE_ADDR = KernelAddressHeuristicFinder.consts().LDT_BASE_ADDR
             LDT_END_ADDR = KernelAddressHeuristicFinder.consts().LDT_END_ADDR
             if LDT_BASE_ADDR and LDT_END_ADDR:
@@ -1075,7 +1089,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
 
         self.quiet_info("Resolving cpu entry")
-        if is_x86_64() or is_x86_32():
+        if is_x86():
             CPU_ENTRY_AREA_BASE = KernelAddressHeuristicFinder.consts().CPU_ENTRY_AREA_BASE
             CPU_ENTRY_AREA_END = KernelAddressHeuristicFinder.consts().CPU_ENTRY_AREA_END
             if CPU_ENTRY_AREA_BASE and CPU_ENTRY_AREA_END:
@@ -1091,7 +1105,8 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             EFI_VA_START = KernelAddressHeuristicFinder.consts().EFI_VA_START
             EFI_VA_END = KernelAddressHeuristicFinder.consts().EFI_VA_END
             if EFI_VA_START and EFI_VA_END:
-                self.insert_region_range(EFI_VA_START, EFI_VA_END, "efi")
+                # EFI_VA_START (-4GB) is above EFI_VA_END (-68GB), since the region grows down
+                self.insert_region_range(EFI_VA_END, EFI_VA_START, "efi")
         return
 
     def resolve_dtb(self):
@@ -1168,25 +1183,28 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
 
         self.quiet_info("Resolving buddy")
 
+        # the free pages that `buddy-dump --sort` lists
+        kversion = Kernel.version()
+        if kversion is None or kversion < "3.0":
+            return
+        kbuddy = Kernel.buddy()
         try:
-            res = gdb.execute("buddy-dump --quiet --no-pager --sort", to_string=True)
+            nodes = kbuddy.get_nodes(quiet=True)
+            if nodes is None:
+                return
+            free_pages = []
+            for entry in kbuddy.get_sorted_entries(nodes):
+                virt = kbuddy.get_entry_addresses(entry)["virt"]
+                free_pages.append((virt, entry["size"], entry["cpu_num"]))
         except gdb.error:
             return
 
-        for line in res.splitlines():
-            line = Color.remove_color(line)
-            if not line.startswith("    "):
+        for virt, size, cpu_num in free_pages:
+            if virt is None: # HighMem (x86_32, ARM32, MIPS32, PPC32) has no virt
                 continue
 
-            _page_str, size_str, virt_str, _phys_str, *pcp = line.split()
-
-            if "???" in virt_str: # maybe x86 highmem
-                continue
-
-            size = int(size_str[5:], 16)
-            virt = int(virt_str[5:].split("-")[0], 16)
-            if pcp:
-                description = "free page in buddy allocator {:s}".format(" ".join(pcp))
+            if cpu_num is not None:
+                description = "free page in buddy allocator (pcp, cpu={:d})".format(cpu_num)
             else:
                 description = "free page in buddy allocator"
             self.insert_region(virt, size, description, merge=False)
@@ -1195,93 +1213,56 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
     def resolve_kstack(self):
         self.quiet_info("Resolving kstack")
 
-        try:
-            res = gdb.execute("ktask --quiet --no-pager --print-thread", to_string=True)
-        except gdb.error:
+        ktask = Kernel.task()
+        if not ktask.initialize(threads=True):
             return
-
-        # calc kstack address pattern
-        kstacks = []
-        for line in res.splitlines():
-            line = line.split()
-            if len(line) < 2 or line[-2] == "-":
-                continue
-            try:
-                kstack = int(line[-2], 16)
-            except ValueError:
-                continue
-            kstacks.append(kstack & 0xffff)
+        tasks = ktask.get_tasks(include_current=True, threads=ktask.enabled["threads"])
+        tasks = [info for info in tasks if info["kstack"] is not None]
 
         # calc kstack size
-        kstack_size = Kernel.task().get_kstack_size()
+        kstack_size = ktask.get_kstack_size()
         if kstack_size is None:
-            kstacks = sorted(set(kstacks))
-            diffs = []
-            for i in range(len(kstacks) - 1):
-                diff = kstacks[i + 1] - kstacks[i]
-                diffs.append(diff)
-            if len(diffs) == 0:
-                kstack_size = get_pagesize() *2
-            else:
-                kstack_size = min(diffs)
+            # from the address pattern of kstacks
+            kstacks = sorted({info["kstack"] & 0xffff for info in tasks})
+            kstack_size = min(
+                (b - a for a, b in zip(kstacks, kstacks[1:])), default=KernelAddressHeuristicFinder.consts().PAGE_SIZE * 2
+            )
 
         # kstack
-        for line in res.splitlines():
-            elems = line.split()
-            if len(elems) < 4 or elems[-2] == "-":
-                continue
-            try:
-                pid, kstack = int(elems[3]), int(elems[-2], 16)
-                process_name = line.split(maxsplit=4)[4][:16].strip()
-            except (ValueError, IndexError):
-                continue
-            description = "kstack PID:{:d} ({:s})".format(pid, process_name)
-            self.insert_region(kstack, kstack_size, description)
+        for info in tasks:
+            description = "kstack PID:{:d} ({:s})".format(info["pid"], info["comm"])
+            self.insert_region(info["kstack"], kstack_size, description)
         return
 
     def resolve_userland(self):
-        from gef.commands.kernel.basic import KernelCurrentCommand
         self.quiet_info("Resolving userland")
 
         # If current is a kernel thread, the userland memory map details will not be displayed.
         # Even if you are in a kernel thread, you may be able to see the userland memory map,
         # but it takes time to identify which process it belongs to.
-        try:
-            res = gdb.execute("kcurrent --quiet", to_string=True)
-            r = KernelCurrentCommand.search_selected_thread(res)
-            if not r:
-                return
-            curr_task = int(r.group(1), 16)
-        except Exception:
+        curr_task = KernelTask.get_current_task()
+        if not curr_task:
             return
 
-        try:
-            res = gdb.execute(f"ktask --quiet --no-pager -u --task-filter {curr_task:#x}", to_string=True)
-            if not res:
-                return
-            res = gdb.execute(f"ktask --quiet --no-pager -u --task-filter {curr_task:#x} -m", to_string=True)
-        except gdb.error:
+        ktask = Kernel.task()
+        if not ktask.initialize(maps=True) or "maps" in ktask.disabled:
             return
-
-        pid = -1
-        comm = "?"
-        for line in res.splitlines():
-            if not line.startswith("0x"):
-                continue
-            line = line.split()
-
-            # process name
-            if "-" not in line[0]:
-                pid, comm = int(line[3]), line[4]
-                continue
-
-            # map name
-            addr_start, addr_end = line[0].split("-")
-            addr_start = int(addr_start, 16)
-            addr_end = int(addr_end, 16)
-            map_size = addr_end - addr_start
-            description = "PID:{:d} ({:s}) {:s}".format(pid, comm, " ".join(line[2:]))
-            self.insert_region(addr_start, map_size, description.rstrip())
+        # current may be a thread other than the group leader, which the tasks of init_task do not have
+        task = ktask.get_task_info(curr_task, user_only=True)
+        if not task:
+            return
+        pid, comm = task["pid"], task["comm"]
+        maps = ktask.kmm.get_task_maps(curr_task)
+        for message in ktask.kmm.pop_warnings():
+            self.quiet_warn(message)
+        # s390x has the user regions apart from the kernel ones
+        if is_s390x():
+            kernel_regions, self.regions = self.regions, self.user_regions
+        for vm_area in maps:
+            description = "PID:{:d} ({:s}) {:s}".format(pid, comm, vm_area.file)
+            self.insert_region(vm_area.start, vm_area.end - vm_area.start, description.rstrip())
+        if is_s390x():
+            self.user_regions, self.regions = self.regions, kernel_regions
         return
 
     def resolve_full_slub(self):
@@ -1294,32 +1275,29 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         for _region_addr, region in ProgressBar(old_regions):
             if "slab cache" in region.description:
                 continue
-            if region.perm != "rw-":
+            # x86_32 without PAE and ARMv5 have no XN, so the writable region may be executable
+            if "w" not in region.perm:
                 continue
             if region.size >= 0x20_0000: # heuristic threshold
                 continue
             current = region.addr_start
             while current < region.addr_end:
                 try:
-                    res = Kernel.get_slab_contains(current)
+                    obj = Kernel.slab_contains().get_slab_object(current)
                 except gdb.error:
                     break
-                if not res:
+                # only the head page of a slab, whose first object may be after red_left_pad (e.g., slub_debug=Z)
+                if obj.get("base") != current or obj["error"] not in (None, "before first object"):
                     current += KernelAddressHeuristicFinder.consts().PAGE_SIZE
                     continue
 
-                r = re.search(r"name: (\S+)  .+  num_pages: (\S+)", res)
-                if not r:
-                    current += KernelAddressHeuristicFinder.consts().PAGE_SIZE
-                    continue
-
-                name = r.group(1)
+                name = obj["name"]
                 # something is wrong
                 if name and not all(x in String.STRING_PRINTABLE for x in name):
                     current += KernelAddressHeuristicFinder.consts().PAGE_SIZE
                     continue
 
-                num_pages = int(r.group(2), 16)
+                num_pages = obj["num_pages"]
                 # something is wrong
                 if num_pages == 0:
                     current += KernelAddressHeuristicFinder.consts().PAGE_SIZE
@@ -1338,31 +1316,14 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
         self.quiet_info("Resolving slub")
 
-        try:
-            res = gdb.execute("slub-dump --quiet --no-pager -vv", to_string=True)
-        except gdb.error:
-            return
-
-        name, address, size = None, None, None
-        for line in res.splitlines():
-            line = Color.remove_color(line)
-            r = re.search(r"name: (.+)", line)
-            if r:
-                name = Color.remove_color(r.group(1))
-                continue
-            r = re.search(r"virtual address: (0x[0-9a-fA-F]+)", line)
-            if r:
-                address = Color.remove_color(r.group(1))
-                address = int(address, 16)
-                continue
-            r = re.search(r"num pages: (\d+)", line)
-            if r:
-                size = int(r.group(1)) * KernelAddressHeuristicFinder.consts().PAGE_SIZE
-                description = "slab cache ({:s})".format(name)
-                if address:
-                    self.insert_region(address, size, description, merge=False)
-                address, size = None, None # for detect logic error. name will be reused until next parsing
-                continue
+        _, caches = Kernel.get_slab_caches()
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        for cache in caches or []:
+            for page, _ in KernelSlub.get_cache_pages(cache):
+                # a NULL page of a cpu (readable on s390x) is not parsed and has no virt_addr
+                if page.get("virt_addr"):
+                    description = "slab cache ({:s})".format(cache["name"])
+                    self.insert_region(page["virt_addr"], page["num_pages"] * page_size, description, merge=False)
 
         self.resolve_full_slub()
         return
@@ -1373,31 +1334,13 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
         self.quiet_info("Resolving slab")
 
-        try:
-            res = gdb.execute("slab-dump --quiet --no-pager", to_string=True)
-        except gdb.error:
-            return
-
-        name, address, size = None, None, None
-        for line in res.splitlines():
-            line = Color.remove_color(line)
-            r = re.search(r"name: (.+)", line)
-            if r:
-                name = Color.remove_color(r.group(1))
-                continue
-            r = re.search(r"virtual address \(s_mem & ~0x[0-9a-f]+\): (0x[0-9a-fA-F]+)", line)
-            if r:
-                address = Color.remove_color(r.group(1))
-                address = int(address, 16)
-                continue
-            r = re.search(r"num pages: (\d+)", line)
-            if r:
-                size = int(r.group(1)) * KernelAddressHeuristicFinder.consts().PAGE_SIZE
-                description = "slab cache ({:s})".format(name)
-                if address:
-                    self.insert_region(address, size, description, merge=False)
-                address, size = None, None # for detect logic error. name will be reused until next parsing
-                continue
+        _, caches = Kernel.get_slab_caches()
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        for cache in caches or []:
+            for page in KernelSlab.get_cache_pages(cache):
+                if is_valid_addr(page["address"]) and page.get("s_mem_base"):
+                    description = "slab cache ({:s})".format(cache["name"])
+                    self.insert_region(page["s_mem_base"], cache["pagesperslab"] * page_size, description, merge=False)
         return
 
     def resolve_slob(self):
@@ -1406,27 +1349,14 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
         self.quiet_info("Resolving slob")
 
-        try:
-            res = gdb.execute("slob-dump --quiet --no-pager", to_string=True)
-        except gdb.error:
+        resolver = Kernel.slob()
+        if not resolver.initialize():
             return
-
-        address, size = None, None
-        for line in res.splitlines():
-            line = Color.remove_color(line)
-            r = re.search(r"virtual address: (0x[0-9a-fA-F]+)", line)
-            if r:
-                address = Color.remove_color(r.group(1))
-                address = int(address, 16)
-                continue
-            r = re.search(r"num pages: (\d+)", line)
-            if r:
-                size = int(r.group(1)) * KernelAddressHeuristicFinder.consts().PAGE_SIZE
-                description = "slab cache"
-                if address:
-                    self.insert_region(address, size, description, merge=False)
-                address, size = None, None # for detect logic error
-                continue
+        _, freelist = resolver.walk_caches([])
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        for page in freelist["large"] + freelist["medium"] + freelist["small"]:
+            if page["virt_addr"]:
+                self.insert_region(page["virt_addr"], page["num_pages"] * page_size, "slab cache", merge=False)
         return
 
     def resolve_slub_tiny(self):
@@ -1435,31 +1365,13 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
         self.quiet_info("Resolving slub-tiny")
 
-        try:
-            res = gdb.execute("slub-tiny-dump --quiet --no-pager", to_string=True)
-        except gdb.error:
-            return
-
-        name, address, size = None, None, None
-        for line in res.splitlines():
-            line = Color.remove_color(line)
-            r = re.search(r"name: (.+)", line)
-            if r:
-                name = Color.remove_color(r.group(1))
-                continue
-            r = re.search(r"virtual address: (0x[0-9a-fA-F]+)", line)
-            if r:
-                address = Color.remove_color(r.group(1))
-                address = int(address, 16)
-                continue
-            r = re.search(r"num pages: (\d+)", line)
-            if r:
-                size = int(r.group(1)) * KernelAddressHeuristicFinder.consts().PAGE_SIZE
-                description = "slab cache ({:s})".format(name)
-                if address:
-                    self.insert_region(address, size, description, merge=False)
-                address, size = None, None # for detect logic error. name will be reused
-                continue
+        _, caches = Kernel.get_slab_caches()
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
+        for cache in caches or []:
+            for page in KernelSlubTiny.get_cache_pages(cache):
+                if is_valid_addr(page["address"]) and page["virt_addr"]:
+                    description = "slab cache ({:s})".format(cache["name"])
+                    self.insert_region(page["virt_addr"], page["num_pages"] * page_size, description, merge=False)
         return
 
     def resolve_each_slab(self):
@@ -1483,7 +1395,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                     description = "kernel module ({:s})".format(module_name)
                 else:
                     description = "kernel module ({:s} {:s})".format(module_name, region_name)
-                self.insert_region(module_base, align_to_pagesize(module_size), description)
+                self.insert_region(module_base, self.page_end_align(module_size), description)
         return
 
     def resolve_vdso(self):
@@ -1499,7 +1411,7 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                 vdso_size = read_int_from_memory(vdso_image_64 + runtime.current_arch.ptrsize)
                 self.insert_region(vdso_start, vdso_size, "vdso_image_64")
 
-        if is_x86_64() or is_x86_32():
+        if is_x86():
             vdso_image_32 = KernelAddressHeuristicFinder.get_vdso_image_32()
             if vdso_image_32:
                 vdso_start = read_int_from_memory(vdso_image_32)
@@ -1513,17 +1425,42 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
                 vdso_size = read_int_from_memory(vdso_image_x32 + runtime.current_arch.ptrsize)
                 self.insert_region(vdso_start, vdso_size, "vdso_image_x32")
 
-        if is_arm64() or is_arm32():
+        if is_arm():
             vdso_start = KernelAddressHeuristicFinder.get_vdso_start()
             if vdso_start:
-                vdso_size = get_pagesize()
+                vdso_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
                 self.insert_region(vdso_start, vdso_size, "vdso_start")
 
         if is_arm64():
             vdso32_start = KernelAddressHeuristicFinder.get_vdso32_start()
             if vdso32_start:
-                vdso_size = get_pagesize()
+                vdso_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
                 self.insert_region(vdso32_start, vdso_size, "vdso32_start")
+
+        if is_riscv():
+            for start_name, end_name in (("vdso_start", "vdso_end"), ("compat_vdso_start", "compat_vdso_end")):
+                start = Ksym.get_addr(start_name)
+                end = Ksym.get_addr(end_name)
+                if start and end and start < end:
+                    self.insert_region_range(start, end, start_name)
+
+        if is_ppc() or is_s390x() or is_loongarch64():
+            # s390x ~v6.x has vdso64_start and vdso32_start too
+            names = (("vdso_start", "vdso_end"), ("vdso32_start", "vdso32_end"), ("vdso64_start", "vdso64_end"))
+            for start_name, end_name in names:
+                start = Ksym.get_addr(start_name)
+                end = Ksym.get_addr(end_name)
+                if start and end and start < end:
+                    self.insert_region_range(start, end, start_name)
+
+        if is_mips():
+            # struct mips_vdso_image begins with the data and the size of the image
+            for name in ("vdso_image", "vdso_image_o32", "vdso_image_n32"):
+                vdso_image = Ksym.get_addr(name)
+                if vdso_image:
+                    vdso_start = read_int_from_memory(vdso_image)
+                    vdso_size = read_int_from_memory(vdso_image + runtime.current_arch.ptrsize)
+                    self.insert_region(vdso_start, vdso_size, name)
         return
 
     def resolve_device_physmem(self):
@@ -1568,36 +1505,54 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
             return
         self.quiet_info("Detecting zero page")
 
-        page_size = get_pagesize()
+        page_size = KernelAddressHeuristicFinder.consts().PAGE_SIZE
         z10 = b"\0" * 0x10
         cc10 = b"\xcc" * 0x10
         ff10 = b"\xff" * 0x10
         z1000 = b"\0" * page_size
         ff1000 = b"\xff" * page_size
         cc1000 = b"\xcc" * page_size
+        # A read of a device may change it or kill QEMU (e.g., the TIMA and ESB pages of XIVE that PPC64 ioremaps)
+        devices = []
+        for start, end, attr, _ in QemuMonitor.get_mtree_regions("memory"):
+            if "ram" not in attr and "rom" not in attr:
+                devices.append((start, end))
 
-        for _key, r in self.regions.copy().items():
+        for r in self.regions.copy().values():
             if r.description != "":
                 continue
             if r.size >= page_size * 0x10:
                 continue
             for addr in range(r.addr_start, r.addr_end, page_size):
+                if devices:
+                    phys = AddrMap.v2p(addr)
+                    if phys is not None and any(start <= phys < end for start, end in devices):
+                        continue
+                description = None
                 x = read_memory(addr, 0x10, safe=True)
                 if x is None:
-                    self.insert_region(addr, page_size, "can not access")
+                    description = "can not access"
+                elif x in [z10, ff10, cc10]:
+                    x = read_memory(addr, page_size, safe=True)
+                    if x == z1000:
+                        description = "0x00-filled"
+                    elif x == cc1000:
+                        description = "0xcc-filled"
+                    elif x == ff1000:
+                        description = "0xff-filled"
+                if description is None:
                     continue
 
-                if x not in [z10, ff10, cc10]:
+                addr_end = addr + page_size
+                if addr_end > r.addr_end or self.regions.get(r.addr_start) is not r:
+                    self.insert_region(addr, page_size, description)
                     continue
-                x = read_memory(addr, page_size, safe=True)
-                if x is None:
-                    continue
-                if x == z1000:
-                    self.insert_region(addr, page_size, "0x00-filled")
-                elif x == cc1000:
-                    self.insert_region(addr, page_size, "0xcc-filled")
-                elif x == ff1000:
-                    self.insert_region(addr, page_size, "0xff-filled")
+                if r.addr_start < addr:
+                    self.regions[r.addr_start] = self.Region(r.addr_start, addr, r.perm)
+                self.regions[addr] = self.Region(addr, addr_end, r.perm, description)
+                if addr_end < r.addr_end:
+                    r = self.Region(addr_end, r.addr_end, r.perm)
+                    self.regions[addr_end] = r
         return
 
     def add_legend(self):
@@ -1610,19 +1565,31 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
     @parse_args
     @only_if_gdb_running
     @only_if_specific_gdb_mode(mode=("qemu-system", "vmware"))
-    @only_if_specific_arch(arch=("x86_64", "x86_32", "ARM64", "ARM32"))
+    @only_if_specific_arch(arch=(
+        "x86_32", "x86_64", "ARM32", "ARM64", "RISCV32", "RISCV64", "MIPS32", "MIPS64", "PPC32", "PPC64",
+        "S390X", "LOONGARCH64", "SPARC32",
+    ))
     @only_if_in_kernel_or_kpti_disabled
     def do_invoke(self, args):
-        if self.args.include_aliased_pages and not is_x86_64():
-            err("Unsupported --include-aliased-pages option in this arch")
-            return
+        if self.args.include_aliased_pages:
+            # the arches whose pagewalk has --include-aliased-pages
+            if is_x86_64() or is_loongarch64():
+                pass
+            else:
+                err("Unsupported --include-aliased-pages option in this arch")
+                return
 
         if Kernel.version() is None:
             err("Could not find Linux kernel")
             return
 
+        # MIPS, PowerPC and LoongArch resolve the page size from the page tables, which may fail (e.g., MIPS XPA)
+        if KernelAddressHeuristicFinder.consts().PAGE_SIZE is None:
+            err("Failed to resolve the page size")
+            return
+
         # initial regions
-        self.regions = self.get_regions()
+        self.regions, self.user_regions = self.get_regions()
 
         # add info
         self.out = []
@@ -1657,5 +1624,12 @@ class KernelVMMapCommand(GenericCommand, BufferingOutput):
         # make output
         for _, r in sorted(self.regions.items()):
             self.out.append(str(r))
+        # s390x has the user regions in another address space
+        if self.user_regions:
+            self.regions = self.user_regions
+            self.merge_region()
+            self.filter_region()
+            for _, r in sorted(self.regions.items()):
+                self.out.append(str(r))
         self.print_output()
         return

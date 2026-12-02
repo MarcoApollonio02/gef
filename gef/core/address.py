@@ -60,8 +60,10 @@ class Address:
         )
 
     def __str__(self):
+        from gef.core.process import is_alive
+
         value = AddressUtil.format_address(self.value)
-        if not self.valid:
+        if not is_alive() or self.section is None or not self.valid:
             return value
         line_color = ""
         if self.is_in_stack_segment():
@@ -81,8 +83,10 @@ class Address:
         return Color.colorify(value, line_color)
 
     def long_fmt(self):
+        from gef.core.process import is_alive
+
         value = AddressUtil.format_address(self.value, long_fmt=True)
-        if not self.valid:
+        if not is_alive() or self.section is None or not self.valid:
             return value
         line_color = ""
         if self.is_in_stack_segment():
@@ -177,15 +181,18 @@ class AddressUtil:
     @Cache.cache_this_session
     def ptr_width():
         """Determine whether the environment is 32-bit or 64-bit."""
+        from gef.commands.base import ContextManager
         from gef.core.utils import GefUtil
 
-        void = GefUtil.cached_lookup_type("void")
-        if void:
-            return void.pointer().sizeof
+        # a frame of another language (e.g., Rust) has no void type
+        with ContextManager.gdb_parameter("language", "c"):
+            void = GefUtil.cached_lookup_type("void")
+            if void:
+                return void.pointer().sizeof
 
-        uintptr_t = GefUtil.cached_lookup_type("uintptr_t")
-        if uintptr_t:
-            return uintptr_t.sizeof
+            uintptr_t = GefUtil.cached_lookup_type("uintptr_t")
+            if uintptr_t:
+                return uintptr_t.sizeof
 
         raise EnvironmentError("GEF is running under an unsupported mode")
 
@@ -193,20 +200,48 @@ class AddressUtil:
     @Cache.cache_this_session
     def get_memory_alignment(in_bits=False):
         """Try to determine the size of a pointer on this system."""
-        from gef.core.process import is_32bit, is_64bit, is_x86_16
+        from gef.core.process import is_32bit, is_64bit, is_qemu_system, is_x86_16
 
         if is_x86_16():
+            if in_bits and is_qemu_system():
+                from gef.core.qemu import QemuMonitor
+
+                segments = QemuMonitor.get_x86_segments()
+                if segments.get("protected"):
+                    return 32
+                segment_registers = ("CS", "SS", "DS", "ES", "FS", "GS")
+                for name, segment in segments.items():
+                    if name in segment_registers:
+                        if segment[1] > 0xffff0 or segment[2] & (1 << 22):
+                            return 32
             if runtime.current_arch.A20:
-                return 2 if not in_bits else 21
+                if not in_bits:
+                    return 2
+                return 21
             else:
-                return 2 if not in_bits else 20
+                if not in_bits:
+                    return 2
+                return 20
 
         if is_32bit():
-            return 4 if not in_bits else 32
+            if not in_bits:
+                return 4
+            return 32
         elif is_64bit():
-            return 8 if not in_bits else 64
+            if not in_bits:
+                return 8
+            return 64
 
         raise EnvironmentError("GEF is running under an unsupported mode")
+
+    @staticmethod
+    def pack_str(ptrsize=None):
+        if ptrsize is None:
+            ptrsize = runtime.current_arch.ptrsize
+        if ptrsize == 8:
+            return "Q"
+        else:
+            return "I"
 
     @staticmethod
     def is_msb_on(addr):
@@ -296,8 +331,13 @@ class AddressUtil:
         return AddressUtil.get_vmem_end() - 1
 
     @staticmethod
-    def parse_address(addr):
-        """Parse an address and return it as an Integer."""
+    def fits_width(value, bits):
+        """Return whether a value fits a signed or unsigned integer of this width."""
+        return -(1 << (bits - 1)) <= value < 1 << bits
+
+    @staticmethod
+    def parse_address(addr, signed=False):
+        """Parse an address (or a signed value if `signed` is True) and return it as an Integer."""
         from gef.core.registers import to_unsigned_long
 
         try:
@@ -309,7 +349,21 @@ class AddressUtil:
             raise ValueError
         # Don't enclose it in a try-catch. This is because it is used with argparse,
         # and is intended to raise an exception if parsing fails.
+        if signed:
+            # e.g., a length of `0-1` or a negative `$len` should be rejected, not masked to a huge value
+            return int(gdb.parse_and_eval(addr))
         return to_unsigned_long(gdb.parse_and_eval(addr))
+
+    @staticmethod
+    def breakpoint_spec(location):
+        if isinstance(location, int):
+            return "*{:#x}".format(location)
+        if location.startswith("$"):
+            return "*{:#x}".format(AddressUtil.parse_address(location))
+        try:
+            return "*{:#x}".format(int(location, 0))
+        except ValueError:
+            return location
 
     @staticmethod
     def parse_string_range(s):
@@ -380,32 +434,51 @@ class AddressUtil:
     @Cache.cache_this_session
     def get_recursive_dereference_blacklist():
         """Return the blacklist of addresses (for caching purposes after eval())."""
-        blacklist = eval(Config.get_gef_setting("dereference.blacklist"))
-        for range_list in blacklist:
-            assert isinstance(range_list, list)
-            assert len(range_list) == 2
-            assert isinstance(range_list[0], int)
-            assert isinstance(range_list[1], int)
+        from gef.core.color import err
+
+        try:
+            blacklist = eval(Config.get_gef_setting("dereference.blacklist"))
+        except Exception:
+            blacklist = None
+        valid = isinstance(blacklist, list)
+        if valid:
+            for range_list in blacklist:
+                if not isinstance(range_list, list) or len(range_list) != 2:
+                    valid = False
+                    break
+                if not isinstance(range_list[0], int) or not isinstance(range_list[1], int):
+                    valid = False
+                    break
+        # this is cached, so the error is shown once
+        if not valid:
+            err('Ignore dereference.blacklist of an invalid format (e.g., "[[0xffffffffc9000000, 0xffffffffc9001000]]")')
+            return []
         return blacklist
+
+    @staticmethod
+    def is_in_dereference_blacklist(addr):
+        """Return True if `addr` is in dereference.blacklist, which must not be read."""
+        return any(bstart <= addr < bend for bstart, bend in AddressUtil.get_recursive_dereference_blacklist())
 
     @staticmethod
     @Cache.cache_until_next
     def recursive_dereference(addr, phys=False):
         """Create dereference array."""
-        from gef.core.memory import read_int_from_memory, u32, u64
+        from gef.core.memory import read_int_from_memory
         from gef.core.process import is_alive
 
         if not is_alive():
             return [addr], None
 
-        recursion = Config.get_gef_setting("dereference.max_recursion")
-        blacklist = AddressUtil.get_recursive_dereference_blacklist()
+        # 1 reads nothing and 0 or less makes nothing, so make at least the address and its value
+        recursion = max(Config.get_gef_setting("dereference.max_recursion"), 2)
         addr_list = []
+        addr_set = set()
         error = None
 
         while recursion > 0:
             # check loop
-            if addr in addr_list:
+            if addr in addr_set:
                 if addr == 0 and len(addr_list) == 1:
                     # the case that address 0x0 is valid and first element is 0x0 (i.e. telescope 0x0).
                     # but no error because it is generally unnecessary information.
@@ -416,9 +489,12 @@ class AddressUtil:
 
             # not loop
             addr_list.append(addr)
+            addr_set.add(addr)
 
-            # check blacklist
-            if any(bstart <= addr < bend for bstart, bend in blacklist):
+            # check blacklist, except for the first physical address, which the virtual addresses cannot be compared with
+            if phys and len(addr_list) == 1:
+                pass
+            elif AddressUtil.is_in_dereference_blacklist(addr):
                 error = "[blacklist detected]"
                 break
 
@@ -429,14 +505,17 @@ class AddressUtil:
             # goto next
             if phys and len(addr_list) == 1:
                 from gef.core.qemu import read_physmem
+                from gef.core.utils import GefUtil
 
                 mem = read_physmem(addr, runtime.current_arch.ptrsize)
-                unpack = u32 if runtime.current_arch.ptrsize == 4 else u64
+                # read_physmem returns None instead of raising an error
+                if mem is None or len(mem) != runtime.current_arch.ptrsize:
+                    break
+                unpack = GefUtil.get_unpack()
                 addr = unpack(mem)
             else:
-                try:
-                    addr = read_int_from_memory(addr)
-                except gdb.MemoryError:
+                addr = read_int_from_memory(addr, safe=True)
+                if addr is None:
                     break
             recursion -= 1
 
@@ -472,15 +551,17 @@ class AddressUtil:
 
         # replace to string if valid
         def to_ascii(v):
-            if not isinstance(v, int) or v < 0:
+            if not isinstance(v, int) or v < 0 or v >> (runtime.current_arch.ptrsize * 8):
                 return ""
+            # the bytes in memory, since the lowest byte of big endian is the last one
             s = ""
-            while v & 0xff: # \0
-                if chr(v & 0xff) in String.STRING_PRINTABLE:
-                    s += chr(v & 0xff)
+            for c in v.to_bytes(runtime.current_arch.ptrsize, Endian.endian_str()):
+                if c == 0: # \0
+                    break
+                if chr(c) in String.STRING_PRINTABLE:
+                    s += chr(c)
                 else:
                     return ""
-                v >>= 8
             return s
 
         last_elem = None
@@ -512,11 +593,19 @@ class AddressUtil:
         # others
         msg = []
         for addr in addrs[skip_idx:]:
-            address = ProcessMap.lookup_address(addr)
-            if quiet:
-                msg.append(address.long_fmt())
+            if AddressUtil.is_in_dereference_blacklist(addr):
+                # Address.valid of the color reads it
+                address_text = AddressUtil.format_address(addr, long_fmt=True)
             else:
-                msg.append(address.long_fmt() + Symbol.get_symbol_string(addr))
+                address_text = ProcessMap.lookup(addr).long_fmt()
+            if quiet:
+                msg.append(address_text)
+            else:
+                symbol = Symbol.format(addr)
+                if symbol:
+                    msg.append(address_text + " " + symbol)
+                else:
+                    msg.append(address_text)
 
         if error:
             msg.append(error)
@@ -574,7 +663,7 @@ class Permission:
 
         if perm_str[0] not in "rR-_?":
             return False
-        if perm_str[1] not in "wR-_?":
+        if perm_str[1] not in "wW-_?":
             return False
         if perm_str[2] not in "xX-_?":
             return False
@@ -619,7 +708,7 @@ class Section:
         return
 
     def __repr__(self):
-        return '<{:s}.{:s} object at {:#x}, page_start={:#x}, page_end={:#x}, perm="{}", path="{:s}">'.format(
+        return '<{:s}.{:s} object at {:#x}, page_start={:#x}, page_end={:#x}, perm="{}", path={!r}>'.format(
             self.__module__, self.__class__.__name__, id(self), self.page_start, self.page_end,
             self.permission, self.path,
         )
@@ -671,7 +760,16 @@ class Endian:
 
     @staticmethod
     @Cache.cache_this_session
+    def arrow_str(reverse=False):
+        if Endian.is_little_endian() != reverse:
+            return "<"
+        return ">"
+
+    @staticmethod
+    @Cache.cache_this_session
     def endian_str():
-        return "<" if Endian.is_little_endian() else ">"
+        if Endian.is_little_endian():
+            return "little"
+        return "big"
 
 

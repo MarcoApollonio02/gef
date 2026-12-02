@@ -16,10 +16,12 @@ gef.commands.*) are imported lazily inside the referencing function/method to
 avoid the process<->qemu import cycle. `is_alive` (gef.py L12539) lives here
 per the plan's module table.
 """
+import bisect
 import collections
 import gdb
 import os
 import re
+import sys
 
 from gef.core import runtime
 from gef.core.runtime import ArchRegistry, set_current_arch
@@ -33,13 +35,16 @@ from gef.core.memory import is_valid_addr, read_cstring_from_memory, read_int_fr
 from gef.core.registers import get_register
 
 
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_remote_debug():
     """GDB mode determination function for remote debugging."""
+    if not is_alive():
+        return None
     try:
         connection = gdb.selected_inferior().connection
         if connection is None:
             return False
-        return connection and connection.type == "remote"
+        return connection and connection.type in ("remote", "extended-remote")
     except AttributeError:
         # before gdb 11.x: AttributeError: 'gdb.Inferior' object has no attribute 'connection'
         res = gdb.execute("maintenance print target-stack", to_string=True)
@@ -65,16 +70,20 @@ def is_core_file():
 # However, it cannot detect that traffic is being redirected to another host.
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_normal_run():
     """GDB mode determination function for normal running."""
+    if not is_alive():
+        return None
     ret = gdb.execute("info files", to_string=True)
     return "Using the running image of child" in ret
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_attach():
     """GDB mode determination function for attaching."""
+    if not is_alive():
+        return None
     try:
         return gdb.selected_inferior().was_attached
     except AttributeError:
@@ -82,9 +91,11 @@ def is_attach():
         return "Using the running image of attached" in ret
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_container_attach():
     """GDB mode determination function for attaching another namespace."""
+    if not is_alive():
+        return None
     filename = gdb.current_progspace().filename
     if filename and filename.startswith("target:"):
         return True
@@ -99,9 +110,11 @@ def is_container_attach():
     return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_pin():
     """GDB mode determination function for pin and SDE."""
+    if not is_alive():
+        return None
     if not is_remote_debug():
         return False
     try:
@@ -112,9 +125,11 @@ def is_pin():
     return "intel.name=" in response
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_qemu():
     """GDB mode determination function for qemu-user or qemu-system."""
+    if not is_alive():
+        return None
     if not is_remote_debug():
         return False
     try:
@@ -125,9 +140,11 @@ def is_qemu():
     return "ENABLE=" in response
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_qemu_user():
     """GDB mode determination function for qemu-user gdb stub."""
+    if not is_alive():
+        return None
     if is_qemu() is False:
         return False
     try:
@@ -138,9 +155,11 @@ def is_qemu_user():
     return "Text=" in response
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_qemu_system():
     """GDB mode determination function for qemu-system gdb stub."""
+    if not is_alive():
+        return None
     if is_qemu() is False:
         return False
     try:
@@ -151,27 +170,25 @@ def is_qemu_system():
     return 'received: ""' in response
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_over_serial():
     """GDB mode determination function for serial device."""
-    if not is_remote_debug():
-        return False
-    try:
-        dev = gdb.selected_inferior().connection.details
-        return dev.startswith(("/dev/ttyS", "/dev/ttyAMA", "/dev/ttyUSB"))
-    except AttributeError:
-        # before gdb 11.x: AttributeError: 'gdb.Inferior' object has no attribute 'connection'
-        return False
+    if not is_alive():
+        return None
+    from gef.core.utils import GefUtil
+    return bool(GefUtil.get_serial_device())
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_kgdb():
     """GDB mode determination function for KGDB."""
     # Forcing KGDB mode is useful when KGDB is being used via agent-proxy
     # and thus GDB cannot see the serial device name.
     if Config.get_gef_setting("gef.kgdb_force") is True:
         return True
-    return bool((is_x86_64() or is_arm64()) and is_over_serial())
+    if not is_alive():
+        return None
+    return bool((is_x86_64() or is_arm64() or is_riscv()) and is_over_serial())
 
 
 @Cache.cache_this_session
@@ -179,9 +196,11 @@ def kgdb_has_system_registers():
     return Config.get_gef_setting("gef.kgdb_system_registers") is True
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_kdb():
     """GDB mode determination function for KDB (over KGDB)."""
+    if not is_alive():
+        return None
     if not is_kgdb():
         return False
     try:
@@ -192,9 +211,11 @@ def is_kdb():
     return bool(r)
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_vmware():
     """GDB mode determination function for VMware gdb stub."""
+    if not is_alive():
+        return None
     if not is_remote_debug():
         return False
     # The `monitor help` command takes a very long time in kgdb mode.
@@ -209,35 +230,48 @@ def is_vmware():
         return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_qiling():
     """GDB mode determination function for qiling framework gdb stub."""
+    if not is_alive():
+        return None
     if not is_remote_debug():
+        return False
+    if is_qemu():
         return False
     pid = Pid.get_pid(remote=True)
     if pid is None or pid < 42000:
         return False
-    for m in ProcessMap.get_process_maps():
+    for m in ProcessMap.get_process_maps_linux(pid, remote=True, with_thread_info=False):
         if m.path == "[hook_mem]":
             return True
     return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_rr():
     """GDB mode determination function for rr."""
+    if not is_alive():
+        return None
+    if is_core_file():
+        return False
     return Pid.get_pid_from_tcp_session(filepath="rr") is not None
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_wine():
     """GDB mode determination function for winedbg."""
+    if not is_alive():
+        return None
+    if is_core_file():
+        return False
     return Pid.get_pid_from_tcp_session(filepath="wineserver") is not None
 
 
-@Cache.cache_until_next
+@Cache.cache_until_next(per_cpu=True)
 def is_in_kernel():
-    """GDB mode determination function for kernel mode."""
+    """GDB mode determination function for kernel mode.
+    The answer comes from the current CPU registers, so it must not be reused for another CPU."""
     if not is_alive():
         return False
     if is_arm32_cortex_m():
@@ -266,45 +300,83 @@ def is_in_kernel():
         if cpsr is None:
             return False
         return ((cpsr >> 2) & 0b11) == 1
-    elif is_riscv64() or is_riscv32():
+    elif is_riscv():
         priv = get_register("priv")
         if priv is None:
             return False
         return priv == 1
+    elif is_mips():
+        sr = get_register("$sr")
+        if sr is None:
+            return False
+        if sr & 0b110 != 0:
+            return True
+        return (sr >> 3) & 0b11 == 0
+    elif is_ppc():
+        msr = get_register("$msr")
+        if msr is None:
+            return False
+        return msr & (1 << 14) == 0
+    elif is_s390x():
+        pswm = get_register("$pswm")
+        if pswm is None:
+            return False
+        return (pswm >> 48) & 1 == 0
+    elif is_loongarch64():
+        pc = runtime.current_arch.pc
+        if pc is None:
+            return False
+        return AddressUtil.is_msb_on(pc)
+    elif is_sparc32():
+        psr = get_register("$psr")
+        if psr is None:
+            return False
+        return psr & 0x80 != 0
     # All other architectures are considered userland.
     return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_support_secure_world():
+    if not is_alive():
+        return None
     if not is_arm32() and not is_arm64():
         return False
     if not is_qemu_system():
         return False
-    ret = gdb.execute("monitor info mtree -f", to_string=True)
-    return ".secure-ram" in ret
+    from gef.core.qemu import QemuMonitor
+    return any(".secure-ram" in name for _, _, _, name in QemuMonitor.get_mtree_regions())
 
 
-@Cache.cache_until_next
 def is_in_secure():
-    """GDB mode determination function for secure world."""
+    """GDB mode determination function for secure world.
+    Read the current CPU registers even while commands step with the stop hook disabled."""
     if not is_support_secure_world():
         return False
+    cpsr = get_register(runtime.current_arch.flag_register)
     if is_arm32():
+        if cpsr is not None and (cpsr & 0b11111) == 0b10110:
+            return True
+        if cpsr is not None and (cpsr & 0b11111) == 0b11010:
+            return False
         scr = get_register("$SCR")
     elif is_arm64():
+        if cpsr is not None and (cpsr & 0b11100) == 0b01100:
+            return True
         scr = get_register("$SCR_EL3")
     # In environments without a secure world:
     # Older qemu versions did not have the SCR register. (return None)
     # Newer qemu versions always return 0.
-    if not scr:
+    if scr is None:
         return False
     return (scr & 0b1) == 0
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_kvm_enabled():
     """GDB mode determination function for KVM."""
+    if not is_alive():
+        return None
     try:
         res = gdb.execute("monitor info kvm", to_string=True)
         return "enabled" in res
@@ -312,9 +384,11 @@ def is_kvm_enabled():
         return False
 
 
-@Cache.cache_this_session
+@Cache.cache_this_session(cache_None=False, per_inferior=True)
 def is_smp_enabled():
     """GDB mode determination function for smp."""
+    if not is_alive():
+        return None
     try:
         res = gdb.execute("monitor info cpus", to_string=True)
         return len(res.splitlines()) >= 2
@@ -388,17 +462,12 @@ def is_x86_32():
 
 def is_x86():
     """Architecture determination function for x86-32 or x86-64 or x86_16."""
-    return is_x86_32() or is_x86_64() or is_x86_16()
+    return runtime.current_arch and runtime.current_arch.arch == "X86"
 
 
 def is_x86_16():
     """Architecture determination function for x86-16."""
     return runtime.current_arch and runtime.current_arch.arch == "X86" and runtime.current_arch.mode == "16"
-
-
-def is_x86():
-    """Architecture determination function for x86-32 or x86-64 or x86_16."""
-    return is_x86_32() or is_x86_64() or is_x86_16()
 
 
 def is_arm32():
@@ -416,6 +485,11 @@ def is_arm64():
     return runtime.current_arch and runtime.current_arch.arch == "ARM64"
 
 
+def is_arm():
+    """Architecture determination function for ARM 32 bit or ARM 64 bit."""
+    return runtime.current_arch and runtime.current_arch.arch in ["ARM", "ARM64"]
+
+
 def is_mips32():
     """Architecture determination function for mips 32 bit (o32 ABI)."""
     return runtime.current_arch and runtime.current_arch.arch == "MIPS" and runtime.current_arch.mode == "32"
@@ -431,6 +505,11 @@ def is_mipsn32():
     return runtime.current_arch and runtime.current_arch.arch == "MIPS" and runtime.current_arch.mode == "n32"
 
 
+def is_mips():
+    """Architecture determination function for all MIPS modes."""
+    return runtime.current_arch and runtime.current_arch.arch == "MIPS"
+
+
 def is_ppc32():
     """Architecture determination function for powerpc 32 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "PPC" and runtime.current_arch.mode == "32"
@@ -439,6 +518,11 @@ def is_ppc32():
 def is_ppc64():
     """Architecture determination function for powerpc 64 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "PPC" and runtime.current_arch.mode == "64"
+
+
+def is_ppc():
+    """Architecture determination function for all PowerPC modes."""
+    return runtime.current_arch and runtime.current_arch.arch == "PPC"
 
 
 def is_sparc32():
@@ -456,6 +540,11 @@ def is_sparc64():
     return runtime.current_arch and runtime.current_arch.arch == "SPARC" and runtime.current_arch.mode == "64"
 
 
+def is_sparc():
+    """Architecture determination function for all SPARC modes."""
+    return runtime.current_arch and runtime.current_arch.arch == "SPARC"
+
+
 def is_riscv32():
     """Architecture determination function for RISC-V 32 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "RISCV" and runtime.current_arch.mode == "32"
@@ -464,6 +553,11 @@ def is_riscv32():
 def is_riscv64():
     """Architecture determination function for RISC-V 64 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "RISCV" and runtime.current_arch.mode == "64"
+
+
+def is_riscv():
+    """Architecture determination function for all RISC-V modes."""
+    return runtime.current_arch and runtime.current_arch.arch == "RISCV"
 
 
 def is_s390x():
@@ -490,10 +584,6 @@ def is_hppa32():
     """Architecture determination function for HP-PA 32 bit."""
     return runtime.current_arch and runtime.current_arch.arch == "HPPA" and runtime.current_arch.mode == "32"
 
-
-def is_hppa64():
-    """Architecture determination function for HP-PA 64 bit."""
-    return runtime.current_arch and runtime.current_arch.arch == "HPPA" and runtime.current_arch.mode == "64"
 
 
 def is_or1k():
@@ -577,7 +667,6 @@ ARCH_CHECKERS = {
     "M68K": is_m68k,
     "ALPHA": is_alpha,
     "HPPA32": is_hppa32,
-    "HPPA64": is_hppa64,
     "OR1K": is_or1k,
     "NIOS2": is_nios2,
     "MICROBLAZE": is_microblaze,
@@ -590,12 +679,13 @@ ARCH_CHECKERS = {
 }
 
 
-@Cache.cache_until_next
+@Cache.cache_until_next(per_inferior=True)
 def get_arch():
     """Return the binary's architecture."""
     if is_alive():
         try:
-            arch = gdb.selected_frame().architecture()
+            from gef.core.utils import GefUtil
+            arch = GefUtil.get_architecture()
             name = arch.name()
             # check i386 or i8086
             if name != "i386":
@@ -687,7 +777,17 @@ def set_arch(arch_str=None):
     Return the selected arch, or raise an OSError."""
     from gef.arch.mips import MIPS64
 
+    set_current_arch(None)
     runtime.current_arch_context = get_arch_context()
+    Cache.reset_gef_caches(all=True)
+
+    def find_arch(key):
+        if isinstance(key, str):
+            return ArchRegistry.find(key)
+        for cls in ArchRegistry.all():
+            if key in cls.load_condition:
+                return cls
+        return None
 
     # Determined from the specified arch string
     if arch_str:
@@ -698,48 +798,36 @@ def set_arch(arch_str=None):
         # bare-metal `target remote`) there is no ELF to ask, and asking would
         # only report a path error that cannot be acted on.
         elf = Elf.get_elf() if Path.get_filepath() else None
-        if elf is None or not elf.is_valid():
-            # No ELF is loaded (e.g. a bare-metal qemu-system target such as OVMF):
-            # fall back to the architecture GDB reports for the target. Raising here
-            # would abort the stop handler before `context` runs and leave GEF without
-            # an architecture, so nothing would work on such a target.
+        ambiguous_machines = [Elf.EM_MIPS, Elf.EM_RISCV, Elf.EM_PARISC]
+        if (elf is not None and elf.is_valid() and find_arch(elf.e_machine) is not None
+                and elf.e_machine not in ambiguous_machines):
+            key = elf.e_machine
+        elif (elf is not None and elf.is_valid() and elf.e_machine == Elf.EM_MIPS
+              and getattr(elf, "e_class", None) == Elf.ELF_64_BITS):
+            key = "MIPS64"
+        else:
+            # With no usable ELF (including bare-metal targets), or when e_machine
+            # cannot determine the ABI, use the architecture reported by GDB.
             try:
                 key = get_arch().upper()
             except (gdb.error, RuntimeError):
                 raise OSError("Could not determine architecture.")
 
-        elif elf.e_machine not in [Elf.EM_MIPS, Elf.EM_RISCV, Elf.EM_PARISC]:
-            key = elf.e_machine
-
-        else:
-            # On some architectures, it is not possible to determine whether it is 32-bit or 64-bit
-            # from the ELF header e_machine. so we use the detection result of gdb.
-            key = get_arch().upper()
-
     # Even if it is determined to be MIPS64, if it is in 32-bit mode, it is n32.
     if key in MIPS64.load_condition and is_32bit():
         key = "MIPSN32"
 
-    if isinstance(key, str):
-        arch_cls = ArchRegistry.find(key)
-    else:
-        # ArchRegistry.find() normalizes to a string key; integer keys (ELF
-        # e_machine) are matched here against the classes' load_condition lists
-        # exactly as the monolith's `arches = {}` dict lookup did.
-        arch_cls = None
-        for cls in ArchRegistry.all():
-            if key in cls.load_condition:
-                arch_cls = cls
-                break
+    arch_cls = find_arch(key)
 
     if arch_cls is None:
         err("Specified arch {!s} is not supported".format(key))
         info("A generic mode with minimal functionality will be applied")
-        return
+        return None
 
-    set_current_arch(arch_cls())
+    selected = arch_cls()
+    set_current_arch(selected)
     Cache.reset_gef_caches(all=True)
-    return
+    return selected
 
 
 @Cache.cache_this_session
@@ -775,26 +863,37 @@ class Pid:
     @staticmethod
     def get_tcp_sess(pid):
         # get inode information from opened file descriptor
-        inodes = []
-        for openfd in os.listdir("/proc/{:d}/fd".format(pid)):
+        inodes = set()
+        try:
+            openfds = os.listdir("/proc/{:d}/fd".format(pid))
+        except (FileNotFoundError, ProcessLookupError, OSError):
+            return []
+        for openfd in openfds:
             try:
                 fdname = os.readlink("/proc/{:d}/fd/{:s}".format(pid, openfd))
             except (FileNotFoundError, ProcessLookupError, OSError):
                 continue
             if fdname.startswith("socket:["):
                 inode = fdname[8:-1]
-                inodes.append(inode)
+                inodes.add(inode)
 
         def decode(addr):
             ip, port = addr.split(":")
             import socket
-            ip = socket.inet_ntop(socket.AF_INET, bytes.fromhex(ip)[::-1])
+            ip = bytes.fromhex(ip)
+            if sys.byteorder == "little":
+                ip = ip[::-1]
+            ip = socket.inet_ntop(socket.AF_INET, ip)
             port = int(port, 16)
             return (ip, port)
 
         # get connection information
         sessions = []
-        with open("/proc/{:d}/net/tcp".format(pid)) as fd:
+        try:
+            fd = open("/proc/{:d}/net/tcp".format(pid))
+        except (FileNotFoundError, ProcessLookupError, OSError):
+            return []
+        with fd:
             for line in fd.readlines()[1:]:
                 _, laddr, raddr, status, _, _, _, _, _, inode = line.split()[:10]
                 if status != "01": # ESTABLISHED
@@ -849,6 +948,22 @@ class Pid:
         gdb_tcp_sess = [x["raddr"] for x in Pid.get_tcp_sess(os.getpid())]
         if not gdb_tcp_sess:
             return None
+        connection = getattr(gdb.selected_inferior(), "connection", None)
+        if connection is not None and connection.type in ("remote", "extended-remote"):
+            try:
+                host, port = connection.details.rsplit(":", 1)
+                port = int(port)
+            except (AttributeError, ValueError):
+                return None
+            if host.startswith("tcp:"):
+                host = host[4:]
+            if host:
+                import socket
+                try:
+                    host = socket.gethostbyname(host)
+                except OSError:
+                    return None
+            gdb_tcp_sess = [addr for addr in gdb_tcp_sess if addr[1] == port and (not host or addr[0] == host)]
         for process in Pid.get_all_process():
             if filepath and not process["filepath"].startswith(filepath):
                 continue
@@ -865,10 +980,12 @@ class Pid:
 
         def get_external_pipe_inodes(pid):
             inodes = set()
-            if not os.path.exists("/proc/{:d}/".format(pid)):
-                return inodes
             # get inode information from opened file descriptor
-            for openfd in os.listdir("/proc/{:d}/fd".format(pid)):
+            try:
+                openfds = os.listdir("/proc/{:d}/fd".format(pid))
+            except (FileNotFoundError, ProcessLookupError, OSError):
+                return inodes
+            for openfd in openfds:
                 try:
                     fdname = os.readlink("/proc/{:d}/fd/{:s}".format(pid, openfd))
                 except (FileNotFoundError, ProcessLookupError, OSError):
@@ -891,21 +1008,69 @@ class Pid:
         return None
 
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(per_inferior=True)
+    def get_pid_pin(tid):
+        peer_pid = Pid.get_pid_from_tcp_session()
+        if peer_pid is None:
+            return None
+        candidates = [peer_pid]
+        if tid > 0 and tid != peer_pid:
+            try:
+                with open("/proc/{:d}/status".format(tid), "rb") as status:
+                    for line in status:
+                        if line.startswith(b"Tgid:"):
+                            candidates.append(int(line.split()[1]))
+                            break
+            except OSError:
+                pass
+        for pid in candidates:
+            try:
+                with open("/proc/{:d}/maps".format(pid), errors="backslashreplace") as maps:
+                    for line in maps:
+                        fields = line.rstrip().split(maxsplit=5)
+                        if len(fields) == 6 and fields[5].split(" (deleted)", 1)[0].endswith("/pinbin"):
+                            break
+                    else:
+                        continue
+            except OSError:
+                continue
+            if pid == peer_pid:
+                return pid
+            peer_sessions = {(s["laddr"], s["raddr"]) for s in Pid.get_tcp_sess(peer_pid)}
+            for session in Pid.get_tcp_sess(pid):
+                if (session["raddr"], session["laddr"]) in peer_sessions:
+                    return pid
+        return None
+
+    @staticmethod
+    @Cache.cache_this_session(cache_None=False, per_inferior=True)
     def get_pid(remote=False):
         """Return the PID of the debuggee process."""
+        if not is_alive():
+            return None
+        if is_core_file():
+            if remote:
+                return gdb.selected_inferior().pid or None
+            return None
         if is_pin():
-            return Pid.get_pid_from_tcp_session()
+            thread = gdb.selected_thread()
+            if thread is None:
+                return None
+            return Pid.get_pid_pin(thread.ptid[1])
         elif is_qemu_user() or is_qemu_system():
             pid = Pid.get_pid_from_tcp_session("qemu") # strict way
             if pid is None:
-                pid = Pid.get_pid_from_name("qemu") # ambiguous way
+                tids = Pid.get_qemu_thread_ids()
+                if tids:
+                    pid = Pid.get_pid_from_thread_ids(tids, "qemu")
+                else:
+                    pid = Pid.get_pid_from_name("qemu") # ambiguous way
             return pid
         elif is_wine():
             return Pid.get_pid_wine()
         elif remote is False and is_remote_debug():
             return None # gdbserver etc.
-        return gdb.selected_inferior().pid
+        return gdb.selected_inferior().pid or None
 
     @staticmethod
     def get_tid():
@@ -923,9 +1088,12 @@ class Pid:
             own_tids = set()
             try:
                 for tid in os.listdir("/proc/{:d}/task".format(pid)):
-                    status = open("/proc/{:d}/task/{:s}/status".format(pid, tid)).read()
+                    status = open("/proc/{:d}/task/{:s}/status".format(pid, tid), errors="backslashreplace").read()
                     m = re.search(r"^NSpid:\s+(.+)$", status, re.MULTILINE)
-                    own_tids.add(int(m.group(1).split()[-1]) if m else int(tid))
+                    if m:
+                        own_tids.add(int(m.group(1).split()[-1]))
+                    else:
+                        own_tids.add(int(tid))
             except (FileNotFoundError, ProcessLookupError, OSError):
                 continue
             if tids <= own_tids:
@@ -974,7 +1142,7 @@ class Path:
         return os.path.join(prefix, relative_path)
 
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def get_filepath(append_proc_root_prefix=True):
         """Return the local absolute path of the file currently debugged."""
         filepath = gdb.current_progspace().filename
@@ -1011,13 +1179,16 @@ class Path:
             response = gdb.execute("info proc", to_string=True)
         except gdb.error:
             return None
-        for x in response.splitlines():
-            if x.startswith("exe = "):
-                return x.split(" = ")[1].replace("'", "")
+        match = re.search(r"(?ms)^exe = (.*?)(?=^\w+ = |\Z)", response)
+        if match:
+            path = match.group(1).rstrip("\n")
+            if path.startswith("'") and path.endswith("'"):
+                return path[1:-1]
+            return path
         return None
 
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def get_filename():
         """Return the full filename of the file currently debugged."""
         filename = Path.get_filepath()
@@ -1027,17 +1198,21 @@ class Path:
 
     @staticmethod
     def read_remote_file(filepath, as_byte=True):
-        from gef.core.utils import GEF_TEMP_DIR
-        tmp_name = os.path.join(GEF_TEMP_DIR, "read_remote_file.tmp")
+        from gef.core.utils import GefUtil
+        tmp_fd, tmp_name = GefUtil.mkstemp(prefix="read_remote_file", suffix=".tmp")
+        os.close(tmp_fd)
         try:
-            gdb.execute("remote get {!r} {!r}".format(filepath, tmp_name), to_string=True)
+            gdb.execute("remote get {:s} {:s}".format(
+                GefUtil.quote_gdb_argument(filepath), GefUtil.quote_gdb_argument(tmp_name),
+            ), to_string=True)
+            if as_byte:
+                data = open(tmp_name, "rb").read()
+            else:
+                data = open(tmp_name, "r", errors="backslashreplace").read()
         except gdb.error:
-            return ""
-        if as_byte:
-            data = open(tmp_name, "rb").read()
-        else:
-            data = open(tmp_name, "r").read()
-        os.unlink(tmp_name)
+            data = ""
+        finally:
+            os.unlink(tmp_name)
         return data
 
     @staticmethod
@@ -1065,41 +1240,45 @@ class ProcessMap:
 
     @staticmethod
     @Cache.cache_until_next
-    def get_process_maps_linux(pid, remote=False):
-        """Parse the Linux process `/proc/pid/maps` file."""
+    def get_process_maps_linux(pid, remote=False, tid=None, with_thread_info=True):
+        """Parse the Linux process `/proc/pid/maps` (or `/proc/pid/task/tid/maps`) file."""
 
         if Config.get_gef_setting("context.disable_vmmap"):
             return []
 
         # open & read maps
-        proc_map_file = "/proc/{:d}/maps".format(pid)
+        if tid is None:
+            proc_map_file = "/proc/{:d}/maps".format(pid)
+        else:
+            proc_map_file = "/proc/{:d}/task/{:d}/maps".format(pid, tid)
         if remote:
             data = Path.read_remote_file(proc_map_file, as_byte=False)
             if not data:
                 return []
             lines = data.splitlines()
         else:
-            if not os.path.exists(proc_map_file):
-                return []
-            lines = open(proc_map_file, "r").readlines()
+            try:
+                with open(proc_map_file, "r", errors="backslashreplace") as fdw:
+                    lines = fdw.readlines()
+            except OSError:
+                return [] # the process is already gone, or it is not ours
 
         # tls and $sp of each threads
         extra_info = []
-        if is_x86():
+        if with_thread_info and is_x86() and not is_qemu():
             tls_list = []
-            orig_thread = gdb.selected_thread()
-            orig_frame = gdb.selected_frame()
-            if orig_thread: # orig_thread may be None if under winedbg
-                for thread in gdb.selected_inferior().threads():
-                    thread.switch() # change thread
-                    tls = None
-                    if is_x86_64():
-                        tls = get_register("$fs_base") # note: for speed up
-                    if is_x86_32() or tls is None:
-                        tls = runtime.current_arch.get_tls()
-                    tls_list.append([thread.num, tls, runtime.current_arch.sp])
-                orig_thread.switch() # revert thread
-                orig_frame.select()
+            if gdb.selected_thread(): # selected_thread may be None if under winedbg
+                from gef.commands.base import ContextManager
+                threads = (thread for thread in gdb.selected_inferior().threads() if thread.is_stopped())
+                with ContextManager.threads(threads) as threads:
+                    for thread in threads:
+                        if is_x86_64():
+                            tls = get_register("$fs_base") # note: for speed up
+                        else:
+                            tls = None
+                        if is_x86_32() or tls is None:
+                            tls = runtime.current_arch.get_tls()
+                        tls_list.append([thread.num, tls, runtime.current_arch.sp])
                 extra_info = sorted(tls_list)
 
                 # When using gdbserver, thread.num may start from 2 even though there is no thread.
@@ -1146,15 +1325,17 @@ class ProcessMap:
     # Fortunately, memory maps rarely change.
     # The cache is cleared and rechecked when the `vmmap` command is called explicitly.
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(cache_None=False, per_inferior=True)
     def get_explored_regions():
         """Return sections from auxv exploring."""
 
         if Config.get_gef_setting("context.disable_vmmap"):
             return []
 
+        if not is_alive():
+            return None
         if runtime.current_arch is None:
-            return []
+            return None
 
         from gef.commands.process.general import ElfInfoCommand
 
@@ -1162,7 +1343,7 @@ class ProcessMap:
             try:
                gdb.selected_inferior().read_memory(addr, 1)
                return True
-            except gdb.MemoryError:
+            except gdb.error: # gdb.MemoryError, or "unavailable" of a core file
                 return False
 
         def get_region_start_end(addr):
@@ -1220,9 +1401,8 @@ class ProcessMap:
             for _ in range(128):
                 if addr < 0 or addr > upper_bound:
                     return None
-                try:
-                    e_magic = read_memory(addr, 4)
-                except gdb.MemoryError:
+                e_magic = read_memory(addr, 4, safe=True)
+                if e_magic is None:
                     return None
                 if e_magic == b"\x7fELF":
                     return Elf.get_elf(addr)
@@ -1234,14 +1414,23 @@ class ProcessMap:
             if elf is None:
                 return []
 
+            # QEMU user-mode VDSOs may use absolute p_vaddr values.
+            # Subtract the PT_LOAD image base so those addresses are not rebased twice.
+            load_bases = [phdr.p_vaddr - phdr.p_offset for phdr in elf.phdrs if phdr.p_type == Elf.Phdr.PT_LOAD]
+            if not load_bases:
+                return []
+
             pages = []
             for phdr in elf.phdrs:
+                # the pages are from PT_LOAD, and only PT_GNU_RELRO lowers their permission (e.g., PT_TLS covers .data)
+                if phdr.p_type not in (Elf.Phdr.PT_LOAD, Elf.Phdr.PT_GNU_RELRO):
+                    continue
                 if not phdr.p_memsz:
                     continue
 
                 vaddr = phdr.p_vaddr
                 if elf.is_pie():
-                    vaddr += elf.addr
+                    vaddr += elf.addr - min(load_bases)
                 vaddr_end = vaddr + phdr.p_memsz
 
                 offset = phdr.p_offset
@@ -1304,6 +1493,8 @@ class ProcessMap:
 
             # get interp
             elf = get_ehdr(addr & get_pagesize_mask_high())
+            if elf is None:
+                return None
             phdr = elf.get_phdr(Elf.Phdr.PT_INTERP)
             if phdr is None:
                 return None
@@ -1321,6 +1512,8 @@ class ProcessMap:
 
             # get dynamic
             elf = get_ehdr(addr & get_pagesize_mask_high())
+            if elf is None:
+                return None
             phdr = elf.get_phdr(Elf.Phdr.PT_DYNAMIC)
             if phdr is None:
                 return None
@@ -1332,19 +1525,29 @@ class ProcessMap:
                 vaddr_end += elf.addr
 
             # search DT_DEBUG
+            dt_debug = None
+            rld_map = None
             for tag_addr in range(vaddr, vaddr_end, runtime.current_arch.ptrsize * 2):
                 tag = read_int_from_memory(tag_addr)
                 if tag == 21: # DT_DEBUG
                     dt_debug = read_int_from_memory(tag_addr + runtime.current_arch.ptrsize)
-                    break
-            else:
+                    if dt_debug:
+                        break
+                elif is_mips() and tag == 0x70000035: # DT_MIPS_RLD_MAP_REL, relative to the entry itself
+                    value = read_int_from_memory(tag_addr + runtime.current_arch.ptrsize)
+                    rld_map = (tag_addr + value) & ((1 << (runtime.current_arch.ptrsize * 8)) - 1)
+                elif is_mips() and tag == 0x70000016 and rld_map is None: # DT_MIPS_RLD_MAP
+                    rld_map = read_int_from_memory(tag_addr + runtime.current_arch.ptrsize)
+
+            if not dt_debug and rld_map is not None:
+                dt_debug = read_int_from_memory(rld_map, safe=True)
+            if not dt_debug:
                 # not found
                 return None
 
             # get link_map
-            try:
-                link_map = read_int_from_memory(dt_debug + runtime.current_arch.ptrsize)
-            except gdb.MemoryError:
+            link_map = read_int_from_memory(dt_debug + runtime.current_arch.ptrsize, safe=True)
+            if link_map is None:
                 return None
             return link_map
 
@@ -1352,16 +1555,15 @@ class ProcessMap:
             filepath = Path.get_filepath()
             if filepath:
                 return filepath
-            filepath = gdb.current_progspace().filename
-            if filepath and filepath.startswith("target:"):
-                filepath = filepath[7:]
-            return filepath
+            return Path.get_remote_filepath()
 
-        def parse_region_from_link_map(link_map):
+        def parse_region_from_link_map(link_map, codebase):
             current = link_map
             new_regions = []
             while True:
                 l_addr = read_int_from_memory(current + runtime.current_arch.ptrsize * 0)
+                if current == link_map and not l_addr:
+                    l_addr = codebase
                 l_name = read_int_from_memory(current + runtime.current_arch.ptrsize * 1)
                 l_next = read_int_from_memory(current + runtime.current_arch.ptrsize * 3)
                 name = read_cstring_from_memory(l_name)
@@ -1384,7 +1586,7 @@ class ProcessMap:
             # plan1: from link_map info (code, all loaded shared library)
             link_map = get_link_map(codebase)
             if link_map:
-                new_regions += parse_region_from_link_map(link_map)
+                new_regions += parse_region_from_link_map(link_map, codebase)
 
             # plan2: use each auxv info (for code, linker)
             else:
@@ -1410,7 +1612,10 @@ class ProcessMap:
             auxv = Auxv.get_auxiliary_values()
             if auxv and "AT_PHDR" in auxv:
                 elf = get_ehdr(auxv["AT_PHDR"] & get_pagesize_mask_high())
-                phdr = elf.get_phdr(Elf.Phdr.PT_GNU_STACK)
+                if elf:
+                    phdr = elf.get_phdr(Elf.Phdr.PT_GNU_STACK)
+                else:
+                    phdr = None
                 if phdr:
                     stack_permission = ElfInfoCommand.pflags[phdr.p_flags].lower()
                 else:
@@ -1441,12 +1646,14 @@ class ProcessMap:
 
             # contiguous areas are removed from the queue
             merged_queue = []
+            merged_addresses = set()
             for addr in sorted(queue):
                 if not is_valid_addr(addr):
                     continue
-                if addr - get_pagesize() in merged_queue:
+                if addr - get_pagesize() in merged_addresses:
                     continue
                 merged_queue.append(addr)
+                merged_addresses.add(addr)
 
             # add regions
             new_regions = []
@@ -1498,14 +1705,21 @@ class ProcessMap:
               0x400000801000     0x400000802000     0x1000        0x0  r-xp
         """
         maps = []
-        for line in res.splitlines()[4:]:
+        has_perms = "Perms" in res
+        for line in res.splitlines():
             line = line.strip()
-            addr_start, addr_end, size, offset, perm, *path = line.split()
+            if not line.startswith("0x"):
+                continue
+            if has_perms:
+                addr_start, addr_end, size, offset, perm, *path = line.split(None, 5)
+                perm = Permission.from_process_maps(perm)
+            else:
+                addr_start, addr_end, size, offset, *path = line.split(None, 4)
+                perm = Permission(value=Permission.READ)
             addr_start = int(addr_start, 16)
             addr_end = int(addr_end, 16)
             size = int(size, 16)
             offset = int(offset, 16)
-            perm = Permission.from_process_maps(perm)
             if len(path) == 1:
                 path = path[0]
             else:
@@ -1517,38 +1731,73 @@ class ProcessMap:
             maps.append(sect)
         return maps
 
-    __gef_use_info_proc_mappings__ = None # the flag to use `info proc mappings`
+    @staticmethod
+    def get_core_code_ranges():
+        """Return the executable ranges of a core file."""
+        res = gdb.execute("maintenance info sections", to_string=True).split("Core file:")[-1]
+        code_ranges = []
+        for start, end, flags in re.findall(r"(0x[0-9a-f]+)->(0x[0-9a-f]+) at 0x[0-9a-f]+: \S+(.*)", res):
+            if "CODE" in flags.split():
+                code_ranges.append((int(start, 16), int(end, 16)))
+        return code_ranges
+
+    @staticmethod
+    def get_core_writable_ranges():
+        """Return the writable ranges of a core file."""
+        res = gdb.execute("maintenance info sections", to_string=True).split("Core file:")[-1]
+        writable_ranges = []
+        for start, end, name, flags in re.findall(r"(0x[0-9a-f]+)->(0x[0-9a-f]+) at 0x[0-9a-f]+: (\S+)(.*)", res):
+            if name.startswith("load") and "READONLY" not in flags.split():
+                writable_ranges.append((int(start, 16), int(end, 16)))
+        return writable_ranges
+
+    @staticmethod
+    def lookup_range(address):
+        """Return the (start, end) of the mapping that contains the address, or None."""
+        if is_core_file():
+            for start, end in ProcessMap.get_core_writable_ranges():
+                if start <= address < end:
+                    return start, end
+            return None
+        section = ProcessMap.process_lookup_address(address)
+        if section is None:
+            return None
+        return section.page_start, section.page_end
+
+    __gef_use_info_proc_mappings__ = None # override automatic capability detection
+
+    @staticmethod
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
+    def supports_info_proc_mappings():
+        try:
+            res = gdb.execute("info proc mappings", to_string=True)
+            return "warning" not in res and ("Perms" in res or "File" in res)
+        except gdb.error:
+            return False
 
     @staticmethod
     def get_process_maps_heuristic():
         if Config.get_gef_setting("context.disable_vmmap"):
             return []
 
-        if ProcessMap.__gef_use_info_proc_mappings__ is None:
-            try:
-                res = gdb.execute("info proc mappings", to_string=True)
-                if "warning" in res:
-                    ProcessMap.__gef_use_info_proc_mappings__ = False
-                elif "Perms" not in res: # xtensa-linux-gdb
-                    ProcessMap.__gef_use_info_proc_mappings__ = False
-                else: # for core files
-                    ProcessMap.__gef_use_info_proc_mappings__ = True
-            except gdb.error:
-                ProcessMap.__gef_use_info_proc_mappings__ = False
+        use_info_proc = ProcessMap.__gef_use_info_proc_mappings__
+        if use_info_proc is None:
+            use_info_proc = ProcessMap.supports_info_proc_mappings()
 
         # fast path
-        if ProcessMap.__gef_use_info_proc_mappings__ is True:
-            res = ProcessMap.get_process_maps_from_info_proc() # don't use cache
+        if use_info_proc:
+            try:
+                res = ProcessMap.get_process_maps_from_info_proc() # don't use cache
+            except (gdb.error, ValueError):
+                res = []
             if res:
                 return res
-            # something is wrong
-            ProcessMap.__gef_use_info_proc_mappings__ = False
 
         # slow path
-        return ProcessMap.get_explored_regions() # use cache
+        return ProcessMap.get_explored_regions() or [] # use cache
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def get_process_maps(outer=False):
         """Return the mapped memory sections."""
         if Config.get_gef_setting("context.disable_vmmap"):
@@ -1584,7 +1833,10 @@ class ProcessMap:
         elif is_remote_debug():
             remote_pid = Pid.get_pid(remote=True)
             if remote_pid:
-                return ProcessMap.get_process_maps_linux(remote_pid, remote=True)
+                r = ProcessMap.get_process_maps_linux(remote_pid, remote=True)
+                if r:
+                    return r
+                return ProcessMap.get_process_maps_linux(remote_pid, remote=True, tid=gdb.selected_thread().ptid[1])
 
         elif is_rr():
             return ProcessMap.get_process_maps_from_info_proc()
@@ -1595,11 +1847,14 @@ class ProcessMap:
                 r = ProcessMap.get_process_maps_linux(pid)
                 if r:
                     return r
+                r = ProcessMap.get_process_maps_linux(pid, tid=gdb.selected_thread().ptid[1])
+                if r:
+                    return r
 
         return ProcessMap.get_process_maps_heuristic()
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def get_process_maps_exclude_special_regions(outer=False, allow_vdso=False, allow_vsyscall=False):
         """Return the mapped memory sections,
         exclude [vvar], [vvar_vclock], [vdso], [vsyscall], [sigpage], etc."""
@@ -1627,7 +1882,7 @@ class ProcessMap:
         return valid_maps
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def get_loaded_files():
         files = set()
         for m in ProcessMap.get_process_maps():
@@ -1646,23 +1901,28 @@ class ProcessMap:
     # Fortunately, zone information rarely changes.
     # The cache is retained until explicitly cleared.
     @staticmethod
-    @Cache.cache_this_session
+    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
     def get_info_files():
         """Retrieve all the files loaded by debuggee."""
         lines = gdb.execute("info files", to_string=True).splitlines()
         info_files = []
-        seen = []
+        seen = set()
+        in_core = False
         for line in lines:
             line = line.strip()
             if not line:
                 break
             if not line.startswith("0x"):
+                if line.endswith(":"):
+                    in_core = line == "Local core dump file:"
+                continue
+            if in_core:
                 continue
             if line in seen:
                 continue
-            seen.append(line)
+            seen.add(line)
 
-            blobs = [x.strip() for x in line.split(" ")]
+            blobs = line.split(None, 6)
             addr_start = int(blobs[0], 16)
             addr_end = int(blobs[2], 16)
             if len(blobs) > 4:
@@ -1674,14 +1934,14 @@ class ProcessMap:
             elif len(blobs) == 7:
                 filepath = blobs[6]
             else:
-                filepath = Path.get_filepath(append_proc_root_prefix=False)
+                filepath = Path.get_filepath(append_proc_root_prefix=False) or Path.get_remote_filepath() or ""
             Zone = collections.namedtuple("Zone", ["name", "zone_start", "zone_end", "filename"])
             info = Zone(section_name, addr_start, addr_end, filepath)
             info_files.append(info)
         return info_files
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def process_lookup_address(addr):
         """Look up for an address in memory. Return an Address object if found, None otherwise."""
         if not is_alive():
@@ -1689,13 +1949,16 @@ class ProcessMap:
             return None
         if is_qemu_system() or is_vmware() or is_kgdb():
             return None
-        for sect in ProcessMap.get_process_maps():
-            if sect.page_start <= addr < sect.page_end:
-                return sect
+        starts, maps = ProcessMap.get_process_map_index()
+        if starts is None:
+            return next((section for section in maps if section.page_start <= addr < section.page_end), None)
+        index = bisect.bisect_right(starts, addr) - 1
+        if index >= 0 and addr < maps[index].page_end:
+            return maps[index]
         return None
 
     @staticmethod
-    @Cache.cache_until_next
+    @Cache.cache_until_next(per_inferior=True)
     def process_lookup_path(names, perm_mask=Permission.ALL):
         """Look up for paths in the process memory mapping.
         Return a Section object of the load base address if found, None otherwise."""
@@ -1705,19 +1968,38 @@ class ProcessMap:
         if isinstance(names, str):
             names = (names,) # make tuple to iterate
         for sect in ProcessMap.get_process_maps():
+            if sect.path in names and sect.permission.value & perm_mask:
+                return sect
+        for sect in ProcessMap.get_process_maps():
             for name in names:
                 if name in sect.path and sect.permission.value & perm_mask:
                     return sect
         return None
 
     @staticmethod
-    @Cache.cache_until_next
+    def is_target_region(name, path):
+        """Return whether the region path matches the name given by the user (e.g., heap, libc or a full path).
+        None matches any region."""
+        if name is None:
+            return True
+        path = re.sub(r"(<[^<>]*>)+$", "", path)
+        if path == name or path == "[{:s}]".format(name):
+            return True
+        basename = os.path.basename(path)
+        if basename == name:
+            return True
+        return basename.startswith((name + ".so", name + "-"))
+
+    @staticmethod
+    @Cache.cache_until_next(per_inferior=True)
     def file_lookup_address(addr):
         """Look up for a file by its address. Return a Zone object if found, None otherwise."""
         if is_qemu_system() or is_vmware() or is_kgdb():
             # If FGKASLR is enabled, there are too many sections and it will take a long time, so skip them.
             return None
         for info in ProcessMap.get_info_files():
+            if info.name == ".tbss":
+                continue
             if info.zone_start <= addr < info.zone_end:
                 return info
         return None
@@ -1732,10 +2014,42 @@ class ProcessMap:
     @Cache.cache_until_next
     def lookup_address(addr):
         """Try to find the address in the process address space. Return an Address object with caching."""
-        return Address(addr)
+        return ProcessMap.lookup(addr)
 
     @staticmethod
-    @Cache.cache_until_next
+    def get_section_load_base_address(section):
+        base_address = section.page_start
+        if section.path and section.offset:
+            load_bases = []
+            for entry in ProcessMap.get_process_maps():
+                if entry.path != section.path or entry.inode != section.inode:
+                    continue
+                if entry.offset == 0 and entry.page_start < section.page_start:
+                    load_bases.append(entry.page_start)
+            if load_bases:
+                base_address = max(load_bases)
+        return base_address
+
+    @staticmethod
+    def lookup_file_section(address):
+        addr = ProcessMap.lookup(address)
+        if addr.section and addr.section.path.startswith("/"):
+            return addr.section
+        if not addr.info:
+            return addr.section
+        file_sections = []
+        for zone in ProcessMap.get_info_files():
+            if zone.filename != addr.info.filename or zone.zone_start > address:
+                continue
+            zone_section = ProcessMap.process_lookup_address(zone.zone_start)
+            if zone_section and zone_section.path.startswith("/"):
+                file_sections.append(zone_section)
+        if file_sections:
+            return max(file_sections, key=lambda x: x.page_start)
+        return addr.section
+
+    @staticmethod
+    @Cache.cache_until_next(per_inferior=True)
     def get_section_base_address(name):
         if name is None:
             return None
@@ -1757,8 +2071,22 @@ class ProcessMap:
         return None
 
     @staticmethod
-    @Cache.cache_this_session
+    def get_section_base_address_by_basename(pattern):
+        for section in ProcessMap.get_process_maps():
+            if section.path and re.fullmatch(pattern, os.path.basename(section.path)):
+                return section.page_start
+        return None
+
+    @staticmethod
+    @Cache.cache_this_session(cache_None=False, per_inferior=True, until_new_objfile=True)
     def get_codebase():
+        auxv = Auxv.get_auxiliary_values() or {}
+        addr = auxv.get("AT_PHDR") or auxv.get("AT_ENTRY")
+        if addr is not None:
+            section = ProcessMap.process_lookup_address(addr)
+            if section is not None and section.path:
+                return ProcessMap.get_section_load_base_address(section)
+
         filepath = Path.get_filepath(append_proc_root_prefix=is_container_attach())
         code_base = ProcessMap.get_section_base_address(filepath)
         if code_base is not None:
@@ -1777,16 +2105,6 @@ class ProcessMap:
         if any(first.page_end > second.page_start for first, second in zip(ordered, ordered[1:])):
             return None, maps
         return [section.page_start for section in ordered], ordered
-
-    @staticmethod
-    @Cache.cache_this_session(per_inferior=True, until_new_objfile=True)
-    def supports_info_proc_mappings():
-        try:
-            res = gdb.execute("info proc mappings", to_string=True)
-            return "warning" not in res and "Perms" in res
-        except gdb.error:
-            return False
-
 
 class LinuxSignal:
     """Linux signal names and sigaction flags shared by userland and kernel commands."""
@@ -1845,19 +2163,45 @@ class LinuxSignal:
             KERNEL_NAMES[number] = "SIGRTMAX"
 
     # the libc reserves the first RT signals for its internal use and moves its SIGRTMIN after them
-    LIBC_NAMES = {
+    LIBC_RESERVED_NAMES = {
         "glibc": {32: "SIGCANCEL", 33: "SIGSETXID"},
         "musl": {32: "SIGTIMER", 33: "SIGCANCEL", 34: "SIGSYNCCALL"},
     }
+    # Compatibility for command consumers that have not yet moved to get_libc_names().
+    LIBC_NAMES = {libc: dict(names) for libc, names in LIBC_RESERVED_NAMES.items()}
     for libc_names, rtmin in [(LIBC_NAMES["glibc"], 34), (LIBC_NAMES["musl"], 35)]:
-        libc_names[rtmin] = "SIGRTMIN"
+        libc_names.update({rtmin: "SIGRTMIN"})
         for number in range(rtmin + 1, 50):
             libc_names[number] = "SIGRTMIN+{:d}".format(number - rtmin)
         for number in range(50, 65):
-            if number < 64:
-                libc_names[number] = "SIGRTMAX-{:d}".format(64 - number)
-            else:
-                libc_names[number] = "SIGRTMAX"
+            libc_names[number] = "SIGRTMAX" if number == 64 else "SIGRTMAX-{:d}".format(64 - number)
+
+    ARCH_NAMES = {
+        "MIPS": [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT", "SIGFPE",
+            "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGUSR1",
+            "SIGUSR2", "SIGCHLD", "SIGPWR", "SIGWINCH", "SIGURG", "SIGIO", "SIGSTOP", "SIGTSTP",
+            "SIGCONT", "SIGTTIN", "SIGTTOU", "SIGVTALRM", "SIGPROF", "SIGXCPU", "SIGXFSZ",
+        ],
+        "ALPHA": [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT", "SIGFPE",
+            "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGURG",
+            "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO", "SIGXCPU",
+            "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGPWR", "SIGUSR1", "SIGUSR2",
+        ],
+        "SPARC": [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGEMT", "SIGFPE",
+            "SIGKILL", "SIGBUS", "SIGSEGV", "SIGSYS", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGURG",
+            "SIGSTOP", "SIGTSTP", "SIGCONT", "SIGCHLD", "SIGTTIN", "SIGTTOU", "SIGIO", "SIGXCPU",
+            "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGPWR", "SIGUSR1", "SIGUSR2",
+        ],
+        "HPPA": [
+            "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGSTKFLT", "SIGFPE",
+            "SIGKILL", "SIGBUS", "SIGSEGV", "SIGXCPU", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGUSR1",
+            "SIGUSR2", "SIGCHLD", "SIGPWR", "SIGVTALRM", "SIGPROF", "SIGIO", "SIGWINCH", "SIGSTOP",
+            "SIGTSTP", "SIGCONT", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXFSZ", "SIGSYS",
+        ],
+    }
 
     FLAGS = (
         (0x0000_0001, "SA_NOCLDSTOP"),
@@ -1873,15 +2217,50 @@ class LinuxSignal:
         (0x8000_0000, "SA_RESETHAND"),
     )
 
+    ARCH_FLAGS = {
+        "MIPS": ((0x1, "SA_NOCLDSTOP"), (0x8, "SA_SIGINFO"), (0x400, "SA_UNSUPPORTED"),
+                 (0x800, "SA_EXPOSE_TAGBITS"), (0x10000, "SA_NOCLDWAIT"), (0x08000000, "SA_ONSTACK"),
+                 (0x10000000, "SA_RESTART"), (0x40000000, "SA_NODEFER"), (0x80000000, "SA_RESETHAND")),
+        "ALPHA": ((0x1, "SA_ONSTACK"), (0x2, "SA_RESTART"), (0x4, "SA_NOCLDSTOP"),
+                  (0x8, "SA_NODEFER"), (0x10, "SA_RESETHAND"), (0x20, "SA_NOCLDWAIT"),
+                  (0x40, "SA_SIGINFO"), (0x400, "SA_UNSUPPORTED"), (0x800, "SA_EXPOSE_TAGBITS")),
+        "SPARC": ((0x1, "SA_ONSTACK"), (0x2, "SA_RESTART"), (0x4, "SA_RESETHAND"),
+                  (0x8, "SA_NOCLDSTOP"), (0x20, "SA_NODEFER"), (0x100, "SA_NOCLDWAIT"),
+                  (0x200, "SA_SIGINFO"), (0x400, "SA_UNSUPPORTED"), (0x800, "SA_EXPOSE_TAGBITS")),
+        "HPPA": ((0x1, "SA_ONSTACK"), (0x4, "SA_RESETHAND"), (0x8, "SA_NOCLDSTOP"),
+                 (0x10, "SA_SIGINFO"), (0x20, "SA_NODEFER"), (0x40, "SA_RESTART"),
+                 (0x80, "SA_NOCLDWAIT"), (0x400, "SA_UNSUPPORTED"), (0x800, "SA_EXPOSE_TAGBITS")),
+    }
+
     # the flags that only the kernel sees
     KERNEL_FLAGS = (
         (0x0080_0000, "SA_IMMUTABLE"),
     )
 
+    @staticmethod
+    def get_rt_names(rtmin, rtmax):
+        middle = (rtmin + rtmax) // 2
+        names = {rtmin: "SIGRTMIN"}
+        for number in range(rtmin + 1, middle + 1):
+            names[number] = "SIGRTMIN+{:d}".format(number - rtmin)
+        for number in range(middle + 1, rtmax):
+            names[number] = "SIGRTMAX-{:d}".format(rtmax - number)
+        names[rtmax] = "SIGRTMAX"
+        return names
+
+    @classmethod
+    def get_libc_names(cls, libc, rtmax=64):
+        names = dict(cls.LIBC_RESERVED_NAMES.get(libc, {}))
+        if not names:
+            return names
+        names.update(cls.get_rt_names(max(names) + 1, rtmax))
+        return names
+
     @classmethod
     def format_flags(cls, flags, extra=()):
         from gef.core.utils import GefUtil
-        names, unknown = GefUtil.flags_to_names(flags, cls.FLAGS + tuple(extra))
+        flags_table = cls.ARCH_FLAGS.get(runtime.current_arch.arch, cls.FLAGS)
+        names, unknown = GefUtil.flags_to_names(flags, flags_table + tuple(extra))
         if unknown:
             names.append("{:#x}".format(unknown))
         if names:
@@ -1889,14 +2268,17 @@ class LinuxSignal:
         return "-"
 
     @classmethod
-    def format_mask(cls, mask, names=None, compact=False):
+    def format_mask(cls, mask, names=None, compact=False, nsig=64):
         if names is None:
             names = cls.NAMES
-        if compact and bin(mask & 0xffff_ffff_ffff_ffff).count("1") > 32:
-            # a mask made by sigfillset() is shown by the signals it lacks
-            return "all except " + (cls.format_mask(~mask & 0xffff_ffff_ffff_ffff, names) if ~mask & 0xffff_ffff_ffff_ffff else "none")
+        full_mask = (1 << nsig) - 1
+        if compact and bin(mask & full_mask).count("1") > nsig // 2:
+            missing = ~mask & full_mask
+            if missing:
+                return "all except " + cls.format_mask(missing, names, nsig=nsig)
+            return "all except none"
         names = [names.get(number, "SIG{:d}".format(number))
-                 for number in range(1, 65) if mask & (1 << (number - 1))]
+                 for number in range(1, nsig + 1) if mask & (1 << (number - 1))]
         if names:
             return ",".join(names)
         return "-"

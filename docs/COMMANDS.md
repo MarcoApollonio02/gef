@@ -29,8 +29,9 @@
 - [04-a. Register - View](#04-a-register---view)
 - [04-b. Register - Modify](#04-b-register---modify)
 - [05-a. Heap - Glibc](#05-a-heap---glibc)
-- [05-b. Heap - Chromium/V8](#05-b-heap---chromiumv8)
-- [05-c. Heap - Other](#05-c-heap---other)
+- [05-b. Heap - uClibc-ng](#05-b-heap---uclibc-ng)
+- [05-c. Heap - Chromium/V8](#05-c-heap---chromiumv8)
+- [05-d. Heap - Other](#05-d-heap---other)
 - [06-a. Qemu-system/KGDB Cooperation - Memory Map](#06-a-qemu-systemkgdb-cooperation---memory-map)
 - [06-b. Qemu-system/KGDB Cooperation - Register](#06-b-qemu-systemkgdb-cooperation---register)
 - [06-c. Qemu-system/KGDB Cooperation - Linux Basic](#06-c-qemu-systemkgdb-cooperation---linux-basic)
@@ -41,8 +42,8 @@
 - [06-h. Qemu-system/KGDB Cooperation - Linux Allocator](#06-h-qemu-systemkgdb-cooperation---linux-allocator)
 - [06-i. Qemu-system/KGDB Cooperation - Linux Dynamic Inspection](#06-i-qemu-systemkgdb-cooperation---linux-dynamic-inspection)
 - [06-j. Qemu-system/KGDB Cooperation - TrustZone](#06-j-qemu-systemkgdb-cooperation---trustzone)
-- [06-k. Qemu-system/KGDB Cooperation - Other](#06-k-qemu-systemkgdb-cooperation---other)
-- [06-l. Qemu-system/KGDB Cooperation - SMM](#06-l-qemu-systemkgdb-cooperation---smm)
+- [06-k. Qemu-system/KGDB Cooperation - SMM](#06-k-qemu-systemkgdb-cooperation---smm)
+- [06-l. Qemu-system/KGDB Cooperation - Other](#06-l-qemu-systemkgdb-cooperation---other)
 - [07-a. Misc - Conversion](#07-a-misc---conversion)
 - [07-b. Misc - Search](#07-b-misc---search)
 - [07-c. Misc - Generation](#07-c-misc---generation)
@@ -77,7 +78,7 @@ options:
 ### Notes
 
 ```text
-If "on" or "off" is specified, that operation takes precedence.
+Use "on" or "off" alone; they cannot be combined with pane names.
 `context XXX YYY` invokes the `context-XXX` command and then the `context-YYY` command, in that order.
 There are various configuration options that modify the behavior of context. You can list them with gef config context.
 ```
@@ -116,7 +117,7 @@ options:
 
 ## context-extra
 
-Context internal command to display extra information or execute command.
+Context internal command to display extra information or execute user commands.
 
 
 ### Syntax
@@ -165,7 +166,7 @@ options:
 
 ## context-mem-watch
 
-Context internal command to display watching memory.
+Context internal command to display the watched memory.
 
 - Alias: `context-mem_watch`
 
@@ -278,7 +279,7 @@ Dereference recursively from an address and display information.
 ### Syntax
 
 ```text
-usage: dereference [-h] [-a] [-A] [-P PERM] [-z] [-Z] [-m MASK [VALUE ...]] [-M MASK [VALUE ...]] [-t IDX TAG] [-T TAG_OFFSET] [-r] [-f] [-u] [-i INTERVAL] [-d DEPTH] [-D DEPTH_NB_LINES] [-p] [-l] [-s] [-S] [-q] [-Q] [-n] [LOCATION] [NB_LINES]
+usage: dereference [-h] [-a] [-A] [-P PERM] [-z] [-Z] [-m MASK [VALUE ...]] [-M MASK [VALUE ...]] [-t IDX TAG] [-T TAG_OFFSET] [-v] [-r] [-f] [-u] [-i INTERVAL] [-d DEPTH] [-D DEPTH_NB_LINES] [-p] [-l] [-s] [-S] [-q] [-Q] [-n] [LOCATION] [NB_LINES]
 
 positional arguments:
   LOCATION              the memory address to dump. (default: current_arch.sp)
@@ -297,17 +298,18 @@ options:
                         display only mask non-hits.
   -t, --tag IDX TAG     display with tags.
   -T, --tag-offset TAG_OFFSET
-                        the slide offset of all tag positions.
+                        the index offset for manual tags.
+  -v, --variables       tag the addresses of arguments and local variables in the selected frame.
   -r, --reverse         display in reverse order line by line.
   -f, --frame-split     display with frame split lines (heuristics).
   -u, --uniq            display with uniq.
   -i, --interval INTERVAL
-                        the line number of the interval for showing.
-  -d, --depth DEPTH     depth of recursive. (default: 1)
+                        the interval of the lines to display.
+  -d, --depth DEPTH     depth of recursion. (default: 1)
   -D, --depth-nb-lines DEPTH_NB_LINES
-                        NB_LINES when recursive. (default: 4)
-  -p, --phys            treat LOCATION as a physical address. (qemu-system only)
-  -l, --list-head       display if LIST_HEAD or not.
+                        NB_LINES of each recursion. (default: 4)
+  -p, --phys            treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
+  -l, --list-head       tag the elements that look like list_head.
   -s, --slab-contains   display slab_cache name if available.
   -S, --slab-contains-unaligned
                         display slab_cache name (allow unaligned) if available.
@@ -322,19 +324,22 @@ options:
 dereference                         # dereference $sp 64
 dereference $sp 20                  # specify location and number of elements to display
 dereference $sp -20                 # display memory backwards
-dereference --reverse $sp 20        # display reverse order
+dereference --reverse $sp 20        # display in reverse order
 dereference --depth 2 $sp 20        # display recursively if valid aligned address
-dereference --is-addr $sp 20        # display elements which is valid address
-dereference --slab-contains $sp 20  # with slab-contains result (available under qemu-system)
+dereference --is-addr $sp 20        # display elements which are valid addresses
+dereference --slab-contains $sp 20  # with slab-contains result (available under qemu-system, vmware and kgdb)
 dereference --tag 0 next $sp 20     # with tags
+dereference -v $sp 20               # with variable tags
 ```
 
 ### Notes
 
 ```text
 Use blacklist feature if reading the address causes process crash.
-e.g., `gef config dereference.blacklist "[ [0xffffffffc9000000, 0xffffffffc9001000], ]"
+e.g., `gef config dereference.blacklist "[ [0xffffffffc9000000, 0xffffffffc9001000], ]"`
 then `gef save`.
+The memory cache reads the whole 4KB block around an address, so specify page aligned ranges,
+or use `gef config gef.disable_memory_cache True`.
 ```
 
 ## registers
@@ -349,7 +354,7 @@ Display many or all register values from current architecture.
 usage: registers [-h] [-s] [REGISTERS ...]
 
 positional arguments:
-  REGISTERS     An array of registers. (default: current_arch.all_registers)
+  REGISTERS     an array of registers. (default: current_arch.all_registers, with $fs_base/$gs_base of x86 and $cs:$ip etc. of x86_16)
 
 options:
   -h, --help    show this help message and exit
@@ -374,7 +379,7 @@ Get the syscall name and arguments based on the register values in the current s
 usage: syscall-args [-h] [SYSCALL_NUM]
 
 positional arguments:
-  SYSCALL_NUM  syscall number to search.
+  SYSCALL_NUM  syscall number or name to use instead of the syscall number register.
 
 options:
   -h, --help   show this help message and exit
@@ -392,7 +397,7 @@ Set a breakpoint which breaks if branch is not taken.
 usage: break-if-not-taken [-h] [--hw] LOCATION
 
 positional arguments:
-  LOCATION    the address to set breakpoint.
+  LOCATION    the address to set a breakpoint.
 
 options:
   -h, --help  show this help message and exit
@@ -410,7 +415,7 @@ Set a breakpoint which breaks if branch is taken.
 usage: break-if-taken [-h] [--hw] LOCATION
 
 positional arguments:
-  LOCATION    the address to set breakpoint.
+  LOCATION    the address to set a breakpoint.
 
 options:
   -h, --help  show this help message and exit
@@ -437,7 +442,7 @@ options:
 
 ## command-break
 
-Set a breakpoint which executes user-defined command silently and continue, if hit.
+Set a breakpoint which executes user-defined command silently and continues, if hit.
 
 
 ### Syntax
@@ -447,7 +452,7 @@ usage: command-break [-h] [LOCATION] COMMAND
 
 positional arguments:
   LOCATION    the address to set a breakpoint. (default: current_arch.pc)
-  COMMAND     the command executed if breakpoint is hit.
+  COMMAND     the command executed when the breakpoint is hit.
 
 options:
   -h, --help  show this help message and exit
@@ -459,16 +464,36 @@ options:
 command-break 0x55555555aab9 "hexdump -n $sp+0x120"
 ```
 
+### Notes
+
+```text
+If COMMAND fails, it stops at the breakpoint instead of continuing.
+COMMAND is executed while GDB decides whether to stop, so it cannot resume the target.
+Commands that resume it (e.g., `stepi`, `continue`) fail, and calling a function of it
+(e.g., `call getpid()`, `print strlen($rdi)`) may hang GDB. Use `commands` of GDB for them.
+```
+
 ## entry-break
 
-Try to find best entry point and set a temporary breakpoint on it.
+Run the program (kill it first if running) and stop at the best entry point.
 
 - Alias: `start`
 
 ### Syntax
 
 ```text
-usage: entry-break
+usage: entry-break [ARGS ...]
+
+positional arguments:
+  ARGS  the arguments passed to `run` as is (e.g., redirections and wildcards).
+```
+
+### Notes
+
+```text
+If the program is running, it is killed and started again.
+It stops at the first symbol of entry_break.entrypoint_symbols found in the code of the main ELF,
+or at the ELF entry point (after ld.so maps a PIE).
 ```
 
 ## load-break
@@ -519,7 +544,7 @@ by allowing you to set multiple breakpoints on a single line.
 
 ## regdump-break
 
-Set a breakpoint which dumps registers silently and continue, if hit.
+Set a breakpoint which dumps registers silently and continues, if hit.
 
 
 ### Syntax
@@ -532,8 +557,8 @@ positional arguments:
 
 options:
   -h, --help       show this help message and exit
-  -t, --tag TAG    the tag if breakpoint is hit.
-  -r, --regs REGS  the register name dumped if breakpoint is hit.
+  -t, --tag TAG    the tag printed when the breakpoint is hit.
+  -r, --regs REGS  the register name dumped when the breakpoint is hit.
 ```
 
 ### Examples
@@ -567,8 +592,10 @@ options:
 ```text
 Only when qemu-user or pin, the `c` command is redirected to `continue-for-qemu-user`.
 This setting is done only once, when hook_stop_handler is called for the first time.
-Nested `c` command causes a problem, so in that case gef executes the original continue command instead.
-Internally, SIGINT is monitored in a forked child process.
+An independent process monitors SIGINT and sends at most one SIGTRAP.
+Pin and SDE are given time to handle Ctrl+C before the monitor sends SIGTRAP.
+For qemu-user in a terminal, GEF enables GDB's disconnect confirmation during continue.
+GEF uses native continue when it cannot identify the local target or a monitor is already active.
 ```
 
 ## down
@@ -620,7 +647,7 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 
 ## nexti-for-qemu-user
 
-`ni` wrapper for specific architectures; COUNT is unsupported.
+Step over machine instructions with delay-slot handling for OpenRISC 1000 and CRIS under qemu-user.
 
 
 ### Syntax
@@ -629,7 +656,7 @@ multi-line x/4xg $rax; ---t TAG; x/4xg $rbx  # `---t TAG`: bold white line (`=`)
 usage: nexti-for-qemu-user [-h] [COUNT]
 
 positional arguments:
-  COUNT       Unsupported. Run this command without COUNT to step once.
+  COUNT       Instruction count. Omit in qemu-user on OpenRISC 1000 or CRIS.
 
 options:
   -h, --help  show this help message and exit
@@ -638,18 +665,14 @@ options:
 ### Notes
 
 ```text
-Only when qemu-user with specific architecture, the `ni` command is redirected to `nexti-for-qemu-user`.
-This setting is done only once, when `hook_stop_handler` is called for the first time.
-COUNT arguments are not supported.
-
-Target architecture:
-  OpenRISC 1000: branch operations don't work well, so GEF uses breakpoints to simulate.
-  CRIS: si/ni commands don't work well. so GEF uses breakpoints to simulate.
+GEF redirects `ni` at the first stop if the target is OpenRISC 1000 or CRIS under qemu-user.
+On these targets, GEF uses breakpoints to handle delay slots. Run without COUNT.
+On other targets, COUNT is passed to GDB's `nexti` command.
 ```
 
 ## stepi-for-kgdb
 
-`si` wrapper for AArch64 KGDB that avoids stepping into pending IRQ handlers.
+`si` wrapper for ARM32/AArch64 KGDB that avoids stepping into pending IRQ handlers.
 
 
 ### Syntax
@@ -664,14 +687,16 @@ options:
 ### Notes
 
 ```text
-Only for AArch64 + kgdb.
+Only for ARM32/AArch64 + kgdb.
 Temporarily masks IRQ before `stepi`, then restores the original state
-unless the stepped instruction intentionally modified DAIF.I or entered an exception.
+unless the stepped instruction intentionally modified DAIF.I/CPSR.I or entered an exception.
+On ARM32, gdb steps by temporary breakpoints, which a pending IRQ handler may hit first.
+On ARM32, Thumb code is stepped without the mask.
 ```
 
 ## stepi-for-qemu-user
 
-`si` wrapper for specific architectures; COUNT is unsupported.
+Step into machine instructions with delay-slot handling for OpenRISC 1000 and CRIS under qemu-user.
 
 
 ### Syntax
@@ -680,7 +705,7 @@ unless the stepped instruction intentionally modified DAIF.I or entered an excep
 usage: stepi-for-qemu-user [-h] [COUNT]
 
 positional arguments:
-  COUNT       Unsupported. Run this command without COUNT to step once.
+  COUNT       Instruction count. Omit in qemu-user on OpenRISC 1000 or CRIS.
 
 options:
   -h, --help  show this help message and exit
@@ -689,13 +714,9 @@ options:
 ### Notes
 
 ```text
-Only when qemu-user with specific architecture, the `si` command is redirected to `stepi-for-qemu-user`.
-This setting is done only once, when `hook_stop_handler` is called for the first time.
-COUNT arguments are not supported.
-
-Target architecture:
-  OpenRISC 1000: branch operations don't work well, so GEF uses breakpoints to simulate.
-  CRIS: si/ni commands don't work well. so GEF uses breakpoints to simulate.
+GEF redirects `si` at the first stop if the target is OpenRISC 1000 or CRIS under qemu-user.
+On these targets, GEF uses breakpoints to handle delay slots. Run without COUNT.
+On other targets, COUNT is passed to GDB's `stepi` command.
 ```
 
 ## time
@@ -714,6 +735,41 @@ positional arguments:
 
 options:
   -h, --help  show this help message and exit
+```
+
+## timeout
+
+Abort the GDB command if it does not finish within the specified seconds.
+
+
+### Syntax
+
+```text
+usage: timeout [-h] SECONDS GDB_CMD [ARG ...]
+
+positional arguments:
+  SECONDS     the seconds to wait before aborting.
+  GDB_CMD     gdb command.
+  ARG         arguments of gdb command.
+
+options:
+  -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+timeout 3 continue           # interrupt the inferior after 3 seconds
+timeout 0.5 exec-until call  # abort the command after 0.5 seconds
+```
+
+### Notes
+
+```text
+If the command finishes earlier, nothing happens.
+While the inferior is running, it is stopped by `interrupt`; otherwise, KeyboardInterrupt is raised.
+Only when qemu-user or pin, SIGTRAP is sent instead of `interrupt`, as with `continue-for-qemu-user`.
+A command that resumes the inferior again (e.g., user-defined `c; c`) is interrupted at each resume.
 ```
 
 ## up
@@ -751,6 +807,38 @@ options:
   -N, --no-file-output  disable writing trace output to a file.
 ```
 
+## continue-after
+
+Continue after the specified seconds.
+
+
+### Syntax
+
+```text
+usage: continue-after [-h] [-q] SECONDS
+
+positional arguments:
+  SECONDS      the seconds to wait before continuing.
+
+options:
+  -h, --help   show this help message and exit
+  -q, --quiet  do not show the countdown.
+```
+
+### Examples
+
+```gdb
+continue-after 3      # continue after 3 seconds
+continue-after 0.5    # continue after 0.5 seconds
+continue-after -q 3   # same as above, but do not show the countdown
+```
+
+### Notes
+
+```text
+Waiting can be canceled with Ctrl+C.
+```
+
 ## exec-until
 
 The base command to execute until specific condition.
@@ -779,11 +867,11 @@ exec-until all-branch                           # execute until call/jmp/ret ins
 exec-until indirect-branch                      # execute until indirect branch instruction (x64/x86 only)
 exec-until memaccess                            # execute until memory access instruction
 exec-until keyword "call +r[ab]x"               # execute until specified keyword (regex)
-exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until specified condition is filled
+exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met
 exec-until user-code                            # execute until user code
 exec-until libc-code                            # execute until libc code
 exec-until secure-world                         # execute until secure world (ARM/ARM64 only)
-exec-until region-change                        # execute until different region (e.g., binary itself -> libc)
+exec-until region-change                        # execute until a different region (e.g., binary itself -> libc)
 ```
 
 ## exec-until all-branch
@@ -801,11 +889,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## exec-until call
@@ -823,14 +911,14 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until cond
 
-Execute until specified condition is filled.
+Execute until the specified condition is met.
 
 - Alias: `next-cond`
 
@@ -846,15 +934,15 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Examples
 
 ```gdb
-exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until specified condition is filled
+exec-until cond "$rax==0xdead && $rbx==0xcafe"  # execute until the specified condition is met
 exec-until cond "*(int*)$rbx==0x12"             # memory access is supported
 exec-until cond "$ALL_REG==0x34"                # compare with all regs. e.g., `($rax==0x34||$rbx==0x34||...)`
 ```
@@ -874,11 +962,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## exec-until jmp
@@ -896,16 +984,16 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
   -t, --only-taken      break only if jump will be taken.
-  -T, --only-not-taken  break only if jump will be not taken.
+  -T, --only-not-taken  break only if jump will not be taken.
 ```
 
 ## exec-until keyword
 
-Execute until specified keyword instruction.
+Execute until an instruction matching the specified regex.
 
 - Alias: `next-keyword`
 
@@ -921,9 +1009,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Examples
@@ -931,7 +1019,14 @@ options:
 ```gdb
 exec-until keyword "call +r[ab]x"                         # execute until specified keyword
 exec-until keyword "(push|pop) +(r[a-d]x|r[ds]i|r[sb]p)"  # another example
-exec-until keyword "mov +rax, QWORD PTR \\["              # another example (need double escape)
+exec-until keyword "mov +rax, QWORD PTR \\["              # another example (needs double escaping)
+```
+
+### Notes
+
+```text
+KEYWORD is searched in `MNEMONIC OPERAND, OPERAND, ...` (e.g., `mov rax, QWORD PTR [rbp-0x8]`).
+It does not include the address and the symbol of the instruction.
 ```
 
 ## exec-until libc-code
@@ -949,9 +1044,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until memaccess
@@ -969,9 +1064,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ### Notes
@@ -984,7 +1079,7 @@ Address computations (e.g., lea on x86) and register-indirect branches are exclu
 
 ## exec-until region-change
 
-Execute until different region.
+Execute until a different region.
 
 - Alias: `next-region-change`
 
@@ -998,7 +1093,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until ret
@@ -1016,9 +1111,9 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until secure-world
@@ -1037,7 +1132,7 @@ options:
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until syscall
@@ -1055,11 +1150,11 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -f, --filter FILTER   filter by specified syscall.
   -i, --ignore IGNORE   ignore specified syscall.
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
 ```
 
 ## exec-until user-code
@@ -1077,9 +1172,42 @@ options:
   -h, --help            show this help message and exit
   -I, --print-insn      print each instruction during execution.
   -n, --use-ni          use `ni` instead of `si`.
-  -N, --skip-lib        use `ni` instead of `si` if instruction is `call xxx@plt`.
+  -N, --skip-lib        use `ni` instead of `si` for a call to a library (e.g., `call xxx@plt`).
   -e, --exclude EXCLUDE
-                        the address to exclude from breakpoints.
+                        the address of the target instruction to ignore.
+```
+
+## interrupt-after
+
+Continue and interrupt after the specified seconds.
+
+
+### Syntax
+
+```text
+usage: interrupt-after [-h] [-q] SECONDS
+
+positional arguments:
+  SECONDS      the seconds to wait before interrupting.
+
+options:
+  -h, --help   show this help message and exit
+  -q, --quiet  do not show the countdown.
+```
+
+### Examples
+
+```gdb
+interrupt-after 3      # continue and interrupt after 3 seconds
+interrupt-after 0.5    # continue and interrupt after 0.5 seconds
+interrupt-after -q 3   # same as above, but do not show the countdown
+```
+
+### Notes
+
+```text
+If the inferior stops earlier (e.g., breakpoint, Ctrl+C), the interrupt is canceled.
+Only when qemu-user or pin, SIGTRAP is sent instead of `interrupt`, as with `continue-for-qemu-user`.
 ```
 
 ## strings-continue
@@ -1154,19 +1282,20 @@ Assemble inline code using Keystone.
 ### Syntax
 
 ```text
-usage: asm [-h] [-a ARCH] [-m MODE] [-e] [-s] [-l LOCATION] [-H] INSTRUCTION [INSTRUCTION ...]
+usage: asm [-h] [-a ARCH] [-m MODE] [-e] [-s] [-l LOCATION] [-H] (-i FILE | INSTRUCTION ...)
 
 positional arguments:
-  INSTRUCTION  the code to assemble.
+  INSTRUCTION        the code to assemble.
 
 options:
-  -h, --help   show this help message and exit
-  -a ARCH      specify the architecture. (default: current_arch.arch)
-  -m MODE      specify the mode. (default: current_arch.mode)
-  -e           use big-endian.
-  -s           output like shellcode style.
-  -l LOCATION  write to memory address.
-  -H, --hex    show in hex style.
+  -h, --help         show this help message and exit
+  -a ARCH            specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE            specify the mode. (default: current_arch.mode, or 64)
+  -e                 use big-endian.
+  -s                 output like shellcode style.
+  -l LOCATION        write to memory address.
+  -H, --hex          show in hex style.
+  -i, --infile FILE  read assembly from a file.
 ```
 
 ### Examples
@@ -1174,11 +1303,12 @@ options:
 ```gdb
 asm -a X86 -m 64 "mov rax, qword ptr [rax] ; inc rax ;"
 asm -a X86 -m 32 "mov eax, dword ptr [eax] ; inc eax ;"
-asm -a X86 -m 16 "mov ax, word ptr [ax] ; inc ax"
+asm -a X86 -m 16 "mov ax, word ptr [bx] ; inc ax"
 asm -a ARM -m ARM      "sub r1, r2, r3"
 asm -a ARM -m ARM -e   "sub r1, r2, r3"
 asm -a ARM -m THUMB    "movs r4, #0xf0"
 asm -a ARM -m THUMB -e "movs r4, #0xf0"
+asm -a ARM -m ARM+V8   "crc32b r1, r2, r3"
 asm -a ARM64 -m ARM    "ldr w1, [sp, #0x8]"
 asm -a MIPS -m 32    "and $9, $6, $7"
 asm -a MIPS -m 32 -e "and $9, $6, $7"
@@ -1191,6 +1321,7 @@ asm -a SPARC -m 32 -e "add %g1, %g2, %g3"
 asm -a SPARC -m 32PLUS -e "add %g1, %g2, %g3"
 asm -a SPARC -m 64 -e "add %g1, %g2, %g3"
 asm -a S390X -m 64 -e "a %r0, 4095(%r15,%r1)"
+asm -i code.asm
 ```
 
 ## asm-list
@@ -1205,12 +1336,12 @@ usage: asm-list [-h] [-a ARCH] [-m MODE] [-e] [-b NBYTE] [-f INCLUDE] [-v EXCLUD
 
 options:
   -h, --help      show this help message and exit
-  -a ARCH         specify the architecture. (default: current_arch.arch)
-  -m MODE         specify the mode. (default: current_arch.mode)
+  -a ARCH         specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE         specify the mode. (default: current_arch.mode, or 64)
   -e              use big-endian.
-  -b NBYTE        filter by the length of asm byte.
-  -f INCLUDE      filter by specified string.
-  -v EXCLUDE      filter by specified string.
+  -b NBYTE        filter by the instruction length in bytes.
+  -f INCLUDE      show only the lines with the specified string. (all of them must match)
+  -v EXCLUDE      hide the lines with the specified string.
   -n, --no-pager  do not use the pager.
 ```
 
@@ -1230,7 +1361,7 @@ asm-list -a X86 -m 16
 - 2E/36/3E/26/64/65 (CS/SS/DS/ES/FS/GS override prefix) are ignored
 - 2E/3E (branch hint prefix) are ignored
 - 66 (operand size prefix) is included
-- 67 (address size prefix) is ignored
+- 67 (address size prefix) is included only in the entries that have it (e.g., jecxz, loop)
 - 40-4F (REX prefix) are ignored
 - C4/C5 (VEX prefix) are ignored
 - 8F (XOP prefix) is ignored
@@ -1254,7 +1385,7 @@ positional arguments:
 
 options:
   -h, --help           show this help message and exit
-  -l, --length LENGTH  the length to disassemble. (default: context.nb_lines_code)
+  -l, --length LENGTH  the length to disassemble. (default: capstone_disassemble.nb_lines_code_default)
 ```
 
 ### Examples
@@ -1284,16 +1415,17 @@ Disassemble inline code using Capstone.
 ### Syntax
 
 ```text
-usage: dasm [-h] [-a ARCH] [-m MODE] [-e] HEX_CODE [HEX_CODE ...]
+usage: dasm [-h] [-a ARCH] [-m MODE] [-e] (-i FILE | HEX_CODE ...)
 
 positional arguments:
-  HEX_CODE    the hex code to disassemble.
+  HEX_CODE           the hex code to disassemble.
 
 options:
-  -h, --help  show this help message and exit
-  -a ARCH     specify the architecture. (default: current_arch.arch)
-  -m MODE     specify the mode. (default: current_arch.mode)
-  -e          use big-endian.
+  -h, --help         show this help message and exit
+  -a ARCH            specify the architecture. (default: current_arch.arch, or X86)
+  -m MODE            specify the mode. (default: current_arch.mode, or 64)
+  -e                 use big-endian.
+  -i, --infile FILE  read hex code from a file.
 ```
 
 ### Examples
@@ -1301,11 +1433,12 @@ options:
 ```gdb
 dasm -a X86 -m 64 "488b00 48ffc0"
 dasm -a X86 -m 32 "8b00 40"
-dasm -a X86 -m 16 "8b00 40"
+dasm -a X86 -m 16 "8b07 40"
 dasm -a ARM -m ARM      "031042e0"
 dasm -a ARM -m ARM -e   "e0421003"
 dasm -a ARM -m THUMB    "f024"
 dasm -a ARM -m THUMB -e "24f0"
+dasm -a ARM -m ARM+V8   "431002e1"
 dasm -a ARM64 -m ARM    "e10b40b9"
 dasm -a MIPS -m 32    "2448c700"
 dasm -a MIPS -m 32 -e "00c74824"
@@ -1327,6 +1460,7 @@ dasm -a ALPHA -m 64    "0b00bd27" # capstone v6.x~
 dasm -a ALPHA -m 64 -e "27bd000b" # capstone v6.x~
 dasm -a HPPA -m 32 -e "0fc01299" # capstone v6.x~
 dasm -a HPPA -m 64 -e "0fc01299" # capstone v6.x~
+dasm -i code.hex
 ```
 
 ## ii
@@ -1344,7 +1478,7 @@ positional arguments:
 
 options:
   -h, --help           show this help message and exit
-  -l, --length LENGTH  the dump instruction length.
+  -l, --length LENGTH  the number of instructions to dump.
 ```
 
 # 01-f. Debugging Support - Context Extension
@@ -1368,12 +1502,14 @@ command:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## comment add
 
-Add a comment to specific address.
+Add a comment to a specific address.
 
 
 ### Syntax
@@ -1383,7 +1519,7 @@ usage: comment add [-h] LOCATION COMMENT
 
 positional arguments:
   LOCATION    the address for comment.
-  COMMENT     the comment to print when hit.
+  COMMENT     the comment to display next to the instruction in the code pane.
 
 options:
   -h, --help  show this help message and exit
@@ -1392,7 +1528,9 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## comment clear
@@ -1412,7 +1550,9 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## comment list
@@ -1432,7 +1572,9 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## comment remove
@@ -1456,12 +1598,14 @@ options:
 ### Notes
 
 ```text
-Comments are temporary only. Note that it will be deleted when GDB exits.
+Comments are temporary only. Note that they will be deleted when GDB exits.
+A comment is attached to the absolute address, so it stays there after re-running with ASLR,
+and is also shown at the same address of another inferior.
 ```
 
 ## extra
 
-The base command to add, remove, list or clear user specified command to `context extra`.
+The base command to add, remove, list or clear user-specified commands of `context extra`.
 
 
 ### Syntax
@@ -1478,16 +1622,17 @@ command:
 
 ## extra add
 
-Add user specified command to execute when each step.
+Add a user-specified command to execute each time the context is displayed.
 
 
 ### Syntax
 
 ```text
-usage: extra add [-h] CMD [CMD ...]
+usage: extra add [-h] GDB_CMD [ARG ...]
 
 positional arguments:
-  CMD         the command to execute when each step.
+  GDB_CMD     gdb command.
+  ARG         arguments of gdb command.
 
 options:
   -h, --help  show this help message and exit
@@ -1495,7 +1640,7 @@ options:
 
 ## extra clear
 
-Clear all user specified commands to execute when each step.
+Clear all user-specified commands to execute each time the context is displayed.
 
 
 ### Syntax
@@ -1509,7 +1654,7 @@ options:
 
 ## extra list
 
-List user specified command to execute when each step.
+List user-specified commands to execute each time the context is displayed.
 
 
 ### Syntax
@@ -1523,7 +1668,7 @@ options:
 
 ## extra remove
 
-Remove user specified command to execute when each step.
+Remove a user-specified command to execute each time the context is displayed.
 
 
 ### Syntax
@@ -1532,7 +1677,7 @@ Remove user specified command to execute when each step.
 usage: extra remove [-h] INDEX
 
 positional arguments:
-  INDEX       the index of command to remove from automatically execution each step.
+  INDEX       the index of the command to remove from the automatic execution.
 
 options:
   -h, --help  show this help message and exit
@@ -1566,8 +1711,8 @@ Add a match to the highlight table.
 usage: highlight add [-h] MATCH COLOR [COLOR ...]
 
 positional arguments:
-  MATCH       the keyword phrase to highlight.
-  COLOR       the color used to highlight.
+  MATCH       text or regex pattern to highlight.
+  COLOR       colors or styles to apply.
 
 options:
   -h, --help  show this help message and exit
@@ -1582,7 +1727,8 @@ highlight add "call   rcx" bold yellow
 ### Notes
 
 ```text
-use config `gef config highlight.regex true` if need regex.
+Use `gef config highlight.regex true` to enable regex matching.
+Enclose regex patterns in double quotes and double each backslash (e.g., "\\d+").
 ```
 
 ## highlight clear
@@ -1615,7 +1761,7 @@ options:
 
 ## highlight remove
 
-Remove a match in the highlight table.
+Remove a match from the highlight table.
 
 
 ### Syntax
@@ -1624,7 +1770,7 @@ Remove a match in the highlight table.
 usage: highlight remove [-h] MATCH
 
 positional arguments:
-  MATCH       the keyword phrase to remove from highlight.
+  MATCH       the match to remove from the highlight table.
 
 options:
   -h, --help  show this help message and exit
@@ -1655,7 +1801,7 @@ command:
 
 ## memory list
 
-List all watchpoints to display in context layout.
+List all memory watches shown in context.
 
 
 ### Syntax
@@ -1669,7 +1815,7 @@ options:
 
 ## memory reset
 
-Remove all watchpoints.
+Remove all memory watches.
 
 
 ### Syntax
@@ -1692,7 +1838,7 @@ Remove address ranges from the memory view.
 usage: memory unwatch [-h] ADDRESS
 
 positional arguments:
-  ADDRESS     the memory address to deregister for display in `context memory`.
+  ADDRESS     the memory address to deregister for display in `context mem_watch`.
 
 options:
   -h, --help  show this help message and exit
@@ -1716,7 +1862,7 @@ Add address ranges to the memory view.
 usage: memory watch [-h] ADDRESS [COUNT] [{byte,word,dword,qword,pointers}]
 
 positional arguments:
-  ADDRESS               the memory address to register for display in `context memory`.
+  ADDRESS               the memory address to register for display in `context mem_watch`.
   COUNT                 the number of pointers, or bytes for byte/word/dword/qword. (default: 16)
   {byte,word,dword,qword,pointers}
                         the size of unit. (default: pointers)
@@ -1780,14 +1926,16 @@ Redirect the file descriptor during execution.
 ### Syntax
 
 ```text
-usage: hijack-fd [-h] [-q] OLD_FD NEW_OUTPUT
+usage: hijack-fd [-h] [--file | --socket] [-q] OLD_FD NEW_OUTPUT
 
 positional arguments:
   OLD_FD       file descriptor number to redirect.
-  NEW_OUTPUT   the location redirected data is stored.
+  NEW_OUTPUT   the location where redirected data is stored.
 
 options:
   -h, --help   show this help message and exit
+  --file       treat NEW_OUTPUT as a file path.
+  --socket     treat NEW_OUTPUT as a host:port socket.
   -q, --quiet  quiet execution.
 ```
 
@@ -1801,7 +1949,9 @@ hijack-fd 2 localhost:8000  # determined as the socket by the presence of `:`.
 ### Notes
 
 ```text
-`socketcall` is not supported; on i386 with Linux < 4.3 (or old qemu-user), the socket redirection fails with ENOSYS.
+`socketcall` is not supported; on i386, s390x and m68k with Linux < 4.3, SPARC32 with Linux < 4.4,
+or old qemu-user, the socket redirection fails with ENOSYS.
+IPv6 socket destinations accept `::1:PORT` and `[::1]:PORT`.
 ```
 
 ## kill-threads
@@ -1822,13 +1972,21 @@ options:
   -a, --all             kill all threads except current thread.
   -e, --exclude EXCLUDE
                         the thread id not to kill.
-  -c, --commit          commit to kill.
+  -c, --commit          actually perform the kill.
 ```
 
 ### Examples
 
 ```gdb
-kill-threads 2 3   # kill threads that `Thread Id` is 2 or 3
+kill-threads 2 3            # show threads that `Thread Id` is 2 or 3 without killing them
+kill-threads 2 3 --commit   # kill threads that `Thread Id` is 2 or 3
+```
+
+### Notes
+
+```text
+-e alone selects all non-current threads except excluded IDs.
+-a takes precedence over explicit THREAD_IDs; -e still excludes IDs.
 ```
 
 ## mmap
@@ -1859,7 +2017,7 @@ mmap 0 0x1000 _wx        # '_' means '-'
 
 ## mprotect
 
-Change a page permission (default: RWX).
+Change the permission of a memory mapping (default: rwx).
 
 
 ### Syntax
@@ -1873,7 +2031,7 @@ positional arguments:
 
 options:
   -h, --help       show this help message and exit
-  -s, --size SIZE  the size to change the permission (0x1000 align).
+  -s, --size SIZE  the size to change the permission (must be a multiple of the page size).
 ```
 
 ### Examples
@@ -1887,13 +2045,13 @@ mprotect 0x7ffff7e1b000 ___ -s 0x1000 # change only first 0x1000 bytes
 ### Notes
 
 ```text
-By default, the permissions will be changed for the entire map including the specified address.
-If a size is specified, the permissions will only be changed for the range of the specified address up to the size.
+By default, the permissions will be changed for the entire mapping containing the specified address.
+If a size is specified, the permissions will only be changed for SIZE bytes starting at the specified address.
 ```
 
 ## munmap
 
-Unmap a mapped memory.
+Unmap a memory mapping.
 
 
 ### Syntax
@@ -1903,7 +2061,7 @@ usage: munmap [-h] LOCATION [SIZE]
 
 positional arguments:
   LOCATION    the address to unmap.
-  SIZE        the size to unmap.
+  SIZE        the size to unmap (must be a multiple of the page size). (default: the entire map)
 
 options:
   -h, --help  show this help message and exit
@@ -1912,15 +2070,15 @@ options:
 ### Examples
 
 ```gdb
-munmap $sp                    # unmap whole stack area
+munmap 0x7ffff7ff8000         # unmap the entire map containing the address
 munmap 0x7ffffffde000 0x1000  # unmap specified area
 ```
 
 ### Notes
 
 ```text
-By default, the entire map containing the specified address is freed.
-If a size is specified, the area from the specified address to that size will be unmapped.
+By default, the entire map containing the specified address is unmapped.
+If a size is specified, the area of that size starting at the specified address will be unmapped.
 ```
 
 ## syscall-search
@@ -1941,7 +2099,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -a ARCH               specify the architecture. (default: current_arch.arch)
-  -m MODE               specify the mode. (default: current_arch.mode)
+  -m MODE               specify the mode. (default: the mode of the current process)
   -n, --no-pager        do not use the pager.
   -v, --verbose         display prototype of syscall.
 ```
@@ -1971,7 +2129,6 @@ syscall-search -a SH4             "^writev?"  # sh4
 syscall-search -a M68K -m 32      "^writev?"  # m68k
 syscall-search -a ALPHA           "^writev?"  # alpha
 syscall-search -a HPPA -m 32      "^writev?"  # hppa32
-syscall-search -a HPPA -m 64      "^writev?"  # hppa64
 syscall-search -a OR1K            "^writev?"  # or1k
 syscall-search -a NIOS2           "^writev?"  # nios2
 syscall-search -a MICROBLAZE      "^writev?"  # microblaze
@@ -2014,8 +2171,9 @@ xtap 4 --max 0x40    # tap fd 4, dump at most 0x40 bytes per transfer
 
 ```text
 Hooked syscalls:
-  read-like: read, recvfrom, recvmsg, recvmmsg, recvmmsg_time64, pread64, preadv, preadv2, readv
-  write-like: write, sendto, sendmsg, sendmmsg, pwrite64, pwritev, pwritev2, writev
+  read-like: read, recv, recvfrom, recvmsg, recvmmsg, recvmmsg_time64, pread64, preadv, preadv2, readv
+  write-like: write, send, sendto, sendmsg, sendmmsg, pwrite64, pwritev, pwritev2, writev
+  i386: socketcall suboperations for socket transfers
 
 - Relies on `catch syscall`.
 - Auto-continues; stops on a user breakpoint, signal, or Ctrl+C.
@@ -2057,14 +2215,15 @@ angr -f 0x400607 -a 0x400613 -s $rdi 30 -t ? -s $rdx 20 -t Az  # sym0:[0x00-0xff
 ### Notes
 
 ```text
-If there is a stack canary check, angr may fail to find the solution.
-This occurs when execution begins inside a function but terminates outside of it.
+If the symbolic memory overwrites the stack canary, angr may fail to find the solution.
+(The TLS of the process is given to angr, so the canary stored before the start matches.)
 To avoid it, you need to replace these instructions (e.g., `sub rdx, fs:28h; jnz loc_XXX`) with `nop`s.
 Please patch memory or make other appropriate modifications before running the `angr` command.
 
 The -H option is designed to handle this issue automatically.
 But it assumes that there is a `ret` after `call __stack_chk_fail@plt`.
 Note that it will fail if there is a `ret` before `call __stack_chk_fail@plt`.
+It also fails on i386 PIE, which calls it from `__stack_chk_fail_local` without a `ret` after it.
 ```
 
 ## future-calls
@@ -2076,18 +2235,19 @@ Display future function calls from the current function.
 ### Syntax
 
 ```text
-usage: future-calls [-h] [-d DEPTH] [-b NB_INSN] [-N NB_NODE] [-n] [--debug] [ADDRESS]
+usage: future-calls [-h] [-d DEPTH] [-b NB_INSN] [-N NB_NODE] [-a] [-n] [--debug] [ADDRESS]
 
 positional arguments:
   ADDRESS               the address to start from. (default: current_arch.pc)
 
 options:
   -h, --help            show this help message and exit
-  -d, --depth DEPTH     maximum call depth to descend into. (default: 3)
+  -d, --depth DEPTH     maximum call depth to descend into. (default: unlimited)
   -b, --nb-insn NB_INSN
                         maximum number of instructions to emulate. (default: 2048)
   -N, --nb-node NB_NODE
                         maximum number of call tree nodes to collect. (default: 256)
+  -a, --args            show the guessed arguments (up to 6) and return values.
   -n, --no-pager        do not use the pager.
   --debug               show the faulting instruction for Unicorn errors.
 ```
@@ -2099,6 +2259,7 @@ future-calls                         # display future calls from $pc
 future-calls -d 4                    # descend into callees up to depth 4
 future-calls -b 4096                 # emulate up to 4096 instructions
 future-calls -N 1024                 # collect up to 1024 tree nodes
+future-calls -a                      # show the guessed arguments and return values
 future-calls -n                      # do not use the pager
 future-calls --debug                 # show Unicorn fault details
 ```
@@ -2109,6 +2270,13 @@ future-calls --debug                 # show Unicorn fault details
 This command is a best-effort concrete preview based on Unicorn emulation.
 Only x86, x86-64, ARM32, and ARM64 are supported.
 A loop is cut only when the registers and written memory repeat; other loops run until --nb-insn.
+The left column is the address of each call or ret instruction.
+-a reads up to 6 arguments by the calling convention and the return register at each ret; both are guesses.
+A call tagged [not run: ...] or [failed: ...] is skipped by restoring the registers to those before the call,
+so its return value and memory writes are lost, and the path after it is a guess.
+Only mmap, munmap and brk are emulated among syscalls; a call that issues another syscall fails at it.
+unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
+The AVX2 instructions used by the glibc string functions are emulated in gef.
 ```
 
 ## unicorn-emulate
@@ -2134,10 +2302,10 @@ options:
                         the number of instructions from `FROM_LOCATION`.
   -i, --only-insns      show only instructions (no registers, memories, etc).
   -v, --verbose         displays the register values for each executed instruction.
-  -S, --add-sse         initialization and display XMM registers (x64/x86 only).
+  -S, --add-sse         initialize and display XMM registers (x64/x86 only).
   -A, --avoid-avx-neon-opt-func
                         patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
-  -E, --emulate-mmap    [FOR DEVELOPER] used internally in gef, please don't use it.
+  -E, --emulate-mmap    emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).
   -q, --quiet           quiet execution.
 ```
 
@@ -2157,7 +2325,8 @@ Memory is mapped on demand from the inferior, so Linux kernel emulation is suppo
 Kernel emulation is only supported on x86, x86-64, ARM32, and ARM64.
 Big endian is not supported.
 unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/brk emulation)
-unicorn does not support some instructions. (e.g., xsavec, xrstor, vpbroadcastb, vldr, etc.)
+unicorn does not support some instructions. (e.g., xsavec, xrstor, AVX-512, vldr, etc.)
+The AVX2 instructions used by the glibc string functions are emulated in gef.
 unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
 see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
 ```
@@ -2186,10 +2355,10 @@ options:
   -s, --skip-emulation, --save
                         do not run, just save the script.
   -v, --verbose         displays the register values for each executed instruction.
-  -S, --add-sse         initialization and display XMM registers (x64/x86 only).
+  -S, --add-sse         initialize and display XMM registers (x64/x86 only).
   -A, --avoid-avx-neon-opt-func
                         patch GOT to replace (e.g., __XXX_avx2 with XXX), as Unicorn does not support them.
-  -E, --emulate-mmap    [FOR DEVELOPER] used internally in gef, please don't use it.
+  -E, --emulate-mmap    emulate mmap/munmap/brk on a best-effort basis (e.g., for main_arena expansion).
   -q, --quiet           quiet execution.
 ```
 
@@ -2204,7 +2373,7 @@ unicorn-emulate-script -t 0x805678a4 -s    # from $pc to specified address with 
 ### Notes
 
 ```text
-unicorn does not support emulating syscall.
+unicorn does not support emulating syscall. (use -E for a best-effort mmap/munmap/brk emulation)
 unicorn does not support some instructions. (e.g., xsavec, xrstor, vpbroadcastb, vldr, etc.)
 unicorn does not emulate ARM kernel-provided-user-helpers like $pc=0xffff0fe0, 0xffff0fc0, etc.
 see: https://www.kernel.org/doc/Documentation/arm/kernel_user_helpers.txt
@@ -2256,20 +2425,21 @@ options:
 
 ## format-string-helper
 
-The helper to search for exploitable format strings.
+Continue until a writable format string or another stop, then remove helper breakpoints.
 
 - Alias: `fmtstr-helper`
 
 ### Syntax
 
 ```text
-usage: format-string-helper [-h] [-r] [-v]
+usage: format-string-helper [-h] [-r] [-v] [--setup-only]
 
 options:
   -h, --help            show this help message and exit
   -r, --remove-breakpoint
                         remove the format-string-helper related breakpoints.
   -v, --verbose         display target functions of breakpoint.
+  --setup-only          set current breakpoints without continuing or automatic cleanup.
 ```
 
 ## onegadget
@@ -2280,12 +2450,14 @@ Invoke `one_gadget`.
 ### Syntax
 
 ```text
-usage: onegadget [-h] [-s]
+usage: onegadget [-h] [-s] [-o FORMAT]
 
 options:
   -h, --help            show this help message and exit
   -s, --apply-smart-filter
                         filter valid gadgets for the current register and memory values (x64 only).
+  -o, --output-format FORMAT
+                        pass the output format to one_gadget (e.g. raw).
 ```
 
 ## ropper
@@ -2299,7 +2471,7 @@ Invoke ropper to search rop gadgets.
 usage: ropper [-h] [ROPPER_OPTIONS ...]
 
 positional arguments:
-  ROPPER_OPTIONS  An array of arguments to pass as is to the ropper command. (default: None)
+  ROPPER_OPTIONS  An array of arguments to pass as is to the ropper command. (default: --file <debuggee>)
 
 options:
   -h, --help      show this help message and exit
@@ -2322,7 +2494,7 @@ Invoke rp++ (v2) command to search rop gadgets (x64/x86 only).
 ### Syntax
 
 ```text
-usage: rp [-h] (--bin | --libc | --file FILE | --kernel) [-f FILTER] [-r ROP_N] [-a] [-n] [--no-print]
+usage: rp [-h] (--bin | --libc | --file FILE | --kernel) [-f FILTER] [-r ROP_N] [-a] [--rescan] [-n] [--no-print]
 
 options:
   -h, --help            show this help message and exit
@@ -2333,6 +2505,7 @@ options:
   -f, --filter FILTER   REGEXP filter.
   -r, --rop ROP_N       the max length of rop gadget. (default: 3)
   -a, --allow-branches  enable --allow-branches.
+  --rescan              do not use cache.
   -n, --no-pager        do not use the pager.
   --no-print            run rp, create a temporary file, but don't display it.
 ```
@@ -2355,20 +2528,26 @@ Invoke `ceccomp` or `seccomp-tools`.
 ### Syntax
 
 ```text
-usage: seccomp [-h] [-c | -s]
+usage: seccomp [-h] [-c | -s] ...
+
+positional arguments:
+  argv                  arguments for a new target process (after --).
 
 options:
   -h, --help            show this help message and exit
-  -c, --force-ceccomp   force use ceccomp.
+  -c, --force-ceccomp   force using ceccomp.
   -s, --force-seccomp-tools
-                        force use seccomp-tools.
+                        force using seccomp-tools.
 ```
 
 ### Notes
 
 ```text
-Default: Search `ceccomp` -> `seccomp-tools`, and use found one.
+Default: Search `ceccomp` -> `seccomp-tools`, and use the one found.
 With `-c` or `-s`: Forces GEF to use the specified one.
+The tool starts a new process with `show args`; use `-- ARGS` to replace them, or `--` for no arguments.
+The process also uses `show environment` and `show cwd`, as `run` does.
+`ceccomp probe` emulates the syscalls with the first filter only.
 ```
 
 # 02-a. Process Information - General
@@ -2489,8 +2668,8 @@ usage: codebase [-h] [-s ADDR] [-r] [-q]
 
 options:
   -h, --help      show this help message and exit
-  -s, --set ADDR  user specific address.
-  -r, --reset     reset user specific address.
+  -s, --set ADDR  set a user-specified base address.
+  -r, --reset     reset the user-specified base address.
   -q, --quiet     quiet execution.
 ```
 
@@ -2542,8 +2721,8 @@ usage: heapbase [-h] [-s ADDR] [-r] [-q]
 
 options:
   -h, --help      show this help message and exit
-  -s, --set ADDR  user specific address.
-  -r, --reset     reset user specific address.
+  -s, --set ADDR  set a user-specified base address.
+  -r, --reset     reset the user-specified base address.
   -q, --quiet     quiet execution.
 ```
 
@@ -2559,8 +2738,8 @@ usage: ld [-h] [-s ADDR] [-r] [-q]
 
 options:
   -h, --help      show this help message and exit
-  -s, --set ADDR  user specific address.
-  -r, --reset     reset user specific address.
+  -s, --set ADDR  set a user-specified base address.
+  -r, --reset     reset the user-specified base address.
   -q, --quiet     quiet execution.
 ```
 
@@ -2576,8 +2755,8 @@ usage: libc [-h] [-s ADDR] [-r] [-q]
 
 options:
   -h, --help      show this help message and exit
-  -s, --set ADDR  user specific address.
-  -r, --reset     reset user specific address.
+  -s, --set ADDR  set a user-specified base address.
+  -r, --reset     reset the user-specified base address.
   -q, --quiet     quiet execution.
 ```
 
@@ -2624,24 +2803,33 @@ Display a comprehensive layout of the virtual memory mapping.
 ### Syntax
 
 ```text
-usage: vmmap [-h] [--outer] [-n] [-q] [FILTER]
+usage: vmmap [-h] [--outer] [-n] [-q] [-w] [-x] [-A LINES_AFTER] [-B LINES_BEFORE] [-C CONTEXT] [--gaps] [FILTER]
 
 positional arguments:
-  FILTER          filter string.
+  FILTER                a part of the path, an address or an expression, or `binary` for the executable itself.
 
 options:
-  -h, --help      show this help message and exit
-  --outer         display qemu-user's memory map instead of emulated process's memory map.
-  -n, --no-pager  do not use the pager.
-  -q, --quiet     do not display register information.
+  -h, --help            show this help message and exit
+  --outer               display qemu-user's memory map instead of emulated process's memory map.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           do not display the offset from the filter address and register information.
+  -w, --writable        display writable maps only.
+  -x, --executable      display executable maps only.
+  -A, --lines-after LINES_AFTER
+                        show this many maps after each match.
+  -B, --lines-before LINES_BEFORE
+                        show this many maps before each match.
+  -C, --context CONTEXT
+                        show this many maps before and after each match.
+  --gaps                display unmapped gaps between maps.
 ```
 
 ### Examples
 
 ```gdb
 vmmap libc             # show only lines containing the string `libc`
-vmmap binary           # 'binary' means the area executable itself
-vmmap 0x555555577ab0   # show only lines included specified address
+vmmap binary           # 'binary' means the maps of the executable itself
+vmmap 0x555555577ab0   # show only the line that includes the specified address
 vmmap --outer          # show qemu-user memory map; only valid in qemu-user mode
 ```
 
@@ -2703,12 +2891,15 @@ Display the program's argv array.
 ### Syntax
 
 ```text
-usage: argv [-h] [-v] [-i] [-n]
+usage: argv [-h] [-v] [-i] [-n] [ARRAY]
+
+positional arguments:
+  ARRAY                 address of the argv array.
 
 options:
   -h, --help            show this help message and exit
   -v, --verbose         print all elements. (default: outputs up to 100)
-  -i, --increase-limit  increase rounding limit from 128 bytes to 4096 bytes.
+  -i, --increase-limit  truncate at the page size instead of 128 characters.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -2746,20 +2937,29 @@ options:
                         assume here is out of the function.
 ```
 
+### Notes
+
+```text
+Guesses use default integer argument locations; function ABI and argument types are not considered.
+```
+
 ## envp
 
-Display initial envp from __environ@ld, or modified envp from last_environ@libc.
+Display the current envp from __environ, the envp arrays managed by libc, and the initial envp.
 
 
 ### Syntax
 
 ```text
-usage: envp [-h] [-v] [-i] [-n]
+usage: envp [-h] [-v] [-i] [-n] [ARRAY]
+
+positional arguments:
+  ARRAY                 address of the envp array.
 
 options:
   -h, --help            show this help message and exit
   -v, --verbose         print all elements. (default: outputs up to 100)
-  -i, --increase-limit  increase rounding limit from 128 bytes to 4096 bytes.
+  -i, --increase-limit  truncate at the page size instead of 128 characters.
   -n, --no-pager        do not use the pager.
 ```
 
@@ -2784,16 +2984,18 @@ options:
 
 ## filename
 
-Display current debugged filename.
+Display the filename of the program being debugged.
 
 
 ### Syntax
 
 ```text
-usage: filename [-h]
+usage: filename [-h] [--symbol | --runtime]
 
 options:
   -h, --help  show this help message and exit
+  --symbol    show the local symbol file path.
+  --runtime   show the running executable path.
 ```
 
 ## pid
@@ -2972,14 +3174,14 @@ Simplified DWARF exception structure:
 +-----------------------+      +-->+----------------+
 | ...                   |      |   | p_type         |
 | frame_hdr_cache_head  |---+  |   | p_flags        |
-+-frame_hdr_cache_entry-+<--+  |   | p_offset       |
++frame_hdr_cache_element+<--+  |   | p_offset       |
 | pc_low                |      |   | p_vaddr        |----+
 | pc_high               |      |   | p_paddr        |    |
 | load_base             |      |   | p_filesz       |    |
 | p_eh_frame_hdr        |------+   | p_memsz        |    |
 | p_dynamic             |          | p_align        |    |         [NEW IMPLEMENTATION]
-| link                  |---+      +----------------+    |          _dlfo_main@ld.so rodata area
-+-frame_hdr_cache_entry-+<--+                            |          _dlfo_nodelete_mappings@ld.so rodata area
+| link                  |---+      +----------------+    |          _dlfo_main@ld.so relro area
++frame_hdr_cache_element+<--+                            |          _dlfo_nodelete_mappings[]@heap (pointer in relro)
 | pc_low                |                                |         +-------------+
 | pc_high               |                                |         | map_start   |
 | load_base             |                                |         | map_end     |
@@ -2987,8 +3189,8 @@ Simplified DWARF exception structure:
 | p_dynamic             |                                |<--------| eh_frame    |
 | link                  |                                |         | (eh_dbase)  |
 +-----------------------+                                |         | (eh_count)  |
-The frame_hdr_cache_head and frame_hdr_cache_entry are   |         +-------------+
-initialized the first time they are called.              |
+The frame_hdr_cache_head and frame_hdr_cache[] are       |         +-------------+
+initialized the first time they are used.                |
                                                          |
                            +-----------------------------+
                            |
@@ -3056,7 +3258,7 @@ dynamic -d 0x555555575a98 --size 0x1c0          # dump specified address with sp
 
 ## fpchain
 
-Dump chains from __IO_list_all.
+Dump chains from _IO_list_all.
 
 
 ### Syntax
@@ -3089,7 +3291,7 @@ options:
   -h, --help            show this help message and exit
   -f, --file FILE       the filename to parse.
   -e, --elf-address ELF_ADDRESS
-                        the ELF address to parse.
+                        the base address where the file of -f is loaded.
   -r, --remote          parse remote binary if download feature is available.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -3101,8 +3303,8 @@ options:
 ### Examples
 
 ```gdb
-got read print                              # filter specified keyword
-got -f /usr/lib/x86_64-linux-gnu/libc.so.6  # specified target binary
+got read print                              # filter by the specified keywords
+got -f /usr/lib/x86_64-linux-gnu/libc.so.6  # specify the target binary
 got -f /bin/ls -e 0x4000000000              # use specified address, it is useful under qemu
 ```
 
@@ -3167,7 +3369,7 @@ They are searched in writable memory. Their SQEs are guessed from the liburing l
 
 ## link-map
 
-Dump useful members of link_map with iterating.
+Dump useful members of each link_map by iterating over the chain.
 
 
 ### Syntax
@@ -3177,7 +3379,7 @@ usage: link-map [-h] [-e ELF_ADDRESS | -l LINK_MAP_ADDRESS] [-n] [-v]
 
 options:
   -h, --help           show this help message and exit
-  -e ELF_ADDRESS       the ELF address to parse.
+  -e ELF_ADDRESS       the ELF header address of the executable to parse.
   -l LINK_MAP_ADDRESS  the link_map address to parse.
   -n, --no-pager       do not use the pager.
   -v, --verbose        verbose output.
@@ -3186,7 +3388,7 @@ options:
 ### Examples
 
 ```gdb
-link-map                    # dump itself
+link-map                    # dump all loaded objects
 link-map -e 0x555555554000  # dump specified address as ELF
 link-map -l 0x7ffff7ffe2e0  # dump specified address as link_map
 ```
@@ -3203,7 +3405,7 @@ Dump members of stdin/stdout/stderr.
 usage: stdio-dump [-h] [-n] [address ...]
 
 positional arguments:
-  address         the ELF address to parse (default: stdin, stdout, stderr).
+  address         the FILE address to parse (default: stdin, stdout, stderr).
 
 options:
   -h, --help      show this help message and exit
@@ -3263,15 +3465,17 @@ Display the canary value of the current process.
 ### Syntax
 
 ```text
-usage: canary [-h]
+usage: canary [-h] [-m MAX_SCAN_SIZE]
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help            show this help message and exit
+  -m, --max-scan-size MAX_SCAN_SIZE
+                        maximum number of bytes to scan for canary copies (0: unlimited).
 ```
 
 ## capability
 
-Display the capabilities of the debugging process.
+Display the capabilities of the debugged process.
 
 
 ### Syntax
@@ -3282,12 +3486,12 @@ usage: capability [-h] [-n] [-v]
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
-  -v, --verbose   also display detailed bit information other than cap_eff.
+  -v, --verbose   also display detailed bit information.
 ```
 
 ## checksec
 
-Check the security properties of the current executable or passed as argument.
+Check the security properties of the current executable or the one passed as an argument.
 
 - Alias: `cs`
 
@@ -3406,13 +3610,17 @@ Search for mangled values in RW memory.
 ### Syntax
 
 ```text
-usage: search-mangled-ptr [-h] [-f] [-v]
+usage: search-mangled-ptr [-h] [-f] [-v] [-s START] [-l LENGTH] [-m MAX_RESULTS]
 
 options:
   -h, --help            show this help message and exit
   -f, --force-heuristic
                         do not use symbols to detect PTR_MANGLE
   -v, --verbose         shows the section currently being searched.
+  -s, --start START     start address of the search.
+  -l, --length LENGTH   length of the search.
+  -m, --max-results MAX_RESULTS
+                        stop after this many matches (0: unlimited).
 ```
 
 ## sighands
@@ -3429,6 +3637,12 @@ usage: sighands [-h] [-n]
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
+```
+
+### Notes
+
+```text
+Reads dispositions by running rt_sigaction in the inferior; seccomp may block or terminate it.
 ```
 
 # 02-g. Process Information - Symbol
@@ -3502,16 +3716,16 @@ dt "struct malloc_state" $rsp  # shortcut for `p ((struct malloc_state*) $rsp)[0
 
 ```text
 This command is designed for several purposes.
-1. When displaying very large struct, you may want to go through a pager because the results will not fit on one screen.
-   However, using a pager, the color information disappears. This command calls the pager with preserving colors.
-2. When `ptype /ox TYPE`, interpreting member type recursively often result is too long and difficult to read.
-   This command keeps result compact by displaying only top-level members.
-3. When `p ((TYPE*) ADDRESS)[0]` for large struct, the gdb setting of `max-value-size` is too small to display.
+1. When displaying a very large struct, you may want to use a pager because the results will not fit on one screen.
+   However, using a pager, the color information disappears. This command calls the pager while preserving colors.
+2. When `ptype /ox TYPE`, expanding member types recursively often makes the result too long and difficult to read.
+   This command keeps the result compact by displaying only top-level members.
+3. When `p ((TYPE*) ADDRESS)[0]` for a large struct, the gdb setting of `max-value-size` is too small to display.
    This command adjusts it automatically.
-4. When debugging a binary written in the Golang, the offset information of the type is not displayed.
+4. When debugging a binary written in Go, the offset information of the type is not displayed.
    This command also displays the offset.
-5. When debugging a binary written in the Golang, the `p ((TYPE*) ADDRESS)[0]` command will be broken.
-   This is because the Golang helper script is automatically loaded and overwrites the behavior of `p` command.
+5. When debugging a binary written in Go, the `p ((TYPE*) ADDRESS)[0]` command fails with a syntax error.
+   This is because the expression parser of gdb for Go does not accept the C-style cast.
    This command creates the display results on the python side, so we can display it without any problems.
 ```
 
@@ -3559,7 +3773,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -b, --nb-insns-before NB_INSNS_BEFORE
-                        the number of previous lines when print syscall instruction.
+                        the number of previous instructions when printing syscall instruction.
   -s, --max-region-size MAX_REGION_SIZE
                         maximum search region size. (default: 0x10000000; 0: infinity)
   -n, --no-pager        do not use the pager.
@@ -3569,9 +3783,16 @@ options:
 
 ```gdb
 find-syscall libc                   # search syscall from libc .text
-find-syscall binary                 # 'binary' means the area executable itself (usermode only)
+find-syscall binary                 # 'binary' means the area of the executable itself
 find-syscall 0x400000-0x404000      # search syscall from specific range
 find-syscall 0x400000 0x4000        # another valid format
+```
+
+### Notes
+
+```text
+x86 searches `int 0x80`, `syscall` and `sysenter`, ARM32 searches both ARM and Thumb `svc #0`,
+and SH4 searches `trapa #0x10`-`#0x1f`.
 ```
 
 ## scan-section
@@ -3583,14 +3804,15 @@ Find memory addresses mapped across different regions.
 ### Syntax
 
 ```text
-usage: scan-section [-h] [HAYSTACK] [NEEDLE]
+usage: scan-section [-h] [-s STRIDE] [HAYSTACK] [NEEDLE]
 
 positional arguments:
-  HAYSTACK    where to search for the needle.
-  NEEDLE      what to search for.
+  HAYSTACK             where to search for the needle. (default: any)
+  NEEDLE               what to search for. (default: any)
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help           show this help message and exit
+  -s, --stride STRIDE  number of bytes between pointer candidates (default: pointer size).
 ```
 
 ### Examples
@@ -3604,6 +3826,13 @@ scan-section 0x555555772000-0x555555774000 libc  # support address range
 scan-section any any
 ```
 
+### Notes
+
+```text
+HAYSTACK and NEEDLE are `any`, `binary` (or `bin`), a region name (e.g., `heap`, `stack`, `libc`), or `START-END`.
+`START-END` is a range of hexadecimal addresses with 0x, excluding END.
+```
+
 ## search-cfi-gadgets
 
 Search for CFI-valid, controllable gadgets in the executable area.
@@ -3612,12 +3841,16 @@ Search for CFI-valid, controllable gadgets in the executable area.
 ### Syntax
 
 ```text
-usage: search-cfi-gadgets [-h] [-r] [-n]
+usage: search-cfi-gadgets [-h] [-r] [-n] [-s START] [-l LENGTH] [-m MAX_SCAN_SIZE]
 
 options:
-  -h, --help      show this help message and exit
-  -r, --rescan    do not use cache.
-  -n, --no-pager  do not use the pager.
+  -h, --help            show this help message and exit
+  -r, --rescan          do not use cache.
+  -n, --no-pager        do not use the pager.
+  -s, --start START     start address of the search.
+  -l, --length LENGTH   length of the search.
+  -m, --max-scan-size MAX_SCAN_SIZE
+                        maximum number of bytes to scan (0: unlimited).
 ```
 
 ## search-pattern
@@ -3650,14 +3883,14 @@ options:
                         the interval to skip searching from the last found position within the same section.
   -l, --limit LIMIT     the limit of the search result.
   -s, --max-region-size MAX_REGION_SIZE
-                        maximum search region size. (default: 0x10000000; 0: infinity)
-  --phys                treat START_ADDR as a physical address (available in qemu-system).
+                        maximum search region size, also for --hex-regex ranges. (default: 0x10000000; 0: infinity)
+  --phys                treat START_ADDR as a physical address (available in qemu-system, vmware and kgdb).
   -k, --kernel-only     search from kernel area (available in qemu-system).
   -u, --user-only       search from user area (available in qemu-system).
-  -v, --verbose         shows the section currently being searched.
+  -v, --verbose         show the section currently being searched.
   -q, --quiet           suppress warnings.
   -Q, --quiet-region    suppress region information.
-  -S, --quiet-symbol    not shown even if symbol exists.
+  -S, --quiet-symbol    do not show symbols even if they exist.
 ```
 
 ### Examples
@@ -3670,7 +3903,7 @@ search-pattern --hex-regex "4[0-9]424344"  # hex regex search
 search-pattern 0x44434241                  # search for 0x44434241 (='ABCD') from whole memory
 search-pattern 0x555555554000 stack        # search for 0x555555554000 (6byte) from stack
 search-pattern 0x0000555555554000 stack    # search for 0x0000555555554000 (8byte) from stack
-search-pattern AAAA binary                 # 'binary' means the area executable itself (usermode only)
+search-pattern AAAA binary                 # 'binary' means the area of the executable itself (usermode only)
 search-pattern AAAA 0x400000-0x404000      # search for 'AAAA' from specific range
 search-pattern AAAA 0x400000 0x4000        # another valid format
 search-pattern AAAA heap --aligned 16      # search for 'AAAA' with 16-byte alignment
@@ -3699,7 +3932,7 @@ usage: strings [-h] [-f FILTER] [-e EXCLUDE] [-d DEPTH] [-r RANGE] [-s] [-m MINL
 
 positional arguments:
   LOCATION              the start location to search for. (default: all userland regions)
-  END_LOCATION          the end location to search for. (default: end of region or LOCATION+0x1000)
+  END_LOCATION          the end location to search for. (default: end of region or LOCATION+pagesize)
 
 options:
   -h, --help            show this help message and exit
@@ -3707,9 +3940,9 @@ options:
   -e, --exclude EXCLUDE
                         REGEXP exclude filter.
   -d, --depth DEPTH     recursive depth. (default: 0)
-  -r, --range RANGE     search range for recursively. (default: 64)
+  -r, --range RANGE     search range for the recursive search. (default: 64)
   -s, --skip-save       do not save the output.
-  -m, --minlen MINLEN   minimum string length (default: 7)
+  -m, --minlen MINLEN   minimum string length. (default: 7)
   -n, --no-pager        do not use the pager.
   -q, --quiet           disable the progress bar.
 ```
@@ -3723,6 +3956,208 @@ strings 0x00007ffffffde000                                # guess the search end
 strings -m 10 0x00007ffffffde000 0x00007ffffffff000       # filter by length
 strings -d 1 0x00007ffffffde000 0x00007ffffffff000        # if an address is found, it will be followed up
 strings -f "GLIBC" 0x00007ffffffde000 0x00007ffffffff000  # filter by keywords (-f, -e). need double-escape
+```
+
+## value-scan
+
+The base command to narrow down the addresses by the value.
+
+
+### Syntax
+
+```text
+usage: value-scan [-h] {new,next,undo,list,reset} ...
+
+options:
+  -h, --help            show this help message and exit
+
+command:
+  {new,next,undo,list,reset}
+```
+
+### Examples
+
+```gdb
+value-scan new 100          # search writable memory for the dword value 100
+value-scan next 99          # keep only the candidates that became 99
+value-scan next changed     # keep only the candidates changed since the last scan
+value-scan next increased   # keep only the candidates that increased since the last scan
+value-scan undo             # cancel the last `next`
+value-scan list             # show the remaining candidates
+value-scan reset            # discard the candidates
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan list
+
+Display the remaining candidates.
+
+
+### Syntax
+
+```text
+usage: value-scan list [-h] [-l LIMIT] [-n]
+
+options:
+  -h, --help         show this help message and exit
+  -l, --limit LIMIT  the limit of the displayed candidates. (default: 0x40; 0: infinity)
+  -n, --no-pager     do not use the pager.
+```
+
+### Examples
+
+```gdb
+value-scan list         # show the first 0x40 candidates
+value-scan list -l 0    # show all candidates
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan new
+
+Search writable memory for the value to start a new scan.
+
+
+### Syntax
+
+```text
+usage: value-scan new [-h] [-t {byte,word,dword,qword,float,double}] [--signed] [-a ALIGNED] [-s MAX_REGION_SIZE] VALUE
+
+positional arguments:
+  VALUE                 the value to search for.
+
+options:
+  -h, --help            show this help message and exit
+  -t, --type {byte,word,dword,qword,float,double}
+                        the type of the value. (default: dword)
+  --signed              treat the integer as signed for increased, decreased and display.
+  -a, --aligned ALIGNED
+                        alignment unit. (default: the ABI alignment of the type)
+  -s, --max-region-size MAX_REGION_SIZE
+                        maximum search region size. (default: 0x10000000; 0: infinity)
+```
+
+### Examples
+
+```gdb
+value-scan new 100              # search for the dword value 100
+value-scan new -t byte -1       # search for the byte value 0xff
+value-scan new -t float 1.5     # search for the float value 1.5
+value-scan new -a 1 0x1234      # search for the dword value 0x1234 at any alignment
+value-scan new -t word -- -0x10 # `--` is needed for a negative value other than decimal
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan next
+
+Narrow down the candidates by the current value.
+
+
+### Syntax
+
+```text
+usage: value-scan next [-h] CONDITION
+
+positional arguments:
+  CONDITION   the value to keep, or "changed", "unchanged", "increased" or "decreased".
+
+options:
+  -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+value-scan next 99           # keep only the candidates that became 99
+value-scan next changed      # keep only the candidates changed since the last scan
+value-scan next unchanged    # keep only the candidates not changed since the last scan
+value-scan next increased    # keep only the candidates that increased since the last scan
+value-scan next decreased    # keep only the candidates that decreased since the last scan
+value-scan next -- -0x10     # `--` is needed for a negative value other than decimal
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan reset
+
+Discard the candidates.
+
+
+### Syntax
+
+```text
+usage: value-scan reset [-h]
+
+options:
+  -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+value-scan new 100          # search writable memory for the dword value 100
+value-scan next 99          # keep only the candidates that became 99
+value-scan next changed     # keep only the candidates changed since the last scan
+value-scan next increased   # keep only the candidates that increased since the last scan
+value-scan undo             # cancel the last `next`
+value-scan list             # show the remaining candidates
+value-scan reset            # discard the candidates
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
+```
+
+## value-scan undo
+
+Undo the last `value-scan next`.
+
+
+### Syntax
+
+```text
+usage: value-scan undo [-h]
+
+options:
+  -h, --help  show this help message and exit
+```
+
+### Examples
+
+```gdb
+value-scan new 100          # search writable memory for the dword value 100
+value-scan next 99          # keep only the candidates that became 99
+value-scan next changed     # keep only the candidates changed since the last scan
+value-scan next increased   # keep only the candidates that increased since the last scan
+value-scan undo             # cancel the last `next`
+value-scan list             # show the remaining candidates
+value-scan reset            # discard the candidates
+```
+
+### Notes
+
+```text
+The candidates are discarded when the process exits or is restarted.
 ```
 
 ## xref-telescope
@@ -3801,7 +4236,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  --phys                treat LOCATION as a physical address (qemu-system only).
+  --phys                treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
   -r, --reverse         display in reverse order line by line.
   -f, --full            display the same line without omitting.
   -s, --symbol          display the symbol.
@@ -3825,7 +4260,7 @@ positional arguments:
 
 options:
   -h, --help         show this help message and exit
-  --phys             treat LOCATION as a physical address (qemu-system only).
+  --phys             treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
   -t, --tag IDX TAG  display with tags.
   -n, --no-pager     do not use the pager.
 ```
@@ -3942,7 +4377,7 @@ Display stack values for sigreturn syscall.
 usage: sigreturn [-h] [-r] [-n] [LOCATION]
 
 positional arguments:
-  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm. (default: current_arch.sp)
+  LOCATION        the address interpreted as the beginning of a sigframe, or the ucontext_t on architectures other than x86/arm/SPARC64. (default: from current_arch.sp at the handler entry or at the sigreturn syscall)
 
 options:
   -h, --help      show this help message and exit
@@ -3965,15 +4400,24 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  -m, --mcontext  interpret LOCATION as mcontext_t (e.g. &uc->uc_mcontext, struct sigcontext).
+  -m, --mcontext  interpret LOCATION as mcontext_t (e.g. &uc->uc_mcontext).
   -n, --no-pager  do not use the pager.
 ```
 
 ### Examples
 
 ```gdb
-ucontext $rdx                 # the 3rd argument of a SA_SIGINFO handler, setcontext, etc.
-ucontext -m 0x7fffffffd9e8    # struct sigcontext
+ucontext $rdx                 # the 3rd argument of a SA_SIGINFO handler
+ucontext $rdi                 # the 1st argument of getcontext, setcontext, makecontext and swapcontext
+ucontext -m 0x7fffffffd9e8    # struct sigcontext of x86-64, which is the same as mcontext_t
+```
+
+### Notes
+
+```text
+struct sigcontext is not mcontext_t on PPC32, s390x, m68k and SPARC64, and -m cannot read it there.
+uc_mcontext of PPC32 is a union of pointers, so give its uc_regs, which points to mcontext_t, to -m.
+SPARC64 passes &sf->info to the 3rd argument of a SA_SIGINFO handler, which is not ucontext_t.
 ```
 
 ## xc
@@ -4041,7 +4485,7 @@ positional arguments:
 
 options:
   -h, --help      show this help message and exit
-  --phys          treat LOCATION as a physical address (qemu-system only).
+  --phys          treat LOCATION as a physical address (qemu-system, vmware and kgdb only).
   -r, --reverse   display in reverse order line by line.
   -f, --full      display the same line without omitting.
   -s, --symbol    display the symbol.
@@ -4142,7 +4586,7 @@ meminsert dst src 16 8
 
 ## meminsert
 
-Insert the contents of one memory to another.
+Insert the contents of one memory into another.
 
 
 ### Syntax
@@ -4154,7 +4598,7 @@ positional arguments:
   TO_ADDRESS    destination of meminsert.
   FROM_ADDRESS  source of meminsert.
   SIZE1         the pushed back size for meminsert.
-  SIZE2         the inserted(slided) size for meminsert.
+  SIZE2         the inserted (slid) size for meminsert.
 
 options:
   -h, --help    show this help message and exit
@@ -4218,7 +4662,7 @@ If you want to specify a large value for `VALUE`, use the `patch string` command
 
 ## memswap
 
-Swap the contents of one memory to another.
+Swap the contents of one memory with another.
 
 
 ### Syntax
@@ -4345,7 +4789,7 @@ usage: patch hex [-h] [--phys] LOCATION "hex-string" [LENGTH]
 positional arguments:
   LOCATION      the memory address to patch.
   "hex-string"  the string to write to memory.
-  LENGTH        the number of bytes to patch. (default: None)
+  LENGTH        the number of bytes to patch, repeating or truncating the input. (default: the input length)
 
 options:
   -h, --help    show this help message and exit
@@ -4419,7 +4863,7 @@ options:
   -h, --help          show this help message and exit
   --mode {arm,thumb}  select the instruction mode at LOCATION (ARM32 only).
   --phys              treat LOCATION as a physical address (qemu-system only).
-  -b BYTE_LENGTH      the patch length in bytes. (default: None)
+  -b BYTE_LENGTH      the patch length in bytes instead of -i.
   -i INST_COUNT       the number of instructions to patch. (default: 1)
 ```
 
@@ -4441,7 +4885,7 @@ usage: patch pattern [-h] [--phys] [-c CHARSET] [-d] LOCATION LENGTH
 
 positional arguments:
   LOCATION              the memory address to patch.
-  LENGTH                the number of bytes to patch. (default: None)
+  LENGTH                the number of bytes to patch.
 
 options:
   -h, --help            show this help message and exit
@@ -4503,7 +4947,7 @@ positional arguments:
 
 options:
   -h, --help    show this help message and exit
-  --phys        treat LOCATION as a physical address (qemu-system only).
+  --phys        treat START_ADDR and END_ADDR as physical addresses (qemu-system only).
 ```
 
 ### Examples
@@ -4546,13 +4990,13 @@ A new patch or a successful patch revert discards the redo history for the curre
 
 ## patch ret
 
-Patch the instruction(s) at the given address with return.
+Patch the instruction(s) at the given address with a return instruction.
 
 
 ### Syntax
 
 ```text
-usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed}] [--interworking | --no-interworking] [LOCATION]
+usage: patch ret [-h] [--mode {arm,thumb}] [--phys] [--return-mode {leaf,windowed,call0}] [--interworking | --no-interworking] [LOCATION]
 
 positional arguments:
   LOCATION              the memory address to patch. (default: current_arch.pc)
@@ -4561,8 +5005,8 @@ options:
   -h, --help            show this help message and exit
   --mode {arm,thumb}    select the instruction mode at LOCATION (ARM32 only).
   --phys                treat LOCATION as a physical address (qemu-system only).
-  --return-mode {leaf,windowed}
-                        select the SPARC return form: retl/nop or ret/restore.
+  --return-mode {leaf,windowed,call0}
+                        select the return form: retl/nop (leaf) or ret/restore (windowed) of SPARC, retw.n (windowed) or ret.n (call0) of Xtensa.
   --interworking        use BX LR when ARM interworking support cannot be detected.
   --no-interworking     use MOV PC, LR for ARM CPUs without interworking support.
 ```
@@ -4612,7 +5056,7 @@ positional arguments:
   LOCATION              the memory address to patch.
   "double backslash-escaped string"
                         the string to write to memory.
-  LENGTH                the number of bytes to patch. (default: None)
+  LENGTH                the number of bytes to patch, repeating or truncating the input. (default: the input length)
 
 options:
   -h, --help            show this help message and exit
@@ -4628,7 +5072,7 @@ patch string $sp "\\x41\\x41\\x41\\x41\\x42\\x42\\x42\\x42"
 
 ## patch syscall
 
-Patch the instruction(s) at the given address with syscall instruction.
+Patch the instruction(s) at the given address with a syscall instruction.
 
 
 ### Syntax
@@ -4653,7 +5097,7 @@ patch syscall $pc
 
 ## patch trap
 
-Patch the instruction(s) at the given address with breakpoint or trap (if available).
+Patch the instruction(s) at the given address with a breakpoint or trap instruction (if available).
 
 
 ### Syntax
@@ -4906,7 +5350,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## base-n-encode file
 
-Encode baseN from file.
+Encode file to baseN.
 
 
 ### Syntax
@@ -4939,7 +5383,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## base-n-encode memory
 
-Encode baseN from memory values.
+Encode memory values to baseN.
 
 
 ### Syntax
@@ -4970,7 +5414,7 @@ For integer bases other than base1, each leading zero symbol represents one zero
 
 ## base-n-encode value
 
-Encode baseN from specified values.
+Encode specified values to baseN.
 
 
 ### Syntax
@@ -5020,7 +5464,7 @@ command:
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## crc file
@@ -5047,7 +5491,7 @@ options:
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## crc memory
@@ -5079,12 +5523,12 @@ crc memory $rsp 0x20
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## crc value
 
-Calculate hash from specified values.
+Calculate crc from specified values.
 
 
 ### Syntax
@@ -5112,7 +5556,7 @@ crc value --hex "41 42 43 44"
 ### Notes
 
 ```text
-[32b/04B] means 32 bits (4 bytes).
+[32b/ 4B] means 32 bits (4 bytes).
 ```
 
 ## hash
@@ -5135,7 +5579,7 @@ command:
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5160,7 +5604,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5171,7 +5615,7 @@ options:
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5181,7 +5625,7 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 ## hash known-collision
 
-Show hash collision example.
+Show known hash collision examples.
 
 
 ### Syntax
@@ -5192,17 +5636,6 @@ usage: hash known-collision [-h] [-n]
 options:
   -h, --help      show this help message and exit
   -n, --no-pager  do not use the pager.
-```
-
-### Notes
-
-```text
-[128b/16B] means 128 bits (16 bytes).
-The salt for BLAKE2s and BLAKE2b is blank.
-The key for KMAC128 and KMAC256 is blank.
-The key for SipHash is "\0" * 16.
-The key for HalfSipHash is "\0" * 8.
-To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 ```
 
 ## hash list
@@ -5217,7 +5650,7 @@ usage: hash list [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [-n]
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5240,7 +5673,7 @@ positional arguments:
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5257,7 +5690,7 @@ hash memory $rsp 0x20
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5277,7 +5710,7 @@ usage: hash test [-h] [-f REGEX] [-l LENGTH_FILTER] [-s] [--extended | -t | -T] 
 
 options:
   -h, --help            show this help message and exit
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           show only failed.
@@ -5305,7 +5738,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --hex                 interpret VALUE as hex. invalid character is ignored.
-  -f, --filter REGEX    filter by REGEX pattern.
+  -f, --filter REGEX    filter by REGEX pattern. the case and separators (-, /) are also ignored.
   -l, --length-filter LENGTH_FILTER
                         filter by hash byte length.
   -s, --smart           increase output smart level. (-s, -ss)
@@ -5323,7 +5756,7 @@ hash value --hex "41 42 43 44"
 ### Notes
 
 ```text
-[128b/16B] means 128 bits (16 bytes).
+[ 128b/ 16B] means 128 bits (16 bytes).
 The salt for BLAKE2s and BLAKE2b is blank.
 The key for KMAC128 and KMAC256 is blank.
 The key for SipHash is "\0" * 16.
@@ -5333,7 +5766,7 @@ To calculate FSB hash, install `gmpy2` into the Python environment used by GEF.
 
 ## is-mem-zero
 
-Check if all the memory in the specified range is 0x00, 0xff.
+Check if all the memory in the specified range is 0x00 or 0xff.
 
 
 ### Syntax
@@ -5551,72 +5984,76 @@ options:
   --phys      treat ADDRESS as a physical address.
 ```
 
-## xor-memory
+## xor
 
-The base command to xor a block of memory.
+Apply XOR to memory or a file.
 
 
 ### Syntax
 
 ```text
-usage: xor-memory [-h] {display,patch} ...
+usage: xor [-h] {memory,file} ...
 
 options:
-  -h, --help       show this help message and exit
+  -h, --help     show this help message and exit
 
 command:
-  {display,patch}
+  {memory,file}
 ```
 
-## xor-memory display
+## xor file
 
-Display a block of memory by xor-ing each byte with specified key.
+Display or save the result of applying XOR to a file with a repeating key.
 
 
 ### Syntax
 
 ```text
-usage: xor-memory display [-h] [-n] LOCATION SIZE KEY
+usage: xor file [-h] [-o OUTPUT] [-n] FILE KEY
+
+positional arguments:
+  FILE                 the file to XOR.
+  KEY                  the XOR key as hexadecimal bytes.
+
+options:
+  -h, --help           show this help message and exit
+  -o, --output OUTPUT  save the result to a new file.
+  -n, --no-pager       do not use the pager.
+```
+
+### Examples
+
+```gdb
+xor file /tmp/data.bin 41414141
+xor file /tmp/data.bin 41414141 -o /tmp/xored.bin
+```
+
+## xor memory
+
+Display or patch a block of memory by applying XOR with a repeating key.
+
+
+### Syntax
+
+```text
+usage: xor memory [-h] [--patch] [-n] LOCATION SIZE KEY
 
 positional arguments:
   LOCATION        the address of data to xor.
   SIZE            the size of data to xor.
-  KEY             the data to xor as key.
+  KEY             the XOR key as hexadecimal bytes.
 
 options:
   -h, --help      show this help message and exit
+  --patch         write the result to memory and record it in patch history.
   -n, --no-pager  do not use the pager.
 ```
 
 ### Examples
 
 ```gdb
-xor-memory display $sp 16 41414141
-```
-
-## xor-memory patch
-
-Patch a block of memory by xor-ing each byte with specified key.
-
-
-### Syntax
-
-```text
-usage: xor-memory patch [-h] LOCATION SIZE KEY
-
-positional arguments:
-  LOCATION    the address of data to xor.
-  SIZE        the size of data to xor.
-  KEY         the data to xor as key.
-
-options:
-  -h, --help  show this help message and exit
-```
-
-### Examples
-
-```gdb
-xor-memory patch $sp 16 41414141
+xor memory $sp 16 41414141
+xor memory $sp 16 41414141 --patch
 ```
 
 # 03-f. Memory - Dump/Load
@@ -5631,7 +6068,7 @@ Load the file into memory.
 usage: load-file [-h] LOCATION FILE_PATH [FILE_OFFSET] [LOAD_SIZE]
 
 positional arguments:
-  LOCATION     the memory address to load.
+  LOCATION     the memory address to load into.
   FILE_PATH    the filepath to load.
   FILE_OFFSET  the offset of the file to load.
   LOAD_SIZE    the size of the data to load.
@@ -5663,7 +6100,7 @@ If there is not enough space, the load will fail halfway.
 
 ## load-file-mmap
 
-Load the file into memory that allocated by `mmap`.
+Load the file into memory that is allocated by `mmap`.
 
 
 ### Syntax
@@ -5672,7 +6109,7 @@ Load the file into memory that allocated by `mmap`.
 usage: load-file-mmap [-h] LOCATION FILE_PATH [FILE_OFFSET] [LOAD_SIZE]
 
 positional arguments:
-  LOCATION     the memory address to load.
+  LOCATION     the memory address to load into.
   FILE_PATH    the filepath to load.
   FILE_OFFSET  the offset of the file to load.
   LOAD_SIZE    the size of the data to load.
@@ -5781,7 +6218,7 @@ options:
   -e, --exclude EXCLUDE
                         exclude character in hex.
   -a, --ascii-gradation
-                        show heatmap with ascii range word.
+                        use ASCII characters for the heatmap.
   -t, --topn TOPN       outputs the top N numbers. (default: 16)
   -n, --no-pager        do not use the pager.
 ```
@@ -5789,10 +6226,64 @@ options:
 ### Examples
 
 ```gdb
-freq-analysis $rax 0x1000               # ragne: $rax ~ $rax + 0x1000
+freq-analysis $rax 0x1000               # range: $rax ~ $rax + 0x1000
 freq-analysis $rax                      # range: $rax ~ end of the region to which $rax belongs
 freq-analysis $rax 0x1000 -a            # use ascii compatible result
 freq-analysis $rax 0x1000 -e 00 -e 01   # exclude some characters
+```
+
+## lsix
+
+Show images from memory or files in the terminal using imagemagick.
+
+
+### Syntax
+
+```text
+usage: lsix [-h] {memory,file} ...
+
+options:
+  -h, --help     show this help message and exit
+
+command:
+  {memory,file}
+```
+
+## lsix file
+
+Show an image file in the terminal using imagemagick.
+
+
+### Syntax
+
+```text
+usage: lsix file [-h] [-b] FILE
+
+positional arguments:
+  FILE                  the image file path.
+
+options:
+  -h, --help            show this help message and exit
+  -b, --decode-barcode  decode barcode if found.
+```
+
+## lsix memory
+
+Show an image from memory in the terminal using imagemagick.
+
+
+### Syntax
+
+```text
+usage: lsix memory [-h] [-b] LOCATION [SIZE]
+
+positional arguments:
+  LOCATION              start address of the image.
+  SIZE                  the size of the image.
+
+options:
+  -h, --help            show this help message and exit
+  -b, --decode-barcode  decode barcode if found.
 ```
 
 ## peek-pageflags
@@ -5870,25 +6361,6 @@ Unknown or unavailable flags are shown as '?' (or 'unknown' for a single address
 On Linux 3.11-4.1, bits 55-60 are decoded only when the entry identifies the format.
 ```
 
-## sixel-memory
-
-Show image (png, jpg, bmp, etc.) to terminal by imagemagick.
-
-
-### Syntax
-
-```text
-usage: sixel-memory [-h] [-b] LOCATION [SIZE]
-
-positional arguments:
-  LOCATION              start address of the image.
-  SIZE                  the size of the image.
-
-options:
-  -h, --help            show this help message and exit
-  -b, --decode-barcode  decode barcode if found.
-```
-
 ## stack-recover
 
 Heuristically recover the call chain from the stack when `bt` is unusable.
@@ -5942,7 +6414,7 @@ Visualize memory data like an image.
 ### Syntax
 
 ```text
-usage: vdump [-h] [-d] [-w WIDTH] [-c {r,g,b}] [-n] [-A] [-Ab AUTO_INCLEMENT_BEGIN_WIDTH] [-Ae AUTO_INCLEMENT_END_WIDTH] [-As AUTO_INCLEMENT_STEP_WIDTH] LOCATION [SIZE]
+usage: vdump [-h] [-d] [-w WIDTH] [-c {r,g,b}] [-n] [-A] [-Ab AUTO_INCREMENT_BEGIN_WIDTH] [-Ae AUTO_INCREMENT_END_WIDTH] [-As AUTO_INCREMENT_STEP_WIDTH] LOCATION [SIZE]
 
 positional arguments:
   LOCATION              start address to dump.
@@ -5955,14 +6427,14 @@ options:
   -w, --width WIDTH     the number of wrap bytes. (default: sqrt(len(content)))
   -c, --color {r,g,b}   convert the grayscale tone to either r,g,b.
   -n, --negate          negate the grayscale tone.
-  -A, --auto-width-inclement
+  -A, --auto-width-increment
                         repeat the display while shifting the interpretation of the width.
-  -Ab, --auto-inclement-begin-width AUTO_INCLEMENT_BEGIN_WIDTH
-                        auto inclement begin width. (default: 16)
-  -Ae, --auto-inclement-end-width AUTO_INCLEMENT_END_WIDTH
-                        auto inclement end width. (default: max(begin_width, min(len(data) // begin_width, 512)))
-  -As, --auto-inclement-step-width AUTO_INCLEMENT_STEP_WIDTH
-                        auto inclement step width. (default: 2)
+  -Ab, --auto-increment-begin-width AUTO_INCREMENT_BEGIN_WIDTH
+                        auto increment begin width. (default: 16)
+  -Ae, --auto-increment-end-width AUTO_INCREMENT_END_WIDTH
+                        auto increment end width. (default: max(begin_width, min(len(data) // begin_width, 512)))
+  -As, --auto-increment-step-width AUTO_INCREMENT_STEP_WIDTH
+                        auto increment step width. (default: 2)
 ```
 
 ### Examples
@@ -5973,7 +6445,7 @@ vdump -w 0x100 $rsp 0x1000                        # use fixed width
 vdump -c r $rsp 0x1000                            # change color: gray -> red
 vdump -c r -n $rsp 0x1000                         # change color: gray -> red and negate
 vdump -A $rsp 0x1000                              # bruteforce the width
-vdump -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<0x200; w+=0x10)
+vdump -A -Ab 0x100 -Ae 0x200 -As 0x10 $rsp 0x1000 # bruteforce the width (w=0x100; w<=0x200; w+=0x10)
 ```
 
 # 04-a. Register - View
@@ -6036,7 +6508,7 @@ Disable `-enable-kvm` option for qemu-system.
 
 ## fpu
 
-Display fpu registers (x86/x64:x87-fpu, ARM/ARM64:vfp-d16).
+Display fpu registers (x86/x64: x87 FPU, ARM/ARM64: VFP/NEON).
 
 
 ### Syntax
@@ -6120,15 +6592,14 @@ Edit flags in a human friendly way.
 ### Syntax
 
 ```text
-usage: edit-flags [-h] [-v] [[FLAGNAME(+|-|~) ...] ...]
+usage: edit-flags [-h] [-v] [FLAGNAME(+|-|~) ...]
 
 positional arguments:
-  [FLAGNAME(+|-|~) ...]
-                        the flag name to edit.
+  FLAGNAME(+|-|~)  the flag name to edit.
 
 options:
-  -h, --help            show this help message and exit
-  -v, --verbose         show the bit information of the flag register.
+  -h, --help       show this help message and exit
+  -v, --verbose    show the bit information of the flag register.
 ```
 
 ### Examples
@@ -6140,6 +6611,12 @@ edit-flags direction-  # unset DIRECTION flag
 edit-flags sign~       # toggle SIGN flag
 edit-flags z+ c-       # a unique prefix of the flag name is also accepted
 edit-flags -v          # verbose output
+```
+
+### Notes
+
+```text
+Place -v before or after all flag names; it cannot appear between flag names.
 ```
 
 ## mmxset
@@ -6173,7 +6650,7 @@ Disable `-enable-kvm` option for qemu-system.
 
 ## xmmset
 
-Simply set the value to xmm or ymm register.
+Simply set the value to xmm, ymm or zmm register.
 
 
 ### Syntax
@@ -6203,13 +6680,13 @@ The base command to get information about the Glibc heap structure.
 ### Syntax
 
 ```text
-usage: heap [-h] {arena,arenas,bins,bins-simple,chunk,chunks,top,try-free,try-malloc,try-realloc,try-calloc,tcache-index-helper,find-fake-fast,extract-heap-addr,calc-protected-fd,visual-heap,dump-image,tracer,parse,snapshot,snapshot-compare} ...
+usage: heap [-h] {arena,arenas,bins,bins-simple,chunk,chunks,top,try-free,try-malloc,try-realloc,try-calloc,tcache-index-helper,find-fake-fast,extract-heap-addr,calc-protected-fd,visual-heap,dump-image,tracer,parse,snapshot,snapshot-compare,timeline} ...
 
 options:
   -h, --help            show this help message and exit
 
 command:
-  {arena,arenas,bins,bins-simple,chunk,chunks,top,try-free,try-malloc,try-realloc,try-calloc,tcache-index-helper,find-fake-fast,extract-heap-addr,calc-protected-fd,visual-heap,dump-image,tracer,parse,snapshot,snapshot-compare}
+  {arena,arenas,bins,bins-simple,chunk,chunks,top,try-free,try-malloc,try-realloc,try-calloc,tcache-index-helper,find-fake-fast,extract-heap-addr,calc-protected-fd,visual-heap,dump-image,tracer,parse,snapshot,snapshot-compare,timeline}
 ```
 
 ### Notes
@@ -6220,8 +6697,9 @@ Supports up to glibc 2.43.
 - 2.19+: malloc_state.next_free is handled.
 - 2.23+: malloc_state.attached_threads is handled.
 - 2.24+: GEF treats malloc_par.max_total_mem as absent (always None).
+- 2.24+: MALLOC_ALIGNMENT changes for ppc32/mipsn32/riscv32 affect NFASTBINS and bin-size tables.
 - 2.26: tcache is introduced.
-- 2.26+: MALLOC_ALIGNMENT changes for x86_32/riscv32/ppc32 affect NFASTBINS and bin-size tables.
+- 2.26+: MALLOC_ALIGNMENT changes for x86_32 affect NFASTBINS and bin-size tables.
 - 2.27+: malloc_state layout handling changes (have_fastchunks/fastbins offsets).
 - 2.30: tcache_perthread_struct.counts element size changes 1->2 bytes.
 - 2.32: Safe-Linking (pointer mangling) for tcache/fastbins fd is supported.
@@ -6438,8 +6916,9 @@ heap bins-simple -a 1 -v
 
 ```text
 The meaning of the tcache expression:
-  e.g.; 0x80 [6] (1): 0x55555557e480
-    0x80: size; [6]: tcache index; (1): tcache_perthread_struct.count[i]
+  e.g.: 0x70 [5] (7/7): 0x55555557e480
+    0x70: size; [5]: tcache index;
+    (7/7): tcache_perthread_struct.counts[i] / TCACHE_FILL_COUNT (2.42+: TCACHE_FILL_COUNT - num_slots[i])
 ```
 
 ## heap calc-protected-fd
@@ -6535,7 +7014,8 @@ about the annotation:
   - "largebins[idx=98,sz=0x1000-0x1200][8/8]"
     - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
-    - 8/ : a position in the free-list. largebins are FIFO, so the last chunk will be used first.
+    - 8/ : a position in the free-list. largebins are sorted in descending order of size,
+           and malloc takes the smallest chunk that fits (the second one if there are several of the size).
     -  /8: parsed free-list length including corrupted chunks.
 ```
 
@@ -6570,8 +7050,10 @@ options:
 [4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
 In both cases, the color is determined by whether the chunk's position from the beginning
 is odd-numbered or even-numbered.
+[4mCorrupted chunks[0m are displayed in [31mred[0m.
 
-The `convert` command limits height to 32000px; output may shrink based on heap size.
+The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
+and then resized to the terminal; small chunks may disappear.
 ```
 
 ## heap extract-heap-addr
@@ -6665,7 +7147,8 @@ about the annotation:
   - "largebins[idx=98,sz=0x1000-0x1200][8/8]"
     - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
     - sz : the size range of the chunk including metadata.
-    - 8/ : a position in the free-list. largebins are FIFO, so the last chunk will be used first.
+    - 8/ : a position in the free-list. largebins are sorted in descending order of size,
+           and malloc takes the smallest chunk that fits (the second one if there are several of the size).
     -  /8: parsed free-list length including corrupted chunks.
 ```
 
@@ -6745,6 +7228,39 @@ options:
                         the address of &tcache.entries[i].
 ```
 
+## heap timeline
+
+Record and inspect glibc heap states and emulated allocator calls.
+
+
+### Syntax
+
+```text
+usage: heap timeline [-h] [--skip N] [{start,stop,clear,status,mark}] [values ...]
+
+positional arguments:
+  {start,stop,clear,status,mark}
+  values
+
+options:
+  -h, --help            show this help message and exit
+  --skip N              skip the first N allocator returns after the baseline.
+```
+
+### Examples
+
+```gdb
+heap timeline
+heap timeline start --skip 100
+heap timeline status
+```
+
+### Notes
+
+```text
+Start the web viewer when recording begins. Emulate from a selected state in the browser.
+```
+
 ## heap top
 
 Display heap top chunk.
@@ -6797,7 +7313,7 @@ Emulate with unicorn to check errors when allocating a zero-initialized chunk.
 ### Syntax
 
 ```text
-usage: heap try-calloc [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-v] SIZE NMEMB
+usage: heap try-calloc [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-B INITIAL_BRK] [-v] SIZE NMEMB
 
 positional arguments:
   SIZE                  the size to be allocated.
@@ -6809,6 +7325,8 @@ options:
                         the memory address of calloc().
   -c, --command COMMAND
                         command to be executed after emulation succeeds, with the memory state temporarily reflected.
+  -B, --initial-brk INITIAL_BRK
+                        [FOR DEVELOPER] used internally in gef, please don't use it.
   -v, --verbose         show internal state.
 ```
 
@@ -6842,7 +7360,7 @@ Emulate with unicorn to check errors when freeing a chunk.
 ### Syntax
 
 ```text
-usage: heap try-free [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-v] ADDRESS
+usage: heap try-free [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-B INITIAL_BRK] [-v] ADDRESS
 
 positional arguments:
   ADDRESS               the memory address to be freed.
@@ -6853,6 +7371,8 @@ options:
                         the memory address of free().
   -c, --command COMMAND
                         command to be executed after emulation succeeds, with the memory state temporarily reflected.
+  -B, --initial-brk INITIAL_BRK
+                        [FOR DEVELOPER] used internally in gef, please don't use it.
   -v, --verbose         show internal state.
 ```
 
@@ -6886,7 +7406,7 @@ Emulate with unicorn to check errors when allocating a chunk.
 ### Syntax
 
 ```text
-usage: heap try-malloc [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-v] SIZE
+usage: heap try-malloc [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-B INITIAL_BRK] [-v] SIZE
 
 positional arguments:
   SIZE                  the size to be allocated.
@@ -6897,6 +7417,8 @@ options:
                         the memory address of malloc().
   -c, --command COMMAND
                         command to be executed after emulation succeeds, with the memory state temporarily reflected.
+  -B, --initial-brk INITIAL_BRK
+                        [FOR DEVELOPER] used internally in gef, please don't use it.
   -v, --verbose         show internal state.
 ```
 
@@ -6930,7 +7452,7 @@ Emulate with unicorn to check errors when re-allocating a chunk.
 ### Syntax
 
 ```text
-usage: heap try-realloc [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-v] ADDRESS SIZE
+usage: heap try-realloc [-h] [-a CALLER_ADDRESS] [-c COMMAND] [-B INITIAL_BRK] [-v] ADDRESS SIZE
 
 positional arguments:
   ADDRESS               the memory address to be re-allocated.
@@ -6942,6 +7464,8 @@ options:
                         the memory address of realloc().
   -c, --command COMMAND
                         command to be executed after emulation succeeds, with the memory state temporarily reflected.
+  -B, --initial-brk INITIAL_BRK
+                        [FOR DEVELOPER] used internally in gef, please don't use it.
   -v, --verbose         show internal state.
 ```
 
@@ -6991,7 +7515,320 @@ options:
   -n, --no-pager        do not use the pager.
 ```
 
-# 05-b. Heap - Chromium/V8
+# 05-b. Heap - uClibc-ng
+## uclibc-ng-arena
+
+Display information on the malloc_state for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-arena [-h] [--malloc_state MALLOC_STATE] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -n, --no-pager        do not use the pager.
+```
+
+## uclibc-ng-bins-simple
+
+Simply display information on the bins for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-bins-simple [-h] [--malloc_state MALLOC_STATE] [--skip-size] [-s] [-v]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  --skip-size           skip size information.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -v, --verbose         display empty bins.
+```
+
+## uclibc-ng-chunk
+
+Display information on a heap chunk for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-chunk [-h] [--malloc_state MALLOC_STATE] [-b] [-s] LOCATION
+
+positional arguments:
+  LOCATION              the address to interpret as a chunk.
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -b, --as-base         use LOCATION as chunk base address (chunk_base_address = chunk_address - ptrsize * 2).
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+```
+
+## uclibc-ng-chunks
+
+Display information on all heap chunks for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-chunks [-h] [--malloc_state MALLOC_STATE] [-b NB_BYTE] [-o PEEK_OFFSET] [-s] [-n] [LOCATION]
+
+positional arguments:
+  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -b, --nb-byte NB_BYTE
+                        hexdump N first byte(s) from the chunk base.
+  -o, --peek-offset PEEK_OFFSET
+                        the offset to start dumping from when using --nb-byte.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+about the annotation:
+  - "fastbins[idx=2,sz=0x20][1/2]"
+    - idx: 0-origin index.
+    - sz : the size of the chunk including metadata.
+    - 1/ : a position in the free-list.
+    -  /2: parsed free-list length up to a corrupted link.
+  - "largebins[idx=32,sz=0x100-0x140][1/1]"
+    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - sz : the size range of the chunk including metadata.
+```
+
+## uclibc-ng-dump-image
+
+Visualize chunks on a heap as composition image for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-dump-image [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-t] [-p] [-S SCALE] [-s] [-n] [LOCATION]
+
+positional arguments:
+  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: heap base)
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -c MAX_COUNT          maximum number of chunks to parse; use when the number of chunks is very large.
+  -t, --include-top     include top chunk.
+  -p, --save-as-png     save as png.
+  -S, --scale SCALE     magnification to enlarge or reduce the image.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+[4mIn-use chunks[0m are displayed alternately in [38;2;125;125;125mdark gray[0m and [38;2;212;217;223mlight gray[0m.
+[4mFreed chunks[0m are displayed alternately in [38;2;238;120;0mmuted red[0m and [38;2;255;243;82mmuted yellow[0m.
+In both cases, the color is determined by whether the chunk's position from the beginning
+is odd-numbered or even-numbered.
+[4mCorrupted chunks[0m are displayed in [31mred[0m.
+
+The image is made with 16000px height (the limit of ImageMagick 6 on Ubuntu 22.04 and older),
+and then resized to the terminal; small chunks may disappear.
+```
+
+## uclibc-ng-heap-dump
+
+uclibc-ng (libc/stdlib/malloc-standard) heap reusable chunks viewer.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-heap-dump [-h] [--malloc_state MALLOC_STATE] [-n] [-v] [-s]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         also dump empty bins and malloc_state fields.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+```
+
+### Notes
+
+```text
+The main structural differences between uclibc-ng (malloc-standard) and glibc are:
+- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
+- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
+The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
+Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
+Without __malloc_state symbols, non-x86 targets require --malloc_state.
+Static x86 ET_EXEC builds can also be detected without symbols.
+Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
+Safe-Linking shifts by PAGE_SHIFT: 13 on alpha/cris/or1k/sparc64, the page size on aarch64/arc, 12 otherwise.
+Since the final version of uclibc (not uclibc-ng) uses the same structure,
+this command should also be usable with uclibc.
+```
+
+## uclibc-ng-parse
+
+Display information on all heap chunks as Pwngdb style for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-parse [-h] [--malloc_state MALLOC_STATE] [-s] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+```
+
+### Notes
+
+```text
+about the annotation:
+  - "fastbins[idx=2,sz=0x20][1/2]"
+    - idx: 0-origin index.
+    - sz : the size of the chunk including metadata.
+    - 1/ : a position in the free-list.
+    -  /2: parsed free-list length up to a corrupted link.
+  - "largebins[idx=32,sz=0x100-0x140][1/1]"
+    - idx: 0-origin index that `i-th idx` means `bins[i*2 : (i+1)*2]`.
+    - sz : the size range of the chunk including metadata.
+```
+
+## uclibc-ng-snapshot
+
+Take a snapshot of heap for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-snapshot [-h] [--malloc_state MALLOC_STATE] [-s]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links to mark freed chunks (default: plain links).
+```
+
+### Notes
+
+```text
+The snapshot can be compared by `uclibc-ng-snapshot-compare`, or by `heap snapshot-compare` with 2 files.
+```
+
+## uclibc-ng-snapshot-compare
+
+Compare current heap with a previously saved uclibc-ng-snapshot.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-snapshot-compare [-h] [--malloc_state MALLOC_STATE] [-e] [-f] [-s] [-n] [-q] [FILE_PATH] [FILE_PATH2]
+
+positional arguments:
+  FILE_PATH             the filepath to compare (default: last dumped file).
+  FILE_PATH2            the filepath to compare.
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -e, --extra           display extra chunk info.
+  -f, --full            display after `top` chunk.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           quiet execution.
+```
+
+### Examples
+
+```gdb
+uclibc-ng-snapshot-compare /path/to/snapshot1                     # compare the current memory and file1
+uclibc-ng-snapshot-compare /path/to/snapshot1 /path/to/snapshot2  # compare file1 and file2
+```
+
+### Notes
+
+```text
+Please specify the file obtained by the `uclibc-ng-snapshot` command.
+Usually, it is saved in /tmp/gef/uclibc-ng-heap-ss-...
+```
+
+## uclibc-ng-top
+
+Display heap top chunk for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-top [-h] [--malloc_state MALLOC_STATE]
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+```
+
+## uclibc-ng-visual-heap
+
+Visualize chunks on a heap for uClibc-ng.
+
+
+### Syntax
+
+```text
+usage: uclibc-ng-visual-heap [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-f] [-d] [-s] [-n] [LOCATION]
+
+positional arguments:
+  LOCATION              the address of the first contiguous chunk (default: malloc_state.heap_base).
+
+options:
+  -h, --help            show this help message and exit
+  --malloc_state MALLOC_STATE
+                        use specific address for malloc_state.
+  -c MAX_COUNT          Maximum count to parse. It is used when there is a very large amount of chunks.
+  -f, --full            display the same line without omitting.
+  -d, --dark-color      use the dark color if chunk is allocated.
+  -s, --safe-linking-decode
+                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -n, --no-pager        do not use the pager.
+```
+
+# 05-c. Heap - Chromium/V8
 ## cage
 
 Display v8 (Chromium and d8) ubercage area.
@@ -7017,7 +7854,7 @@ options:
 
 ## partition-alloc-dump
 
-PartitionAlloc free-list viewer for chromium stable.
+PartitionAlloc free-list viewer for Chromium v160.
 
 
 ### Syntax
@@ -7035,7 +7872,7 @@ options:
                         use heuristic roots detection.
   -r, --root ROOT       the memory address of target {buffer,array_buffer,fast_malloc}_root_.
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display also empty slots.
+  -v, --verbose         display also empty buckets, empty/decommitted slot spans, the sentinel bucket and the ring.
   --debug               [FOR DEVELOPER] enable debug print.
 ```
 
@@ -7051,7 +7888,7 @@ partition-alloc-dump ab            # same above
 ```text
 Version numbers do not identify the build layout; the fixed layout is checked against the heap.
 Requires 4 KiB system pages, 2 MiB super pages and 32-byte metadata entries.
-Settings must occupy 0x40, 0x80 or 0xc0 bytes; metadata placement is checked against the extents.
+Settings must occupy 0x80 or 0xc0 bytes; metadata placement is checked against the extents.
 
 Simplified partition alloc structure:
 
@@ -7100,7 +7937,7 @@ Simplified partition alloc structure:
      +-super_page-(2MB)-----+      +-super_page(for meta)-+ +-super_page(for chunk)+
 4KB  | Guard Page           |      | Guard Page           | | Guard Page           |
      +----------------------+      +----------------------+ +----------------------+
-4KB  | extent * 1           |      | extend * 1           | | Unused               |
+4KB  | extent * 1           |      | extent * 1           | | Unused               |
      | slot_span * 126      |      | slot_span * 126      | |                      |
      | unused * 1           |      | unused * 1           | |                      |
      +----------------------+      +----------------------+ +----------------------+
@@ -7112,7 +7949,7 @@ Simplified partition alloc structure:
      |   ...                |      |                      | |   ...                |
      +----------------------+      |                      | +----------------------+
      | ...                  |      |                      | | ...                  |
-     +----------------------+      |                      | +----------------------|
+     +----------------------+      |                      | +----------------------+
 16KB | Partition Page #126  |      |                      | | Partition Page #126  |
      |   slot               |      |                      | |   slot               |
      |   slot               |      |                      | |   slot               |
@@ -7137,14 +7974,14 @@ Print v8 tagged object, or load more commands from internet.
 usage: v8 [-h] [--revision REVISION] (-l | -L | ADDRESS)
 
 positional arguments:
-  ADDRESS               target map address.
+  ADDRESS               the tagged value to print (HeapObject, Smi or compressed pointer).
 
 options:
   -h, --help            show this help message and exit
   -l, --load-v8-gdbinit
                         load gdbinit for v8 from internet.
   -L, --list-command    show newly added commands from v8 gdbinit.
-  --revision REVISION   V8 revision or tag for the external gdbinit.
+  --revision REVISION   V8 revision or tag for the external gdbinit. (default: main, or the last loaded one for -L)
 ```
 
 ## v8-dump-space
@@ -7226,7 +8063,113 @@ For Chromium: this command needs `--no-sandbox` to bypass `seccomp`.
 Also, since it uses V8 commands internally, `_v8_internal_Print_Object` must be resolvable.
 ```
 
-# 05-c. Heap - Other
+# 05-d. Heap - Other
+## bmalloc-heap-dump
+
+bmalloc (the old WebKit allocator, before it was replaced by mimalloc) heap viewer.
+
+
+### Syntax
+
+```text
+usage: bmalloc-heap-dump [-h] [-hh] [-c CACHE] [-a] [-l] [-n] [-v] [--meta]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -c, --cache CACHE   use this address as the per-thread Cache.
+  -a, --all           dump the Cache of all threads.
+  -l, --log           also dump the deallocation log of each Cache.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       also dump empty free lists and the free line cache.
+  --meta              display offset information.
+```
+
+### Examples
+
+```gdb
+bmalloc-heap-dump         # dump the free lists of the heaps and the Cache of the current thread
+bmalloc-heap-dump -a -l   # dump the Cache and deallocation log of all threads
+bmalloc-heap-dump -v       # also dump empty lists and the per-size-class free line cache
+```
+
+### Notes
+
+```text
+Simplified bmalloc structure:
+
++-Cache (per thread, per HeapKind)-+       +-Heap (per HeapKind)------------------+
+| Deallocator                      |       | m_lineCache[sizeClass]               |-> SmallPage <-> ... (free lines)
+|  m_heap                          |-----> | m_freePages[pageClass]               |-> Chunk <-> ... (free page spans)
+|  m_objectLog[] (pending frees)   |       | m_chunkCache[pageClass]              |-> Chunk <-> ...
+|  m_lineCache[sizeClass]          |       | m_largeAllocated (Map ptr->size)     |-> live large objects
+| Allocator                        |       | m_largeFree (Vector<LargeRange>)     |-> free large ranges
+|  m_bumpAllocators[sizeClass]     |       +--------------------------------------+
+|   m_ptr, m_remaining, m_size     |
+|  m_bumpRangeCaches[sizeClass]    |       +-Chunk (1MiB aligned)-----------------+
+|   {begin, objectCount}           |       | m_refCount, m_freePages              |
+|  m_heap                          |       | m_lines[chunkSize/256]               |
++----------------------------------+       | m_pages[chunkSize/4096] (SmallPage)  |
+                                           +--------------------------------------+
+
+* Small objects (<=32KiB) are carved from the lines of chunks, and large ones from the large heap.
+* Allocation takes m_remaining objects from m_ptr, then refills from m_bumpRangeCaches and the Heap.
+* GEF finds the Cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.
+* The offset of the Heap free lists depends on the C++ runtime, so it is derived from memory.
+* bmalloc was replaced by mimalloc in 2026/01 (305908@main); this targets the layout before that.
+* No architecture is excluded, as upstream. libpas is not covered.
+```
+
+## dlmalloc-heap-dump
+
+dlmalloc heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: dlmalloc-heap-dump [-h] [-hh] [--mstate MSTATE] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --mstate MSTATE     use specific address for malloc_state (e.g. the return value of create_mspace()).
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty bins, trim_check and release_checks.
+```
+
+### Notes
+
+```text
+Simplified dlmalloc structure:
+
++-malloc_state (_gm_ or mspace)-+         +-chunk-----+   +-chunk-----+
+| smallmap, treemap             |         | prev_foot |   | prev_foot |
+| dvsize, topsize               |         | head      |   | head      |
+| least_addr, dv, top           |    +--->| fd        |-->| fd        |-->smallbins[i]
+| magic                         |    |    | bk        |<--| bk        |
+| smallbins[i] (fd, bk)         |----+    +-----------+   +-----------+
+| treebins[i]                   |----+
+| footprint, max_footprint      |    |    +-tree chunk-+   +-tree chunk-+
+| mflags                        |    +--->| prev_foot  |   | prev_foot  |
+| seg                           |         | head       |   | head       |
+|   base, size, next, sflags    |         | fd, bk     |<->| fd, bk     |<->... (same size)
++-------------------------------+         | child[0]   |-->tree chunk (next bit is 0)
+                                          | child[1]   |-->tree chunk (next bit is 1)
+                                          | parent     |
+                                          | index      |
+                                          +------------+
+
+* Free chunks smaller than 0x100 bytes are in smallbins by exact size, and the others are in treebins.
+* An emptied smallbin keeps stale fd and bk, so smallbins are listed by smallmap.
+* dv is the remainder of the last chunk split for a small request, and is used before top.
+* Chunks larger than the mmap threshold (0x40000 by default) are mmapped directly and are not listed.
+* Addresses are of chunks. malloc() returns the chunk + sizeof(size_t) * 2.
+* Without symbols, `_gm_` is found by smallbins[0] and [1], which are never used and point to themselves.
+* Use `--mstate` for mspaces, or when the scan rejects a corrupted malloc_state.
+* Supported versions are 2.8.0 to 2.8.6 (the latest). 2.7.x and older use a different structure.
+```
+
 ## go-heap-dump
 
 Go mheap dumper.
@@ -7244,7 +8187,7 @@ options:
   --mspan MSPAN       the address of the target mspan.
   -d, --dump          with hexdump.
   -n, --no-pager      do not use the pager.
-  -v, --verbose       display also empty slots.
+  -v, --verbose       display also spans not in use (dead, stack, etc.).
 ```
 
 ### Notes
@@ -7275,7 +8218,7 @@ Simplified Go heap structure:
 | npages      |   |     | npages      |   |
 | nelems      |   |     | nelems      |   |
 | allocBits   |---|--+  | allocBits   |---|--+
-| spanClass   |   |  |  | spanClass   |   |  |
+| elemsize    |   |  |  | elemsize    |   |  |
 +-------------+   |  |  +-------------+   |  |
                   |  v                    |  v
                   | +-gcBits------+       | +-gcBits------+
@@ -7289,17 +8232,19 @@ Simplified Go heap structure:
                 +--------+ +--------+   +--------+ +--------+
 
 * `allspans` is used as the entry point for this command.
-* `spanClass >> 1` is used as the size class, and the size class is converted to chunk size.
+* `elemsize` is used as the chunk size.
 * `freeindex` and `allocBits` distinguish allocated/free objects in an in-use span.
-* Large objects use `elemsize`; non-heap spans are shown only with `--verbose`, without object data.
-* Without debug types, the command assumes the Go 1.22.2 layout for the target pointer size.
+* Non-heap spans are shown only with `--verbose`, without object data.
+* Go 1.7 or later is supported. Go 1.6 or earlier uses free-lists instead of `allocBits`.
+* Without debug types, the layout is chosen by the Go version in `runtime.buildVersion` or `.go.buildinfo`.
+  Fully stripped binaries of Go 1.12 or earlier have neither, so they are assumed to be the latest layout.
 * If the runtime.mheap_ symbol is stripped, specify its address with `--mheap`.
 * `arenas`, `central`, and walking from `mspan.next` are currently unsupported.
 ```
 
 ## hoard-heap-dump
 
-Hoard v3.2 (2025/12/31) heap free-list viewer (x64 only).
+Hoard v3.10 (2013/10/18) ~ v3.2 (2025/12/31) heap free-list viewer.
 
 
 ### Syntax
@@ -7335,24 +8280,33 @@ Simplified Hoard structure:
       | reapableObjects  |          | ...         |   | ...         |
       | objectsFree      |          |             |   |             |
       | start            |--+       +-------------+   +-------------+
-      | position         |  |
-      | freeList         |-----+     [free object freelist]
-      +------------------+  |  |     +-object--+   +-object--+
-                            |  +---->| next    |-->| next    |-->NULL
-                            |        +---------+   +---------+
-                            |
-                            |        [unused objects]
-                            |        +-object--+
-                            +------->|         |
-                                     +---------+
-                                     | ...     |
-                                     +---------+
-                                     |         |
-                                     +---------+
+      | position         |--|--+
+      | freeList         |--|--|--+   [free object freelist]
+      | delayedFreeList  |  |  |  |   +-object--+   +-object--+
+      +------------------+  |  |  +-->| next    |-->| next    |-->NULL
+                            |  |      +---------+   +---------+
+                            |  |
+                            |  |      [used or freed objects]
+                            +-------->+---------+
+                               |      | ...     |
+                               |      +---------+
+                               |      [unused objects]
+                               +----->+---------+
+                                      | ...     |
+                                      +---------+
+
+      +-TLS---------+   +-ThreadLocalAllocationBuffer-+
+      | theTLAB     |-->| _pad[] (v3.11~)             |
+      | ...         |   | _parentHeap                 |
+      +-------------+   | _localHeapBytes             |   +-object--+   +-object--+
+                        | _localHeap[i]               |-->| next    |-->| next    |-->NULL
+                        +-----------------------------+   +---------+   +---------+
 
 * This command scans anonymous writable mappings and detects superblocks by vtable and magic.
 * `--superblock` can be used to specify superblocks manually.
-* `_freeList` is used first; if it is empty, TLS-held freelist heads are searched as candidates.
+* A freed object goes to `_localHeap[]` of the TLAB of the thread first, which is found from TLS.
+* The TLAB passes the frees over its limit, and all of them at the thread exit, to `_freeList`.
+* `_delayedFreeList` (v3.2 only) holds the frees that do not go to the TLAB, from any thread.
 * Before allocating from the freelist, Hoard consumes unused objects from `position`.
 * `reapableObjects` is displayed as the number of unused objects left.
 ```
@@ -7449,24 +8403,128 @@ Simplified jemalloc (v3.x/v4.x) structure:
 +------------------------------------------------------------+
 
 * Objects cached in tcache are marked as used in the slab/run bitmap.
-* Full slabs/runs are not linked from the bin. GEF finds them by scanning the
-  writable memory (v5.x shows them as `unlinked`).
-* The offsets vary with the version and the build config.
-  GEF uses debug types if available, else built-in values for the version and
-  the architecture, and derives the arena layout from memory if they disagree.
-* v5.x: if symbols are not available, GEF scans the writable memory for je_arenas.
-* v3.x/v4.x: GEF finds the chunks by scanning memory and reads their arena,
-  so je_arenas is not needed.
-* The page size of jemalloc (--with-lg-page) may differ from that of the system.
-  v3.x/v4.x: GEF uses chunk_npages if debug symbols are available,
-  else derives it from the runs in the chunk page map.
-  v5.x: GEF derives it from the slabs (ARM64 uses 64KB by default since v5.3.1).
-* Large allocations: v3.x/v4.x read the chunk page map; v5.x reads the rtree.
-  v4.x displays the run range: cache-oblivious allocation addresses are randomized within its first page.
-  v4.x/v5.x assume cache-oblivious padding unless debug symbols specify otherwise.
-  v5.3.1~: when large size classes are disabled, the size class index is an upper bound;
-  the displayed allocation size comes from the extent itself.
+* Full slabs/runs are not linked from the bin. GEF finds them by scanning memory (v5.x shows them as `unlinked`).
+* Offsets come from debug types, else built-in values for the version and arch, corrected from memory if needed.
+* Without symbols, v5.x finds je_arenas by scanning memory; v3.x/v4.x read the arena of the chunks they find.
+* jemalloc's page size (--with-lg-page, 64KB on ARM64 since v5.3.1) may differ from the system's; GEF detects it.
+* Large allocations are read from the chunk page map (v3.x/v4.x) or the rtree (v5.x).
+* v4.x shows the run range of a large allocation, as cache-oblivious addresses are randomized in its first page.
 * v3.x/v4.x huge allocations (outside arena chunks) and jemalloc v2.x or older are not supported.
+```
+
+## libpas-heap-dump
+
+libpas (the WebKit allocator, a.k.a. bmalloc/fastMalloc since 2.38) heap viewer.
+
+
+### Syntax
+
+```text
+usage: libpas-heap-dump [-h] [-hh] [-c CACHE] [-a] [-l] [-n] [-v] [--meta]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -c, --cache CACHE   use this address as the thread_local_cache.
+  -a, --all           dump the thread_local_cache of all threads.
+  -l, --log           also dump the deallocation log of each cache.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       also dump empty size classes and fully used pages.
+  --meta              display offset information.
+```
+
+### Examples
+
+```gdb
+libpas-heap-dump        # dump the heaps and the thread_local_cache of the current thread
+libpas-heap-dump -a -l  # dump the cache and deallocation log of all threads
+libpas-heap-dump -v     # also dump empty size classes and fully allocated pages
+```
+
+### Notes
+
+```text
+Simplified libpas structure:
+
++-thread_local_cache (per thread)--+     +-pas_heap (per heap)-----------------+
+| deallocation_log[] (pending free)|     | segregated_heap                     |
+| local_allocators[] (by index)    |     |   basic_size_directory_and_head     |--+
+|   payload_end, remaining (bump)  |     | large_heap                          |  |
+|   object_size, page_ish          |     |   free_heap (cartesian tree)        |--|-> free large ranges
++----------------------------------+     +-------------------------------------+  |
+                                                                                  v
++-pas_segregated_page--------------+  +-pas_segregated_size_directory (size class)-+
+| object_size                      |  | data.views[] -> exclusive_view -> page     |
+| alloc_bits[] (1: used)           |<-| data.full_alloc_bits (1: valid object)     |
++----------------------------------+  | next_for_heap                              |--> ...
+                                      +--------------------------------------------+
+
+* A free object of a size class is a bit set in full_alloc_bits but clear in the page alloc_bits.
+* Large objects live in the large heap; its free ranges are kept in a cartesian tree.
+* The local allocator bump region (payload_end-remaining .. payload_end) is memory not yet handed out.
+* GEF finds the cache by scanning the TLS, so debug symbols are not needed. Use -c when the scan fails.
+* The compact-pointer base and scale are derived from memory, so 2.50-2.54 and main all work.
+* Only small segregated pages (header at the page boundary) are enumerated; medium and marge
+  segregated pages, whose header lives in a page-header table, and bitfit pages are not.
+* Supported on x86_64 and ARM64 only, as upstream (64-bit Linux uses libpas only on these).
+```
+
+## mesh-heap-dump
+
+Mesh (as of October 2026) heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: mesh-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --heap HEAP         use specific address for ThreadLocalHeap.
+  -a, --all           dump ThreadLocalHeap of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists and free objects of empty miniheaps.
+```
+
+### Notes
+
+```text
+Simplified Mesh structure:
+
++-ThreadLocalHeap--------------+
+| _shuffleVector[cl]           |    +-MiniHeap----+
+|   _start[i]                  |    | _span       |---> span (objects of the size class)
+|   _maxCount                  |    | _freelist   |---> MiniHeap <-> MiniHeap <-> ... (by MiniHeapID)
+|   _off                       |    | _current    |
+|   _objectSize                |    | _flags      |
+|   _attachedMiniheaps[i]      |--->| _nextMeshed |
+|   _list[_off:_maxCount]      |    | _bitmap     | (bit 0: free and not in _list)
+|     {i, bit}                 |    +-------------+
+| _current                     |
+| _global                      |--+
+| _next, _prev                 |  |
++------------------------------+  |
+                                  v
++-GlobalHeap-------------------------+
+| _arenaBegin                        |
+| _mhAllocator._arena                |---> MiniHeap[0], MiniHeap[1], ... (indexed by MiniHeapID)
+| _clean[span_class]                 |---> Span, Span, ... (free spans)
+| _dirty[span_class]                 |---> Span, Span, ... (free spans not yet returned to the OS)
+| _emptyFreelist[cl]                 |---> MiniHeap <-> MiniHeap <-> ... (no object is used)
+| _partialFreelist[cl]               |---> MiniHeap <-> MiniHeap <-> ... (partly used, less than 80% since 158afda)
+| _pendingPartialHead[cl]            |---> MiniHeap --> MiniHeap --> ... (by _pendingNext, 2025/12-)
+| _fullList[cl]                      |---> MiniHeap <-> MiniHeap <-> ... (no object is free, -2024/07)
++------------------------------------+
+
+* The ThreadLocalHeap is resolved from `_threadLocalHeap`, or found by scanning the TLS without symbols.
+* Allocation pops `_list[_off]` and the object is `_start[i] + bit * _objectSize`.
+* When `_list` is exhausted, the free bits of the attached miniheaps are moved to `_list`.
+* Supported versions are Mesh 07b83f6 (2020/03/11) - d2bed33 (2024/07/06) with 4KB pages,
+  and cb40600 (2025/12/01) - fa1542b (2026/10/21) with 4KB or 16KB pages. Mesh does not support 32-bit.
+* `_fullList` (-2024/07) is displayed only with `-v`.
+* Since 158afda (after cb40600), a detached miniheap 80% or more used is on no list, so it is not displayed.
 ```
 
 ## mimalloc-heap-dump
@@ -7483,10 +8541,10 @@ options:
   -h, --help            show this help message and exit
   -hh, --help-simple    show help without ASCII diagram.
   -m, --mi-heap-main MI_HEAP_MAIN
-                        address of a mi_heap_t (default: resolve the main heap).
+                        address of a mi_heap_t (default: the default heap of the thread, or the main heap).
   -f, --force-heuristic
                         use heuristic detection.
-  -D, --dump-chunk      dump each chunks.
+  -D, --dump-chunk      dump each block.
   --meta                display offset information.
   -n, --no-pager        do not use the pager.
 ```
@@ -7522,7 +8580,7 @@ Simplified mimalloc structure:
 | capacity              |       +------>| next  |->| next  |->...
 | used                  |       |       +-------+  +-------+
 | block_size/xblock_size|       |
-| page_start (v2.1.3~)  |---+   |       [page blocks]
+| page_start (*)        |---+   |       [page blocks]
 | keys[0]               |   |   |       +-block-+  +-block-+
 | keys[1]               |   +---------->|       |  |       | ...
 | free                  |-------+       +-------+  +-------+
@@ -7536,42 +8594,122 @@ Simplified mimalloc structure:
 * In mimalloc, the member offsets of important structures vary depending on the version.
 * You should be able to check the version with a command like `strings libmimalloc.so | grep git`.
 
-* GEF resolves `_mi_heap_main`, `heap_main`, or `mi_process_heap_main` from symbols when available.
+* `page_start` exists since v1.8.4 and v2.1.4.
+* GEF starts from `_mi_heap_default` of the selected thread (v1.x/v2.x/v3.0/v3.1, whose heaps belong to a thread),
+  or from the main heap (`_mi_heap_main`, `heap_main`, `mi_process_heap_main` or `_mi_process`) when available.
+* All heaps of the list are dumped from its head, since mi_heap_new() pushes a heap to the head.
 * If symbols are not available, GEF scans the TLS area for automatic detection.
 * Use -m with stripped binaries when automatic TLS detection is unavailable.
 * All size-class queues, including huge and full pages, are visited once per page owner.
 * --meta reports whether the layout comes from debug information or memory heuristics.
 ```
 
-## musl-heap-dump
+## mozjemalloc-heap-dump
 
-musl mallocng heap reusable chunks viewer.
+mozjemalloc (Firefox 58~) arena/bin/run/large/huge viewer.
 
 
 ### Syntax
 
 ```text
-usage: musl-heap-dump [-h] [--malloc-context MALLOC_CONTEXT] [-i {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47}] [-n] [-v] [{ctx,unused}]
-
-positional arguments:
-  {ctx,unused}          dump mode (default: unused).
+usage: mozjemalloc-heap-dump [-h] [-hh] [-a ARENA] [-b BIN_INDEX] [-x ADDRESS] [-n] [-q] [-v] [--meta]
 
 options:
   -h, --help            show this help message and exit
-  --malloc-context MALLOC_CONTEXT
-                        use a specific mallocng context address.
-  -i, --active-idx {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47}
-                        the active index of dump target.
+  -hh, --help-simple    show help without ASCII diagram.
+  -a, --arena ARENA     dump only the specified arena_t.
+  -b, --bin-index BIN_INDEX
+                        dump only the specified bin (small size class).
+  -x, --address ADDRESS
+                        show the arena, run, region and state of this address.
   -n, --no-pager        do not use the pager.
-  -v, --verbose         also dump an empty active index.
+  -q, --quiet           quiet mode.
+  -v, --verbose         also dump the state of each region and free runs.
+  --meta                display offset information.
+```
+
+### Examples
+
+```gdb
+mozjemalloc-heap-dump                    # dump the bins, large and huge allocations of all arenas
+mozjemalloc-heap-dump -b 3 -v            # dump bin[3] of all arenas with the state of each region
+mozjemalloc-heap-dump -x 0x7ffff7615480  # show which region the address belongs to
 ```
 
 ### Notes
 
 ```text
-Supports musl mallocng (1.2.1 and later), not the legacy malloc implementation.
+Simplified mozjemalloc structure:
+
++-arena_t---------------------+       +-chunk (1MiB aligned)---------------------------+
+| mBins[]                     |<------| arena_chunk_t                                  |
+|  arena_bin_t                |       |  mArena                                        |
+|   mCurrentRun (~Firefox133) |---+   |  mPageMap[] (bits of each page)                |
+|   mNonFullRuns              |---+   |   small: run address | ALLOCATED               |
+|   mSizeClass                |   |   |   large: size | LARGE | ALLOCATED (1st page)   |
+|   mRunNumRegions            |   |   |   free : size (1st and last page)              |
+|   mRunFirstRegionOffset     |   |   | run                                            |
+| ...                         |   +-->|  arena_run_t                                   |
++-----------------------------+       |   mRunListElem (Firefox134~)                   |
+                                      |   mBin, mNumFree, mRegionsMask[] (bit=1: free) |
+                                      |  region[0], region[1], ...                     |
+                                      | large allocation                               |
+                                      | free pages                                     |
+                                      +------------------------------------------------+
+
++-huge (static)-+    +-extent_node_t-+
+| mRoot         |--->| mLinkByAddr   |--> extent_node_t, ...
++---------------+    | mAddr         |--> huge allocation (chunks)
+                     | mSize         |
+                     | mArena        |
+                     +---------------+
+
+* Firefox 58~133: mNonFullRuns is a tree of mPageMap[] entries in address order, and mCurrentRun is used first.
+  Firefox 134~: mNonFullRuns is a list of arena_run_t, and its head is used first.
+* Full runs are not linked from the bin. GEF finds them in the page map and displays them as `full run`.
+* The region in a run is picked randomly since Firefox 78, so the next region is not predictable.
+* GEF finds the chunks by scanning memory, so debug symbols are not needed.
+  Arenas without chunks or huge allocations are not displayed.
+* The page map, the page size and the layouts of arena_run_t and arena_bin_t are derived from memory.
+* PHC may take its pages as a huge allocation; allocations of PHC in them are not displayed.
+* Firefox 57 and older use other structures, and are not supported.
+```
+
+## musl-heap-dump
+
+musl heap reusable chunks viewer (mallocng and the legacy malloc).
+
+
+### Syntax
+
+```text
+usage: musl-heap-dump [-h] [-hh] [--malloc-context MALLOC_CONTEXT] [--mal MAL] [-i IDX] [-n] [-v] [{ctx,unused,find}] [address]
+
+positional arguments:
+  {ctx,unused,find}     dump mode (default: unused).
+  address               an address inside the mallocng slot to find.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --malloc-context MALLOC_CONTEXT
+                        use a specific mallocng context address.
+  --mal MAL             use a specific address of mal (the legacy malloc).
+  -i, --active-idx IDX  the active index (mallocng, 0-47) or the bin index (the legacy malloc, 0-63) of dump target.
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         also dump slots in groups with a single freed slot, or empty bins (the legacy malloc).
+```
+
+### Notes
+
+```text
+Supports mallocng (1.2.1~) and the legacy malloc (0.5.0~1.2.0, or 1.2.1~ built with --with-malloc=oldmalloc).
 Without the __malloc_context symbol, specify --malloc-context; x86 also has heuristic detection.
-Only groups on active[48] are listed; individually mapped large allocations are not enumerated.
+By default, unused lists only groups on active[48]; individually mapped large allocations are not enumerated.
+Use find ADDRESS to inspect the innermost slot containing its start, user address, or another address inside it.
+Find scans meta areas, so it can locate full groups and individually mapped large allocations.
+Without the mal symbol, GEF finds mal by a non-empty bin in the writable segments, or specify --mal.
+Only free chunks on bins[64] of the legacy malloc are listed.
 
 Simplified musl mallocng structure:
 
@@ -7608,6 +8746,228 @@ Simplified musl mallocng structure:
                               |  chunk[2]         |      |  chunk[2]         |
                               |  ...              |      |  ...              |
                               +-------------------+      +-------------------+
+
+Simplified musl legacy malloc structure:
+
++-mal---------------+
+| brk (~1.1.10)     |
+| heap (~1.1.10)    |    +-chunk--------------+      +-chunk--------------+
+| binmap            |    | psize (0.7.11~)    |      | psize (0.7.11~)    |
+| bins[0]           |    | csize              |      | csize              |
+|   lock[2]         |    | next (user memory) |----->| next (user memory) |----> fake chunk of bins[0]
+|   head            |--->| prev               |<-----| prev               |
+|   tail            |    +--------------------+      +--------------------+
+| bins[1]           |
+| ...               |
+| bins[63]          |
++-------------------+
+
+* A chunk pointer is &psize, or &csize until 0.7.10. The fake chunk of a bin overlaps the bin so that
+  fake->next is head and fake->prev is tail, and a chunk in a bin links to it at both ends of the list.
+```
+
+## newlib-heap-dump
+
+newlib heap free-list viewer (the default malloc and the nano malloc).
+
+
+### Syntax
+
+```text
+usage: newlib-heap-dump [-h] [-hh] [--av AV] [--free-list FREE_LIST] [-n] [-v]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --av AV               use specific address for __malloc_av_.
+  --free-list FREE_LIST
+                        use specific address for __malloc_free_list (the nano malloc).
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         display also empty bins.
+```
+
+### Notes
+
+```text
+Simplified newlib malloc structure:
+
++-__malloc_av_------------------+         +-chunk-----+   +-chunk-----+
+| [0]            (unused)       |         | prev_size |   | prev_size |
+| [1]            binblocks      |         | size      |   | size      |
+| [2]            top            |    +--->| fd        |-->| fd        |-->bins[i]
+| [3]            (unused)       |    |    | bk        |<--| bk        |
+| [2*i+2,2*i+3]  bins[i] fd, bk |----+    +-----------+   +-----------+
++-------------------------------+
+
+Simplified newlib-nano malloc structure:
+
++-__malloc_free_list-+     +-chunk-+   +-chunk-+
+| head               |---->| size  |   | size  |
++--------------------+     | next  |-->| next  |--> NULL
+                           +-------+   +-------+
+
+* newlib uses a malloc based on dlmalloc 2.6.4, or the nano malloc if built with --enable-newlib-nano-malloc.
+* bins[i] is the fake chunk at &__malloc_av_[2*i], and an empty bin points to itself.
+  bins[1] is last_remainder, which holds the remainder of the last split. top is the last chunk of the heap.
+* Free chunks smaller than 0x200 bytes are in bins by exact size, and the larger ones are sorted by size.
+* The free list of the nano malloc is sorted by address, and adjacent free chunks are merged.
+* Addresses are of chunks. malloc() returns the chunk + 2 words, or the chunk + 1 word (8-byte aligned) on nano.
+* Without symbols, GEF finds __malloc_av_ by the empty bins in the writable segments of the ELF (also bare-metal),
+  and __malloc_free_list by walking the chunks from __malloc_sbrk_start next to it, unless the list is empty.
+* Use --av or --free-list when gdb has not loaded the ELF.
+```
+
+## obmalloc-heap-dump
+
+obmalloc (pymalloc, the small object allocator of CPython) heap viewer.
+
+
+### Syntax
+
+```text
+usage: obmalloc-heap-dump [-h] [-hh] [--usedpools USEDPOOLS] [-n] [-v] [--meta]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  --usedpools USEDPOOLS
+                        dump only the specified usedpools (e.g. interp->obmalloc->pools.used, or &interp->obmalloc.pools.used on 3.12).
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         also dump empty size classes and the carved pools of each arena.
+  --meta                display offset information.
+```
+
+### Examples
+
+```gdb
+obmalloc-heap-dump                             # dump the arenas and the used pools with their free blocks
+obmalloc-heap-dump -v                          # also dump the carved pools of each arena
+obmalloc-heap-dump --usedpools 0x5555559e64e0  # dump only the specified usedpools
+```
+
+### Notes
+
+```text
+Simplified obmalloc structure:
+
++-usedpools[2*classes]-+     +-pool_header (POOL_SIZE aligned)-+
+| [2*i]   nextpool     |---->| ref.count (allocated blocks)    |     +-block-+   +-block-+
+| [2*i+1] prevpool     |     | freeblock                       |---->| next  |-->| next  |--> NULL
++----------------------+     | nextpool                        |--+  +-------+   +-------+
+                             | prevpool                        |  |
+                             | arenaindex, szidx               |  |  +-pool_header-+
+                             | nextoffset, maxnextoffset       |  +->| nextpool    |--> ... --> the fake pool
+                             | blocks of the size class        |     | ...         |
+                             +---------------------------------+     +-------------+
+
++-arenas[maxarenas]----+
+| address              |
+| pool_address         |
+| nfreepools           |
+| ntotalpools          |     +-pool_header-+   +-pool_header-+
+| freepools            |---->| nextpool    |-->| nextpool    |--> NULL
+| nextarena, prevarena |     | ...         |   | ...         |
++----------------------+     +-------------+   +-------------+
+
+* A small request (up to 512 bytes, 256 bytes in old versions) is a block of a size class, ALIGNMENT bytes apart.
+* A pool (4KiB, 16KiB on 64-bit 3.10~) has blocks of a class, and an arena (256KiB, 1MiB on 64-bit 3.10~,
+  2MiB with PYMALLOC_USE_HUGEPAGES) has pools. Pools are carved from the arena in order up to pool_address.
+* usedpools[2*i] links the pools of class i with free blocks, circularly through the fake pool 2 words before it.
+  A full pool is unlinked from it, and an empty pool is linked to freepools of its arena.
+* The blocks from nextoffset to maxnextoffset have never been used, and are not linked to freeblock.
+* GEF finds usedpools in .data and .bss, arenas from the arenaindex of the used pools, and the sizes from them,
+  so debug symbols are not needed. pool_header and arena_object have not changed since 2.5.
+* Isolated subinterpreters (3.12~) have their own obmalloc on the heap. Use --usedpools for them.
+* The free-threaded build (3.13~), PYTHONMALLOC=malloc, PYTHONMALLOC=mimalloc (3.13~) and --without-pymalloc
+  do not use obmalloc.
+```
+
+## rpmalloc-heap-dump
+
+rpmalloc heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: rpmalloc-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --heap HEAP         use specific address for heap_t.
+  -a, --all           dump heap_t of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified rpmalloc v1.4.x structure:
+
++-heap_t(_memory_thread_heap)-+         +-block-+   +-block-+
+| owner_thread                |    +--->| next  |-->| next  |-->NULL
+| size_class[cl]              |    |    +-------+   +-------+
+|   free_list                 |----+
+|   partial_span              |-------->span_t <-> span_t <-> ...
+|   cache                     |-------->span_t (free span)
+| span_cache.span[]           |-------->span_t, span_t, ... (free spans)
+| span_free_deferred          |-------->span_t --> span_t --> ... (freed by other threads)
+| span_reserve                |-------->span_t (mapped but unused spans)
+| span_large_cache[i].span[]  |-------->span_t, span_t, ... (free spans of i+2 spans)
++-----------------------------+
+
++-span_t (64KiB aligned)-+         +-block-+   +-block-+
+| free_list              |-------->| next  |-->| next  |-->NULL
+| block_count            |         +-------+   +-------+
+| size_class             |
+| free_list_limit        |         +-block-+   +-block-+
+| used_count             |    +--->| next  |-->| next  |-->NULL
+| free_list_deferred     |----+    +-------+   +-------+
+| list_size              |
+| block_size             |
+| span_count             |
+| heap, next, prev       |
++------------------------+
+| blocks                 |
++------------------------+
+
+Simplified rpmalloc v2.0.x structure:
+
++-heap_t(global_thread_heap)-+         +-block-+   +-block-+
+| owner_thread               |    +--->| next  |-->| next  |-->NULL
+| local_free[cl]             |----+    +-------+   +-------+
+| page_available[cl]         |-------->page_t <-> page_t <-> ...
+| page_free[type]            |-------->page_t --> page_t --> ... (free pages)
+| thread_free[type]          |-------->block --> block --> ... (freed by other threads)
+| span_partial[type]         |-------->span_t (has uninitialized pages)
+| span_used[type]            |-------->span_t --> span_t --> ...
++----------------------------+
+
++-span_t (256MiB aligned)-+    +-page_t------------+         +-block-+   +-block-+
+| page_t (page 0)         |    | size_class        |    +--->| next  |-->| next  |-->NULL
+| heap                    |    | block_size        |    |    +-------+   +-------+
+| page_address_mask       |    | block_count       |    |
+| page_initialized        |    | block_initialized |    |    +-block-+   +-block-+
+| page_count              |    | block_used        |    | +->| next  |-->| next  |-->NULL
+| page_size               |    | local_free_count  |    | |  +-------+   +-------+
+| next                    |    | local_free        |----+ |
++-------------------------+    | heap, next, prev  |      |
+| page 1                  |    | thread_free       |------+ (block index | count << 32)
+| ...                     |    +-------------------+
++-------------------------+    | blocks            |
+                               +-------------------+
+
+* The heap is resolved from `global_thread_heap` (v2) or `_memory_thread_heap` (v1) if symbols are available.
+* Without symbols, the TLS near the thread pointer is scanned for a heap_t owned by the thread.
+* `--heap` can be used when the scan rejects a corrupted heap_t.
+* Heaps of exited threads are not reachable from any thread and are not displayed.
+* v1: allocation pops `size_class[cl].free_list`, then takes the free list of the first partial span.
+* v1: `free_list_deferred` holds blocks freed by other threads, and `list_size` is its length.
+* v2: allocation pops `local_free[cl]`, then takes `local_free` of the first available page.
+* v2: blocks freed by other threads go to `thread_free` of the page, or of the heap if the page is full.
+* Supported versions are v1.4.1-v1.4.5 and v2.0.0-v2.0.1 with the default build configuration.
 ```
 
 ## scalloc-heap-dump
@@ -7643,9 +9003,8 @@ Simplified scalloc structure:
                              |
   +--------------------------+
   v
-+-Span[0]-------------+                +-Span[1]-------------+
-| span_link_.next_    |--------------->| span_link_.next_    |---->...
-| span_link_.prev_    |<---------------| span_link_.prev_    |<----...
++-Span[0]-------------+  (+0x200000)   +-Span[1]-------------+  (+0x200000) ...
+| span_link_          |                | span_link_          |
 | owner_              |                | owner_              |
 | epoch_              |                | epoch_              |
 | size_class_         |                | size_class_         |
@@ -7666,7 +9025,8 @@ Simplified scalloc structure:
          +--------+   +--------+                +--------+   +--------+
 
 * `object_space` is used as the default arena pointer.
-* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`.
+* Spans are walked from `Arena.start_` to `Arena.current_` by `kVirtualSpanSize`, not by `span_link_`.
+* Spans in `span_pool` are shown without their stale free-lists.
 * `size_class_` is converted to object size and capacity by fixed tables.
 * `local_free_list_.list_` points to the local free-list.
 * `local_free_list_.bump_pointer_` points to the next unused object area (top).
@@ -7676,9 +9036,136 @@ Simplified scalloc structure:
 * Layouts use debug types when available, otherwise the upstream field order and target pointer size.
 ```
 
+## scudo-heap-dump
+
+Scudo (the standalone allocator of LLVM) heap free-list viewer.
+
+
+### Syntax
+
+```text
+usage: scudo-heap-dump [-h] [-hh] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -a, --all           dump the local caches of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified Scudo structure (64-bit):
+
++-TSD (thread_local or shared)-+
+| Cache                        |
+|   PerClassArray[ClassId]     |
+|     Count, MaxCount          |
+|     ClassSize                |
+|     Chunks[Count]            |---> free block (the last one is used first)
+|   Stats                      |
+|   Allocator                  |--+
++------------------------------+  |
+                                  |
++-Allocator (static)------------+ |
+| Cookie                        | |
+| Stats                         | |
+| Primary                       |<+
+|   RegionInfoArray[ClassId]    |   +-BatchGroup----------+   +-Batch---------+
+|     RegionBeg                 |   | Next                |   | Next          |---> Batch ...
+|     FreeList (BlockList)      |-->| CompactPtrGroupBase |   | Count         |
+|     MappedUser, AllocatedUser |   | Batches             |-->| Blocks[Count] |---> free block
+| Secondary                     |   +---------------------+   +---------------+
+|   Cache.Entries[]             |---> cached large block (CommitBase, CommitSize, BlockBegin)
+| Quarantine                    |
+| TSDRegistry                   |
++-------------------------------+
+
+* The blocks of each size class are carved from its region (64-bit), or from PossibleRegions (32-bit).
+* When Count reaches MaxCount, a half of Chunks are moved to the free list of the primary as a batch.
+  Before LLVM 16, the free list is a list of TransferBatch.
+* On 64-bit, a block in Chunks and Blocks is (block - RegionBeg) >> CompactPtrScale since LLVM 17,
+  or since LLVM 13 with u32 CompactPtrT (e.g., AndroidConfig).
+* malloc() returns the block + 0x10 (64-bit) or + 0x8 (32-bit), just after the chunk header.
+* The quarantine (disabled by default) is not displayed.
+* Symbols are not used. The exclusive TSD is found by scanning the TLS for the pointer to Primary,
+  and the shared TSD (e.g., Android) by the TLS slot pointing to TSDs[] of the registry.
+  -a also dumps TSDs[] that no thread uses now.
+* Supported versions are LLVM 11 to 23 and main (2026/10). Officially, Scudo supports x86 and x86_64,
+  ARM32, ARM64, MIPS32, MIPS64 and PPC64 (LLVM 13~), LoongArch64 (LLVM 16~), RISC-V64 (LLVM 17~)
+  and S390X (LLVM 22~).
+```
+
+## sfmalloc-heap-dump
+
+SFMalloc heap free-list viewer (x64 only).
+
+
+### Syntax
+
+```text
+usage: sfmalloc-heap-dump [-h] [-hh] [--tlh TLH] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --tlh TLH           use specific address for l_tlh.
+  -a, --all           dump l_tlh of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified SFMalloc structure:
+
++-tlh_t(l_tlh)-------------+         +-block-+   +-block-+
+| blk_list[cl]             |    +--->| next  |-->| next  |-->NULL
+|   free_blk_list          |----+    +-------+   +-------+
+|   ptr_to_unused          |-------->[unused blocks]
+|   cnt_free, cnt_unused   |
+|   pbh_list               |-------->pbh_t <-> pbh_t <-> ...
+| free_pb_list[pages-1]    |-------->pbh_t <-> pbh_t <-> ... (free page blocks)
+| sp_list                  |-------->sph_t <-> sph_t <-> ...
+| hazard_ptr               |
+| pb_cache.block[way].data |-------->page block --> page block --> NULL
+| thread_id                |
++--------------------------+
+
++-superpage------------------------------------------+
+| page 0     : sph_t | pbh_t[1] | ... | pbh_t[63]    |
+| page 1..63 : page blocks (pbh_t[i] covers page i~) |
++----------------------------------------------------+
+
++-sph_t--------------+       +-pbh_t--------------+        +-block-+   +-block-+
+| next, prev         |       | next, prev         |   +--->| next  |-->| next  |-->NULL
+| start_page         |       | start_page, length |   |    +-------+   +-------+
+| omark.owner_id     |       | index, sizeclass   |   |
+| remote_pb_list     |--+    | status             |   |    +-block-+   +-block-+
++--------------------+  |    | free_list          |---+ +->| next  |-->| next  |-->NULL
+                        |    | unallocated        |     |  +-------+   +-------+
+                        |    | remote_list.head   |-----+ (block index)
+                        |    +--------------------+
+                        |
+                        +--->page block --> page block --> NULL
+
+* `l_tlh` is resolved from symbols; without them, the static TLS below the thread pointer is scanned.
+* `--tlh` can be used when the scan rejects a corrupted `l_tlh`.
+* Superpages of exited threads are not reachable from any `l_tlh` and are not displayed.
+* Allocation pops `free_blk_list` first, then advances `ptr_to_unused`, then refills from `pbh_list`.
+* `remote_list` holds blocks freed by other threads; its head is a block index in the page block.
+* `free_pb_list[i]` holds free page blocks of i+1 pages.
+* `pb_cache` keeps up to two freed page blocks for each page count (larger than 0x8000 bytes).
+* Page blocks freed by other threads are linked to `remote_pb_list` of the owner's superpage.
+* Offsets follow the upstream x86_64 build with the default sf_malloc_ctrl.h.
+```
+
 ## snmalloc-heap-dump
 
-snmalloc (as of June 2025) heap free-list viewer (x64 only).
+snmalloc (as of June 2025) heap free-list viewer.
 
 
 ### Syntax
@@ -7691,7 +9178,7 @@ options:
   -hh, --help-simple  show help without ASCII diagram.
   -a, --all           dump all thread_alloc.
   -l, --laden         dump laden (large or inactive slabs).
-  -r, --remote        dump remote_alloc (WIP).
+  -r, --remote        dump remote_alloc message queue.
   -n, --no-pager      do not use the pager.
   -v, --verbose       display also empty freelists.
 ```
@@ -7723,9 +9210,8 @@ This command dumps the following four categories:
 - small_fast_free_lists: Free list per small size class (fast path).
 - alloc_classes: Per size class list of active slabs.
 - laden: The set of all slabs and large allocations from this allocator that are full or almost full.
-    - The end of the list may not be dumped correctly.
 - remote_alloc: Message queue for allocations being returned to this allocator.
-    - Currently status: WIP.
+    - Entries are message links; batched objects are not expanded. The queue retains its tail.
 ```
 
 ## ssmalloc-heap-dump
@@ -7790,6 +9276,195 @@ Simplified SSMalloc structure:
 * Allocation from a `dchunk_t` pops `free_head` first; if it is empty, allocation advances `free_mem`.
 ```
 
+## streamflow-heap-dump
+
+StreamFlow heap free-list viewer (x64/x86/PPC64 only).
+
+
+### Syntax
+
+```text
+usage: streamflow-heap-dump [-h] [-hh] [--heap HEAP] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --heap HEAP         use specific address for local_heap.
+  -a, --all           dump local_heap of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified StreamFlow structure:
+
++-local_heap[cl] (TLS)-----------+
+| active_pageblocks (head, tail) |-------->pageblock <-> pageblock <-> ...
++--------------------------------+
++-local_inactive_pageblocks[i]---+
+| queue, count (TLS)             |-------->pageblock --> pageblock --> ... (completely free)
++--------------------------------+
++-global_partial_pageblocks[cl]--+
+| queue.both.top, count          |-------->pageblock --> pageblock --> ... (left by exited threads)
++--------------------------------+
++-superpage_list-----------------+
+| head, tail                     |-------->superpage <-> superpage <-> ...
++--------------------------------+
+
++-pageblock (0x1000 aligned)-+         +-object-+   +-object-+
+| sph                        |    +--->| next   |-->| next   |-->0
+| next, prev                 |    |    +--------+   +--------+
+| freed                      |----+ (1-based object index)
+| unallocated                |-------->[unused objects]
+| owning_heap                |
+| object_size                |         +-object-+   +-object-+
+| num_free_objects           |    +--->| next   |-->| next   |-->0
+| mem_pool_size              |    |    +--------+   +--------+
+| owning_thread              |    |
+| garbage_head (next, count) |----+ (freed by other threads)
+| mem_pool                   |
++----------------------------+
+| objects                    |
++----------------------------+
+
++-superpage (0x400 aligned)-+         +-chunk-+   +-chunk-+
+| page_pool                 |    +--->| next  |-->| next  |-->NULL
+| next, prev                |    |    | prev  |<--| prev  |
+| buddy[order].free_list    |----+    +-------+   +-------+
+| largest_free_order        |
++---------------------------+
+
+* `local_heap` and `local_inactive_pageblocks` are resolved from symbols, else from the static TLS (or `--heap`).
+* Without symbols, `global_partial_pageblocks` is found only when it holds a pageblock.
+* Allocation pops `freed` of the first pageblock, then advances `unallocated`.
+* `garbage_head` is moved to `freed` when no free object is left. Full pageblocks of exited threads are not listed.
+* Objects larger than 0x40c0 bytes come from the buddy system of superpages, or mmap if larger than a superpage.
+* The HEADERS build prepends a sizeof(void*) header to each object, and malloc() returns the address after it.
+* `queue.both.top` keeps only 46 bits, so StreamFlow itself truncates pageblocks above 0x400000000000.
+* Supported architectures are x86, x86_64 and PPC64, as upstream.
+```
+
+## supermalloc-heap-dump
+
+SuperMalloc heap free-list viewer (x64 only).
+
+
+### Syntax
+
+```text
+usage: supermalloc-heap-dump [-h] [-hh] [--cache CACHE] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --cache CACHE       use specific address for cache_for_thread (-a is ignored).
+  -a, --all           dump cache_for_thread of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists, stale lists of global_cache, and full and uncommitted folios.
+```
+
+### Notes
+
+```text
+Simplified SuperMalloc structure:
+
++-cache_for_thread (TLS)-+  +-cache_for_cpu[cpu]-+  +-global_cache.gb[bin]-+
+| cb[bin].co[2]          |  | cb[bin].co[2]      |  | n_nonempty_caches    |
+|   bytecount            |  |   bytecount        |  | co[8]                |
+|   head, tail           |  |   head, tail       |  |   bytecount          |
++------------------------+  +--------------------+  |   head, tail         |
+                                                    +----------------------+
+   +-object-+   +-object-+
+-->| next   |-->| next   |-->NULL
+   +--------+   +--------+
+
++-dsbi--------------------------+         +-per_folio (in chunk header)-+
+| lists.b[offset(bin) + nfree]  |-------->| next, prev                  |<->per_folio<->...
+| fullest_offset[bin]           |         | inuse_bitmap[32]            |
++-------------------------------+         +-----------------------------+
+
++-free_large_objects[bin - 40]-+         +-chunk (2MiB aligned)----------+
+| head                         |-------->| cell[] (next or footprint)    |
++------------------------------+         | objects[]                     |
+                                         +-------------------------------+
+
++-free_chunks[k]-+       +-chunk_infos[chunk number]-+
+| chunk number   |------>| next chunk number         |-->...
++----------------+       +---------------------------+
+
+* Allocation pops cache_for_thread first, then cache_for_cpu of the current CPU, then global_cache.
+* When the caches are empty, small objects come from the fullest folio, and large ones from free_large_objects.
+* Frees fill the caches in the same order, and only the overflow returns to folios or free_large_objects.
+* The last list of dsbi holds empty folios released by madvise().
+* Objects larger than 0xff000 bytes use whole chunks. Free ones are linked to free_chunks[log2(chunks)].
+* malloc() of large and huge objects returns the object (or the chunk) + a random multiple of 0x40 within a page.
+* The official build uses LTO, so static variables are found from `lea` and GOT loads, not from DWARF.
+* Without symbols, they are found by scanning, and empty ones cannot be found. `--cache` overrides the scan.
+* Supported version is the latest commit (2017/10/25) on x86_64 only, as upstream.
+```
+
+## tbbmalloc-heap-dump
+
+oneTBB scalable allocator (tbbmalloc) free-list viewer.
+
+
+### Syntax
+
+```text
+usage: tbbmalloc-heap-dump [-h] [-hh] [--tls TLS] [-a] [-n] [-v]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --tls TLS           use specific address for TLSData.
+  -a, --all           dump TLSData of all threads.
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       display also empty lists.
+```
+
+### Notes
+
+```text
+Simplified tbbmalloc structure:
+
++-TLSData------------+       +-Block (16KiB aligned)-+         +-object-+   +-object-+
+| next, prev         |       | publicFreeList        |-------->| next   |-->| next   |-->NULL or 0x1
+| memPool            |       | nextPrivatizable      |         +--------+   +--------+
+| bin[i]             |       | poolPtr               |
+|   activeBlk        |------>+-----------------------+
+|   mailbox          |--+    | next, previous        |<------->Block <-> Block <-> ...
+| freeSlabBlocks     |  |    | bumpPtr               |         +-object-+   +-object-+
+|   head             |  |    | freeList              |-------->| next   |-->| next   |-->NULL
+| lloc               |  |    | tlsPtr, ownerTid      |         +--------+   +--------+
+|   head             |  |    | allocatedCount        |
++--------------------+  |    | objectSize, isFull    |
+                        |    +-----------------------+
+                        |    | objects               |
+                        |    +-----------------------+
+                        +--->Block --> Block --> ... (blocks that have publicFreeList)
+
++-MemoryPool (default pool)-----------------+
+| next, prev                                |
+| extMemPool.backend.freeLargeBlockBins[i]  |-->FreeBlock <-> FreeBlock <-> ...
+| extMemPool.backend.freeSlabAlignedBins[i] |-->FreeBlock <-> FreeBlock <-> ...
+| extMemPool.loc.hugeCache.bin[i].first     |-->LargeMemoryBlock <-> LargeMemoryBlock <-> ...
+| extMemPool.loc.largeCache.bin[i].first    |-->LargeMemoryBlock <-> LargeMemoryBlock <-> ...
+| extMemPool.allLocalCaches.head            |-->TLSData <-> TLSData <-> ...
+| extMemPool.orphanedBlocks.bins[i].top     |-->Block --> Block --> ... (blocks of exited threads)
+| bootStrapBlocks.bootStrapObjectList       |-->TLSData --> TLSData --> ... (freed TLSData)
++-------------------------------------------+
+
+* TLSData is found by scanning the TLS, symbols are not used. Use `--tls` if the scan rejects a corrupted one.
+* Allocation pops `freeList` of the active block, moves `bumpPtr` down, then tries the previous blocks.
+* Next, a block in `mailbox` takes its `publicFreeList`, then an orphaned block or a free slab block is used.
+* `publicFreeList` holds objects freed by other threads. 0x1 terminates the list of an orphaned block.
+* Freed large objects are cached in `lloc` first, then in `loc` (except the first one of each size).
+* Empty bins of `loc` and the backend are not displayed even with `-v`.
+* Supported versions are TBB 4.4.6 (4.4.1 on 32-bit) - oneTBB 2023.1.0 and the master (2026/10).
+```
+
 ## tcmalloc-heap-dump
 
 tcmalloc (google-perftools/gperftools) free-list viewer.
@@ -7813,7 +9488,7 @@ options:
 ### Examples
 
 ```gdb
-tcmalloc-heap-dump            # print freelist of thread cache for all thread
+tcmalloc-heap-dump            # print freelist of thread cache for all threads
 tcmalloc-heap-dump --central  # print freelist of central cache
 ```
 
@@ -7824,6 +9499,8 @@ Debug types are optional; without them, known gperftools layouts are validated a
 Without symbols, SizeMap and cache addresses are detected from writable memory and TLS.
 Google's separate google/tcmalloc allocator is not supported.
 --central shows transfer-cache chains, not all free objects in spans.
+Versions up to 0.5 have no transfer cache.
+Versions up to 0.99.2 name these TCMalloc_ThreadCache, central_cache, thread_heaps and class_to_size.
 
 Simplified tcmalloc/gperftools heap structure:
 
@@ -7846,7 +9523,7 @@ Thread cache list
 | ThreadCache::thread_heaps_ |--+   | list_[N]            |    +->| list_[N]            |    +-> ...
 +----------------------------+      |  FreeList::list_    |--+ |  |  FreeList::list_    |--+ |
                                     |  FreeList::length_  |  | |  |  FreeList::length_  |  | |
-                                    |  SizeMap[class]     |  | |  |  SizeMap[class ]    |  | |
+                                    |  FreeList::size_    |  | |  |  FreeList::size_    |  | |
                                     | next_               |----+  | next_               |----+
                                     | prev_               |  |    | prev_               |  |
                                     +---------------------+  |    +---------------------+  |
@@ -7856,7 +9533,7 @@ Thread cache list
 
 ## tlsf-heap-dump
 
-TLSF (Two-Level Segregated Fit) v2.4.6 free-list viewer (x64 only).
+TLSF (Two-Level Segregated Fit) v2.2.0 (2006/06/30) ~ v2.4.6 (2009/09/10) free-list viewer.
 
 
 ### Syntax
@@ -7882,8 +9559,8 @@ Simplified TLSF structure:
 | lock             |
 | used_size        |
 | max_size         |     +-area_info_t-+    +-area_info_t-+
-| area_head        |---->| next        |--->| next        |->...
-| fl_bitmap        |     | end         |    | end         |
+| area_head        |---->| end         | +->| end         |
+| fl_bitmap        |     | next        |-+  | next        |->...
 | sl_bitmap[]      |     +-------------+    +-------------+
 | matrix[][]       |---+
 +------------------+   |
@@ -7897,81 +9574,123 @@ Simplified TLSF structure:
                             +-------------+    +-------------+
 
 * `mp` is used as the default pool pointer.
-* `--pool` can be used to specify a TLSF pool (arena_info_t) manually.
+* `--pool` can be used to specify a TLSF pool (tlsf_t) manually.
 * `fl_bitmap` and `sl_bitmap[]` show which free-list classes are non-empty.
 * `matrix[fl][sl]` points to a doubly linked free-list of `bhdr_t` chunks.
 * Allocated chunks are not linked from `matrix[][]`, so this command dumps free chunks only.
+* `lock` (v2.3~) and `used_size`/`max_size` (v2.4.2~) are build options. v2.3.x always has `used_size` only.
+* `area_head` exists since v2.4. v2.2.x is 32-bit only and aligns chunks to 4 bytes.
 ```
 
-## uclibc-ng-heap-dump
+## zend-heap-dump
 
-uclibc-ng (libc/stdlib/malloc-standard) heap reusable chunks viewer (x64/x86 only).
+Zend MM (the PHP allocator, PHP 7.0~) heap viewer.
 
 
 ### Syntax
 
 ```text
-usage: uclibc-ng-heap-dump [-h] [--malloc_state MALLOC_STATE] [-n] [-v] [-s]
+usage: zend-heap-dump [-h] [-hh] [--heap HEAP] [-n] [-v] [--meta]
 
 options:
-  -h, --help            show this help message and exit
-  --malloc_state MALLOC_STATE
-                        use specific address for malloc_context.
-  -n, --no-pager        do not use the pager.
-  -v, --verbose         also dump an empty active index.
-  -s, --safe-linking-decode
-                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --heap HEAP         dump only the specified zend_mm_heap (e.g. alloc_globals.mm_heap).
+  -n, --no-pager      do not use the pager.
+  -v, --verbose       also dump empty bins and the page runs of each chunk.
+  --meta              display offset information.
+```
+
+### Examples
+
+```gdb
+zend-heap-dump                        # dump the free lists, chunks and huge blocks of all heaps
+zend-heap-dump -v                     # also dump the page runs of each chunk
+zend-heap-dump --heap 0x7ffff5600040  # dump only the specified heap
 ```
 
 ### Notes
 
 ```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
+Simplified Zend MM structure:
+
++-zend_mm_chunk (2MiB aligned)------------+
+| heap                                    |--+
+| next, prev (list of chunks)             |  |
+| heap_slot (zend_mm_heap, main chunk)    |<-+
+|   size, peak                            |     +-free slot------+   +-free slot------+
+|   shadow_key (PHP 8.4~)                 |     | next_free_slot |-->| next_free_slot |--> ...
+|   free_slot[30] (by bin)                |---->| ...            |   | ...            |
+|   real_size, real_peak, limit           |     | shadow (8.4~)  |   | shadow (8.4~)  |
+|   huge_list                             |--+  +----------------+   +----------------+
+|   main_chunk, cached_chunks             |  |
+| free_map (1 bit for each page, 1: used) |  |  +-zend_mm_huge_list-+
+| map[512] (4 bytes for each page)        |  +->| ptr               |--> huge block (2MiB aligned)
+|   SRUN: bin (1st page of a small run)   |     | size              |
+|   NRUN: bin and page offset             |     | next              |--> ...
+|   LRUN: pages (1st page of a large run) |     +-------------------+
+| page[1] .. page[511] (4KiB each)        |
++-----------------------------------------+
+
+* Small sizes (up to 3072 bytes) are slots of 30 bins, and each run of a bin has 1 to 7 pages.
+* Large sizes (up to 2MiB - 4KiB) are runs of pages, and huge sizes are mmapped and linked to huge_list.
+* Free slots are linked only from free_slot[bin]; a run does not track its free slots.
+* PHP 8.4~ keeps an encoded copy of next_free_slot at the end of each free slot, and GEF checks it.
+* GEF finds the main chunks by scanning memory (chunk->heap points into itself), so debug symbols are not needed.
+* The offsets of free_slot, main_chunk and free_map are derived from memory, so PHP 7.0 to 8.6 all work.
+* With USE_ZEND_ALLOC=0, PHP uses the system malloc and there is nothing to dump.
+* PHP 5.x and older use another structure, and are not supported.
 ```
 
-## uclibc-ng-visual-heap
+## zig-heap-dump
 
-Visualize chunks on a heap for uClibc-ng.
+Zig GeneralPurposeAllocator/DebugAllocator heap dumper.
 
 
 ### Syntax
 
 ```text
-usage: uclibc-ng-visual-heap [-h] [--malloc_state MALLOC_STATE] [-c MAX_COUNT] [-f] [-d] [-s] [-n] [LOCATION]
-
-positional arguments:
-  LOCATION              the address interpreted as the beginning of a contiguous chunk. (default: [heap] of vmmap)
+usage: zig-heap-dump [-h] [-hh] [--allocator ALLOCATOR] [-b BUCKET] [-i SIZE_CLASS] [-H] [-d] [-n] [-v]
 
 options:
   -h, --help            show this help message and exit
-  --malloc_state MALLOC_STATE
-                        use specific address for malloc_context.
-  -c MAX_COUNT          Maximum count to parse. It is used when there is a very large amount of chunks.
-  -f, --full            display the same line without omitting.
-  -d, --dark-color      use the dark color if chunk is allocated.
-  -s, --safe-linking-decode
-                        decode Safe-Linking fastbin links during traversal and display (default: plain links).
+  -hh, --help-simple    show help without ASCII diagram.
+  --allocator ALLOCATOR
+                        the allocator object, pointer, or address (GDB expression).
+  -b, --bucket BUCKET   dump only the specified bucket address (repeatable).
+  -i, --size-class SIZE_CLASS
+                        dump only the specified size class index.
+  -H, --force-heuristic
+                        find allocators without debug symbols.
+  -d, --dump            with per-object state and hexdump.
   -n, --no-pager        do not use the pager.
+  -v, --verbose         display object states, empty size classes, and retained entries.
 ```
 
 ### Notes
 
 ```text
-The main structural differences between uclibc-ng (malloc-standard) and glibc are:
-- No tcache. There are fastbins, an unsorted bin, small bins, and large bins.
-- No thread arena. Therefore, chunks do not have the NON_MAIN_ARENA flag.
-The structure of malloc-standard has remained largely unchanged from version 1.0 to the latest.
-Only libc/stdlib/malloc-standard is supported, not malloc or malloc-simple.
-Links are plain by default. Use -s for builds with Safe-Linking, including uClibc-ng 1.0.54 and 1.0.58.
-Since the final version of uclibc (not uclibc-ng) uses the same structure,
-this command should also be usable with uclibc.
+Simplified Zig heap structure:
+
++-allocator-----------+      +-BucketHeader--+
+| buckets[size_class] |----->| links / page  |
+| large_allocations   |--+   | counts        |
++---------------------+  |   +---------------+
+                         |   | used bits     |
+                         |   +---------------+
+                         v
+                   +-HashMap------+
+                   | bytes.ptr    |----> large object
+                   | bytes.len    |
+                   +--------------+
+
+* Allocators are found from debug types, or by validating vtables, buckets, bitmaps, and allocation tables.
+* --allocator overrides detection with a concrete allocator object, pointer, or address (not mem.Allocator).
+* 0.11 uses circular lists, 0.12-0.13 use treaps, and 0.14 or later uses linked buckets.
+* Freed slots are recorded in the bitmap, not in a free list. Slots never allocated are omitted.
+* Retained freed large entries are shown with --verbose; their data is not read because it may be unmapped.
+* Fully freed, unlinked buckets in 0.14 or later cannot be enumerated, even with retain_metadata.
+* ArenaAllocator, FixedBufferAllocator, page_allocator, and smp_allocator are unsupported.
 ```
 
 # 06-a. Qemu-system/KGDB Cooperation - Memory Map
@@ -7993,8 +9712,8 @@ options:
   -h, --help            show this help message and exit
   -U, --exclude-user    exclude userland memory.
   -i, --include-aliased-pages
-                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory use; x64 only).
-  -v, --verbose         increase output verbosity. (-v, -vv, -vvv)
+                        include aliased pages such as espfix stacks and KASAN shadow (heavy memory; x64/LoongArch only).
+  -v, --verbose         -v: also resolve buddy, slab, vdso and zero pages. -vv: also full slabs and device physmem.
   -n, --no-pager        do not use the pager.
   -q, --quiet           quiet execution.
 ```
@@ -8008,25 +9727,28 @@ The base command to dump page tables.
 ### Syntax
 
 ```text
-usage: pagewalk [-h] {x64,x86,arm,arm64,riscv} ...
+usage: pagewalk [-h] {x64,x86,arm,arm64,riscv,mips,ppc,s390x,loongarch,sparc} ...
 
 options:
   -h, --help            show this help message and exit
 
 command:
-  {x64,x86,arm,arm64,riscv}
+  {x64,x86,arm,arm64,riscv,mips,ppc,s390x,loongarch,sparc}
 ```
 
 ## pagewalk arm
 
-Dump page tables for ARM32 Cortex-A. PL2 pagewalk is unsupported.
+Dump page tables for ARM32 Cortex-A PL1 or PL2.
 
 - Alias: `pagewalk arm32`
 
 ### Syntax
 
 ```text
-usage: pagewalk arm [-h] [-S | -s] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-D] [-c] [-n] [-q]
+usage: pagewalk arm [-h] [-S | -s] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [--ttbr0 USER_SPECIFIED_TTBR0] [--ttbcr USER_SPECIFIED_TTBCR] [-D] [-c] [-n] [-q] [TARGET_PL]
+
+positional arguments:
+  TARGET_PL             target privilege level (default: current PL)
 
 options:
   -h, --help            show this help message and exit
@@ -8042,6 +9764,10 @@ options:
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
   --optee               show the secure world memory maps if used OP-TEE.
+  --ttbr0 USER_SPECIFIED_TTBR0
+                        use specified value as TTBR0.
+  --ttbcr USER_SPECIFIED_TTBCR
+                        use specified value as TTBCR.
   -D, --disable-color   disable RWX colored output
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -8057,10 +9783,10 @@ Dump page tables for ARM64 Cortex-A (ARM v8.7 base).
 ### Syntax
 
 ```text
-usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [-D] [-c] [-n] [-q] [TARGET_EL]
+usage: pagewalk arm64 [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--optee] [-0] [-1] [--ttbr0 USER_SPECIFIED_TTBR0] [-D] [-c] [-n] [-q] [TARGET_EL]
 
 positional arguments:
-  TARGET_EL             target Exception Level. (default: current EL)
+  TARGET_EL             target Exception Level. (default: current EL, or EL1 (EL2 of a VHE host) for EL0)
 
 options:
   -h, --help            show this help message and exit
@@ -8076,6 +9802,100 @@ options:
   --optee               show the secure world memory maps if used OP-TEE.
   -0, --only-TTBR0_EL1  Display only TTBR0_EL1 (if target==EL1)
   -1, --only-TTBR1_EL1  display only TTBR1_EL1 (if target==EL1)
+  --ttbr0 USER_SPECIFIED_TTBR0
+                        use specified value as TTBR0_EL1.
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk loongarch
+
+Dump page tables for LoongArch 64.
+
+- Alias: `pagewalk loongarch64`
+
+### Syntax
+
+```text
+usage: pagewalk loongarch [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgdl USER_SPECIFIED_PGDL] [-i] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --pgdl USER_SPECIFIED_PGDL
+                        use specified value as PGDL.
+  -i, --include-aliased-pages
+                        include aliased pages such as KASAN shadow (heavy memory use).
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk mips
+
+Dump Linux page tables for MIPS 32/64, whose layout is read from the TLB refill handler.
+
+- Alias: `pagewalk mips32`, `pagewalk mips64`
+
+### Syntax
+
+```text
+usage: pagewalk mips [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --pgd USER_SPECIFIED_PGD
+                        use specified physical address as PGD.
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk ppc
+
+Dump page tables for PowerPC 32/64.
+
+- Alias: `pagewalk ppc32`, `pagewalk ppc64`
+
+### Syntax
+
+```text
+usage: pagewalk ppc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --pgd USER_SPECIFIED_PGD
+                        use specified physical address as PGD of Linux (the root table of the user).
   -D, --disable-color   disable RWX colored output
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -8091,7 +9911,7 @@ Dump page tables for RISC-V 32/64.
 ### Syntax
 
 ```text
-usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [-D] [-c] [-n] [-q]
+usage: pagewalk riscv [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--satp USER_SPECIFIED_SATP] [-D] [-c] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -8104,6 +9924,68 @@ options:
   -v, --vrange VADDR    filter by map included specified virtual address.
   -p, --prange PADDR    filter by map included specified physical address.
   -t, --trace VADDR     show all level pagetables only associated specified address.
+  --satp USER_SPECIFIED_SATP
+                        use specified value as satp.
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk s390x
+
+Dump page tables for s390x.
+
+- Alias: `pagewalk s390`
+
+### Syntax
+
+```text
+usage: pagewalk s390x [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--asce USER_SPECIFIED_ASCE] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --asce USER_SPECIFIED_ASCE
+                        walk only the specified ASCE as the user space.
+  -D, --disable-color   disable RWX colored output
+  -c, --use-cache       use previous result.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+## pagewalk sparc
+
+Dump page tables for SPARC 32 (SPARC Reference MMU).
+
+- Alias: `pagewalk sparc32`
+
+### Syntax
+
+```text
+usage: pagewalk sparc [-h] [-L] [-N] [-P] [-Q] [-f REGEX] [-v VADDR] [-p PADDR] [-t VADDR] [--pgd USER_SPECIFIED_PGD] [-D] [-c] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -L, --print-each-level
+                        show all level pagetables.
+  -N, --no-merge        do not merge similar/consecutive address.
+  -P, --sort-by-phys    sort by physical address.
+  -Q, --simple          merge with ignoring physical address consecutivness.
+  -f, --filter REGEX    filter by REGEX pattern.
+  -v, --vrange VADDR    filter by map included specified virtual address.
+  -p, --prange PADDR    filter by map included specified physical address.
+  -t, --trace VADDR     show all level pagetables only associated specified address.
+  --pgd USER_SPECIFIED_PGD
+                        use specified physical address as PGD (the level 3 table) instead of the current context.
   -D, --disable-color   disable RWX colored output
   -c, --use-cache       use previous result.
   -n, --no-pager        do not use the pager.
@@ -8174,8 +10056,8 @@ usage: gdtinfo [-h] [--only-gdt] [--only-ldt] [--ldt-base ADDRESS] [-q] [-v] [-n
 
 options:
   -h, --help          show this help message and exit
-  --only-gdt          show only GDT entries (qemu-system only).
-  --only-ldt          show only LDT entries (qemu-system only).
+  --only-gdt          show only GDT entries (qemu-system/VMware only).
+  --only-ldt          show only LDT entries (qemu-system/VMware only).
   --ldt-base ADDRESS  supply a known full cached LDT base instead of inferring it from the GDT.
   -q, --quiet         enable quiet mode.
   -v, --verbose       also display bit information of gdt entries.
@@ -8185,7 +10067,7 @@ options:
 ### Notes
 
 ```text
-This command is intended to dump the GDTR and LDTR when working with qemu-system.
+This command is intended to dump the GDTR and LDTR when working with qemu-system or VMware.
 When you're debugging a normal userland app you can't read the GDTR or LDTR,
 so this is just to show you an example of what information is stored there.
 However, the segment registers show the correct (real) values.
@@ -8321,6 +10203,7 @@ read-system-register-for-qemu-arm TTBR0
 
 ```text
 Attempting to read a non-existing register raises an undefined exception.
+So does a register that the current mode cannot access (e.g., PL1 registers when stopped in USR mode).
 Context-dependent EL0 timer aliases CNTHPS_*, CNTHV_* and CNTHVS_* are not accepted.
 ```
 
@@ -8512,7 +10395,20 @@ options:
 ### Notes
 
 ```text
+Each finder is run twice, and the results are compared.
+  direct   : the value resolved from the symbol of the target in kallsyms.
+  heuristic: the value that the finder finds without that symbol (USE_DIRECTLY=False).
 False means explicitly unsupported; None means not found; '-' means unavailable or not run.
+
+Verdicts:
+  OK      : heuristic equals direct.
+            Candidate lists pass when they include the symbol-backed address; source labels are ignored.
+  MISS    : heuristic is None.
+  MISMATCH: heuristic differs from direct.
+  ERROR   : either run raised an exception. The messages are listed under `errors`.
+  n/a     : not compared, because direct is '-', False or None, or heuristic is False.
+            The syscall table finders give up on KGDB, so their None is n/a there.
+MISS, MISMATCH and ERROR are failures. They are highlighted, and `--failures-only` shows only them.
 $ks_selftest_failures is nonzero if the test cannot run, otherwise it is the number of failed results.
 ```
 
@@ -8579,7 +10475,7 @@ options:
   -h, --help     show this help message and exit
   -S             ARMv7: use TTBRn_ELm_S to parse start. ARMv8: heuristic search the memory of qemu-system.
   -s             ARMv7/v8: use TTBRn_ELm to parse start.
-  -v, --verbose  verbose output (for arm64 secure memory).
+  -v, --verbose  verbose output and a full alias walk in KGDB.
 ```
 
 ### Examples
@@ -8770,6 +10666,7 @@ options:
 
 ```text
 One page may correspond to multiple virtual addresses.
+In x86_64/AArch64 KGDB, known linear-map and kernel-image aliases are preferred. Use p2v -v for a full walk.
 ```
 
 ## pageinfo
@@ -8854,12 +10751,12 @@ CONFIG_SLAB_VIRTUAL=y (mitigated kernel):
            |         | slab       |
            |         +------------+
     SLAB_META_SIZE   | slab       | <-- meta entry size: STRUCT_SLAB_SIZE               # v6.1~v6.1.55
-           |         +------------+                      or sizeof(struct slab)         # v6.1.56~v6.6, v6.12~
-           |         | ...        |                      or sizeof(struct virtual_slab) # v6.6~v6.12
+           |         +------------+                      or sizeof(struct slab)         # v6.1.56~v6.5, v6.12~
+           |         | ...        |                      or sizeof(struct virtual_slab) # v6.6~v6.11
            v         +------------+ 
   [slab_data area]
-                     +------------+ SLAB_DATA_BASE_ADDR (=0xfffffe8800000000)
-                     | virt       | 
+                     +------------+ SLAB_DATA_BASE_ADDR (=0xfffffe8800000000, or 0xfffffe8600000000 on v6.1~v6.1.55)
+                     | virt       | <-- the index of v6.1~v6.1.55 is counted from SLAB_BASE_ADDR
                      +------------+
                      | virt       | <-- size: 0x1000
                      +------------+
@@ -8955,7 +10852,7 @@ A clear mismatch is not loaded without `--force`.
 
 ## kmod-load
 
-Load the kernel module without a load address.
+Load the symbols of a kernel module file at the addresses of the loaded module.
 
 
 ### Syntax
@@ -8964,7 +10861,7 @@ Load the kernel module without a load address.
 usage: kmod-load [-h] [--force] [--meta] [-n] [-q] name path
 
 positional arguments:
-  name            name of the loaded module to search for by `kmod`.
+  name            name of the loaded module (as shown by `kmod`).
   path            path to compiled kernel module.
 
 options:
@@ -9006,20 +10903,20 @@ Resolve kernel symbols from kallsyms table.
 usage: ksymaddr-remote [-h] [-t TYPE] [-e] [-r] [-s] [-V FILE | -M FILE] [-I] [-C] [-n] [-v] [-q] [KEYWORD ...]
 
 positional arguments:
-  KEYWORD               filter by specific symbol name.
+  KEYWORD               filter by a substring of the line (address, type or symbol name), or by name with -e.
 
 options:
   -h, --help            show this help message and exit
-  -t, --type TYPE       filter by symbol type.
+  -t, --type TYPE       filter by symbol type (case-insensitive).
   -e, --exact           use exact match.
   -r, --rescan          do not use cache.
-  -s, --smart           filter __pfx_*, __ksymtab_*, etc.
+  -s, --smart           filter out __pfx_*, __ksymtab_*, etc.
   -V, --vmlinux-file FILE
-                        force use your vmlinux file which includes symbols.
+                        use this vmlinux file with symbols.
   -M, --system-map FILE
                         read and relocate symbols from a System.map file.
   -I, --ignore-loaded-vmlinux
-                        force skip parsing loaded vmlinux.
+                        do not use the loaded vmlinux.
   -C, --print-saved-config
                         print saved (cached) config contents.
   -n, --no-pager        do not use the pager.
@@ -9066,7 +10963,7 @@ options:
 
 ## ktypes
 
-Display kernel type information from /sys/kernel/btf/vmlinux.
+Display kernel type information from scanning kernel memory.
 
 
 ### Syntax
@@ -9083,13 +10980,13 @@ options:
 ### Notes
 
 ```text
-This command requires CONFIG_DEBUG_INFO_BTF=y.
+This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
 ```
 
 ## ktypes-load
 
-Load kernel type information from /sys/kernel/btf/vmlinux.
+Load kernel type information from scanning kernel memory.
 
 - Alias: `kt-load`
 
@@ -9106,13 +11003,13 @@ options:
 ### Notes
 
 ```text
-This command requires CONFIG_DEBUG_INFO_BTF=y.
+This command requires CONFIG_DEBUG_INFO_BTF=y and v5.4 or later, which loads .BTF into the memory.
 CONFIG_KALLSYMS_ALL=y is not required.
 ```
 
 ## vmlinux-to-elf-apply
 
-Apply symbol from kallsyms in memory using vmlinux-to-elf.
+Apply symbols from kallsyms in memory using vmlinux-to-elf.
 
 
 ### Syntax
@@ -9126,6 +11023,57 @@ options:
 ```
 
 # 06-f. Qemu-system/KGDB Cooperation - Linux Task
+## kbt
+
+Scan the saved kernel stacks of inactive tasks for text addresses.
+
+
+### Syntax
+
+```text
+usage: kbt [-h] [-hh] [-f FILTER] [-t] [--meta] [-n] [-q] [PID|TASK_ADDRESS]
+
+positional arguments:
+  PID|TASK_ADDRESS     select a task by its pid or task_struct address.
+
+options:
+  -h, --help           show this help message and exit
+  -hh, --help-simple   show help without ASCII diagram.
+  -f, --filter FILTER  comm string REGEXP filter.
+  -t, --print-thread   display by thread (LWP), not by process.
+  --meta               display offset information.
+  -n, --no-pager       do not use the pager.
+  -q, --quiet          enable quiet mode.
+```
+
+### Examples
+
+```gdb
+kbt            # scan the saved kernel stack of each inactive process
+kbt 1          # select PID 1
+kbt -t -f ssh  # include threads and filter by comm
+```
+
+### Notes
+
+```text
++-task_struct------+      +-kernel stack----+
+| stack            |----->| (thread_info)   |
+| ...              |      | ...             |
+| thread.sp        |----->| saved context   |
++------------------+      | text addresses  |
+                          | ...             |
+                          | saved pt_regs   |
+                          +-----------------+
+
+ARM uses thread_info.cpu_context.sp, ARM64 thread.cpu_context.sp, MIPS thread.reg29, PPC and s390x
+thread.ksp, LoongArch thread.reg03, and SPARC32 thread_info.ksp. The saved pc/ra is also shown on
+ARM, RISC-V, MIPS, LoongArch and SPARC32. Running tasks are skipped because their saved
+context is stale. Text addresses are candidates, including stale values and function pointers;
+this is a stack scan, not a frame unwinder. User registers are available with `ktask -r`.
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+```
+
 ## kcred
 
 Dump the credentials of each task.
@@ -9215,108 +11163,44 @@ options:
   -n, --no-pager  do not use the pager.
 ```
 
-## kkeyring
+## kmem-task
 
-Display the keyrings referenced by tasks, or inspect an arbitrary struct key.
+Dump the user-land memory of a task through the page table of its mm.
 
 
 ### Syntax
 
 ```text
-usage: kkeyring [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-d MAX_DEPTH] [--max-keys MAX_KEYS] [--meta] [-n] [-v] [-q] [KEY_ADDR]
+usage: kmem-task [-h] [-t] [-n] [-q] PID /FMT ADDRESS
 
 positional arguments:
-  KEY_ADDR              inspect this `struct key` directly instead of walking task credentials.
+  PID                   the process or thread ID of the target task.
+  /FMT                  specified output format.
+  ADDRESS               the user-land virtual address of the target task to dump.
 
 options:
   -h, --help            show this help message and exit
-  -hh, --help-simple    show help without ASCII diagram.
-  -p, --pid PID         filter by task pid.
-  -T, --task-filter TASK_FILTER
-                        filter by specific task_struct address.
-  -f, --filter FILTER   comm string REGEXP filter.
-  -d, --max-depth MAX_DEPTH
-                        maximum nested keyring depth (default: 6).
-  --max-keys MAX_KEYS   maximum number of keys to walk (default: 0x1000).
-  --meta                display offset information.
+  -t, --telescope-like  dereference each pointer like telescope (the count of FMT is the number of lines).
   -n, --no-pager        do not use the pager.
-  -v, --verbose         display ownership and internal key details.
   -q, --quiet           show result only.
 ```
 
 ### Examples
 
 ```gdb
-kkeyring -p 1337
-kkeyring -p 1337 -v
-kkeyring -f 'bash$'
-kkeyring 0xffff888012345000
+kmem-task 1337 /16xg 0x7ffd12345000     # like `x/16xg`
+kmem-task 1337 /8i 0x5555555551a9       # disassemble
+kmem-task -t 1337 /16 0x7ffd12345000    # like `telescope`
 ```
 
 ### Notes
 
 ```text
-Simplified keyring structures:
-
-[v3.8~]
-+-task_struct-+    +-cred-------------+
-| cred        |--->| session_keyring  |----+
-+-------------+    | process_keyring  |----+
-                   | thread_keyring   |----+--->struct key
-                   | request_key_auth |----+
-                   +------------------+
-[~v3.7]
-+-task_struct-+    +-cred-------------+
-| cred        |--->| thread_keyring   |---------------------------->struct key
-+-------------+    | request_key_auth |---------------------------->struct key
-                   | tgcred           |--->+-thread_group_cred-+
-                   +------------------+    | session_keyring   |--->struct key
-                                           | process_keyring   |--->struct key
-                                           +-------------------+
-+-key----------------------------+
-| usage                          |
-| serial                         |
-| uid, gid, perm                 |
-| expiry                         |
-| flags                          |
-| state (v4.14~)                 |
-| type                           |
-| description                    |
-| payload.subscriptions (~v3.12) |---->struct keyring_list
-| payload.data[0] (auth key)     |---->struct request_key_auth
-| keys.root (v3.13~)             |---->assoc_array_ptr
-+--------------------------------+
-
-+-request_key_auth-+
-| rcu (v5.3~)      |
-| usage (v7.2~)    |
-| target_key       |---->struct key (being constructed)
-| dest_keyring     |---->struct key
-| cred             |---->struct cred (requester)
-| callout_info     |
-| callout_len      |
-| pid              |
-| op[8] (v5.0~)    |
-+------------------+
-
-[~v3.12]
-+-keyring_list-+
-| nkeys        |
-| keys[]       |---->struct key ...
-+--------------+
-
-[v3.13~]
-keys.root ---> assoc_array_ptr (tagged)
-                +-- leaf -----> struct key (bit 1 is set if it is a keyring)
-                +-- node -----> +-assoc_array_node-----+
-                |               | slots[16]            |---> assoc_array_ptr ...
-                |               +----------------------+
-                +-- shortcut -> +-assoc_array_shortcut-+
-                                | next_node            |---> assoc_array_ptr
-                                +----------------------+
-
-A keyring leaf may itself be another keyring, so the command walks child keys recursively.
-The request-key authorisation key held by an upcall helper is shown as the `request` root.
+Reads the user-land memory of a task other than current through the page table of its mm->pgd.
+The page table is walked by `pagewalk` with its root specified (--cr3, --ttbr0, --satp, --pgd, --asce or --pgdl).
+Pages that are not present (not faulted in yet, or swapped out) cannot be read.
+Without debug information, mm->pgd is the field whose page table maps the task's own VMAs.
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 ```
 
 ## knamespaces
@@ -9417,7 +11301,7 @@ Display process list.
 ### Syntax
 
 ```text
-usage: ktask [-h] [-hh] [-f FILTER] [-T TASK_FILTER] [-m] [-r] [-i] [-t] [-F] [-s] [-S] [-N] [-u] [--init-task INIT_TASK] [--meta] [--all] [-n] [-q]
+usage: ktask [-h] [-hh] [-f FILTER] [-T TASK_FILTER] [-m] [-r] [-i] [-t] [-F] [-s] [-S] [-N] [-u] [--no-current] [--init-task INIT_TASK] [--meta] [--all] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -9436,10 +11320,11 @@ options:
                         print namespaces for each user process.
   -u, --user-process-only
                         display user-land process (+ thread) only.
+  --no-current          ignore the current task of each CPU (for kdiff).
   --init-task INIT_TASK
                         specifies the address of init_task.
   --meta                display offset information.
-  --all                 enable all option.
+  --all                 enable all options.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
 ```
@@ -9463,7 +11348,7 @@ Simplified task_struct structure:
     | list_head |---+    +-->+-kstack----------+    +--->+-vm_area_struct--+
     +-----------+   |    |   | (thread_info)   |    |    | vm_start        |
                     |    |   | STACK_END_MAGIC |    |    | vm_end          |
-+-------------------+    |   | ...             |    |    | vm_next (~6.1)  |
++-------------------+    |   | ...             |    |    | vm_next (~6.0)  |
 |                        |   | ...             |    |    | ...             |
 |   +-task_struct---+    |   | ...             |    |    | vm_flags        |
 |   | (thread_info) |    |   | ...             |    |    | vm_file         |-----+
@@ -9473,9 +11358,9 @@ Simplified task_struct structure:
 +-->| tasks         |-->...               +---------+<------------------------+  |
     | ...           |                     |                                   |  |
     | mm            |-->+-mm_struct----+  |  +-------->+-maple_node(6.1~)--+  |  |
-    | ...           |   | mmap (~6.1)  |--+  |         | ...               |  |  |
+    | ...           |   | mmap (~6.0)  |--+  |         | ...               |  |  |
     | pid           |   | ...          |     |         | mr64|ma64|alloc   |  |  |
-    | tid           |   | mm_mt (6.1~) |     |         |   ...             |  |  |
+    | tgid          |   | mm_mt (6.1~) |     |         |   ...             |  |  |
     | ...           |   |   ma_root    |-----+         |   slot[]          |--+  |
     | stack_canary  |   | ...          |               +-------------------+     |
     | ...           |   +--------------+                                         |
@@ -9542,13 +11427,84 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 If the debug information has struct block_device, block devices are listed from the inodes of the bdev
 pseudo filesystem. Otherwise, the bdev_cache dump, which does not include full slabs, is supplemented with
-block devices referenced by mounted filesystems. The others are found by the layout measured with them,
+block devices referenced by mounted filesystems. If none are found since v5.11, devices_kset and
+gendisk->part0 supply the samples. The others are found by the layout measured with them,
 from the block devices in devices_kset (v5.11~) or from the inodes of the bdev pseudo filesystem (~v5.10).
-RISC-V is supported only with the debug information.
 
 The name is built from bd_disk->disk_name and the partition number, in the same way as the kernel.
 Before v5.11, bd_disk is set only while the block device is opened.
 If it cannot be resolved, the name is guessed from the major/minor number and marked as `(guessed)`.
+```
+
+## kbinder
+
+Display the binder_proc, binder_thread, binder_node, binder_ref and binder_transaction of Android binder.
+
+
+### Syntax
+
+```text
+usage: kbinder [-h] [-hh] [-p PID] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -p, --pid PID       select the binder_proc of this pid.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kbinder -q
+kbinder --pid 1337
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+binder_proc is found from file->private_data of a binder fd, and the others are linked from proc_node.
+The transactions are the ones on the stack of each thread, and the pending ones in the todo of each proc and
+thread and in the async_todo of each node, like /sys/kernel/debug/binder/state.
+The binder written in Rust (CONFIG_ANDROID_BINDER_IPC_RUST=y) is not supported.
+
+Simplified binder structure:
+
++-file---------+     +-binder_proc-----+       +-binder_thread-----+     +-binder_transaction-+
+| ...          |  +->| proc_node       |  +--->| proc              |  +->| debug_id           |
+| private_data |--+  | threads         |--+    | rb_node           |  |  | work               |
+| ...          |     | nodes           |----+  | pid               |  |  | from               |--->binder_thread
++--------------+     | refs_by_desc    |--+ |  | looper            |  |  | from_parent        |
+                     | refs_by_node    |  | |  | transaction_stack |--+  | to_proc            |--->binder_proc
+                     | waiting_threads |  | |  | todo              |     | to_thread          |--->binder_thread
+                     | pid             |  | |  +-------------------+     | to_parent          |
+                     | tsk             |  | |                            | buffer             |--->binder_buffer
+                     | todo            |  | |                            | code               |
+                     | ...             |  | |                            | flags              |
+                     | context         |  | |                            +--------------------+
+                     +-----------------+  | |
+                                          | |
+      +-----------------------------------+ |
+      |                                     |
+      |  +-binder_ref-------+               |  +-binder_node-------+
+      +->| data             |               +->| debug_id          |
+         |   debug_id       |                  | work              |
+         |   desc           |                  | rb_node           |
+         |   strong, weak   |                  | proc              |--->binder_proc
+         | rb_node_desc     |                  | refs              |--->node_entry of binder_ref
+         | rb_node_node     |                  | ...               |
+         | node_entry       |                  | ptr, cookie       |
+         | proc             |--->binder_proc   | async_todo        |
+         | node             |--->binder_node   +-------------------+
+         | death            |
+         +------------------+
+
+threads, nodes and refs_by_desc are rb-trees, and each entry points back to binder_proc with proc.
+waiting_threads (v4.14~) and context (v4.11~) are not in old kernels. Until v4.13, binder_node has no lock before
+work, and the members of data are in binder_ref itself (debug_id first, desc, strong and weak after node).
 ```
 
 ## kbpf
@@ -9669,13 +11625,127 @@ Simplified cdev structure:
                 +-------------+    +-------+
 
 The character devices are managed at chrdevs[] and cdev_map.
-This command use each of them for getting structure information.
+This command uses each of them to get the structure information.
 
 Each line is a registered range of minors, not a device node.
 `name (guessed)` is guessed from the static major/minor table only when the range has a single minor.
 `-v` also shows the cdevs registered in the middle of a range (e.g., each tty port).
 `--nodes` lists the device nodes from devices_kset with their sysfs names and the cdev that serves each.
 Block devices are excluded from them.
+```
+
+## kcfi-hash
+
+List the functions that share a kCFI type hash with a given call target.
+
+
+### Syntax
+
+```text
+usage: kcfi-hash [-h] [-hh] [-H HASH] [-l LIMIT] [-n] [-q] [LOCATION]
+
+positional arguments:
+  LOCATION            the call target (function pointer) address or kallsyms name.
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -H, --hash HASH     list the functions carrying this 32-bit type hash instead.
+  -l, --limit LIMIT   stop after this many matching functions. 0 means unlimited. (default: 64)
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kcfi-hash commit_creds          # hash of commit_creds and every function sharing it
+kcfi-hash 0xffffffff81234560    # same, by call-target address
+kcfi-hash -H 0xe039e52a         # list every function carrying this hash
+```
+
+### Notes
+
+```text
+kCFI (CONFIG_CFI_CLANG) places a 32-bit type hash just before every address-taken function.
+An indirect call verifies the target's hash against the one expected for the pointer's type, so a
+function sharing that hash may be substituted for the original even while CFI is enforced. This
+shows the hash of a call target and every function that carries the same one.
+
+The preamble is located from the `__cfi_<func>` prefix symbol and decoded by its first bytes, which
+covers both the plain kCFI form and the FineIBT form installed by boot-time patching when the CPU
+supports IBT:
+
+  kCFI                        FineIBT
+  +-__cfi_func-------+        +-__cfi_func-------+
+  | movl $hash, %eax |--hash  | endbr64          |
+  | nop * 11         |        | sub  $hash, reg  |--hash
+  +------------------+        | jne  func+N      |
+  | func: ...        |        +------------------+
+  +------------------+        | func: ...        |
+                              +------------------+
+
+- FineIBT re-hashes each type with a per-boot seed; its values differ from a kCFI boot but stay
+  consistent within one boot, so comparing functions is valid in either mode.
+- x86-64 only. On a kernel without CONFIG_CFI_CLANG there is no hash to read.
+```
+
+## kcgroup
+
+Display the cgroup hierarchies, the cgroups of each task and the settings of the main controllers.
+
+
+### Syntax
+
+```text
+usage: kcgroup [-h] [-hh] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kcgroup -q
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+The hierarchies are found from init_task->cgroups (init_css_set), which is linked to the root of each hierarchy.
+Hierarchy 0 is the default hierarchy (cgroup v2) since v3.15, and the dummy hierarchy before it.
+The settings of cpuset, cpu, memory, pids, devices and freezer are decoded. Only the processes are listed.
+
+Simplified cgroup structure:
+
++-task_struct-+     +-css_set----+     +-cgrp_cset_link-+     +-cgroup---------+
+| ...         |  +->| subsys[]   |--+  | cgrp           |---->| self (v3.16~)  |
+| cgroups     |--+  | ...        |  |  | cset           |     |   cgroup       |
+| cg_list     |     | cgrp_links |---->| cset_link      |     |   ss           |
+| ...         |     | ...        |  |  | cgrp_link      |     |   sibling      |
++-------------+     +------------+  |  +----------------+     |   children     |--->sibling of the children
+                                    |                         |   parent       |
+                                    |                         | kn             |--->kernfs_node (name)
+                                    |                         | subsys[]       |--->css of each controller
+                                    |                         | root           |--->cgroup_root (hierarchy_id)
+                                    |                         +----------------+
+                                    |  +-cpuset, task_group, mem_cgroup, ...-+
+                                    +->| css                                 |
+                                       |   cgroup                            |
+                                       |   ss                                |--->cgroup_subsys (name)
+                                       | (the settings of the controller)    |
+                                       +-------------------------------------+
+
+init_task->cgroups is init_css_set, which is linked to the root cgroup of every hierarchy.
+Until v3.15, struct cgroup has sibling, children and parent itself, and the name is cgroup->kn (v3.15),
+cgroup->name (v3.10~v3.14) or cgroup->dentry. Until v3.12, the link is cg_cgroup_link {cgrp_link_list, cgrp,
+cg_link_list, cg}, and until v3.10, the controllers are linked to cgroupfs_root->subsys_list.
 ```
 
 ## kclock-source
@@ -9743,15 +11813,22 @@ Dump I/O-port and I/O-memory information.
 ### Syntax
 
 ```text
-usage: kdevio [-h] [-hh] [--meta] [--resource RESOURCE] [-n] [-q]
+usage: kdevio [-h] [-hh] [--meta] [--resource ADDRESS] [-n] [-q]
 
 options:
-  -h, --help           show this help message and exit
-  -hh, --help-simple   show help without ASCII diagram.
-  --meta               display resource layout information.
-  --resource RESOURCE  walk a resource tree at ADDRESS.
-  -n, --no-pager       do not use the pager.
-  -q, --quiet          show result only.
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display resource layout information.
+  --resource ADDRESS  walk a resource tree at ADDRESS.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kdevio -q
+kdevio --resource 0xffff888003c1e800
 ```
 
 ### Notes
@@ -9759,29 +11836,33 @@ options:
 ```text
 Simplified ioport structure:
 
-+-ioport_resource-+       +-------->+-resource--------+
-| start           |       |         | start           |
-| end             |       |         | end             |
-| name            |       |         | name            |
-| flags           |       |         | flags           |
-| desc            |       |         | desc            |
-| parent          |-------+         | parent          |
-| sibling         |--> resource     | sibling         |
-| child           |--> resource     | child           |
-+-----------------+                 +-----------------+
+         +---------------------------------------+---------------------------+
+         v                                       |                           |
++-ioport_resource-+     +-->+-resource--------+  |  +-->+-resource--------+  |
+| start           |     |   | start           |  |  |   | start           |  |
+| end             |     |   | end             |  |  |   | end             |  |
+| name            |     |   | name            |  |  |   | name            |  |
+| flags           |     |   | flags           |  |  |   | flags           |  |
+| desc (v4.5~)    |     |   | desc (v4.5~)    |  |  |   | desc (v4.5~)    |  |
+| parent (NULL)   |     |   | parent          |--+  |   | parent          |--+
+| sibling (NULL)  |     |   | sibling         |-----+   | sibling         |--> ...
+| child           |-----+   | child           |--> ...  | child           |--> ...
++-----------------+         +-----------------+         +-----------------+
 
 Simplified iomem structure:
 
-+-iomem_resource--+       +-------->+-resource--------+
-| start           |       |         | start           |
-| end             |       |         | end             |
-| name            |       |         | name            |
-| flags           |       |         | flags           |
-| desc            |       |         | desc            |
-| parent          |-------+         | parent          |
-| sibling         |--> resource     | sibling         |
-| child           |--> resource     | child           |
-+-----------------+                 +-----------------+
+         +---------------------------------------+---------------------------+
+         v                                       |                           |
++-iomem_resource--+     +-->+-resource--------+  |  +-->+-resource--------+  |
+| start           |     |   | start           |  |  |   | start           |  |
+| end             |     |   | end             |  |  |   | end             |  |
+| name            |     |   | name            |  |  |   | name            |  |
+| flags           |     |   | flags           |  |  |   | flags           |  |
+| desc (v4.5~)    |     |   | desc (v4.5~)    |  |  |   | desc (v4.5~)    |  |
+| parent (NULL)   |     |   | parent          |--+  |   | parent          |--+
+| sibling (NULL)  |     |   | sibling         |-----+   | sibling         |--> ...
+| child           |-----+   | child           |--> ...  | child           |--> ...
++-----------------+         +-----------------+         +-----------------+
 ```
 
 ## kdmabuf
@@ -9866,7 +11947,7 @@ kdmesg -q
 ```text
 The information such as [T1] or [C0] is the caller context ID.
 Originally, this information is displayed when CONFIG_PRINTK_CALLER=y.
-However it is always displayed because it is useful.
+However it is displayed whenever the record has it, because it is useful.
 
 prb points to the active ringbuffer; it may point to storage other than printk_rb_static.
 
@@ -9952,6 +12033,110 @@ Simplified dmesg structure (~3.4):
 The buffer is one circular byte array; there are no per-record headers.
 log_end is a byte counter; its position in the buffer is log_end % log_buf_len.
 log_buf points to active storage, which may differ from the initial __log_buf.
+```
+
+## kepitem
+
+Display the epitems of the epoll instances, and the counters of the watched eventfd and timerfd.
+
+
+### Syntax
+
+```text
+usage: kepitem [-h] [-hh] [-t {auto,eventpoll,epitem,file}] [-p PID] [-T TASK_FILTER] [-f FILTER] [--meta] [-n] [-q] [ADDRESS]
+
+positional arguments:
+  ADDRESS               the address of struct eventpoll, epitem or file.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -t, --type {auto,eventpoll,epitem,file}
+                        the type of ADDRESS. (default: auto)
+  -p, --pid PID         select epoll instances owned by this pid.
+  -T, --task-filter TASK_FILTER
+                        select epoll instances owned by this task_struct address.
+  -f, --filter FILTER   comm string REGEXP filter.
+  --meta                display layout and discovery information.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+kepitem
+kepitem --pid 1337
+kepitem --filter systemd
+kepitem --type epitem 0xffff888012340000
+```
+
+### Notes
+
+```text
+eventpoll is found from file->private_data of an epoll fd, and its epitems from rbr.
+DWARF is used when available. Without it, the layout is validated with the back pointers.
+ADDRESS with `--type eventpoll` or `--type epitem` skips the fd scan.
+`ready` means that the epitem is on the ready list (rdllist), which epoll_wait() reports from.
+The watched eventfd and timerfd are read from wqh that eppoll_entry->whead points to,
+and `kobj WHEAD` shows eventfd_ctx or timerfd_ctx containing it.
+`expires` is the absolute time on the clock of clockid, and it is kept after the timer stops.
+
+Simplified epoll structure:
+
++-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+
+| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |
+| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+
+| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |
++-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |
+                                                                                                 |
++------------------------------------------------------------------------------------------------+
+|
+|  +-eventpoll---+     +->+-epitem----------------+
++->| mtx         |     |  | rbn                   |--->epitem (the children, sorted by ffd)
+   | wq          |     |  | rdllink               |--->eventpoll.rdllist (while ready)
+   | poll_wait   |     |  | next                  |
+   | rdllist     |     |  | ffd                   |
+   | lock        |     |  |   file                |--->file (the watched one)
+   | rbr         |-----+  |   fd                  |
+   | ovflist     |        | pwqlist               |--------------------------------+
+   | ws          |        | ep                    |--->eventpoll (back pointer)    |
+   | user        |        | fllink                |                                |
+   | file        |        | ws                    |                                |
+   | ...         |        | event                 |                                |
+   +-------------+        |   events              |                                |
+                          |   data                |                                |
+                          +-----------------------+                                |
+                                                                                   |
+   +-------------------------------------------------------------------------------+
+   |
+   |  +-eppoll_entry-------+
+   +->| llink (~v5.10)     |--->eppoll_entry (the next one)
+      | next (v5.11~)      |--->eppoll_entry (the next one)
+      | base               |--->epitem (back pointer)
+      | wait               |
+      |   flags            |
+      |   private          |
+      |   func             |--->ep_poll_callback
+      |   entry            |
+      | whead              |--+
+      +--------------------+  |
+                              |
+      +-----------------------+---------------+
+      |                                       |
+      |  +-eventfd_ctx-+                      |  +-timerfd_ctx-------+
+      |  | kref        |                      |  | t                 |
+      +->| wqh         |                      |  |   tmr (hrtimer)   |
+         | count       |                      |  |     ...           |
+         | ...         |                      |  |     _softexpires  |
+         +-------------+                      |  |     function      |--->timerfd_tmrproc
+                                              |  | tintv             |
+                                              |  | moffs             |
+                                              +->| wqh               |
+                                                 | ticks             |
+                                                 | clockid           |
+                                                 | ...               |
+                                                 +-------------------+
 ```
 
 ## kfilesystems
@@ -10166,6 +12351,242 @@ Simplified irq structure:
 +-----------------------------------------+
 ```
 
+## kkeyring
+
+Display the keyrings referenced by tasks, or inspect an arbitrary struct key.
+
+
+### Syntax
+
+```text
+usage: kkeyring [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-d MAX_DEPTH] [--max-keys MAX_KEYS] [--meta] [-n] [-v] [-q] [KEY_ADDR]
+
+positional arguments:
+  KEY_ADDR              inspect this `struct key` directly instead of walking task credentials.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -p, --pid PID         filter by task pid.
+  -T, --task-filter TASK_FILTER
+                        filter by specific task_struct address.
+  -f, --filter FILTER   comm string REGEXP filter.
+  -d, --max-depth MAX_DEPTH
+                        maximum nested keyring depth (default: 6).
+  --max-keys MAX_KEYS   maximum number of keys to walk (default: 0x1000).
+  --meta                display offset information.
+  -n, --no-pager        do not use the pager.
+  -v, --verbose         display ownership and internal key details.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+kkeyring -p 1337
+kkeyring -p 1337 -v
+kkeyring -f 'bash$'
+kkeyring 0xffff888012345000
+```
+
+### Notes
+
+```text
+Simplified keyring structures:
+
+[v3.8~]
++-task_struct-+    +-cred-------------+
+| cred        |--->| session_keyring  |----+
++-------------+    | process_keyring  |----+
+                   | thread_keyring   |----+--->struct key
+                   | request_key_auth |----+
+                   +------------------+
+[~v3.7]
++-task_struct-+    +-cred-------------+
+| cred        |--->| thread_keyring   |---------------------------->struct key
++-------------+    | request_key_auth |---------------------------->struct key
+                   | tgcred           |--->+-thread_group_cred-+
+                   +------------------+    | session_keyring   |--->struct key
+                                           | process_keyring   |--->struct key
+                                           +-------------------+
++-key----------------------------+
+| usage                          |
+| serial                         |
+| type (~v3.12)                  |
+| expiry                         |
+| uid, gid, perm                 |
+| datalen                        |
+| state (v4.14~)                 |
+| flags                          |
+| type (v3.13~)                  |
+| description                    |
+| payload.subscriptions (~v3.12) |---->struct keyring_list
+| payload.data[0] (auth key)     |---->struct request_key_auth
+| keys.root (v3.13~)             |---->assoc_array_ptr
++--------------------------------+
+
++-request_key_auth------+
+| rcu (v5.3~)           |
+| usage (v7.2~, stable) |
+| target_key            |---->struct key (being constructed)
+| dest_keyring          |---->struct key
+| cred                  |---->struct cred (requester)
+| callout_info          |
+| callout_len           |
+| pid                   |
+| op[8] (v5.0~)         |
++-----------------------+
+
+[~v3.12]
++-keyring_list-+
+| nkeys        |
+| keys[]       |---->struct key ...
++--------------+
+
+[v3.13~]
+keys.root ---> assoc_array_ptr (tagged)
+                +-- leaf -----> struct key (bit 1 is set if it is a keyring)
+                +-- node -----> +-assoc_array_node-----+
+                |               | slots[16]            |---> assoc_array_ptr ...
+                |               +----------------------+
+                +-- shortcut -> +-assoc_array_shortcut-+
+                                | next_node            |---> assoc_array_ptr
+                                +----------------------+
+
+A keyring leaf may itself be another keyring, so the command walks child keys recursively.
+The request-key authorisation key held by an upcall helper is shown as the `request` root.
+```
+
+## kkvm
+
+Display the KVM virtual machines, vcpus, VMCS (VMCB) and EPT (NPT) roots of the L1 kernel.
+
+
+### Syntax
+
+```text
+usage: kkvm [-h] [-hh] [-p PID] [-w] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -p, --pid PID       select VMs owned by this pid.
+  -w, --walk          pass the EPT (NPT) root of each VM to pagewalk.
+  --meta              display layout and discovery information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kkvm
+kkvm --pid 1337
+kkvm --walk
+```
+
+### Notes
+
+```text
+The VMs and vcpus are found from file->private_data of the fds of KVM (anon_inode:kvm-vm and kvm-vcpu).
+DWARF is used when available. Without it, the layout is validated with the back pointers.
+The EPT (NPT) root translates the guest physical addresses to the physical addresses of this (L1) kernel.
+It is `-` until the vcpu runs. `--walk` passes it to `pagewalk` (with `--ept` for EPT).
+Only the address of the VMCS is shown, since the processor keeps its contents in its own format.
+`shadow` means the shadow paging (ept=0 or npt=0), whose root depends on the page table of the guest.
+A CPU running a vcpu shows the registers of the guest (L2) to gdb, so select another CPU (`thread N`) first.
+
+Simplified KVM structure:
+
++-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+
+| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |
+| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+
+| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |
++-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |
+                                                                                                 |
+   +-------------------(anon_inode:kvm-vm)-------------------+------(anon_inode:kvm-vcpu:N)------+
+   |                                                         |
+   |  +-kvm--------+     +-vcpu_vmx------------------------+ |     +-vcpu_svm-------------+
+   +->| mmu_lock   |<-+  | vcpu (struct kvm_vcpu)          |<+---->| vcpu                 |
+      | slots_lock |  +--|   kvm                           |       |   ...                |
+      | mm         |     |   vcpu_id                       |       | vmcb                 |--->VMCB
+      | ...        |     |   arch                          |       | ...                  |    nested_cr3 (NPT root)
+      +------------+     |     root_mmu (mmu ~v4.19)       |       +----------------------+
+                         |       root.hpa (root_hpa ~v5.17)|--->EPT root (physical)
+                         |   ...                           |
+                         | vmcs01                          |<-+
+                         |   vmcs                          |--|--->VMCS
+                         |   ...                           |  |
+                         | loaded_vmcs                     |--+ (vmcs02 for the nested guest)
+                         | ...                             |
+                         +---------------------------------+
+
+The root is validated with the back pointer from its kvm_mmu_page:
+
+EPT root (physical)
+  |
+  |  +-page----+     +-kvm_mmu_page-+
+  +->| ...     |  +->| link         |
+     | private |--+  | ...          |
+     | ...     |     | role         | (level: 4 or 5)
+     +---------+     | gfn          |
+                     | spt          |--->the root table (virtual address)
+                     | ...          |
+                     +--------------+
+```
+
+## klocks
+
+Display mutex/rwsem owners and the locks held by each task. Useful for investigating hangs and deadlocks.
+
+
+### Syntax
+
+```text
+usage: klocks [-h] [-hh] [-p PID] [-T TASK_FILTER] [-f FILTER] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -p, --pid PID         select the held locks of this task pid (including threads).
+  -T, --task-filter TASK_FILTER
+                        select the held locks of this task_struct address.
+  -f, --filter FILTER   comm string REGEXP filter.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+klocks                              # list task->held_locks
+klocks --pid 1337
+klocks -f getty
+```
+
+### Notes
+
+```text
+Lists task lock records and resolves mutex/rwsem owners and waiters automatically (CONFIG_LOCKDEP=y).
+Unknown lock types keep their records; a reader-owned rwsem has no single owner.
+State: held=holding the lock, waiting=waiting to acquire it, ?=unknown.
+
+Simplified lock structures:
+
+                               +--->+-task_struct-----------------+
++-mutex/rw_semaphore-+         |    | pid, comm                   |
+| owner              |---------+    | lockdep_depth               |
+| ...                |              | held_locks[]                |
+| dep_map            |<---------+   |   +-held_lock------------+  |
++--------------------+          +---|---| instance             |  |
+                                    |   | acquire_ip           |--|-->acquisition site
+                                    |   | read, trylock        |  |
+                                    |   +----------------------+  |
+                                    +-----------------------------+
+
+With PREEMPT_RT, the owner is in mutex.rtmutex or rw_semaphore.rwbase.rtmutex.
+```
+
 ## klsm
 
 Dump the registered Linux Security Module hooks.
@@ -10236,7 +12657,7 @@ the head or member offset it references. A head that no dispatcher pointed at is
 shown as `hook[NN]`. On v6.12 and later, names are read from generated static-call
 symbols such as `__SCK__lsm_static_call_<hook>_<N>`.
 
-When CONFIG_KALLSYMS_ALL=n removes these data symbols, x86 decodes the trampolines
+When CONFIG_KALLSYMS_ALL=n removes these data symbols, x86 and PPC32 decode the trampolines
 `__SCT__lsm_static_call_<hook>_<N>` (text symbols), and the other architectures take
 the keys each `security_*` dispatcher loads. The latter names a hook point after its
 dispatcher and misses the ones no dispatcher calls (e.g., inode_free_security_rcu).
@@ -10303,7 +12724,7 @@ Simplified module structure:
                    |     base                       |
                    |     size                       |
                    |     ...                        |
-                   | core_layout (v4.5~v6.4)        |
+                   | core_layout (v4.5~v6.3)        |
                    |     base                       |
                    |     size                       |
                    |     text_size                  |
@@ -10321,7 +12742,8 @@ Simplified module structure:
                    +--------------------------------+      +----------------+
 
 Since v6.4, each type of mem[] (text, data, rodata, ro_after_init, init_*) is allocated separately,
-so each allocated type is displayed on its own line. Before v6.4, the whole core is displayed as `core`.
+so each allocated type is displayed on its own line. Before v6.4, the whole core is displayed as `core`,
+but PPC32 (CONFIG_ARCH_WANTS_MODULES_DATA_IN_VMALLOC) displays the text as `core` and the data as `data`.
 
 Notes for -a option:
 - You can check the added symbols with the `symbols` command.
@@ -10412,12 +12834,13 @@ Dump net device information.
 ### Syntax
 
 ```text
-usage: knetdev [-h] [-hh] [--meta] [-n] [-q]
+usage: knetdev [-h] [-hh] [--meta] [-v] [-n] [-q]
 
 options:
   -h, --help          show this help message and exit
   -hh, --help-simple  show help without ASCII diagram.
   --meta              display offset information.
+  -v, --verbose       display driver and queue details.
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
 ```
@@ -10425,6 +12848,11 @@ options:
 ### Notes
 
 ```text
+Fields whose layout cannot be verified are shown as '-'.
+Without type information, the address column may be &net_device.name rather than net_device.
+Each network namespace has its own list (net->dev_base_head). The one of init_net is shown.
+Use -v to show operations and queue details.
+
 Simplified net_device structure:
 
                      +-net_device--------+    +-net_device--------+
@@ -10560,7 +12988,7 @@ kops -V 6.6.0 file_operations
 Reading values requires debug information or a known kernel config for conditional members.
 Without debug information, CONFIG_RANDSTRUCT=n is required.
 
-Currently it supports from 3.0 to 7,0-rc7.
+Currently it supports from 3.0 to 7.3.4.
 
 Supported structure:
   address_space_operations, ata_port_operations, btf_kind_operations, block_device_operations,
@@ -10572,6 +13000,157 @@ Supported structure:
   proc_ops, regulator_ops, seq_operations, smp_operations,
   super_operations, tty_ldisc_ops, tty_operations, tty_port_operations,
   ucsi_operations, vm_operations_struct,
+```
+
+## kpacket
+
+Display the rings (pg_vec) of AF_PACKET sockets and the AF_NETLINK sockets.
+
+
+### Syntax
+
+```text
+usage: kpacket [-h] [-hh] [-p PID] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  -p, --pid PID       select the sockets of this pid.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kpacket -q
+kpacket --pid 1337
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+
+Simplified AF_PACKET structure:
+
++-packet_sock--------+     +-pgv[]--+     +-block (2^pg_vec_order pages)-+
+| sk                 |  +->| buffer |---->| frame (frame_size)           |
+| ...                |  |  | buffer |--+  | frame                        |
+| rx_ring            |  |  | ...    |  |  | ...                          |
+|   pg_vec           |--+  +--------+  |  +------------------------------+
+|   head             |                 +->+-block------------------------+
+|   frames_per_block |                    | ...                          |
+|   frame_size       |                    +------------------------------+
+|   frame_max        |
+|   pg_vec_order     |
+|   pg_vec_pages     |
+|   pg_vec_len       |
+|   ...              |
+| tx_ring            |
+|   ...              |
+| ...                |
+| tp_version         |
+| ...                |
+| prot_hook          |
+|   func             |--->packet_rcv, tpacket_rcv (while rx_ring is set up) or packet_rcv_spkt
+|   af_packet_priv   |--->packet_sock
+|   ...              |
++--------------------+
+
+pg_vec is the kmalloc()ed array of struct pgv, and the blocks are from __get_free_pages() or vzalloc().
+TPACKET_V3 uses the blocks of rx_ring instead of the frames.
+
+Simplified AF_NETLINK structure:
+
++-netlink_sock----+
+| sk              |
+|   ...           |
+|   sk_protocol   |
+|   ...           |
+| flags (v6.6~)   |
+| portid          |
+| dst_portid      |
+| dst_group       |
+| ...             |
+| ngroups         |
+| groups          |--->unsigned long[] (the bitmap of the subscribed groups)
+| ...             |
+| wait            |
+| ...             |
++-----------------+
+
+Only AF_PACKET and AF_NETLINK sockets are shown. Use `ksock` for the others such as TCP and UDP,
+e.g., `ksock -d --fd 3` hexdumps the skbs queued in the socket of fd 3.
+```
+
+## kpagecache
+
+Dump the cached contents of a file from its inode.
+
+
+### Syntax
+
+```text
+usage: kpagecache [-h] [-hh] [-o FILE] [-d | -t] [-s SIZE] [--head-offset HEAD_OFFSET] [--meta] [-n] [-q] INODE
+
+positional arguments:
+  INODE                 the address of struct inode.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -o, --output FILE     save cached bytes to this file on the GDB host.
+  -d, --dump            also show the cached bytes as an xxd dump.
+  -t, --text            show the cached bytes as UTF-8 text.
+  -s, --size SIZE       override inode->i_size.
+  --head-offset HEAD_OFFSET
+                        offsetof(address_space, i_pages.xa_head, i_pages.rnode or page_tree.rnode).
+  --meta                display offset information.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+kpagecache 0xffff888003b0a000
+kpagecache 0xffff888003b0a000 -d
+kpagecache 0xffff888003b0a000 -t
+kpagecache 0xffff888003b0a000 -o /tmp/cached-file.bin
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+Without debug information, automatic i_size resolution requires v3.10 or later; otherwise pass --size.
+Only resident, uptodate pages are read. Shadow, swap and DAX entries are skipped.
+Uncached or unreadable ranges are reported and left as holes (read as zero) in the output file.
+A hole in the output does not prove that the original file contains zeros there.
+The output keeps file offsets and is truncated to i_size. No guest code or disk reads are performed.
+
+Simplified page cache structure:
+
++-inode-----+     +-address_space----------+
+| ...       |  +->| host                   |--->inode
+| i_mapping |--+  | i_pages (v4.20~)       |
+| i_size    |     |   xa_head              |--+
+| ...       |     | page_tree / i_pages    |  |
++-----------+     |   rnode                |--+
+                  | ...                    |  |
+                  +------------------------+  |
+                                              v
+                         xarray / radix_tree entries
+                                              |
+                                              v
+                                       +-page / folio-+
+                                       | flags        |
+                                       | mapping      |--->address_space
+                                       | index        |--->file offset / PAGE_SIZE
+                                       | ...          |
+                                       +--------------+
 ```
 
 ## kpath
@@ -10747,10 +13326,10 @@ Simplified pipe structure:
 |
 |  +-dentry---+  +->+-inode-----+  +->+-pipe_inode_info--------+  +->+-pipe_buffer-+
 |  | ...      |  |  | ...       |  |  | ...                    |  |  | page        |--->page
-+->| d_inode  |--+  | i_pipe    |--+  | head, tail, (v5.5~)    |  |  | offset      |
-   | ...      |     | ...       |     | max_usage, (v5.5~)     |  |  | len         |
-   +----------+     +-----------+     | ring_size, (v5.5~)     |  |  | ...         |
-                                      | nrbuf, curbuf, (~v5.4) |  |  +-------------+
++->| d_inode  |--+  | i_pipe    |--+  | head, tail (v5.5~)     |  |  | offset      |
+   | ...      |     | ...       |     | max_usage (v5.5~)      |  |  | len         |
+   +----------+     +-----------+     | ring_size (v5.5~)      |  |  | ...         |
+                                      | nrbufs, curbuf (~v5.4) |  |  +-------------+
                                       | buffers (~v5.4)        |  |  | page        |--->page
                                       | ...                    |  |  | offset      |
                                       | bufs                   |--+  | len         |
@@ -10758,6 +13337,136 @@ Simplified pipe structure:
                                       +------------------------+     +-------------+
                                                                      | ...         |
                                                                      +-------------+
+```
+
+## kprocfs
+
+Display the proc_dir_entry tree. It helps to find the entries a rootkit hides.
+
+
+### Syntax
+
+```text
+usage: kprocfs [-h] [-hh] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         show result only.
+```
+
+### Examples
+
+```gdb
+kprocfs -q
+```
+
+### Notes
+
+```text
+This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
+The tree is read from proc_root instead of readdir, so an entry hidden by hooking readdir or lookup is listed.
+/proc/<pid>, /proc/self (except v3.8), /proc/thread-self and the entries under /proc/sys are not proc_dir_entry.
+/proc/net is another tree for each network namespace (net->proc_net). The one of init_net is shown.
+proc_ops is proc_fops before v5.6, and proc_dir_ops for a directory since v5.6. Use `kops` to see the handlers.
+
+Simplified proc_dir_entry structure:
+
+[v3.19~]
++-proc_root-----+        +-proc_dir_entry-+        +-proc_dir_entry-+
+| proc_iops     |        | proc_iops      |        | ...            |
+| proc_ops      |        | proc_ops       |        | parent         |
+| ...           |        | ...            |        | subdir         |
+| parent        |        | parent         |        | subdir_node    |<-+
+| subdir        |---+    | subdir         |        |   ...          |  |
+| subdir_node   |   +--->| subdir_node    |        | name           |  |
+| name          |        |   rb_right     |---+    | mode           |  |
+| mode          |        |   rb_left      |   |    +----------------+  |
++---------------+        | name           |   |                        |
+                         | mode           |   +------------------------+
+                         +----------------+
+
+The parent of each entry points back to its directory.
+Until v3.18, subdir points to the first child, and next links the siblings.
+
++-init_net-+       +-proc_dir_entry-+
+| ...      |  +--->| ...            |
+| proc_net |--+    | parent         |--->proc_root (but not linked from proc_root)
+| ...      |       | subdir         |--->the tree of /proc/net
++----------+       | name           |--->"net"
+                   +----------------+
+```
+
+## krcu
+
+Display the RCU callbacks waiting for a grace period. Useful for tracing delayed frees.
+
+
+### Syntax
+
+```text
+usage: krcu [-h] [-hh] [--meta] [-n] [-q]
+
+options:
+  -h, --help          show this help message and exit
+  -hh, --help-simple  show help without ASCII diagram.
+  --meta              display offset information.
+  -n, --no-pager      do not use the pager.
+  -q, --quiet         enable quiet mode.
+```
+
+### Notes
+
+```text
+Lists the callbacks of call_rcu(), call_srcu() and call_rcu_tasks*(), and the objects of kfree_rcu() and
+kvfree_rcu(). They are freed after a grace period (GP) ends, which is later than the call.
+
+state:
+  done                : the GP has ended, and the callback is invoked soon.
+  wait                : waiting for the current GP.
+  next-ready          : waiting for the next GP.
+  next                : no GP is assigned yet.
+  bypass, nocb        : queued for an offloaded cpu (rcu_nocbs=).
+  queue, check0/1     : the batches of SRCU before Tree SRCU, which are processed in this order.
+  batch               : kvfree_rcu() has not requested a GP yet.
+object: the slab object that contains rcu_head, or the pointer that kfree_rcu() and kvfree_rcu() free.
+
+Simplified callback list (rcu_data, srcu_data and rcu_tasks_percpu are per-cpu):
+
++-rcu_data----+      +-rcu_head-+    +-rcu_head-+    +-rcu_head-+
+| ...         |  +-->| next     |--->| next     |--->| next     |--->NULL
+| cblist      |  |   | func     |    | func     |    | func     |
+|   head      |--+   +----------+    +----------+    +----------+
+|   tails[0]  |--+         ^                               ^
+|   tails[1]  |--|---------+                               |
+|   tails[2]  |--|-----------------------------------------+
+|   tails[3]  |--|-----------------------------------------+
+| ...         |  +--->&cblist.head while the segment is empty
++-------------+
+
+Each tail points to the last callback of its segment: done, wait, next-ready and next.
+
+Simplified kvfree_rcu() batches:
+
++-krc (per-cpu)-------+
+| head                |--->rcu_head--->rcu_head--->...       ==> state `batch`
+| bulk_head[2]        |--->kvfree_rcu_bulk_data.records[]    ==> state `batch`
+| krw_arr[2]          |
+|   rcu_work          |--->queued as a callback (rcu_work_rcufn)
+|   head_free         |--->rcu_head--->rcu_head--->...       ==> state `wait`
+|   bulk_head_free[2] |--->kvfree_rcu_bulk_data.records[]    ==> state `wait`
+|   krcp              |
+| monitor_work        |
++---------------------+
+
++-kmem_cache--+     +-slub_percpu_sheaves-+     +-slab_sheaf-+
+| cpu_sheaves |---->| main                |     | rcu_head   |--->queued as a callback (rcu_free_sheaf)
+| ...         |     | spare               |     | cache      |    when it is full
++-------------+     | rcu_free            |---->| size       |
+                    +---------------------+     | objects[]  |--->objects  ==> state `batch`
+                                                +------------+
 ```
 
 ## krefs
@@ -10865,15 +13574,14 @@ Simplified sk_buff structure:
 | ...        |
 +------------+
 
-head        data          tail          head+end
-|           |             |             |
-v           v             v             v
-+-----------+-------------+-------------+------------------+
-|  headroom | packet data |  tailroom   | skb_shared_info  |
-+-----------+-------------+-------------+------------------+
-|<-- data ->|             |             |
-|<-------- tail --------->|             |
-|<---------------- end ---------------->|
+head       data          head+tail  head+end
+|          |             |          |
+v          v             v          v
++----------+-------------+----------+-----------------+
+| headroom | packet data | tailroom | skb_shared_info |
++----------+-------------+----------+-----------------+
+|<------- tail --------->|          |
+|<--------------- end ------------->|
 
 skb_shared_info (at head + end) holds nr_frags, frag_list, frags[] ...
 On 64-bit, tail/end are u32 offsets from head; on 32-bit they are absolute pointers.
@@ -10926,22 +13634,28 @@ This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information 
 
 Simplified socket structure:
 
-+-file------+  +->+-socket----+  +->+-sock--------------------+
-| ...       |  |  | state     |  |  | (sock_common)           |
-| private   |--+  | type      |  |  |   skc_family            |
-| ...       |     | flags     |  |  |   skc_state             |
-+-----------+     | file      |  |  |   skc_prot              |--->struct proto (name)
-                  | sk        |--+  | ...                     |
-                  | ops       |     | sk_receive_queue        |--->skb->skb->...
-                  | ...       |     | sk_write_queue          |--->skb->skb->...
-                  +-----------+     | sk_error_queue          |--->skb->skb->...
-                                    | sk_state_change         |
-                                    | sk_data_ready           |
-                                    | sk_write_space          |
-                                    | sk_error_report         |
-                                    | ...                     |
-                                    | sk_destruct             |
-                                    +-------------------------+
++-file---------+  +->+-socket----+  +->+-sock--------------------+
+| ...          |  |  | state     |  |  | (sock_common)           |
+| private_data |--+  | type      |  |  |   skc_daddr             |
+| ...          |     | flags     |  |  |   skc_rcv_saddr         |
++--------------+     | file      |  |  |   skc_dport, skc_num    |
+                     | sk        |--+  |   skc_family            |
+                     | ops       |     |   skc_state             |
+                     | ...       |     |   skc_prot              |--->struct proto (name)
+                     +-----------+     |   ...                   |
+                                       |   skc_v6_daddr          |
+                                       |   skc_v6_rcv_saddr      |
+                                       | ...                     |
+                                       | sk_receive_queue        |--->skb->skb->...
+                                       | sk_write_queue          |--->skb->skb->...
+                                       | sk_error_queue          |--->skb->skb->...
+                                       | sk_state_change         |
+                                       | sk_data_ready           |
+                                       | sk_write_space          |
+                                       | sk_error_report         |
+                                       | ...                     |
+                                       | sk_destruct             |
+                                       +-------------------------+
 
 The skc_state value is protocol-dependent; TCP_* names are shown only when the
 resolved protocol is TCP-like. The offsets are taken from the debug information if available,
@@ -10997,12 +13711,12 @@ options:
   -h, --help           show this help message and exit
   -hh, --help-simple   show help without ASCII diagram.
   -f, --filter FILTER  REGEXP filter.
-  -s, --skip-symlink   do not follow symlink (net.* and user.*).
+  -s, --skip-symlink   do not follow the symlinks to the sets of the namespaces (e.g., net.*).
   -e, --exact          use exact match.
   -d, --decimal        display integer values in decimal.
   --meta               display offset information.
   -r, --rescan         do not use cache.
-  -v, --verbose        dump zero-sized entries and proc_handler too.
+  -v, --verbose        dump the hidden entries (zero-sized or invalid data), the header, set and proc_handler too.
   -n, --no-pager       do not use the pager.
   -q, --quiet          enable quiet mode.
 ```
@@ -11012,7 +13726,7 @@ options:
 ```gdb
 ksysctl --filter modprobe             # filter by parameter name
 ksysctl --filter kernel.modprobe -e   # exact match
-ksysctl -s                            # skip symlink (improves performance with many .net.* and user.* entries)
+ksysctl -s                            # skip symlink (improves performance with many net.* and user.* entries)
 ```
 
 ### Notes
@@ -11083,26 +13797,26 @@ Simplified timer structure (per-cpu):
 | ...                |    | entry       |    | entry       |
 | vectors[0]         |--->|   next      |--->|   next      |--->...
 | ...                |    |   pprev     |    |   pprev     |
-| vectors[512or576]  |    | expires     |    | expires     |
+| vectors[511or575]  |    | expires     |    | expires     |
 | ...                |    | function    |    | function    |
 +-timer_bases[1]-----+    | ...         |    | ...         |
 | ...                |    +-------------+    +-------------+
 | vectors[0]         |
 | ...                |
-| vectors[512or576]  |
+| vectors[511or575]  |
 | ...                |
 +-timer_bases[2]-----+ <-- v6.10~
 | ...                |
 +--------------------+
 
-Before v4.8, each cpu has one `tvec_base` (pointed by `tvec_bases` before v4.2) with 512 buckets
-(tv1 to tv5). They are `struct list_head` before v4.2, and `struct hlist_head` after.
+Before v4.8, each cpu has one `tvec_base` (pointed to by `tvec_bases` before v4.2) with 512 buckets
+(tv1 to tv5; 128 if CONFIG_BASE_SMALL=y). They are `struct list_head` before v4.2, and `struct hlist_head` after.
 
 Simplified hrtimer structure (per-cpu):
 
-+-hrtimer_cpu_bases--+
++-hrtimer_bases------+
 | ...                |
-| clock_bases[0]     |   +--->+-hrtimer-------+
+| clock_base[0]      |   +--->+-hrtimer-------+
 |   ...              |   |    | node          |
 |   clockid          |   |    |   node        |
 |   ...              |   |    |     color     |
@@ -11113,14 +13827,92 @@ Simplified hrtimer structure (per-cpu):
 |   get_time(~v6.17) |        |   expires     |
 |   ...              |        | ...           |
 | ...                |        | function      |
-| clock_bases[8]     |        | ...           |
+| clock_base[7]      |        | ...           |
 |   ...              |        +---------------+
 +--------------------+
 
-- Classic timers are sorted by `time_to_expired`, the signed difference from `jiffies` in unsigned long.
+- Classic timers are sorted by `time_to_expire`, the signed difference from `jiffies` in unsigned long.
 - hrtimers are sorted by `expires`, since they are listed in the order of the rbtree.
 - The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.
   They are verified by `timer_base.cpu` and `hrtimer_clock_base.cpu_base` and `index`.
+```
+
+## kuffd
+
+Display the kernel-side userfaultfd object graph.
+
+
+### Syntax
+
+```text
+usage: kuffd [-h] [-hh] [-t {auto,ctx,file}] [-p PID] [--meta] [-n] [-q] [ADDRESS]
+
+positional arguments:
+  ADDRESS               the address of struct userfaultfd_ctx or file.
+
+options:
+  -h, --help            show this help message and exit
+  -hh, --help-simple    show help without ASCII diagram.
+  -t, --type {auto,ctx,file}
+                        the type of ADDRESS. (default: auto)
+  -p, --pid PID         select contexts owned by this pid.
+  --meta                display layout and discovery information.
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           show result only.
+```
+
+### Examples
+
+```gdb
+kuffd
+kuffd --pid 1337
+kuffd --type ctx 0xffff888012340000
+```
+
+### Notes
+
+```text
+userfaultfd first appeared in Linux v4.3. Older kernels are detected without scanning.
+DWARF is used when available. Without it, the layout is validated with the back pointers.
+ADDRESS with `--type ctx` skips the fd scan.
+The wait queues are transient and may be incomplete while another CPU is running.
+Only page faults are listed. The waiters of the other events (fork, remap, remove, unmap) on event_wqh are not.
+A registered range with neither MISSING nor WP is shown as MINOR, so MINOR combined with them is not shown.
+
+Simplified userfaultfd structure:
+
++-task_struct-+  +->+-files_struct-+  +->+-fdtable---+  +->+-files*[]----+  +->+-file---------+
+| ...         |  |  | ...          |  |  | max_fds   |  |  | [0]         |--+  | ...          |
+| files       |--+  | fdt          |--+  | fd        |--+  | ...         |     | private_data |--+
+| ...         |     | ...          |     | ...       |     | [max_fds-1] |     | ...          |  |
++-------------+     +--------------+     +-----------+     +-------------+     +--------------+  |
+                                                                                                 |
++------------------------------------------------------------------------------------------------+
+|
+|  +-userfaultfd_ctx------+     +->+-userfaultfd_wait_queue--+
++->| fault_pending_wqh    |     |  | msg                     |
+   |   lock               |     |  |   event                 |
+   |   head (unread)      |-----+  |   arg.pagefault.flags   |
+   | fault_wqh            |     |  |   arg.pagefault.address |
+   |   lock               |     |  | wq                      |
+   |   head (read)        |-----+  |   flags                 |
+   | fd_wqh               |        |   private               |--->task_struct (faulting thread)
+   | event_wqh (v4.11~)   |        |   func                  |
+   | refile_seq           |        |   entry                 |--->next userfaultfd_wait_queue
+   | refcount             |        | ctx                     |--->userfaultfd_ctx (back pointer)
+   | ...                  |        +-------------------------+
+   | mm                   |--+
+   +----------------------+  |
+                             |
+   +-------------------------+
+   |
+   |  +-mm_struct-------+     +->+-vm_area_struct-----+
+   +->| ...             |     |  | vm_start           |
+      | mmap (~v6.0)    |-----+  | vm_end             |
+      | mm_mt (v6.1~)   |        | vm_flags           |
+      | ...             |        | ...                |
+      +-----------------+        | vm_userfaultfd_ctx |--->userfaultfd_ctx (registered range)
+                                 +--------------------+
 ```
 
 ## kvfs
@@ -11162,6 +13954,7 @@ kvfs --type inode 0xffff888003b0a000
 This command requires CONFIG_RANDSTRUCT=n unless vmlinux with debug information is loaded.
 
 ADDRESS is detected as struct file, dentry or inode unless --type is specified.
+The path of a dentry is the one inside its filesystem (e.g., `/1/status` of procfs), which crosses no mount.
 The filesystem type and mount device are best-effort when debug information is unavailable.
 
 Simplified VFS object graph:
@@ -11308,7 +14101,7 @@ options:
   -o, --root-offset ROOT_OFFSET
                         offsetof(the struct, ma_root). it is searched if not given.
   -m, --max-offset MAX_OFFSET
-                        the search range of offsetof(the struct, ma_root). (default: ptrsize*0x20)
+                        the search range of offsetof(the struct, ma_root). (default: ptrsize*0x40)
   -C, --container-of CONTAINER_OF
                         also displays each entry minus this offset, like container_of().
   -n, --no-pager        do not use the pager.
@@ -11519,7 +14312,8 @@ Simplified workqueue structures (`==>` shows where each column comes from):
 - `--object` scans `[object, object+size)` for initialized `work_struct`s, including unqueued `idle` work.
   `delayed_work` is recognized by its `delayed_work_timer_fn` timer when available.
   It does not need the workqueue list, though `queue` is then unknown.
-- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.6).
+- The running work is found from `worker_pool.busy_hash` (`global_cwq` before v3.9).
+  A running work that is queued again shows both states (e.g., `running+pending`).
 - `delayed` needs the `ktimer` layout; other states are listed without it.
 - The member offsets come from the debug information (vmlinux or `ktypes-load`) when available.
 ```
@@ -11533,7 +14327,7 @@ Resolves which buddy block an address belongs to.
 ### Syntax
 
 ```text
-usage: buddy-contains [-h] [-p] [-L] [-Q] [-M] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-q] ADDRESS
+usage: buddy-contains [-h] [-p] [-L] [-Q] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-q] ADDRESS
 
 positional arguments:
   ADDRESS               target address.
@@ -11541,11 +14335,10 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   -p, --page            interpret ADDRESS as a `struct page` address instead of a virtual address.
-  -L, --skip-free-list  do not walk the free lists use struct page metadata only. pcp free pages and zone/mtype/cpu cannot be reported in this mode.
-  -Q, --skip-phys       skip virt -> phys translation.
-  -M, --use-physmap     use physmap for virt -> phys translation (x64/arm64 only).
+  -L, --skip-free-list  do not walk the free lists; use struct page metadata only. pcp free pages and zone/mtype/cpu cannot be reported in this mode.
+  -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
-                        use specify value; linux: 3, android: 4 (2023~).
+                        use the specified value; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -q, --quiet           show result only.
@@ -11567,22 +14360,24 @@ Given an address, resolves which buddy allocator block contains it.
 A free block of order N is described by its head page only, page->private holds the
 order and PG_buddy is set on the head, while the tail pages carry neither. So a page
 that was merged into a higher order block cannot be identified from its own struct
+page. -L checks the head page at the position aligned to each order instead.
 
 Two modes:
   default: walk the free lists like buddy-dump and locate the block.
-  -L     : read struct page flags only but cannot report pcp free pages.
+  -L     : read PG_buddy (page_type or _mapcount) and page->private of struct page only,
+           but cannot report pcp free pages.
 ```
 
 ## buddy-dump
 
-Dump the zone of the page allocator (buddy allocator) free-list.
+Dump the free lists of the zones of the page allocator (buddy allocator).
 
 - Alias: `zone-dump`, `pcplist`
 
 ### Syntax
 
 ```text
-usage: buddy-dump [-h] [-hh] [-z {DMA,DMA32,Normal,HighMem,Movable,Device}] [-o ORDER_FILTER] [-m MTYPE_FILTER] [-p PCP_INDEX_FILTER] [-P] [-F] [--cpu CPU] [-s] [-S] [-Q] [-M] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-c N] [-v] [-vv] [-n] [-q]
+usage: buddy-dump [-h] [-hh] [-z {DMA,DMA32,Normal,HighMem,Movable,Device}] [-o ORDER_FILTER] [-m MTYPE_FILTER] [-p PCP_INDEX_FILTER] [-P] [-F] [--cpu CPU] [-s] [-S] [-Q] [--MIGRATE_PCPTYPES {3,4}] [--meta] [-r] [-c N] [-v] [-vv] [-n] [-q]
 
 options:
   -h, --help            show this help message and exit
@@ -11598,12 +14393,11 @@ options:
   -P, --only-pcp        dump only per-cpu pages.
   -F, --skip-pcp        skip dumping per-cpu pages (dump only free_area).
   --cpu CPU             filter by specific cpu for per-cpu pages.
-  -s, --sort            sort by page address instead of link list order of each size. overrides -c to 0.
+  -s, --sort            sort by page address instead of linked list order of each list. overrides -c to 0.
   -S, --sort-verbose    enable --sort and add used area. filtered areas are treated as used. overrides -c to 0.
-  -Q, --skip-phys       skip virt -> phys translation.
-  -M, --use-physmap     use physmap for virt -> phys translation to speed up (when KGDB mode, x64/arm64 only).
+  -Q, --skip-phys       do not show the phys column.
   --MIGRATE_PCPTYPES {3,4}
-                        use specify value; linux: 3, android: 4 (2023~).
+                        use the specified value; linux: 3, android: 4 (2023~).
   --meta                display offset information.
   -r, --rescan          do not use cache.
   -c, --count N         max entries to read per list (default: 5, 0=unlimited). -s/-S/-v/-vv override this to 0.
@@ -11645,7 +14439,7 @@ Simplified buddy allocator structure:
   |   |  ...                               | |        |   +-lists[0]-------+ |    | flags    |
   |   |  name                              | |        |   | next           |----->| lru.next |->...
   |   |  ...                               | |        |   | prev           | |    | lru.prev |
-  |   |  free_area[MAX_ORDER]              | |        |   +-lists[1]-------+ |    | ...      |
+  |   |  free_area[NR_PAGE_ORDERS]         | |        |   +-lists[1]-------+ |    | ...      |
   |   |    +-free_area[0]----------------+ | |        |   | ...            | |    +----------+
   |   |    | free_list[MIGRATE_TYPES]    | | |        |   +----------------+ |
   |   |    |   +-free_list[0]----------+ | | |        +----------------------+
@@ -11683,7 +14477,7 @@ positional arguments:
 options:
   -h, --help          show this help message and exit
   -s, --sort-by-size  sort by object size.
-  -m, --merged-only   show only merged caches grouped by physical cache.
+  -m, --merged-only   show only merged caches grouped by physical cache. with names, the groups of the matched caches are shown even if not merged.
   --meta              display offset information.
   -n, --no-pager      do not use the pager.
   -q, --quiet         show result only.
@@ -11711,7 +14505,7 @@ positional arguments:
 
 options:
   -h, --help     show this help message and exit
-  -v, --verbose  also list caches merged into the same physical cache.
+  -v, --verbose  check the caches merged into the same physical cache for any cache (by default, only for a well-known cache outside KGDB).
   -r, --rescan   do not use cache in underlying commands.
   -q, --quiet    suppress progress messages, show result only.
 ```
@@ -11729,8 +14523,7 @@ Unified resolver combining kvmmap/virt2page/pageinfo/slab-contains/buddy-contain
 The type candidate is inferred from the slab cache name, so `Confidence` is reported honestly:
 mergeable caches (kmalloc-*) and unaligned addresses lower it. SLUB may merge dedicated caches,
 so use -v to list the caches sharing the same physical kmem_cache via kmem-cache-alias.
-GEF's pageinfo-based page classification currently supports v4.18 and later;
-slab object resolution works on older kernels too.
+A page is classified as `pageinfo` decodes it, and a page table page is told on v4.18 and later (PG_table).
 ```
 
 ## slab-contains
@@ -11798,18 +14591,18 @@ options:
   -l, --list            list all slab cache names.
   -L, --list-no-sort    list all slab cache names without sort.
   --meta                display offset information.
-  --cpu CPU             filter by specific cpu.
+  --cpu CPU             filter array_cache by specific cpu.
   -R, --reverse-walk    reverse order walk for slab_caches->list_head.
   -s, --simple          skip displaying layout and freelist.
   --skip-partial        skip displaying slabs_partial.
   --skip-full           skip displaying slabs_full.
   --skip-free           skip displaying slabs_free.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -11819,7 +14612,7 @@ options:
 
 ```gdb
 slab-dump kmalloc-256          # dump kmalloc-256 from all cpus
-slab-dump kmalloc-256 --cpu 1  # dump kmalloc-256 from cpu 1
+slab-dump kmalloc-256 --cpu 1  # dump kmalloc-256 with only the array_cache of cpu 1
 slab-dump --list               # list slab cache names
 ```
 
@@ -11848,7 +14641,9 @@ Simplified SLAB structure:
     +------------------+  |       | slabs_partial   |------+     | freelist  |    | freelist  |
                           |       | slabs_full      |----->...   | s_mem     |-+  | s_mem     |-+
       +-------------------+       | slabs_free      |----->...   | active    | |  | active    | |
-      |                           +-----------------+            +-----------+ |  +-----------+ |
+      |                           | shared          |-----+      +-----------+ |  +-----------+ |
+      |                           | alien (NUMA)    |--+  +->array_cache       |                |
+      |                           +-----------------+  +---->alien_cache[]     |                |
       v                                                                        |                |
     +-array_cache--------+                                         +-----------+    +-----------+
     | avail              |                                         |                |
@@ -11864,6 +14659,7 @@ Simplified SLAB structure:
 * `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.
   The structure name used for SLAB has been changed to `struct slab`.
 * Chunks in array_cache are marked as in-use, even though they are actually reusable.
+  It includes the shared array_cache and the alien array_caches (for the other nodes) of each node.
 * SLAB was removed in kernel 6.8.
 ```
 
@@ -11900,8 +14696,8 @@ options:
 ### Examples
 
 ```gdb
-slob-dump kmalloc-256  # dump kmalloc-256 kmem_cache and all freelists
-slob-dump --list       # list slob cache names
+slob-dump -v task_struct  # dump task_struct kmem_cache and all freelists
+slob-dump --list          # list slob cache names
 ```
 
 ### Notes
@@ -11927,9 +14723,9 @@ Simplified SLOB structure:
    +------------------+                      +-------------+
    small : size < 0x100                      |
    medium: 0x100 <= size < 0x400             |   +-chunk-----+   +-chunk-----+
-   large : 0x400 <= size < 0x1000            +-->| units     |-->| -offset   |-->...
+   large : 0x400 <= size < PAGE_SIZE         +-->| units     |-->| -offset   |-->...
 * size is only judged when first inserted,       | offset    |   +-----------+
-  so divided remainder is stay on.               +-----------+   (when units=1, stored negative offset)
+  so the divided remainder stays on that list.   +-----------+   (when units=1, stored negative offset)
 
 * `struct page` has been split into `struct page` and `struct slab` since kernel 5.17.
   The structure name used for SLOB has been changed to `struct slab`.
@@ -11967,12 +14763,12 @@ options:
   --only-partial        kernel < 7.0: dump only partial pages. kernel >= 7.0: ignored.
   --only-node           kernel < 7.0: dump only node pages. kernel >= 7.0: ignored.
   --skip-sheaf          skip dumping cpu_sheaves / slab_sheaf path (6.18+).
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --slub-debug-y        assumes `CONFIG_SLUB_DEBUG=y` and dumps kmem_cache_node->full slabs.
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
@@ -12041,7 +14837,7 @@ Simplified SLUB structure:
   |  | | page/slab      |---->+-page/slab(active)--+         +-chunk---+  +-chunk---+
   |  | | partial        |--+  | freelist           |----+    | ^       |  | ^       |
   |  | +----------------+  |  |                    |    |    | |offset |  | |offset |
-  |  |                     |  +------------------ -+    |    | v       |  | v       |
+  |  |                     |  +--------------------+    |    | v       |  | v       |
   |  |                     |                            +--->| next    |->| next    |->NULL
   |  |                     |                                 +---------+  +---------+
   |  |                     |
@@ -12084,11 +14880,12 @@ Simplified SLUB structure:
 * If all chunks in certain page (or slab) are in use, they will not be displayed by this command.
   This is because they cannot be reached by parsing from `slab_caches`.
   So use `slab-contains` (if you know the address) or `kvmmap` (if you want to see all slabs even if it takes time).
-* `slab_sheaf`/`barn` introduced in 6.18 is not used by default, but used by setting it when calling `kmem_cache_create`.
+* `slab_sheaf`/`barn` was introduced in 6.18. In 6.18 and 6.19, it is not used by default, but used by setting it when calling `kmem_cache_create`.
   `slab_sheaf.objects[]` is a stack that grows downwards and caches freed addresses.
-* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.
-  In kernel >= 7.0, this command dumps `cpu_sheaves` and node slabs by default.
   The top of the stack is represented by `slab_sheaf.size`.
+* `kmem_cache_cpu` is removed from 7.0. active/partial slabs no longer exist.
+  In kernel >= 7.0, `slab_sheaf`/`barn` is used by most caches,
+  and this command dumps `cpu_sheaves` and node slabs by default.
 * `--partial`, `--node`, `--only-partial`, and `--only-node` affect only kernel < 7.0.
 * To see the CONFIG_SLAB_VIRTUAL ASCII diagram, execute `slub-dump --help-for-slab-virtual`.
 ```
@@ -12114,12 +14911,12 @@ options:
   --meta                display offset information.
   -R, --reverse-walk    reverse order walk for slab_caches->list_head.
   -s, --simple          skip displaying layout and freelist.
-  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved.
-  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved.
+  --hexdump-used SIZE   hexdump `used chunks` if layout is resolved (SIZE is hex).
+  --hexdump-freed SIZE  hexdump `unused (freed) chunks` if layout is resolved (SIZE is hex).
   --telescope-used SIZE
-                        telescope `used chunks` if layout is resolved.
+                        telescope `used chunks` if layout is resolved (SIZE is hex).
   --telescope-freed SIZE
-                        telescope `unused (freed) chunks` if layout is resolved.
+                        telescope `unused (freed) chunks` if layout is resolved (SIZE is hex).
   -r, --rescan          do not use cached offset.
   -n, --no-pager        do not use the pager.
   -q, --quiet           enable quiet mode.
@@ -12205,6 +15002,7 @@ vmalloc-dump -q
 
 ```text
 Simplified vmalloc structure:
+
                                        +-vmap_area--+
                                        | va_start   |
                                        | va_end     |
@@ -12234,7 +15032,7 @@ or linked to vmap_purge_list (v5.4~v5.10), purge_vmap_area_list (v5.11~v6.8) or 
 # 06-i. Qemu-system/KGDB Cooperation - Linux Dynamic Inspection
 ## kmalloc-allocated-by
 
-Call predefined system-calls and print kmalloc-N chunks allocated and freed (x64 only).
+Call predefined system-calls and print kmalloc-N chunks allocated and freed.
 
 
 ### Syntax
@@ -12245,7 +15043,7 @@ usage: kmalloc-allocated-by [-h] [-f FILTER] [-N] [-t] [-d] [--meta]
 options:
   -h, --help           show this help message and exit
   -f, --filter FILTER  filter specified name (e.g., kmalloc-XX)
-  -N, --print-null     display free(NULL).
+  -N, --print-null     display kfree(NULL).
   -t, --backtrace      display backtrace.
   -d, --dump-chunk     dump the first 0x40 bytes of each chunk.
   --meta               display offset information.
@@ -12255,7 +15053,7 @@ options:
 
 ```gdb
 kmalloc-allocated-by       # simple output
-kmalloc-allocated-by -dtv  # useful output
+kmalloc-allocated-by -dt   # useful output
 ```
 
 ### Notes
@@ -12269,7 +15067,7 @@ This command requires CONFIG_RANDSTRUCT=n.
 
 ## kmalloc-tracer
 
-Collect and display information when kmalloc/kfree.
+Collect and display information when kmalloc/kfree is called.
 
 
 ### Syntax
@@ -12282,11 +15080,11 @@ options:
   -f, --filter FILTER   filter specified slab name (e.g., kmalloc-XX)
   -T, --task-name TASK_NAME
                         filter specified task name (e.g., sh)
-  -N, --print-null      display free(NULL).
+  -N, --print-null      display kfree(NULL).
   -t, --backtrace       display backtrace.
   -d, --dump-chunk      dump the first 0x40 bytes of each chunk.
   -p, --enable-page-allocator-trace
-                        in addition to kmalloc and kfree, it also monitors __alloc_pages and __free_pages.
+                        in addition to kmalloc and kfree, it also monitors the page allocator.
   --meta                display offset information.
 ```
 
@@ -12294,7 +15092,7 @@ options:
 
 ```gdb
 kmalloc-tracer       # simple output
-kmalloc-tracer -dtv  # useful output
+kmalloc-tracer -dt   # useful output
 ```
 
 ### Notes
@@ -12302,7 +15100,7 @@ kmalloc-tracer -dtv  # useful output
 ```text
 Disable `-enable-kvm` option for qemu-system (#PF may occur).
 Append `tsc=unstable` option for kernel cmdline.
-Tracing `kmem_cache_alloc` type is not supported.
+The objects of the caches other than kmalloc-* (e.g., by kmem_cache_alloc) are not traced.
 This command requires CONFIG_RANDSTRUCT=n.
 ```
 
@@ -12423,7 +15221,7 @@ This command requires CONFIG_RANDSTRUCT=n.
 
 ## thunk-tracer
 
-Collect and display the thunk addresses that are called automatically (x64/x86 only).
+Collect and display the callers and targets of the indirect call thunks (x64/x86 only).
 
 
 ### Syntax
@@ -12437,7 +15235,7 @@ options:
 
 ## usermodehelper-tracer
 
-Collect and display information that is executed by call_usermodehelper_setup.
+Collect and display the usermode helpers (path and argv) started via call_usermodehelper_setup.
 
 
 ### Syntax
@@ -12505,7 +15303,7 @@ options:
 ### Examples
 
 ```gdb
-optee-bget-dump 0x2a408
+optee-bget-dump -m 0x2a408
 ```
 
 ### Notes
@@ -12680,13 +15478,13 @@ options:
 
 ```text
 Walk the global TEE context list (`tee_ctxes`) and print `struct tee_ta_ctx` currently linked to it.
-- A context is added to this list the first time its TA is successfully loaded.
-  (that is: after `ldelf` has relocated the ELF and handed the entry point back to the OP-TEE core)
-- A TA that has never been loaded will therefore not appear here.
-- For normal user TAs the entry is removed automatically when the last session is closed and the context is freed,
-  so terminated TAs usually vanish from the list.
-- `TA_FLAG_SINGLE_INSTANCE`, `TA_FLAG_INSTANCE_KEEP_ALIVE`, early-TAs and pseudo-TAs stay linked once they
-  have been created because the core keeps them resident.
+- A context is added to this list when its TA starts to be loaded, before `ldelf` runs,
+  and it is removed if the load fails. A TA still being loaded by `ldelf` has no flags (`none`) yet.
+- A TA that has never been opened will therefore not appear here.
+- The entry is removed when the last session is closed and the context is freed,
+  so terminated TAs usually vanish from the list. Early TAs follow the same rule.
+- Only a TA with both `TA_FLAG_SINGLE_INSTANCE` and `TA_FLAG_INSTANCE_KEEP_ALIVE` (e.g., most pseudo-TAs)
+  stays linked. Even then, a panicked TA is removed unless it has `TA_FLAG_INSTANCE_KEEP_CRASHED`.
 - ref_count shows the number of sessions currently open for that TA (the live open-session reference counter),
   not a cumulative load count.
 ```
@@ -12754,128 +15552,7 @@ xsm /16xw --off 0x11e3d0     # the offset from secure memory area
 xsm /16xw --virt 0x783ae3d0  # secure memory ASLR is supported
 ```
 
-# 06-k. Qemu-system/KGDB Cooperation - Other
-## kdiff
-
-Compare kernel information at two points in time.
-
-
-### Syntax
-
-```text
-usage: kdiff [-h] {save,list,diff,clear} ...
-
-options:
-  -h, --help            show this help message and exit
-
-command:
-  {save,list,diff,clear}
-    save                append a snapshot.
-    list                list saved snapshots.
-    diff                compare snapshots or a snapshot with current state.
-    clear               delete saved snapshots.
-```
-
-### Examples
-
-```gdb
-kdiff save                         # append a snapshot
-kdiff list                         # list saved snapshots
-kdiff diff 0 2                     # compare two saved snapshots
-kdiff diff 2                       # compare snapshot 2 with current state
-kdiff diff                         # compare the latest snapshot with current state
-kdiff clear 0 1                    # delete snapshots 0 and 1
-kdiff clear all                    # delete all snapshots
-kdiff save -t task -t syscall      # select targets
-kdiff save -c 'kops file_operations 0xffffffff81000000'
-```
-
-### Notes
-
-```text
-Snapshots are kept in /tmp/gef/kdiff-UID until `kdiff clear` removes them.
-Compare snapshots taken from the same kernel instance.
-Without -t, task/module/sysctl/irq/syscall and, on x86, IDT/GDT are compared.
-Use -c to include address-specific tables such as `kops file_operations ADDRESS`.
-```
-
-## ksearch-code-ptr
-
-Search the code pointer in kernel data area.
-
-
-### Syntax
-
-```text
-usage: ksearch-code-ptr [-h] [-d DEPTH] [-r MAX_RANGE] [-n] [-q]
-
-options:
-  -h, --help            show this help message and exit
-  -d, --depth DEPTH     depth of reference. (default: 1)
-  -r, --max-range MAX_RANGE
-                        allowable offset range for each reference. (default: 0)
-  -n, --no-pager        do not use the pager.
-  -q, --quiet           enable quiet mode.
-```
-
-## qemu-device-info
-
-Dump device information for qemu-escape.
-
-
-### Syntax
-
-```text
-usage: qemu-device-info [-h] [-d DEVICE | -l] [--qemu-binary QEMU_BINARY] [-N | -A] [-n]
-
-options:
-  -h, --help            show this help message and exit
-  -d, --device DEVICE   exact device name, id, or QOM path.
-  -l, --list            list active devices and owner-linked memory entries.
-  --qemu-binary QEMU_BINARY
-                        path to the qemu-system binary.
-  -N, --no-nm           do not show QEMU symbols from nm.
-  -A, --all-nm          show all symbols from nm.
-  -n, --no-pager        do not use the pager.
-```
-
-### Examples
-
-```gdb
-qemu-device-info -l                           # List devices and owner-linked entry counts
-qemu-device-info -d cydf-vga                  # Select exact device name
-qemu-device-info -d net0                      # Select exact device id
-qemu-device-info -d /machine/peripheral/net0  # Select exact QOM path
-qemu-device-info -d net0 -N                   # Skip nm symbols
-qemu-device-info -d net0 -A                   # Show all nm symbols
-```
-
-### Notes
-
-```text
-qemu-system must be running on the local host.
-Use `qemu-system-memory-region-dump` for more detailed physical memory-region information.
-```
-
-## uefi-ovmf-info
-
-Print UEFI OVMF info.
-
-
-### Syntax
-
-```text
-usage: uefi-ovmf-info [-h] [--start START] [--end END] [--pei-bits {32,64}] [--dxe-bits {32,64}]
-
-options:
-  -h, --help          show this help message and exit
-  --start START       physical search range start (inclusive).
-  --end END           physical search range end (exclusive).
-  --pei-bits {32,64}  override PEI table pointer width.
-  --dxe-bits {32,64}  override DXE table pointer width.
-```
-
-# 06-l. Qemu-system/KGDB Cooperation - SMM
+# 06-k. Qemu-system/KGDB Cooperation - SMM
 ## smm-dump
 
 Dump the detected SMRAM range to a file.
@@ -12972,6 +15649,128 @@ On older QEMU builds, the physical instruction address is compared with the dete
 The preview uses the physical instruction address in SMRAM, or the detected SMRAM base.
 ```
 
+# 06-l. Qemu-system/KGDB Cooperation - Other
+## kdiff
+
+Compare kernel information at two points in time.
+
+
+### Syntax
+
+```text
+usage: kdiff [-h] {save,list,diff,clear} ...
+
+options:
+  -h, --help            show this help message and exit
+
+command:
+  {save,list,diff,clear}
+    save                append a snapshot.
+    list                list saved snapshots.
+    diff                compare snapshots or a snapshot with current state.
+    clear               delete saved snapshots.
+```
+
+### Examples
+
+```gdb
+kdiff save                         # append a snapshot
+kdiff list                         # list saved snapshots
+kdiff diff 0 2                     # compare two saved snapshots
+kdiff diff 2                       # compare snapshot 2 with current state
+kdiff diff                         # compare the latest snapshot with current state
+kdiff clear 0 1                    # delete snapshots 0 and 1
+kdiff clear all                    # delete all snapshots
+kdiff save -t task -t syscall      # select targets
+kdiff save -c 'kops file_operations 0xffffffff81000000'
+```
+
+### Notes
+
+```text
+Snapshots are usually kept in /tmp/gef/kdiff-UID until `kdiff clear` or `gef reset-cache --hard` removes them.
+Compare snapshots taken from the same kernel instance.
+Without -t and -c, `save` takes task/module/sysctl/irq/syscall and, on x86, IDT/GDT.
+Without -t and -c, `diff` compares the commands in the snapshot.
+Use -c to include address-specific tables such as `kops file_operations ADDRESS`.
+```
+
+## ksearch-code-ptr
+
+Search for code pointers in the kernel data area.
+
+
+### Syntax
+
+```text
+usage: ksearch-code-ptr [-h] [-d DEPTH] [-r MAX_RANGE] [-n] [-q]
+
+options:
+  -h, --help            show this help message and exit
+  -d, --depth DEPTH     depth of reference. (default: 1)
+  -r, --max-range MAX_RANGE
+                        allowable offset range for each reference. (default: 0)
+  -n, --no-pager        do not use the pager.
+  -q, --quiet           enable quiet mode.
+```
+
+## qemu-device-info
+
+Dump device information for qemu-escape.
+
+
+### Syntax
+
+```text
+usage: qemu-device-info [-h] [-d DEVICE | -l] [--qemu-binary QEMU_BINARY] [-N | -A] [-n]
+
+options:
+  -h, --help            show this help message and exit
+  -d, --device DEVICE   exact device name, id, or QOM path.
+  -l, --list            list active devices and owner-linked memory entries.
+  --qemu-binary QEMU_BINARY
+                        path to the qemu-system binary.
+  -N, --no-nm           do not show QEMU symbols from nm.
+  -A, --all-nm          show all symbols from nm.
+  -n, --no-pager        do not use the pager.
+```
+
+### Examples
+
+```gdb
+qemu-device-info -l                           # List devices and owner-linked entry counts
+qemu-device-info -d cydf-vga                  # Select exact device name
+qemu-device-info -d net0                      # Select exact device id
+qemu-device-info -d /machine/peripheral/net0  # Select exact QOM path
+qemu-device-info -d net0 -N                   # Skip nm symbols
+qemu-device-info -d net0 -A                   # Show all nm symbols
+```
+
+### Notes
+
+```text
+qemu-system must be running on the local host.
+Use `qemu-system-memory-region-dump` for more detailed physical memory-region information.
+```
+
+## uefi-ovmf-info
+
+Print UEFI OVMF info.
+
+
+### Syntax
+
+```text
+usage: uefi-ovmf-info [-h] [--start START] [--end END] [--pei-bits {32,64}] [--dxe-bits {32,64}]
+
+options:
+  -h, --help          show this help message and exit
+  --start START       physical search range start (inclusive).
+  --end END           physical search range end (exclusive).
+  --pei-bits {32,64}  override PEI table pointer width.
+  --dxe-bits {32,64}  override DXE table pointer width.
+```
+
 # 07-a. Misc - Conversion
 ## addressify
 
@@ -13002,7 +15801,7 @@ addressify --byte-order big 7f ff f7 e0 30 00
 
 ## convert
 
-The base command to convert values to various.
+The base command to convert values to various formats.
 
 
 ### Syntax
@@ -13019,7 +15818,7 @@ command:
 
 ## convert memory
 
-Convert memory values to various.
+Convert memory values to various formats.
 
 
 ### Syntax
@@ -13028,8 +15827,8 @@ Convert memory values to various.
 usage: convert memory [-h] [-n] [-v] LOCATION SIZE
 
 positional arguments:
-  LOCATION        start address for hash calculation.
-  SIZE            the size for hash calculation.
+  LOCATION        start address to convert.
+  SIZE            the size to convert.
 
 options:
   -h, --help      show this help message and exit
@@ -13045,7 +15844,7 @@ convert memory $rsp 0x20
 
 ## convert value
 
-Convert values to various.
+Convert values to various formats.
 
 
 ### Syntax
@@ -13069,6 +15868,7 @@ options:
 convert value 0xdeadbeef
 convert value "\\x41\\x42\\x43\\x44" -v
 convert value --hex "41 42 43 44" -v
+convert value -- -0x10  # `--` is needed for a negative value other than decimal
 ```
 
 ## cpp-demangle
@@ -13198,6 +15998,13 @@ options:
 unsigned -- -0xa0
 ```
 
+### Notes
+
+```text
+In each width, a positive VALUE that fits with the MSB clear is taken as the absolute value of a negative number,
+and the others are masked to the width.
+```
+
 # 07-b. Misc - Search
 ## constgrep
 
@@ -13249,8 +16056,9 @@ bytearray -b 414243 -b 51-53 -b 61..63
 
 ## pattern
 
-The base command to create or search for a De Bruijn cyclic pattern (used pwntools).
+The base command to create or search for a de Bruijn cyclic pattern (compatible with pwntools).
 
+- Alias: `cyclic`
 
 ### Syntax
 
@@ -13273,51 +16081,56 @@ Generate a de Bruijn cyclic pattern.
 ### Syntax
 
 ```text
-usage: pattern create [-h] [-c CHARSET] [SIZE]
+usage: pattern create [-h] [-c CHARSET] [-n PERIOD] [SIZE]
 
 positional arguments:
-  SIZE                  the size of pattern. (default: 1024)
+  SIZE                  the size of pattern. (default: pattern.length, up to the maximum)
 
 options:
   -h, --help            show this help message and exit
   -c, --charset CHARSET
                         the charset of pattern. (default: abc..z)
+  -n, --period PERIOD   the length of each unique subsequence. (default: target pointer size)
 ```
 
 ## pattern search
 
-Search for the cyclic de Bruijn pattern generated by the `pattern create`.
+Search for the cyclic de Bruijn pattern generated by `pattern create`.
 
 - Alias: `patto`
 
 ### Syntax
 
 ```text
-usage: pattern search [-h] [-c CHARSET] [-w {1,2,4,8}] PATTERN [SIZE]
+usage: pattern search [-h] [-c CHARSET] [-n PERIOD] [-w {1,2,4,8}] [-d] [PATTERN] [SIZE]
 
 positional arguments:
   PATTERN               the pattern to offset search.
-  SIZE                  the size of pattern. (default: 0x10000)
+  SIZE                  the size of pattern, which comes first with --detect. (default: pattern.length * 64, up to the maximum)
 
 options:
   -h, --help            show this help message and exit
   -c, --charset CHARSET
                         the charset of pattern. (default: abc..z)
+  -n, --period PERIOD   the length of each unique subsequence. (default: target pointer size)
   -w, --width {1,2,4,8}
-                        the integer search width in bytes. (default: target pointer size)
+                        the integer search width in bytes. (default: target pointer size, or PERIOD if shorter)
+  -d, --detect          detect patterns in registers and their targets.
 ```
 
 ### Examples
 
 ```gdb
 pattern search $pc
-pattern search 0x61616164
+pattern search 0x61616164                # on 32-bit
+pattern search 0x6161616161616164        # on 64-bit
+pattern search -n 4 0x61616164           # on 64-bit, with `pattern create -n 4`
 pattern search aaab
 ```
 
 ## print-format
 
-Print bytes format in high level languages.
+Print memory as hex or as data literals for Python, C, JavaScript, or assembly.
 
 - Alias: `pf`, `gethex`
 
@@ -13333,9 +16146,9 @@ options:
   -h, --help            show this help message and exit
   -f {py,c,js,asm,hex,hexn,hexs,hexsn}
                         the output format. (default: hex)
-  -b {8,16,32,64}       the size of bit. (default: 8)
-  -l LENGTH             the length of array. (default: 256)
-  -t TO_ADDR            specify the end address instead of the length.
+  -b {8,16,32,64}       the bit width of each element. (default: 8)
+  -l LENGTH             the number of elements. (default: 256)
+  -t TO_ADDR            the end address (exclusive) instead of the length.
 ```
 
 ### Examples
@@ -13350,6 +16163,8 @@ print-format -f py -b 8 -l 256 $rsp
 "hexn" means hex with new-line.
 "hexs" means hex with separator.
 JavaScript uses BigInt for 64-bit values.
+Assembly output uses NASM directives (db/dw/dd/dq).
+On big-endian targets, use -f asm -b 8 to preserve the original byte order.
 ```
 
 # 07-d. Misc - Show Example
@@ -13384,7 +16199,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --abi {linux,linux-compat,qemu-user}
-                        the signal frame ABI for SPARC64, m68k or PA-RISC32. (default: detect QEMU-user, else Linux)
+                        the signal frame ABI for PPC64, SH4, m68k or PA-RISC32. (default: detect QEMU-user, else Linux)
 ```
 
 # 07-e. Misc - Calculation
@@ -13396,7 +16211,7 @@ Perform CRC32 reverse calculation limited to ASCII character range.
 ### Syntax
 
 ```text
-usage: crc32rev [-h] [-p POLY] [--poly-reflected] [-i INIT_VALUE] [-o XOROUT] [--refin] [--no-refin] [--refout] [--no-refout] [--preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,ether,xfer,koopman,k}] [-l] [--prefix PREFIX] [--suffix SUFFIX] [--prefix-hex PREFIX_HEX] [--suffix-hex SUFFIX_HEX] [--charset CHARSET] [-b BRIDGE_LENGTH] [-c] [-k IDX CHAR] [-K IDX HEX_CHAR] [-n] [WANTED_CRC]
+usage: crc32rev [-h] [-p POLY] [--poly-reflected] [-i INIT_VALUE] [-o XOROUT] [--refin] [--no-refin] [--refout] [--no-refout] [--preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,ether,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,xfer,koopman,k}] [-l] [--prefix PREFIX] [--suffix SUFFIX] [--prefix-hex PREFIX_HEX] [--suffix-hex SUFFIX_HEX] [--charset CHARSET] [-b BRIDGE_LENGTH] [-c] [-k IDX CHAR] [-K IDX HEX_CHAR] [-n] [WANTED_CRC]
 
 positional arguments:
   WANTED_CRC            target CRC value (hex).
@@ -13406,13 +16221,13 @@ options:
   -p, --poly POLY       generator polynomial in MSB form.
   --poly-reflected      treat --poly as already reflected (LSB form, e.g., 0xedb88320).
   -i, --init-value INIT_VALUE
-                        initial CRC register value.
+                        initial CRC register value in MSB form.
   -o, --xorout XOROUT   final XOR value applied after output reflection.
   --refin               enable input reflection (LSB-first).
   --no-refin            disable input reflection (MSB-first).
   --refout              enable output reflection.
   --no-refout           disable output reflection.
-  --preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,ether,xfer,koopman,k}
+  --preset {,base,ieee,isohdlc,adccp,v42,xz,pkzip,ether,aixm,q,autosar,base91d,d,bzip2,aal5,dectb,b,cdromedc,cksum,posix,iscsi,base91c,castagnoli,interlaken,c,nvme,jamcrc,mef,mpeg2,xfer,koopman,k}
                         quick parameter presets, explicit flags override preset values.
   -l, --list            print CRC presets.
   --prefix PREFIX       prefix string (ASCII).
@@ -13468,7 +16283,7 @@ options:
 # 07-f. Misc - Diff
 ## diffo
 
-The base command to diff of the command outputs.
+The base command to diff the command outputs.
 
 
 ### Syntax
@@ -13485,7 +16300,7 @@ command:
 
 ## diffo clear
 
-Clear all saved outputs.
+Clear saved outputs.
 
 
 ### Syntax
@@ -13731,13 +16546,13 @@ options:
 
 ## gef avail-comm-list
 
-Display a list of commands available for the current architecture and gdb execution mode.
+List command availability, with the reasons and requirements for unavailable commands.
 
 
 ### Syntax
 
 ```text
-usage: gef avail-comm-list [-h] [-s] [-a] [-u] [-n]
+usage: gef avail-comm-list [-h] [-s] [-a] [-u] [-v] [-A] [-M] [-n]
 
 options:
   -h, --help            show this help message and exit
@@ -13745,6 +16560,9 @@ options:
   -a, --only-available  show only available commands.
   -u, --only-unavailable
                         show only unavailable commands.
+  -v, --verbose         show full reasons and deferred checks.
+  -A, --arch-table      show the table of supported architectures. (-a and -v are ignored)
+  -M, --mode-table      show the table of supported GDB modes. (-a and -v are ignored)
   -n, --no-pager        do not use the pager.
 ```
 
@@ -14051,7 +16869,7 @@ positional arguments:
 
 options:
   -h, --help          show this help message and exit
-  -c, --color-sample  print available name of colors.
+  -c, --color-sample  print available color names.
   -n, --no-pager      do not use the pager.
 ```
 
@@ -14061,10 +16879,11 @@ options:
 theme                         # show all theme settings
 theme address_code            # show specified theme setting
 theme address_code bold cyan  # set new theme
+theme address_code ""         # clear the color
 ```
 
 ### Notes
 
 ```text
-GDB 17 do not allow multiple color specifications (such as "bold red"). This bug had fixed in GDB 18.
+--color-sample explicitly emits ANSI colors even when gef.disable_color or NO_COLOR is set.
 ```

@@ -77,7 +77,8 @@ class M68K(Architecture):
 
     nop_insn = b"\x71\x4e" # nop
     infloop_insn = b"\xfe\x60" # bras self
-    trap_insn = b"\x48\x48" # bkpt 0
+    # Linux reports SIGTRAP only for trap #15 (and trace).
+    trap_insn = b"\x4f\x4e" # trap #15
     ret_insn = b"\x75\x4e" # rts
     syscall_insn = b"\x40\x4e" # trap #0
 
@@ -123,7 +124,7 @@ class M68K(Architecture):
             "seq", "sf", "sne", "st", "ueq", "uge", "ugt", "ule", "ult", "un",
         ]
         for cc in conditions:
-            if insn.mnemonic in [f"fb{cc}w", f"fb{cc}l"]:
+            if insn.mnemonic in [f"fb{cc}", f"fb{cc}w", f"fb{cc}l"]:
                 return True
         return False
 
@@ -233,7 +234,40 @@ class M68K(Architecture):
             regname = insn.operands[0].replace("%", "$")
             val = get_register(regname) & 0xffff
             taken, reason = val != 0, "{:s}!=0".format(regname)
-        # TODO: fbXXw, fbXXl
+        elif mnemo.startswith("fb"):
+            fpsr = get_register("$fpstatus")
+            if fpsr is None:
+                return None, "FPSR unavailable"
+            n = bool(fpsr & (1 << 27))
+            z = bool(fpsr & (1 << 26))
+            nan = bool(fpsr & (1 << 24))
+            aliases = {
+                "sf": "f", "seq": "eq", "gt": "ogt", "ge": "oge",
+                "lt": "olt", "le": "ole", "gl": "ogl", "gle": "or", # codespell:ignore
+                "ngle": "un", "ngl": "ueq", "nle": "ugt", "nlt": "uge", "nge": "ult", "ngt": "ule", "sne": "ne", "st": "t",
+            }
+            conditions = {
+                "f": (False, ""),
+                "eq": (z, "Z"),
+                "ogt": (not (nan or z or n), "!(NAN || Z || N)"),
+                "oge": (z or not (nan or n), "Z || !(NAN || N)"),
+                "olt": (n and not (nan or z), "N && !(NAN || Z)"), # codespell:ignore
+                "ole": (z or (n and not nan), "Z || (N && !NAN)"),
+                "ogl": (not (nan or z), "!(NAN || Z)"),
+                "or": (not nan, "!NAN"),
+                "un": (nan, "NAN"),
+                "ueq": (nan or z, "NAN || Z"),
+                "ugt": (nan or not (n or z), "NAN || !(N || Z)"),
+                "uge": (nan or z or not n, "NAN || Z || !N"),
+                "ult": (nan or (n and not z), "NAN || (N && !Z)"),
+                "ule": (nan or z or n, "NAN || Z || N"),
+                "ne": (not z, "!Z"),
+                "t": (True, "Always True"),
+            }
+            cc = mnemo[2:]
+            if cc not in conditions and cc not in aliases:
+                cc = cc[:-1]
+            taken, reason = conditions[aliases.get(cc, cc)]
         return taken, reason
 
     def flag_register_to_human(self, val=None):
@@ -253,10 +287,11 @@ class M68K(Architecture):
             pass
         return ra
 
-    def get_ith_parameter(self, i, in_func=True):
+    def get_ith_parameter(self, i, in_func=True, sp=None):
         if in_func:
             i += 1 # Account for RA being at the top of the stack
-        sp = runtime.current_arch.sp
+        if sp is None:
+            sp = runtime.current_arch.sp
         sz = runtime.current_arch.ptrsize
         loc = sp + (i * sz)
         val = read_int_from_memory(loc)
@@ -274,12 +309,6 @@ class M68K(Architecture):
         ret = ExecSyscall(0x14d, []).exec_code() # get_thread_area
         tls = ret["reg"]["$d0"]
         return adjust_offset(tls)
-
-    def decode_cookie(self, value, cookie):
-        return value
-
-    def encode_cookie(self, value, cookie):
-        return value
 
     def decode_cookie_legacy(self, value, cookie):
         return value

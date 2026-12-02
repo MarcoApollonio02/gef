@@ -4,19 +4,21 @@
 and `ExecSyscall` is a convenience wrapper for executing a single syscall.
 The arch modules (`gef/arch/*`) use these for e.g. TLS / thread-area lookups.
 """
+import contextlib
+
 import gdb
-import os
 
 from gef.core import runtime
-from gef.core.address import Endian
+from gef.core.address import AddressUtil, Endian
 from gef.core.color import info
-from gef.core.events import EventHandler, EventHooking
+from gef.core.events import EventHooking
 from gef.core.instruction import get_insn
 from gef.core.memory import p32, read_memory, write_memory
-from gef.core.process import (is_arm32, is_arm32_cortex_m, is_cris, is_hppa32,
-                              is_hppa64, is_mips32, is_s390x, is_sh4,
-                              is_sparc32, is_sparc32plus, is_sparc64)
+from gef.core.process import (is_alive, is_arm32, is_arm32_cortex_m, is_cris,
+                              is_hppa32, is_mips32, is_s390x, is_sh4,
+                              is_sparc, is_x86_32, is_x86_64)
 from gef.core.registers import get_register
+from gef.core.utils import u2i
 
 class ExecAsm:
     """Execute embedded asm. e.g., ExecAsm(asm_op_list).exec_code().
@@ -36,8 +38,9 @@ class ExecAsm:
         self.use_bp = use_bp
         # debug print enable
         self.debug = debug
-        # output is always stdout
-        self.stdout = 1
+        self.pc = None
+        self.thread = None
+        self.stops = []
 
         codes = []
         if target_codes:
@@ -46,6 +49,7 @@ class ExecAsm:
             if runtime.current_arch.has_delay_slot:
                 codes += [runtime.current_arch.nop_insn]
             codes += target_codes
+        self.insn_sizes = [len(code) for code in target_codes or []]
 
         # list to bytes
         if Endian.is_big_endian():
@@ -55,6 +59,7 @@ class ExecAsm:
         return
 
     def get_state(self):
+        gdb.newest_frame().select()
         d = {}
 
         # pc
@@ -70,47 +75,53 @@ class ExecAsm:
         # reg
         d["reg"] = {}
         for reg in runtime.current_arch.all_registers:
+            if runtime.current_arch.arch == "MIPS" and reg == "$fp":
+                reg = "$s8"
             d["reg"][reg] = get_register(reg)
+        if is_x86_64():
+            reg = "$orig_rax"
+        elif is_x86_32():
+            reg = "$orig_eax"
+        else:
+            reg = None
+        if reg is not None:
+            value = get_register(reg)
+            if value is not None:
+                d["reg"][reg] = value
         return d
 
     def revert_state(self, d):
         # code
-        write_memory(d["pc"], d["code"])
-
-        # reg
-        for reg, v in d["reg"].items():
-            if get_register(reg) == v:
-                continue
-            if (is_hppa32() or is_hppa64()) and reg == "$pc":
-                continue
-            if is_sh4() and reg in ["$r0", "$r1", "$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]:
-                reg = reg + "b0" # since r0-r7 cannot be changed directly, use bank 0
-            try:
-                gdb.execute("set {:s} = {:#x}".format(reg, v), to_string=True)
-            except gdb.error as e:
-                if str(e).startswith("Cannot access memory at address"):
-                    pass
-                else:
-                    info("set {:s} = {:#x} is failed".format(reg, v))
-        return
-
-    def close_stdout(self):
-        if self.debug:
-            return
-
-        self.stdout_bak = os.dup(self.stdout)
-        f = open("/dev/null")
-        os.dup2(f.fileno(), self.stdout)
-        f.close()
-        EventHooking.gef_on_stop_unhook(EventHandler.hook_stop_handler)
-        return
-
-    def revert_stdout(self):
-        if self.debug:
-            return
-        EventHooking.gef_on_stop_hook(EventHandler.hook_stop_handler)
-        os.dup2(self.stdout_bak, self.stdout)
-        os.close(self.stdout_bak)
+        try:
+            write_memory(d["pc"], d["code"])
+        finally:
+            regs = d["reg"]
+            if is_x86_64():
+                ret_reg, orig_reg = "$rax", "$orig_rax"
+            elif is_x86_32():
+                ret_reg, orig_reg = "$eax", "$orig_eax"
+            else:
+                ret_reg, orig_reg = None, None
+            if orig_reg in regs:
+                bits = runtime.current_arch.ptrsize * 8
+                if u2i(regs[orig_reg], bits) >= 0 and u2i(regs[ret_reg], bits) == -38:
+                    regs = regs.copy()
+                    regs[ret_reg] = -513 & ((1 << bits) - 1)
+            if is_arm32() and "$cpsr" in regs:
+                regs = {"$cpsr": regs["$cpsr"], **regs}
+            for reg, v in regs.items():
+                gdb.newest_frame().select()
+                if get_register(reg) == v:
+                    continue
+                if is_hppa32() and reg == "$pc":
+                    continue
+                if is_sh4() and reg in ["$r0", "$r1", "$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]:
+                    reg = reg + "b0"
+                try:
+                    gdb.execute("set {:s} = {:#x}".format(reg, v), to_string=True)
+                except gdb.error as e:
+                    if not str(e).startswith("Cannot access memory at address"):
+                        info("set {:s} = {:#x} is failed".format(reg, v))
         return
 
     def modify_regs(self):
@@ -129,63 +140,122 @@ class ExecAsm:
                     info("set {:s} = {:#x} is failed".format(reg, v))
         return
 
-    def exec_code(self):
-        # backup
-        d = self.get_state()
+    def exec_code(self, check_complete=False):
+        from gef.commands.base import ContextManager
+        from gef.commands.debugging.context import ContextRegistersCommand
+        from gef.core.utils import GefUtil
 
-        # modify code, regs
-        self.modify_regs()
-        write_memory(d["pc"], self.code)
-        if self.debug:
-            gdb.execute("context")
+        def run_injected_code():
+            with contextlib.ExitStack() as output:
+                if not self.debug:
+                    gdb.flush()
+                    output.enter_context(ContextManager.redirect_output(stderr=False))
+                    output.callback(gdb.flush)
+                output.enter_context(ContextManager.suspend_stop_handler())
+                with EventHooking.temporary("stop", self.stops.append):
+                    self.modify_regs()
+                    self.modify_code(d["pc"])
+                    if check_complete and self.regs and any(get_register(reg) != value for reg, value in self.regs.items()):
+                        return None
+                    if stop_signal:
+                        self.queue_signal(stop_signal[0], "0")
+                    if self.debug:
+                        gdb.execute("context")
+                    if self.use_bp:
+                        self.execute_with_bp()
+                    else:
+                        try:
+                            gdb.execute("stepi {:d}".format(self.step), to_string=True)
+                        except gdb.MemoryError:
+                            if check_complete:
+                                return None
+                    if not self.thread.is_valid():
+                        return None
+                    if self.debug:
+                        gdb.execute("context")
+                    if check_complete and not self.is_complete():
+                        return None
+                    return self.get_state()
 
-        # skip infloop
-        if self.code:
-            dst = d["pc"] + len(runtime.current_arch.infloop_insn)
-            if runtime.current_arch.has_delay_slot:
-                dst += len(runtime.current_arch.nop_insn)
-            if is_hppa32() or is_hppa64():
-                gdb.execute("set $pcoqh = {:#x}".format(dst), to_string=True)
-                dst2 = dst + len(runtime.current_arch.syscall_insn)
-                gdb.execute("set $pcoqt = {:#x}".format(dst2), to_string=True)
-            elif is_sparc32() or is_sparc32plus() or is_sparc64():
-                gdb.execute("set $pc = {:#x}".format(dst), to_string=True)
-                dst2 = dst + len(runtime.current_arch.syscall_insn)
-                gdb.execute("set $npc = {:#x}".format(dst2), to_string=True)
-            else:
-                gdb.execute("set $pc = {:#x}".format(dst), to_string=True)
-
-        # exec
-        self.close_stdout()
-        if self.debug:
-            gdb.execute("context")
-        if self.use_bp:
+        def restore_breakpoint_stop():
+            if not self.stops or not original_stop or original_stop["reason"] != "BREAKPOINT":
+                return
+            if gdb.parameter("non-stop") or not original_stop["selected_thread"] or stop_signal:
+                return
+            restored_pc = runtime.current_arch.pc
+            if (is_arm32() or is_arm32_cortex_m()) and runtime.current_arch.is_thumb():
+                restored_pc -= 1
+            if restored_pc != d["pc"]:
+                return
+            breakpoints = gdb.breakpoints() or []
+            active_bps = [bp for bp in breakpoints if bp.enabled and d["pc"] in GefUtil.get_breakpoint_addresses(bp)]
+            for active_bp in active_bps:
+                active_bp.enabled = False
             bp = None
             try:
-                bp_addr = runtime.current_arch.pc
-                for _ in range(self.step):
-                    bp_addr += get_insn(bp_addr).size
-                bp = gdb.Breakpoint("*{:#x}".format(bp_addr))
-                gdb.execute("continue", to_string=True)
-            except gdb.error:
-                pass
+                bp = gdb.Breakpoint("*{:#x}".format(d["pc"]), gdb.BP_BREAKPOINT, internal=True)
+                with contextlib.ExitStack() as output:
+                    if not self.debug:
+                        gdb.flush()
+                        output.enter_context(ContextManager.redirect_output(stderr=False))
+                        output.callback(gdb.flush)
+                    output.enter_context(ContextManager.suspend_stop_handler())
+                    gdb.execute("c", to_string=True)
             finally:
-                if bp:
+                if bp is not None:
                     bp.delete()
-        else:
-            try:
-                gdb.execute("stepi {:d}".format(self.step), to_string=True)
-            except gdb.MemoryError:
-                pass
-        if self.debug:
-            gdb.execute("context")
-        self.revert_stdout()
+                for active_bp in active_bps:
+                    if active_bp.is_valid():
+                        active_bp.enabled = True
+            restored_pc = runtime.current_arch.pc
+            if (is_arm32() or is_arm32_cortex_m()) and runtime.current_arch.is_thumb():
+                restored_pc -= 1
+            if restored_pc != d["pc"]:
+                raise gdb.error("Could not restore breakpoint stop")
 
-        # get result
-        ret = self.get_state()
+        def restore_execution_state():
+            if not self.thread.is_valid():
+                target = "Thread" if is_alive() else "Inferior"
+                raise ExecAsm.ExecutionExitedError(
+                    "{:s} exited while executing injected instructions".format(target)) from None
+            if check_complete and gdb.selected_thread() != self.thread:
+                self.thread.switch()
+            if stop_signal:
+                self.queue_signal(*stop_signal)
+                ExecAsm.queued_signals[stop_signal[0]] = stop_signal[1]
+            elif self.stops and isinstance(self.stops[-1], gdb.SignalEvent):
+                event = self.stops[-1]
+                if getattr(event, "inferior_thread", None) in (None, self.thread):
+                    self.queue_signal(self.thread, "0")
+            self.revert_state(d)
+            restore_breakpoint_stop()
+            ExecAsm.stop_reasons[context] = stop_reason
+            ContextRegistersCommand.old_registers = old_registers
 
-        # revert
-        self.revert_state(d)
+        with ContextManager.selected_thread():
+            if not gdb.selected_thread().is_stopped():
+                raise gdb.error("Cannot execute instructions in a running thread")
+            d = self.get_state()
+            old_registers = ContextRegistersCommand.old_registers.copy()
+            self.thread = gdb.selected_thread()
+            self.stops.clear()
+            context = self.thread if gdb.parameter("non-stop") else gdb.selected_inferior()
+            stop_reason = ExecAsm.stop_reasons.get(context)
+            if stop_reason is None:
+                stop_reason = {"info": gdb.execute("info program", to_string=True), "siginfo": {}}
+            original_stop = GefUtil.get_stop_reason()
+            if self.thread not in stop_reason["siginfo"]:
+                stop_reason["siginfo"][self.thread] = GefUtil.get_siginfo()
+            stop_signal = self.get_stop_signal()
+            with ContextManager.gdb_parameter("scheduler-locking", "on"):
+                try:
+                    ret = run_injected_code()
+                except gdb.error:
+                    if not check_complete:
+                        raise
+                    ret = None
+                finally:
+                    restore_execution_state()
         return ret
 
     @staticmethod
@@ -272,7 +342,6 @@ class ExecAsm:
         return True
 
     def modify_code(self, pc):
-        from gef.core.process import is_x86_32, is_x86_64
         write_memory(pc, self.code)
         if self.debug:
             gdb.execute("context")
@@ -282,23 +351,24 @@ class ExecAsm:
             dst = pc + len(runtime.current_arch.infloop_insn)
             if runtime.current_arch.has_delay_slot:
                 dst += len(runtime.current_arch.nop_insn)
-            if is_hppa32() or is_hppa64():
+            if is_hppa32():
                 gdb.execute("set $pcoqh = {:#x}".format(dst), to_string=True)
                 dst2 = dst + len(runtime.current_arch.syscall_insn)
                 gdb.execute("set $pcoqt = {:#x}".format(dst2), to_string=True)
-            elif is_sparc32() or is_sparc32plus() or is_sparc64():
+            elif is_sparc():
                 gdb.execute("set $pc = {:#x}".format(dst), to_string=True)
                 dst2 = dst + len(runtime.current_arch.syscall_insn)
                 gdb.execute("set $npc = {:#x}".format(dst2), to_string=True)
             else:
                 gdb.execute("set $pc = {:#x}".format(dst), to_string=True)
-        if is_x86_32() or is_x86_64():
-            if is_x86_64():
-                reg = "$orig_rax"
-            else:
-                reg = "$orig_eax"
-            if get_register(reg) is not None:
-                gdb.execute("set {:s} = -1".format(reg), to_string=True)
+        if is_x86_64():
+            reg = "$orig_rax"
+        elif is_x86_32():
+            reg = "$orig_eax"
+        else:
+            reg = None
+        if reg is not None and get_register(reg) is not None:
+            gdb.execute("set {:s} = -1".format(reg), to_string=True)
         self.pc = runtime.current_arch.pc
         return
 
@@ -317,43 +387,53 @@ class ExecSyscall(ExecAsm):
     """Execute embedded asm for syscall. e.g., ExecSyscall(nr, args).exec_code().
     WARNING: Disable `-enable-kvm` option for qemu-system; If set, this code will crash the guest OS."""
 
+    @staticmethod
+    def get_errno(result):
+        regs = result["reg"]
+        value = regs[runtime.current_arch.return_register]
+        if runtime.current_arch.arch in ("MIPS", "ALPHA"):
+            if regs.get("$a3"):
+                return value
+            return None
+        if runtime.current_arch.arch == "NIOS2":
+            if regs.get("$r7"):
+                return value
+            return None
+        if runtime.current_arch.arch == "PPC":
+            if regs.get("$cr", 0) & (1 << 28):
+                return value
+            return None
+        if runtime.current_arch.arch == "SPARC":
+            if runtime.current_arch.mode == "64":
+                if regs.get("$ccr", 0) & (1 << 4):
+                    return value
+            elif regs.get("$psr", 0) & (1 << 20):
+                return value
+            return None
+        if AddressUtil.is_msb_on(value):
+            errno = -u2i(value, runtime.current_arch.ptrsize * 8)
+            if 0 < errno <= 4095:
+                return errno
+        return None
+
     def __init__(self, nr, args, debug=False, use_bp=False):
         self.syscall_nr = nr
         self.syscall_args = args
-        # Step execution often fails due to an interrupt on ARM64
-        self.use_bp = use_bp
-        # debug print enable
-        self.debug = debug
-        # output is always stdout
-        self.stdout = 1
 
-        if is_hppa32() or is_hppa64():
-            self.step = 3 # syscall, delay slot, trampoline
+        if is_hppa32():
+            step = 3 # syscall, delay slot, trampoline
         else:
-            self.step = 1
+            step = 1
 
-        codes = []
-
-        # to stop another thread
-        codes += [runtime.current_arch.infloop_insn]
-        if runtime.current_arch.has_delay_slot:
-            codes += [runtime.current_arch.nop_insn]
-
-        # syscall opcodes
         syscall_insn = runtime.current_arch.syscall_insn
         if is_s390x() and nr <= 127:
-            syscall_insn = syscall_insn[:-1] + bytes([nr])
+            syscall_insn = bytes([nr]) + syscall_insn[1:]
 
-        codes += [syscall_insn]
+        codes = [syscall_insn]
         # Stepping through a syscall instruction may continue execution to the next instruction.
         # Depending on gdb version, this occurs even on architectures without delay slots, requiring a nop.
         codes += [runtime.current_arch.nop_insn]
-
-        # list to bytes
-        if Endian.is_big_endian():
-            self.code = b"".join(code[::-1] for code in codes)
-        else:
-            self.code = b"".join(codes)
+        super().__init__(codes, step=step, use_bp=use_bp, debug=debug)
         return
 
     def get_state(self):
@@ -388,18 +468,18 @@ class ExecSyscall(ExecAsm):
 
     def modify_regs(self):
         # modify syscall args
-        if is_mips32():
-            syscall_parameters = runtime.current_arch.syscall_parameters_o32
-        else:
-            syscall_parameters = runtime.current_arch.syscall_parameters
-        for reg, val in zip(syscall_parameters, self.syscall_args):
+        for reg, val in zip(runtime.current_arch.syscall_parameters, self.syscall_args):
             if is_mips32() and "+" in reg:
                 reg, off = reg.split("+")
-                write_memory(get_register(reg) + int(off, 16), p32(val))
+                write_memory(get_register(reg) + int(off, 16), p32(val & 0xffff_ffff))
             else:
                 if is_sh4() and reg in ["$r0", "$r1", "$r2", "$r3", "$r4", "$r5", "$r6", "$r7"]:
                     reg = reg + "b0" # since r0-r7 cannot be changed directly, use bank 0
-                gdb.execute("set {:s} = {:#x}".format(reg, val), to_string=True)
+                try:
+                    gdb.execute("set {:s} = {:#x}".format(reg, val), to_string=True)
+                except (gdb.error, gdb.MemoryError):
+                    if get_register(reg) != val:
+                        raise
 
         # modify syscall register
         if is_s390x():
@@ -412,5 +492,13 @@ class ExecSyscall(ExecAsm):
                 reg = reg + "b0" # since r0-r7 cannot be changed directly, use bank 0
             gdb.execute("set {:s} = {:#x}".format(reg, self.syscall_nr), to_string=True)
         return
+
+    def is_complete(self):
+        if not self.stops or not isinstance(self.stops[-1], gdb.SignalEvent):
+            return True
+        if self.stops[-1].stop_signal == "SIGTRAP":
+            return True
+        gdb.newest_frame().select()
+        return runtime.current_arch.pc != self.pc
 
 

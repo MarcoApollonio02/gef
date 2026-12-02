@@ -23,7 +23,7 @@ from gef.core.config import Config
 from gef.core.display import hexon
 from gef.core.events import EventHandler, EventHooking
 from gef.core.http import http_get
-from gef.core.process import get_arch, is_alive, set_arch
+from gef.core.process import is_alive, set_arch
 from gef.core.runtime import ArchRegistry, CommandRegistry
 from gef.core.utils import GEF_FILEPATH, GEF_TEMP_DIR, GefUtil
 
@@ -170,87 +170,33 @@ class Gef:
 
     @staticmethod
     def fix_venv():
-        """Detect if you are in a venv environment and adjust GEF settings."""
-
-        def fast_path():
-            """If you installed it with the latest installer, there should be a gev.venv.conf file.
-            Interpreting this file will speed up the process."""
-            gef_venv_conf = os.path.join(os.path.dirname(GEF_FILEPATH), "gef.venv.conf")
-            if not os.path.exists(gef_venv_conf):
-                return False
-
-            content = open(gef_venv_conf, "rb").read().decode()
-            for line in content.splitlines():
-                if line.startswith("GEF_VENV_SYS_PATH="):
-                    Gef.GEF_VENV_SYS_PATH = line[len("GEF_VENV_SYS_PATH="):]
-                    to_add = []
-                    for path in Gef.GEF_VENV_SYS_PATH.split(":"):
-                        if path and path not in sys.path:
-                            to_add.append(path)
-                    sys.path = to_add + sys.path
-                    continue
-
-                if line.startswith("GEF_VENV_BIN_PATH="):
-                    Gef.GEF_VENV_BIN_PATH = line[len("GEF_VENV_BIN_PATH="):] # used by GefUtil.which()
-                    continue
-
-                if line.startswith("GEF_VENV_GEM_HOME="):
-                    Gef.GEF_VENV_GEM_HOME = line[len("GEF_VENV_GEM_HOME="):]
-                    os.environ["GEM_HOME"] = Gef.GEF_VENV_GEM_HOME
-                    continue
-
-            if hasattr(Gef, "GEF_VENV_SYS_PATH"):
-                return True
-            return False
-
-        def create_skip_config():
-            # If .venv-gef is in the default location, it is likely that the user simply forgot to activate the venv.
-            # Therefore, for convenience, skip-venv-check is not created.
-            default_venv = os.path.join(os.path.dirname(GEF_FILEPATH), ".venv-gef")
-            if os.path.exists(default_venv):
-                return
-
-            skip_config = os.path.join(GEF_TEMP_DIR, "skip-venv-check")
-            open(skip_config, "w").close()
+        """Load extra packages from the dedicated environment or the active Python."""
+        try:
+            pythonbin = GefUtil.which_python()
+        except FileNotFoundError:
             return
 
-        def slow_path():
-            """For those who used the old installer or installed manually.
-            It launches python via shell and collects and imports its configuration."""
-            # venv check is very slow, so skip if unneeded
-            skip_config = os.path.join(GEF_TEMP_DIR, "skip-venv-check")
-            if os.path.exists(skip_config):
-                return
-
-            # GEF supports pyenv, venv, uv, etc.
-            # To achieve this, you need to run python outside of gdb.
-            # Modify sys.path based on the results of the execution.
-
-            # check python3 command to get prefix
-            try:
-                pythonbin = GefUtil.which("python3")
-            except FileNotFoundError:
-                create_skip_config()
-                return
-
-            # check prefix
-            cmds = [pythonbin, "-c", "import os,sys;print(sys.prefix)"]
-            PREFIX = subprocess.check_output(cmds).decode("utf-8").strip()
-            if PREFIX == sys.base_prefix:
-                create_skip_config()
-                return
-
-            # add path
-            cmds = [pythonbin, "-c", "import os,sys;print(os.linesep.join(sys.path).strip())"]
-            SITE_PACKAGES_DIRS = subprocess.check_output(cmds).decode("utf-8").split()
-            to_add = []
-            for path in SITE_PACKAGES_DIRS:
-                if path not in sys.path:
-                    to_add.append(path)
-            sys.path = to_add + sys.path
+        cmds = [
+            pythonbin, "-c", "import os,sys;print(sys.version_info[:2]);"
+            "print(os.linesep.join(path for path in sys.path "
+            "if path.rstrip('/').endswith(('/site-packages','/dist-packages'))))"
+        ]
+        try:
+            version, *site_packages_dirs = subprocess.check_output(cmds).decode("utf-8").splitlines()
+        except (OSError, subprocess.CalledProcessError):
+            warn("Could not inspect Python environment: {:s}".format(pythonbin))
+            return
+        if version != str(sys.version_info[:2]):
+            warn("Skipping Python environment {:s}: Python {:s} does not match GDB's Python {:s}.".format(
+                pythonbin, version, str(sys.version_info[:2]),
+            ))
             return
 
-        fast_path() or slow_path()
+        to_add = []
+        for path in site_packages_dirs:
+            if path and path not in sys.path:
+                to_add.append(path)
+        sys.path = to_add + sys.path
         return
 
     @staticmethod
@@ -266,7 +212,7 @@ class Gef:
 
         # create tmp dir
         if not os.path.exists(GEF_TEMP_DIR):
-            os.mkdir(GEF_TEMP_DIR) # 0o755
+            os.makedirs(GEF_TEMP_DIR, exist_ok=True) # 0o755
             # GEF runs with root privileges, but it may attach to a normal privileges program.
             # If you want to execute a command that involves stdout redirection for that program,
             # you will need write permission to /tmp/gef.
@@ -351,9 +297,17 @@ class Gef:
             gdb.execute("set follow-fork-mode child")
 
         # index file
-        gdb.execute("save gdb-index {:s}".format(GEF_TEMP_DIR)) # don't use {!r}
+        index_fd = os.open(GEF_TEMP_DIR, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            gdb.execute("save gdb-index /proc/self/fd/{:d}".format(index_fd))
+        finally:
+            os.close(index_fd)
 
         # gdb events configuration
+        gdb.execute(
+            "define hookpost-queue-signal\n"
+            "python __import__('gef.core.exec', fromlist=['ExecAsm']).ExecAsm.clear_queued_signal(None)\nend"
+        )
         EventHandler.connect()
 
         if gdb.current_progspace().filename is not None:
@@ -367,5 +321,5 @@ class Gef:
         # If GEF is loaded after gdb is connected
         if is_alive():
             if runtime.current_arch is None:
-                set_arch(get_arch())
+                set_arch()
         return
